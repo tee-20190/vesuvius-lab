@@ -176,11 +176,66 @@ def sliding_positions(length: int, patch_size: int, stride: int) -> list[int]:
 
 def tile_origins(shape_hw: tuple[int, int], patch_size: int, stride: int) -> list[tuple[int, int]]:
     height, width = (int(v) for v in shape_hw)
+    patch_size, stride = int(patch_size), int(stride)
+    if height <= 0 or width <= 0:
+        raise ValueError(f"shape_hw must be positive, got {shape_hw}")
+    if patch_size <= 0 or stride <= 0:
+        raise ValueError(f"patch_size and stride must be positive, got {(patch_size, stride)}")
     return [
         (y0, x0)
         for y0 in sliding_positions(height, patch_size, stride)
         for x0 in sliding_positions(width, patch_size, stride)
     ]
+
+
+def validate_roi_bounds(
+    parent_hw: tuple[int, int], roi_bounds: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    """Validate ``(r0, r1, c0, c1)`` against ``parent_hw``."""
+    height, width = (int(v) for v in parent_hw)
+    r0, r1, c0, c1 = (int(v) for v in roi_bounds)
+    if not (0 <= r0 < r1 <= height and 0 <= c0 < c1 <= width):
+        raise ValueError(f"roi_bounds {roi_bounds} is empty or outside parent grid {parent_hw}")
+    return r0, r1, c0, c1
+
+
+def intersecting_tile_origins(
+    parent_hw: tuple[int, int],
+    patch_size: int,
+    stride: int,
+    roi_bounds: tuple[int, int, int, int] | None = None,
+) -> list[tuple[int, int]]:
+    """Parent-grid tile origins intersecting ``roi_bounds`` (matching villa ``iter_blocks``)."""
+    height, width = (int(v) for v in parent_hw)
+    origins = tile_origins((height, width), patch_size, stride)
+    if roi_bounds is None:
+        return origins
+    r0, r1, c0, c1 = validate_roi_bounds((height, width), roi_bounds)
+    selected: list[tuple[int, int]] = []
+    for y0, x0 in origins:
+        valid_h = min(patch_size, height - y0)
+        valid_w = min(patch_size, width - x0)
+        if y0 < r1 and y0 + valid_h > r0 and x0 < c1 and x0 + valid_w > c0:
+            selected.append((y0, x0))
+    return selected
+
+
+def roi_fetch_bounds(
+    parent_hw: tuple[int, int],
+    patch_size: int,
+    stride: int,
+    roi_bounds: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Minimal parent bounding box ``(y0, y1, x0, x1)`` covering all tiles intersecting the ROI."""
+    height, width = (int(v) for v in parent_hw)
+    origins = intersecting_tile_origins((height, width), patch_size, stride, roi_bounds)
+    if not origins:
+        raise ValueError(f"no tiles intersect roi_bounds {roi_bounds} on {parent_hw}")
+    y0 = min(oy for oy, _ in origins)
+    x0 = min(ox for _, ox in origins)
+    y1 = min(height, max(oy + patch_size for oy, _ in origins))
+    x1 = min(width, max(ox + patch_size for _, ox in origins))
+    return y0, y1, x0, x1
 
 
 def hann_importance_map(patch_size: int) -> np.ndarray:
@@ -197,12 +252,25 @@ def hann_importance_map(patch_size: int) -> np.ndarray:
     return np.maximum(weight, np.float32(0.001))
 
 
-def read_padded_patch(volume_zyx: np.ndarray, y0: int, x0: int, patch_size: int) -> np.ndarray:
+def read_padded_patch(
+    volume_zyx: np.ndarray,
+    y0: int,
+    x0: int,
+    patch_size: int,
+    *,
+    valid_h: int | None = None,
+    valid_w: int | None = None,
+) -> np.ndarray:
     """``[Z, patch, patch]`` crop at ``(y0, x0)``, zero-padded past the bottom/right edges."""
     depth, height, width = volume_zyx.shape
-    y1, x1 = min(height, y0 + patch_size), min(width, x0 + patch_size)
+    if y0 < 0 or x0 < 0:
+        raise ValueError(f"patch origin must be non-negative, got {(y0, x0)}")
+    copy_h = min(height - y0, patch_size if valid_h is None else valid_h)
+    copy_w = min(width - x0, patch_size if valid_w is None else valid_w)
+    if copy_h < 0 or copy_w < 0:
+        raise ValueError(f"patch origin {(y0, x0)} lies outside slab {(height, width)}")
     patch = np.zeros((depth, patch_size, patch_size), dtype=volume_zyx.dtype)
-    patch[:, : y1 - y0, : x1 - x0] = volume_zyx[:, y0:y1, x0:x1]
+    patch[:, :copy_h, :copy_w] = volume_zyx[:, y0 : y0 + copy_h, x0 : x0 + copy_w]
     return patch
 
 
@@ -217,23 +285,58 @@ class BlendAccumulator:
 
     def add(self, y0: int, x0: int, tile: np.ndarray) -> None:
         """Add one model-sized tile whose top-left corner sits at ``(y0, x0)``."""
-        valid_h = min(tile.shape[0], self.height - y0)
-        valid_w = min(tile.shape[1], self.width - x0)
+        tile_f = np.asarray(tile, dtype=np.float32)
+        if not np.isfinite(tile_f).all():
+            raise ValueError("tile contains non-finite values")
+        valid_h = min(tile_f.shape[0], self.height - y0)
+        valid_w = min(tile_f.shape[1], self.width - x0)
         weights = self.weight_map[:valid_h, :valid_w]
         target = (slice(y0, y0 + valid_h), slice(x0, x0 + valid_w))
-        self.probability_sum[target] += tile[:valid_h, :valid_w].astype(np.float32) * weights
+        self.probability_sum[target] += tile_f[:valid_h, :valid_w] * weights
         self.weight_sum[target] += weights
+
+    def add_clipped(
+        self,
+        y0: int,
+        x0: int,
+        tile: np.ndarray,
+        *,
+        valid_h: int,
+        valid_w: int,
+        roi_bounds: tuple[int, int, int, int],
+    ) -> None:
+        """Add the intersection of a parent-grid tile with ``roi_bounds=(r0, r1, c0, c1)``."""
+        tile_f = np.asarray(tile, dtype=np.float32)
+        if not np.isfinite(tile_f).all():
+            raise ValueError("tile contains non-finite values")
+        r0, r1, c0, c1 = roi_bounds
+        top, bottom = max(y0, r0), min(y0 + valid_h, r1)
+        left, right = max(x0, c0), min(x0 + valid_w, c1)
+        if top >= bottom or left >= right:
+            return
+        ty0, ty1 = top - y0, bottom - y0
+        tx0, tx1 = left - x0, right - x0
+        ry0, ry1 = top - r0, bottom - r0
+        rx0, rx1 = left - c0, right - c0
+        weights = self.weight_map[ty0:ty1, tx0:tx1]
+        self.probability_sum[ry0:ry1, rx0:rx1] += tile_f[ty0:ty1, tx0:tx1] * weights
+        self.weight_sum[ry0:ry1, rx0:rx1] += weights
 
     def finalize(self) -> np.ndarray:
         """Normalized probabilities in ``[0, 1]``; pixels no tile covered stay 0."""
         out = self.probability_sum.copy()
         np.divide(out, self.weight_sum, out=out, where=self.weight_sum > 1e-6)
+        if not np.isfinite(out).all():
+            raise ValueError("blended probability map contains non-finite values")
         return np.clip(out, 0.0, 1.0, out=out)
 
 
 def to_uint8(probability: np.ndarray) -> np.ndarray:
     """Upstream TIFF encoding: clip to ``[0, 1]``, scale by 255, truncate."""
-    return (np.clip(probability, 0.0, 1.0) * 255).astype(np.uint8)
+    arr = np.asarray(probability)
+    if arr.size and not np.isfinite(arr).all():
+        raise ValueError("probability map contains non-finite values")
+    return (np.clip(arr, 0.0, 1.0) * 255).astype(np.uint8)
 
 
 # ------------------------------------------------------------------------------------------
@@ -295,32 +398,73 @@ def sliding_window_predict(
     batch_size: int = 8,
     reverse: bool = True,
     workers: int = 1,
+    parent_hw: tuple[int, int] | None = None,
+    roi_bounds: tuple[int, int, int, int] | None = None,
+    fetch_origin: tuple[int, int] = (0, 0),
 ) -> tuple[dict[str, np.ndarray], dict[str, int]]:
     """Tile ``window_zyx`` ([Z, H, W], model depth order), predict, and Hann-blend.
 
     ``predict`` maps a float32 ``[B, 1, Z, patch, patch]`` batch of normalized patches to
-    ``[B, patch, patch]`` probabilities. With ``reverse`` the same normalized patches are also
-    fed with their depth axis flipped (the reversed-depth negative control); normalization is a
-    per-voxel map of order statistics, so normalizing once and flipping equals normalizing the
+    ``[B, patch, patch]`` finite probabilities. With ``reverse`` the same normalized patches are
+    also fed with their depth axis flipped (the reversed-depth negative control); normalization is
+    a per-voxel map of order statistics, so normalizing once and flipping equals normalizing the
     flipped patch.
 
+    When ``roi_bounds=(r0, r1, c0, c1)`` is given, tiles are scheduled on the full ``parent_hw``
+    grid (matching upstream ``villa`` ``iter_blocks``), fetched relative to ``fetch_origin``, and
+    clipped into the ``(r1 - r0, c1 - c0)`` ROI output map so every pixel matches cropping the
+    full-segment prediction.
+
     As upstream does, patches whose raw voxels are all zero are skipped and contribute nothing.
-    Returns ``({"forward": map, "reverse": map}, {"tiles": n, "tiles_skipped_empty": n})``.
+    Returns ``({"forward": map, ...}, {"tiles": n, "tiles_evaluated": m, "tiles_skipped_empty": k})``.
     """
-    _, height, width = window_zyx.shape
-    origins = tile_origins((height, width), patch_size, stride)
+    patch_size = int(patch_size)
+    stride = int(stride)
+    batch_size = int(batch_size)
+    workers = int(workers)
+    if patch_size < 1:
+        raise ValueError(f"patch_size must be >= 1, got {patch_size}")
+    if stride < 1:
+        raise ValueError(f"stride must be >= 1, got {stride}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+
+    _, slab_h, slab_w = window_zyx.shape
+    full_h, full_w = (int(v) for v in (parent_hw if parent_hw is not None else (slab_h, slab_w)))
+    fetch_y0, fetch_x0 = (int(v) for v in fetch_origin)
+    if roi_bounds is not None:
+        r0, r1, c0, c1 = validate_roi_bounds((full_h, full_w), roi_bounds)
+        out_hw = (r1 - r0, c1 - c0)
+    else:
+        r0, r1, c0, c1 = 0, full_h, 0, full_w
+        out_hw = (full_h, full_w)
+
+    origins = intersecting_tile_origins((full_h, full_w), patch_size, stride, (r0, r1, c0, c1))
     weight_map = hann_importance_map(patch_size) if stride < patch_size else np.ones(
         (patch_size, patch_size), dtype=np.float32
     )
     directions = ("forward", "reverse") if reverse else ("forward",)
-    accumulators = {name: BlendAccumulator((height, width), weight_map) for name in directions}
+    accumulators = {name: BlendAccumulator(out_hw, weight_map) for name in directions}
     skipped = 0
+    evaluated_by_dir = {name: 0 for name in directions}
 
     def prepare(origin: tuple[int, int]) -> np.ndarray | None:
-        raw = read_padded_patch(window_zyx, origin[0], origin[1], patch_size)
+        y0, x0 = origin
+        valid_h = min(patch_size, full_h - y0)
+        valid_w = min(patch_size, full_w - x0)
+        raw = read_padded_patch(
+            window_zyx,
+            y0 - fetch_y0,
+            x0 - fetch_x0,
+            patch_size,
+            valid_h=valid_h,
+            valid_w=valid_w,
+        )
         return robust_mad_normalize(raw) if raw.any() else None
 
-    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for first in range(0, len(origins), batch_size):
             chunk = origins[first : first + batch_size]
             prepared = list(pool.map(prepare, chunk))
@@ -337,10 +481,37 @@ def sliding_window_predict(
                         f"predict returned shape {probabilities.shape}, expected "
                         f"{(len(kept), patch_size, patch_size)}"
                     )
+                if not np.isfinite(probabilities).all():
+                    raise ValueError(
+                        f"predict returned non-finite probabilities for direction {name!r}"
+                    )
                 for (y0, x0), tile in zip((origin for origin, _ in kept), probabilities):
-                    accumulators[name].add(y0, x0, tile)
+                    valid_h = min(patch_size, full_h - y0)
+                    valid_w = min(patch_size, full_w - x0)
+                    accumulators[name].add_clipped(
+                        y0,
+                        x0,
+                        tile,
+                        valid_h=valid_h,
+                        valid_w=valid_w,
+                        roi_bounds=(r0, r1, c0, c1),
+                    )
+                evaluated_by_dir[name] += len(kept)
+
+    evaluated = evaluated_by_dir["forward"]
+    if any(count != evaluated for count in evaluated_by_dir.values()):
+        raise RuntimeError(f"direction tile counts disagree: {evaluated_by_dir}")
+    if evaluated + skipped != len(origins):
+        raise RuntimeError(
+            f"tile accounting mismatch: scheduled={len(origins)}, "
+            f"evaluated={evaluated}, skipped={skipped}"
+        )
     maps = {name: accumulator.finalize() for name, accumulator in accumulators.items()}
-    return maps, {"tiles": len(origins), "tiles_skipped_empty": skipped}
+    return maps, {
+        "tiles": len(origins),
+        "tiles_evaluated": evaluated,
+        "tiles_skipped_empty": skipped,
+    }
 
 
 # ------------------------------------------------------------------------------------------

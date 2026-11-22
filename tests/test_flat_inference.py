@@ -233,7 +233,7 @@ def test_sliding_window_with_constant_mock_model() -> None:
     for value in maps.values():
         assert value.shape == (70, 90) and value.dtype == np.float32
         np.testing.assert_allclose(value, 0.3, atol=1e-6)
-    assert stats == {"tiles": 4 * 5, "tiles_skipped_empty": 0}
+    assert stats == {"tiles": 4 * 5, "tiles_evaluated": 4 * 5, "tiles_skipped_empty": 0}
     assert all(shape[1:] == (1, 17, 32, 32) for shape in seen)
     assert sum(shape[0] for shape in seen) == 2 * stats["tiles"]  # forward + reverse
 
@@ -270,7 +270,7 @@ def test_all_zero_tiles_are_skipped_and_left_at_zero() -> None:
     maps, stats = fi.sliding_window_predict(
         window, predict, patch_size=32, stride=32, batch_size=4, reverse=False
     )
-    assert stats == {"tiles": 6, "tiles_skipped_empty": 4}
+    assert stats == {"tiles": 6, "tiles_evaluated": 2, "tiles_skipped_empty": 4}
     assert sum(calls) == 2
     np.testing.assert_allclose(maps["forward"][:, :32], 0.9, atol=1e-6)
     np.testing.assert_array_equal(maps["forward"][:, 32:], 0.0)
@@ -284,6 +284,73 @@ def test_driver_rejects_wrong_output_shape() -> None:
             patch_size=32,
             stride=16,
         )
+
+
+@pytest.mark.parametrize("bad_batch", [0, -1, -8])
+def test_driver_rejects_nonpositive_batch_size(bad_batch: int) -> None:
+    with pytest.raises(ValueError, match="batch_size must be >= 1"):
+        fi.sliding_window_predict(
+            textured_volume((17, 48, 48)),
+            lambda batch: np.full((batch.shape[0], 32, 32), 0.5, dtype=np.float32),
+            patch_size=32,
+            stride=16,
+            batch_size=bad_batch,
+        )
+
+
+@pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf])
+def test_driver_and_accumulator_reject_nonfinite_predictions(bad_val: float) -> None:
+    def bad_predict(batch: np.ndarray) -> np.ndarray:
+        out = np.full((batch.shape[0], 32, 32), 0.5, dtype=np.float32)
+        out[0, 3, 4] = bad_val
+        return out
+
+    with pytest.raises(ValueError, match="non-finite"):
+        fi.sliding_window_predict(
+            textured_volume((17, 32, 32)), bad_predict, patch_size=32, stride=16, reverse=False
+        )
+    acc = fi.BlendAccumulator((32, 32), fi.hann_importance_map(32))
+    bad_tile = np.full((32, 32), 0.5, dtype=np.float32)
+    bad_tile[0, 0] = bad_val
+    with pytest.raises(ValueError, match="non-finite"):
+        acc.add(0, 0, bad_tile)
+    with pytest.raises(ValueError, match="non-finite"):
+        fi.to_uint8(bad_tile)
+
+
+def test_parent_grid_roi_matches_cropping_full_segment_exactly() -> None:
+    """Running with parent_hw + roi_bounds + minimal fetched slab equals full prediction cropped."""
+    window = textured_volume((17, 90, 110), seed=11)
+    patch, stride = 32, 16
+
+    def position_and_context_sensitive(batch: np.ndarray) -> np.ndarray:
+        # Depends on both local voxel values and whole-patch stats so tile-grid misalignment shows.
+        mean_z = batch[:, 0].mean(axis=1)
+        return (1.0 / (1.0 + np.exp(-mean_z))).astype(np.float32)
+
+    full_maps, _ = fi.sliding_window_predict(
+        window, position_and_context_sensitive, patch_size=patch, stride=stride, batch_size=4
+    )
+    # Test both an interior ROI and one touching the bottom/right edge.
+    for roi in ((19, 67, 23, 89), (50, 90, 70, 110), (0, 25, 0, 40)):
+        fy0, fy1, fx0, fx1 = fi.roi_fetch_bounds((90, 110), patch, stride, roi)
+        slab = window[:, fy0:fy1, fx0:fx1]
+        roi_maps, roi_stats = fi.sliding_window_predict(
+            slab,
+            position_and_context_sensitive,
+            patch_size=patch,
+            stride=stride,
+            batch_size=4,
+            parent_hw=(90, 110),
+            roi_bounds=roi,
+            fetch_origin=(fy0, fx0),
+        )
+        assert roi_stats["tiles_evaluated"] + roi_stats["tiles_skipped_empty"] == roi_stats["tiles"]
+        r0, r1, c0, c1 = roi
+        for direction in ("forward", "reverse"):
+            np.testing.assert_allclose(
+                roi_maps[direction], full_maps[direction][r0:r1, c0:c1], atol=1e-6
+            )
 
 
 # --- test-time augmentation ------------------------------------------------------------------

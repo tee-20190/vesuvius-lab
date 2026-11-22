@@ -10,7 +10,14 @@ import s3fs
 import zarr
 from PIL import Image
 
-from .catalog import ScrollSummary, VolumeEntry
+from .catalog import (
+    HIGHER_RES_NON_PRIZE_VOLUMES,
+    PrizeTrack,
+    ScrollSummary,
+    VolumeEntry,
+    eligible_volume_id,
+    validate_prize_uri,
+)
 from .storage import StorageConfig, ensure_data_dirs, sha256_file, write_receipt
 
 
@@ -37,7 +44,12 @@ class PreviewResult:
     receipt_path: str
 
 
-def _pick_aws_volume(scroll: ScrollSummary, volume_id: str | None = None) -> VolumeEntry:
+def _pick_aws_volume(
+    scroll: ScrollSummary,
+    volume_id: str | None = None,
+    *,
+    prize_track: PrizeTrack | None = None,
+) -> VolumeEntry:
     candidates = [
         v
         for v in scroll.volumes
@@ -49,11 +61,38 @@ def _pick_aws_volume(scroll: ScrollSummary, volume_id: str | None = None) -> Vol
             f"Available URLs: {[v.ome_zarr_url for v in scroll.volumes]}"
         )
     if volume_id:
-        for v in candidates:
-            if v.volume_id == volume_id:
-                return v
-        raise ValueError(f"Volume {volume_id} not found on {scroll.sample_id}.")
-    return candidates[0]
+        chosen = next((v for v in candidates if v.volume_id == volume_id), None)
+        if chosen is None:
+            raise ValueError(f"Volume {volume_id} not found on {scroll.sample_id}.")
+    elif prize_track is not None:
+        target_vol = eligible_volume_id(scroll.sample_id, prize_track)
+        if target_vol is None:
+            # Let validate_prize_uri produce the canonical eligibility error message.
+            validate_prize_uri(
+                scroll.sample_id, candidates[0].volume_id, candidates[0].ome_zarr_url or "", prize_track
+            )
+        chosen = next((v for v in candidates if v.volume_id == target_vol), None)
+        if chosen is None:
+            raise ValueError(
+                f"Eligible {prize_track} volume {target_vol} for {scroll.sample_id} "
+                "is not present in AWS Open Data candidates."
+            )
+    else:
+        # Never default to a higher-resolution non-prize rescan when an eligible or native volume
+        # is available, even if a cached catalog has volumes in arbitrary order.
+        safe = [
+            v
+            for v in candidates
+            if (scroll.sample_id, v.volume_id) not in HIGHER_RES_NON_PRIZE_VOLUMES
+        ]
+        pool = safe or candidates
+        preferred_id = eligible_volume_id(scroll.sample_id, "first_letters") or eligible_volume_id(
+            scroll.sample_id, "grand_prize"
+        )
+        chosen = next((v for v in pool if v.volume_id == preferred_id), pool[0])
+    if prize_track is not None:
+        validate_prize_uri(scroll.sample_id, chosen.volume_id, chosen.ome_zarr_url or "", prize_track)
+    return chosen
 
 
 def _open_s3_zarr_group(s3_url: str, region: str) -> Any:
@@ -102,10 +141,11 @@ def render_scroll_preview(
     level: int = 3,
     axis: str = "z",
     slice_index: int | None = None,
+    prize_track: PrizeTrack | None = None,
 ) -> PreviewResult:
     """Stream ONE 2D cross-section slice from AWS Open Data OME-Zarr to D:\\vesuvius_data\\slices."""
     dirs = ensure_data_dirs(config, enforce_guards=True)
-    vol = _pick_aws_volume(scroll, volume_id=volume_id)
+    vol = _pick_aws_volume(scroll, volume_id=volume_id, prize_track=prize_track)
     assert vol.ome_zarr_url is not None
 
     group = _open_s3_zarr_group(vol.ome_zarr_url, region=config.aws_region)

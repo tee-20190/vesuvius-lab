@@ -3,15 +3,35 @@
 Runs public ``vesuvius_unet_3d_stem_2d`` checkpoints (``ink_9um`` / ``reader-v3`` / ``argus-v3``)
 over the surface volumes of a frozen benchmark manifest, with two negative controls on every
 segment (reversed depth order, shifted Z window), and writes ``metrics.json``,
-``run_receipt.json``, uint8 TIFFs and inspection PNGs under ``--out-dir/<run_id>``.
+``run_receipt.json``, uint8 TIFFs, inspection PNGs, and unlabeled blinded-review panels under
+``--out-dir/<run_id>``.
 
 Colab setup (stock Python 3.11/3.12 + CUDA PyTorch; no ``vc_reader`` / volume-cartographer build):
 
-    !git clone <this repo> vesuvius && cd vesuvius && git checkout <commit>
-    !pip install -q zarr s3fs fsspec huggingface_hub tifffile scikit-learn pillow numpy
+    !git clone <this repo> vesuvius
+    %cd vesuvius
+    !git checkout <commit>
+    !pip install -q "zarr>=3.0,<4" "s3fs>=2024.10" "fsspec>=2024.10" \
+        huggingface_hub tifffile scikit-learn pillow numpy timm einops
     !pip install -q --no-deps -e .
+
+    # Step 1 (mandatory before held-out scoring): verify FP32 + FP16 parity & replay against villa
+    !git init /content/villa
+    !git -C /content/villa remote add origin https://github.com/ScrollPrize/villa.git
+    !git -C /content/villa sparse-checkout set vesuvius
+    !git -C /content/villa fetch --depth 1 --filter=blob:none origin c8f3ba45304f0a317a49a155929e30d294f201eb
+    !git -C /content/villa checkout FETCH_HEAD
+    !python scripts/colab_villa_parity_check.py \
+        --manifest configs/benchmarks/cross_scroll_v2/manifest.json \
+        --villa-src /content/villa/vesuvius/src \
+        --out-dir /content/parity
+
+    # Step 2: sealed holdout benchmark
     !python scripts/colab_blackwell_baseline.py \
-        --manifest configs/benchmarks/cross_scroll_v1/manifest.json \
+        --manifest configs/benchmarks/cross_scroll_v2/manifest.json \
+        --expected-freeze-digest <freeze_digest> \
+        --expected-commit <commit> \
+        --parity-receipt /content/parity/parity_receipt.json \
         --models ink_9um,reader_v3,argus_v3,argus_v3_ik_clean --zip
 
 Never run this on the Windows workstation: PyTorch must not be installed on ``C:``. Locally,
@@ -20,8 +40,8 @@ Never run this on the Windows workstation: PyTorch must not be installed on ``C:
 What matches ``ScrollPrize/villa@c8f3ba45`` (``ink_detection/inference/infer.py``), and how:
 
 * network: rebuilt from the checkpoint's tensor names and shapes, every expected tensor loaded;
-* normalization, centred 17-layer window, tile schedule, Hann overlap-add, raw-empty tile skip:
-  ``vesuvius_lab.flat_inference`` (unit-tested NumPy reference of the upstream code);
+* normalization, centred 17-layer window, parent-grid tile schedule (including ``--roi``),
+  Hann overlap-add, raw-empty tile skip: ``vesuvius_lab.flat_inference``;
 * autocast dtype: the checkpoint's ``mixed_precision`` (``--amp auto``), as upstream.
 
 Known differences from upstream, all recorded in the receipt:
@@ -34,12 +54,14 @@ Known differences from upstream, all recorded in the receipt:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import io
 import json
 import os
 import platform
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -53,7 +75,7 @@ import numpy as np
 try:
     from vesuvius_lab import benchmark, metrics
     from vesuvius_lab import flat_inference as fi
-    from vesuvius_lab.storage import sha256_file
+    from vesuvius_lab.storage import free_space_gb, sha256_file
 except ImportError as exc:  # pragma: no cover - environment guard
     raise SystemExit(
         "vesuvius_lab is not importable. From the repository root run:\n"
@@ -63,12 +85,24 @@ except ImportError as exc:  # pragma: no cover - environment guard
 
 S3_OPTIONS = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
 RUNTIME_PACKAGES = (
-    "torch", "numpy", "zarr", "s3fs", "fsspec", "huggingface_hub", "tifffile", "scikit-learn",
+    "torch",
+    "numpy",
+    "zarr",
+    "s3fs",
+    "fsspec",
+    "huggingface_hub",
+    "tifffile",
+    "scikit-learn",
     "pillow",
 )
 WEIGHT_CONTAINERS = ("ema_model", "state_dict", "model_state_dict", "model")
 ENCODER = "network.shared_encoder"
 DECODER = "network.shared_decoder"
+VILLA_PINNED_COMMIT = "c8f3ba45304f0a317a49a155929e30d294f201eb"
+MIN_FREE_GB_FLOOR = 15.0
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 # ------------------------------------------------------------------------------------------
@@ -81,6 +115,27 @@ def clean_state_dict(state: dict[str, Any]) -> dict[str, Any]:
     if state and all(str(key).startswith("module.") for key in state):
         return {str(key)[len("module.") :]: value for key, value in state.items()}
     return dict(state)
+
+
+def canonical_alias_target(key: str) -> str | None:
+    """Map the two known nnU-Net/villa alias naming schemes to their exact canonical tensor key.
+
+    1. ``network.shared_decoder.encoder.<rest>`` -> ``network.shared_encoder.<rest>``
+    2. ``<prefix>.all_modules.0.<param>`` -> ``<prefix>.conv.<param>`` and
+       ``<prefix>.all_modules.1.<param>`` -> ``<prefix>.norm.<param>``
+    """
+    candidate = str(key)
+    changed = False
+    if candidate.startswith(f"{DECODER}.encoder."):
+        candidate = candidate.replace(f"{DECODER}.encoder.", f"{ENCODER}.", 1)
+        changed = True
+    if ".all_modules.0." in candidate:
+        candidate = candidate.replace(".all_modules.0.", ".conv.", 1)
+        changed = True
+    elif ".all_modules.1." in candidate:
+        candidate = candidate.replace(".all_modules.1.", ".norm.", 1)
+        changed = True
+    return candidate if changed else None
 
 
 def _indices(state: dict[str, Any], prefix: str) -> list[int]:
@@ -181,7 +236,10 @@ def build_ink_model(state: dict[str, Any], input_depth: int):
             self.blocks = nn.Sequential(
                 *[
                     BasicBlockD(
-                        f"{prefix}.blocks.{j}", cin if j == 0 else cout, cout, stride if j == 0 else 1
+                        f"{prefix}.blocks.{j}",
+                        cin if j == 0 else cout,
+                        cout,
+                        stride if j == 0 else 1,
                     )
                     for j in range(n_blocks)
                 ]
@@ -207,7 +265,9 @@ def build_ink_model(state: dict[str, Any], input_depth: int):
             self.stem = Stem(arch["encoder_in_channels"], arch["stem_2d_channels"])
             channels = [arch["stem_2d_channels"], *features]
             self.stages = nn.ModuleList(
-                Stage(f"{ENCODER}.stages.{i}", channels[i], features[i], blocks[i], arch["strides"][i])
+                Stage(
+                    f"{ENCODER}.stages.{i}", channels[i], features[i], blocks[i], arch["strides"][i]
+                )
                 for i in range(len(features))
             )
 
@@ -225,7 +285,10 @@ def build_ink_model(state: dict[str, Any], input_depth: int):
             self.convs = nn.Sequential(
                 *[
                     ConvNormAct(
-                        cin if j == 0 else cout, cout, kernel, bias=has_bias(f"{prefix}.convs.{j}.conv")
+                        cin if j == 0 else cout,
+                        cout,
+                        kernel,
+                        bias=has_bias(f"{prefix}.convs.{j}.conv"),
                     )
                     for j in range(n_convs)
                 ]
@@ -316,13 +379,29 @@ def build_ink_model(state: dict[str, Any], input_depth: int):
     return Local3DStem2DUNet(), arch
 
 
-def load_weights(model, state: dict[str, Any], *, allow_unexpected: bool) -> dict[str, Any]:
-    """Load every model tensor from ``state``; tolerate only byte-identical alias keys.
+def classify_extra_keys(
+    expected_keys: set[str],
+    state: dict[str, Any],
+    *,
+    equal_fn,
+) -> tuple[list[str], list[str]]:
+    """Partition extra checkpoint keys into verified known aliases vs unexplained keys."""
+    aliases, unexplained = [], []
+    for key in sorted(set(state) - expected_keys):
+        target = canonical_alias_target(key)
+        if target is not None and target in expected_keys and equal_fn(state[key], state[target]):
+            aliases.append(key)
+        else:
+            unexplained.append(key)
+    return aliases, unexplained
 
-    nnU-Net-style checkpoints repeat tensors under alias names (``.all_modules.``, the decoder's
-    reference to the encoder). Those are accepted when they equal a tensor that was loaded.
-    Anything else that is missing or unexpected stops the run instead of silently leaving
-    weights at their random initialisation.
+
+def load_weights(model, state: dict[str, Any], *, allow_unexpected: bool) -> dict[str, Any]:
+    """Load every model tensor from ``state``; tolerate only verified nnU-Net/villa aliases.
+
+    An extra key is accepted as an alias ONLY if its name matches one of the two known
+    nnU-Net/villa alias naming schemes (``.all_modules.0/1.`` or ``shared_decoder.encoder.``)
+    AND its tensor is byte-identical to that exact canonical target.
     """
     import torch
 
@@ -330,17 +409,7 @@ def load_weights(model, state: dict[str, Any], *, allow_unexpected: bool) -> dic
     missing = sorted(set(expected) - set(state))
     if missing:
         raise ValueError(f"checkpoint is missing {len(missing)} model tensors, e.g. {missing[:5]}")
-    by_shape: dict[tuple[int, ...], list[str]] = {}
-    for key in expected:
-        by_shape.setdefault(tuple(state[key].shape), []).append(key)
-    aliases, unexplained = [], []
-    for key in sorted(set(state) - set(expected)):
-        value = state[key]
-        twins = by_shape.get(tuple(getattr(value, "shape", ())), [])
-        if any(torch.equal(value, state[twin]) for twin in twins):
-            aliases.append(key)
-        else:
-            unexplained.append(key)
+    aliases, unexplained = classify_extra_keys(set(expected), state, equal_fn=torch.equal)
     if unexplained and not allow_unexpected:
         raise ValueError(
             f"checkpoint has {len(unexplained)} tensors this network does not use, e.g. "
@@ -414,9 +483,28 @@ def resolve_amp_dtype(requested: str, mixed_precision: Any):
         else:
             choice = "default"
     table = {
-        "fp16": torch.float16, "bf16": torch.bfloat16, "default": None, "off": None,
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+        "default": None,
+        "off": None,
     }
     return table[choice], choice
+
+
+def effective_precision_info(amp_label: str, device_type: str) -> dict[str, Any]:
+    """Explicit effective precision metadata (never claims FP16 when autocast is off on CPU)."""
+    autocast_enabled = device_type == "cuda" and amp_label != "off"
+    if not autocast_enabled:
+        effective = "fp32"
+    elif amp_label in {"fp16", "bf16"}:
+        effective = amp_label
+    else:
+        effective = "cuda_autocast_default"
+    return {
+        "requested_amp": amp_label,
+        "autocast_enabled": autocast_enabled,
+        "effective_amp": effective,
+    }
 
 
 def fetch_checkpoint(name: str, spec: dict[str, Any], checkpoint_dir: Path) -> dict[str, Any]:
@@ -455,17 +543,18 @@ def fetch_checkpoint(name: str, spec: dict[str, Any], checkpoint_dir: Path) -> d
 def load_model(name: str, record: dict[str, Any], manifest: dict[str, Any], args, device):
     import torch
 
-    # weights_only=True: third-party checkpoints are never unpickled as arbitrary code.
+    # weights_only=True: verified safe on all four pinned checkpoints (protocol 2 tensors only).
     payload = torch.load(record["path"], map_location="cpu", weights_only=True)
     container, state = select_inference_weights(payload)
     state = clean_state_dict(state)
     contract = read_inference_contract(payload.get("config"), manifest)
-    patch_size = args.patch_size or contract["patch_size"]
+    patch_size = args.patch_size if args.patch_size is not None else contract["patch_size"]
     if patch_size is None:
         raise ValueError(f"{name}: checkpoint has no crop_size; pass --patch-size")
     model, arch = build_ink_model(state, contract["input_depth"])
     load_report = load_weights(model, state, allow_unexpected=args.allow_unexpected_keys)
     amp_dtype, amp_label = resolve_amp_dtype(args.amp, contract["mixed_precision"])
+    precision = effective_precision_info(amp_label, device.type)
     model = model.to(device).eval()
     return {
         "name": name,
@@ -479,9 +568,10 @@ def load_model(name: str, record: dict[str, Any], manifest: dict[str, Any], args
             "architecture": arch,
             "parameters": sum(p.numel() for p in model.parameters()),
             "patch_size": int(patch_size),
-            "patch_size_source": "--patch-size" if args.patch_size else "checkpoint config",
+            "patch_size_source": "--patch-size" if args.patch_size is not None else "checkpoint config",
             "checkpoint_mixed_precision": contract["mixed_precision"],
-            "amp": amp_label,
+            "amp": precision["effective_amp"],
+            **precision,
             **load_report,
         },
     }
@@ -493,14 +583,19 @@ def make_predict(entry: dict[str, Any], device, tta: int):
     import torch.nn.functional as F
 
     model, amp_dtype = entry["model"], entry["amp_dtype"]
-    use_autocast = device.type == "cuda" and entry["info"]["amp"] != "off"
+    use_autocast = bool(entry["info"]["autocast_enabled"])
 
     def forward(batch):
-        probabilities = model(batch).float().sigmoid_()
+        logits = model(batch).float()
+        if not torch.isfinite(logits).all():
+            raise RuntimeError(f"{entry['name']}: model produced non-finite logits")
+        probabilities = logits.sigmoid_()
         if probabilities.shape[-2:] != batch.shape[-2:]:
             probabilities = F.interpolate(
                 probabilities, size=batch.shape[-2:], mode="bilinear", align_corners=False
             )
+        if not torch.isfinite(probabilities).all():
+            raise RuntimeError(f"{entry['name']}: model produced non-finite probabilities")
         return probabilities
 
     def predict(batch: np.ndarray) -> np.ndarray:
@@ -508,14 +603,79 @@ def make_predict(entry: dict[str, Any], device, tta: int):
         with torch.inference_mode(), torch.autocast(
             device.type, dtype=amp_dtype, enabled=use_autocast
         ):
-            return fi.tta_average(forward, tensor, tta)[:, 0].float().cpu().numpy()
+            out = fi.tta_average(forward, tensor, tta)[:, 0].float().cpu().numpy()
+        if not np.isfinite(out).all():
+            raise RuntimeError(f"{entry['name']}: non-finite probabilities after TTA average")
+        return out
 
     return predict
 
 
 # ------------------------------------------------------------------------------------------
-# S3 streaming
+# S3 streaming, preflight, and content inventory verification
 # ------------------------------------------------------------------------------------------
+
+
+def _s3_fs():
+    import s3fs
+
+    return s3fs.S3FileSystem(**S3_OPTIONS)
+
+
+def verify_s3_inventory(uri: str, expected: dict[str, Any], label: str) -> dict[str, Any]:
+    """Verify every S3 object under ``uri`` matches its frozen ``(object_count, total_bytes, sha256)``."""
+    fs = _s3_fs()
+    prefix = uri.removeprefix("s3://").rstrip("/")
+    raw = fs.find(prefix, detail=True)
+    entries = [
+        (key[len(prefix) :].lstrip("/"), int(info.get("size") or 0), str(info.get("ETag") or ""))
+        for key, info in raw.items()
+    ]
+    observed = benchmark.inventory_digest(entries)
+    for field in ("object_count", "total_bytes", "sha256"):
+        if observed[field] != expected[field]:
+            raise RuntimeError(
+                f"S3 content inventory mismatch for {label} ({uri}): "
+                f"{field} observed={observed[field]!r} != frozen={expected[field]!r}"
+            )
+    return observed
+
+
+def preflight_runtime_and_s3(
+    segments: list[tuple[str, dict[str, Any]]],
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """Verify Zarr >= 3 and anonymous S3 CT/label readability BEFORE downloading checkpoints."""
+    import zarr
+
+    major = int(zarr.__version__.split(".")[0])
+    if major < 3:
+        raise RuntimeError(
+            f"zarr {zarr.__version__} cannot read Zarr v3 sharded ink labels; "
+            'run: pip install -U "zarr>=3.0,<4" "s3fs>=2024.10" "fsspec>=2024.10"'
+        )
+    level = manifest["inference"]["surface_volume_level"]
+    first_tier, first_seg = segments[0]
+    sv_arr = open_s3_array(first_seg["surface_volume_uri"], level)
+    _ = np.asarray(sv_arr[0, :1, :1])
+    report: dict[str, Any] = {
+        "zarr_version": zarr.__version__,
+        "ct_probe_segment": f"{first_tier}:{first_seg['sample_id']}/{first_seg['long_id']}",
+        "ct_probe_shape": list(sv_arr.shape),
+        "label_probe_segment": None,
+    }
+    for tier_name, seg in segments:
+        if manifest["tiers"][tier_name].get("requires_labels"):
+            base = seg["labels"]["uri"].rstrip("/")
+            levels = label_levels(f"{base}/inklabels.zarr")
+            native_hw = tuple(seg["surface_volume_shape_zyx"][1:])
+            lvl, _, _ = fi.pick_label_level(levels, native_hw)
+            lb_arr = open_s3_array(f"{base}/inklabels.zarr", lvl)
+            _ = np.asarray(lb_arr[:1, :1])
+            report["label_probe_segment"] = f"{tier_name}:{seg['sample_id']}/{seg['long_id']}"
+            report["label_probe_level"] = lvl
+            break
+    return report
 
 
 def open_s3_array(uri: str, component: str = ""):
@@ -529,14 +689,43 @@ def crop_roi(shape_hw: tuple[int, int], roi: list[int] | None) -> tuple[slice, s
     """``--roi Y0,Y1,X0,X1`` as slices, checked against the segment's native grid."""
     if roi is None:
         return slice(None), slice(None)
-    y0, y1, x0, x1 = roi
-    if not (0 <= y0 < y1 <= shape_hw[0] and 0 <= x0 < x1 <= shape_hw[1]):
-        raise SystemExit(f"--roi {roi} is empty or outside the segment grid {shape_hw}")
-    return slice(y0, y1), slice(x0, x1)
+    r0, r1, c0, c1 = fi.validate_roi_bounds(shape_hw, (roi[0], roi[1], roi[2], roi[3]))
+    return slice(r0, r1), slice(c0, c1)
 
 
-def load_surface_volume(seg: dict[str, Any], level: str, roi: list[int] | None = None) -> np.ndarray:
-    """Stream the ``[Z, H, W]`` uint8 surface volume into RAM (a few hundred MB when whole)."""
+def compute_union_fetch_bounds(
+    native_hw: tuple[int, int],
+    roi: list[int] | None,
+    model_grids: list[tuple[int, int]],
+) -> tuple[int, int, int, int]:
+    """Bounding box ``(y0, y1, x0, x1)`` covering every model's parent tiles intersecting ``roi``."""
+    height, width = native_hw
+    if roi is None:
+        return 0, height, 0, width
+    roi_bounds = fi.validate_roi_bounds(native_hw, (roi[0], roi[1], roi[2], roi[3]))
+    boxes = [fi.roi_fetch_bounds(native_hw, patch, stride, roi_bounds) for patch, stride in model_grids]
+    return (
+        min(b[0] for b in boxes),
+        max(b[1] for b in boxes),
+        min(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    )
+
+
+def load_surface_volume(
+    seg: dict[str, Any],
+    level: str,
+    fetch_bounds: tuple[int, int, int, int] | None = None,
+) -> tuple[np.ndarray, tuple[int, int], dict[str, Any] | None]:
+    """Verify frozen S3 inventory (if pinned), then stream the needed ``[Z, H, W]`` uint8 slab."""
+    verified_inv = None
+    if seg.get("surface_volume_inventory"):
+        sv_uri = seg["surface_volume_uri"].rstrip("/") + f"/{level}"
+        verified_inv = verify_s3_inventory(
+            sv_uri,
+            seg["surface_volume_inventory"],
+            f"{seg['sample_id']}/{seg['long_id']} surface_volume/{level}",
+        )
     array = open_s3_array(seg["surface_volume_uri"], level)
     expected = tuple(seg["surface_volume_shape_zyx"])
     if tuple(array.shape) != expected:
@@ -544,11 +733,14 @@ def load_surface_volume(seg: dict[str, Any], level: str, roi: list[int] | None =
             f"{seg['sample_id']}/{seg['long_id']}: surface volume shape {tuple(array.shape)} "
             f"differs from the frozen manifest {expected}; the data changed since the freeze"
         )
-    rows, cols = crop_roi(expected[1:], roi)
-    volume = np.asarray(array[:, rows, cols])
+    if fetch_bounds is None:
+        y0, y1, x0, x1 = 0, expected[1], 0, expected[2]
+    else:
+        y0, y1, x0, x1 = fetch_bounds
+    volume = np.asarray(array[:, y0:y1, x0:x1])
     if volume.dtype != np.uint8:
         raise RuntimeError(f"expected a uint8 surface volume, got {volume.dtype}")
-    return volume
+    return volume, (y0, x0), verified_inv
 
 
 def label_levels(uri: str) -> dict[str, tuple[int, int]]:
@@ -568,9 +760,26 @@ def label_levels(uri: str) -> dict[str, tuple[int, int]]:
 
 
 def load_labels(seg: dict[str, Any], roi: list[int] | None = None) -> dict[str, Any]:
-    """Ink labels and supervision mask resampled onto the native surface-volume grid."""
+    """Verify frozen label inventory (if pinned) and resample labels onto the native grid."""
     base = seg["labels"]["uri"].rstrip("/")
     native_hw = tuple(seg["surface_volume_shape_zyx"][1:])
+    verified_inv: dict[str, Any] = {}
+    pinned_inv = seg["labels"].get("inventory")
+    if pinned_inv:
+        lvl_pin = str(pinned_inv["level"])
+        for arr_name in ("inklabels", "supervision"):
+            z_key = f"{arr_name}_zarr_json"
+            l_key = f"{arr_name}_level_{lvl_pin}"
+            verified_inv[z_key] = verify_s3_inventory(
+                f"{base}/{arr_name}.zarr/zarr.json",
+                pinned_inv[z_key],
+                f"{seg['sample_id']}/{seg['long_id']} {z_key}",
+            )
+            verified_inv[l_key] = verify_s3_inventory(
+                f"{base}/{arr_name}.zarr/{lvl_pin}",
+                pinned_inv[l_key],
+                f"{seg['sample_id']}/{seg['long_id']} {l_key}",
+            )
     level, scale_y, scale_x = fi.pick_label_level(label_levels(f"{base}/inklabels.zarr"), native_hw)
     rows, cols = crop_roi(native_hw, roi)
     arrays = {}
@@ -585,6 +794,8 @@ def load_labels(seg: dict[str, Any], roi: list[int] | None = None) -> dict[str, 
             "scale_native_over_label": [scale_y, scale_x],
             "n_ink_native": int((arrays["inklabels"] & arrays["supervision"]).sum()),
             "n_region_native": int(arrays["supervision"].sum()),
+            "inventory_verified": bool(pinned_inv),
+            "inventory": verified_inv or None,
         },
     }
 
@@ -606,17 +817,48 @@ def read_published_tiff(uri: str) -> np.ndarray:
         return np.asarray(Image.open(io.BytesIO(data)))
 
 
-def published_parity(uri: str, maps: dict[str, np.ndarray]) -> dict[str, Any]:
+def published_parity(
+    uri: str,
+    maps: dict[str, np.ndarray],
+    *,
+    roi: list[int] | None = None,
+    expected_inventory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compare our uint8 forward and reverse maps with the team's published prediction.
 
-    Informational only: the published run's direction and TTA are not recorded, so the closer
-    of the two directions is reported rather than asserted.
+    Informational cross-check only (activation parity is established beforehand by
+    ``scripts/colab_villa_parity_check.py``). When ``roi`` is set, slices the published TIFF to
+    the same parent coordinates so parent-grid ROI smoke tests remain directly comparable.
     """
+    inv_verified = None
+    if expected_inventory:
+        try:
+            inv_verified = verify_s3_inventory(uri, expected_inventory, f"published TIFF {uri}")
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "uri": uri,
+                "available": False,
+                "inventory_mismatch": True,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
     try:
         published = read_published_tiff(uri)
-    except Exception as exc:  # noqa: BLE001 - optional check must never abort a run
+    except Exception as exc:  # noqa: BLE001 - informational check
         return {"uri": uri, "available": False, "error": f"{type(exc).__name__}: {exc}"}
-    out: dict[str, Any] = {"uri": uri, "available": True, "shape": list(published.shape)}
+    full_shape = list(published.shape)
+    if roi is not None:
+        r0, r1, c0, c1 = fi.validate_roi_bounds(
+            (published.shape[0], published.shape[1]), (roi[0], roi[1], roi[2], roi[3])
+        )
+        published = published[r0:r1, c0:c1]
+    out: dict[str, Any] = {
+        "uri": uri,
+        "available": True,
+        "full_shape": full_shape,
+        "shape": list(published.shape),
+        "roi": roi,
+        "inventory_verified": inv_verified is not None,
+    }
     for name in ("forward", "reverse"):
         ours = fi.to_uint8(maps[name])
         if ours.shape != published.shape:
@@ -647,6 +889,7 @@ def plan_windows(depth: int, input_depth: int, z_offsets: list[int], shift: int)
     nominal_surface = depth // 2
     plan: dict[str, Any] = {
         "depth": depth,
+        "nominal_surface_layer": nominal_surface,
         "feasible_offset_range": list(fi.feasible_offset_range(depth, input_depth)),
         "forward": [
             fi.select_layer_indices(depth, input_depth, offset=o).tolist() for o in z_offsets
@@ -660,17 +903,24 @@ def plan_windows(depth: int, input_depth: int, z_offsets: list[int], shift: int)
     for label, requested in (("shifted_minus", -abs(shift)), ("shifted_plus", abs(shift))):
         applied = fi.clamp_offset(depth, input_depth, requested)
         if applied == 0:
-            plan["shifted"][label] = {"requested": requested, "applied": 0, "skipped": True,
-                                      "reason": "volume depth leaves no room to shift"}
+            plan["shifted"][label] = {
+                "requested": requested,
+                "applied": 0,
+                "skipped": True,
+                "off_sheet": False,
+                "reason": "volume depth leaves no room to shift",
+            }
             continue
         layers = fi.select_layer_indices(depth, input_depth, offset=applied).tolist()
+        contains_surface = nominal_surface in layers
         plan["shifted"][label] = {
             "requested": requested,
             "applied": applied,
             "clamped": applied != requested,
             "skipped": False,
             "layers": layers,
-            "contains_nominal_surface": nominal_surface in layers,
+            "contains_nominal_surface": contains_surface,
+            "off_sheet": not contains_surface,
         }
     return plan
 
@@ -690,7 +940,7 @@ def select_segments(manifest: dict[str, Any], args) -> list[tuple[str, dict[str,
 
 
 # ------------------------------------------------------------------------------------------
-# Rendering
+# Rendering (labeled inspection panels + unlabeled blinded-review panels)
 # ------------------------------------------------------------------------------------------
 
 
@@ -698,6 +948,15 @@ def _stretch(image: np.ndarray, low: float, high: float) -> np.ndarray:
     if high <= low:
         return np.zeros(image.shape, dtype=np.uint8)
     return (np.clip((image.astype(np.float32) - low) / (high - low), 0, 1) * 255).astype(np.uint8)
+
+
+def _display_window(ct_slice: np.ndarray, forward: np.ndarray) -> tuple[float, float]:
+    papyrus = ct_slice > 0
+    inside = forward[papyrus] if papyrus.any() else forward.ravel()
+    low, high = float(np.median(inside)), float(np.quantile(inside, 0.995))
+    if high <= low:
+        low, high = 0.0, 1.0
+    return low, high
 
 
 def save_inspection_png(
@@ -716,11 +975,7 @@ def save_inspection_png(
     from PIL import Image, ImageDraw
 
     papyrus = ct_slice > 0
-    forward = panels[0][1]
-    inside = forward[papyrus] if papyrus.any() else forward.ravel()
-    low, high = float(np.median(inside)), float(np.quantile(inside, 0.995))
-    if high <= low:
-        low, high = 0.0, 1.0
+    low, high = _display_window(ct_slice, panels[0][1])
     ct_values = ct_slice[papyrus] if papyrus.any() else ct_slice.ravel()
     ct_low, ct_high = (float(v) for v in np.percentile(ct_values, (1, 99)))
 
@@ -754,6 +1009,54 @@ def save_inspection_png(
     return {"display_window": [low, high], "downscale": scale, "panels": [t for t, _ in images]}
 
 
+def save_blinded_panels(
+    blinded_dir: Path,
+    ct_slice: np.ndarray,
+    maps: dict[str, np.ndarray],
+    *,
+    sample_id: str,
+    segment_id: str,
+    model_name: str,
+    seed: int,
+    max_side: int = 1400,
+) -> list[dict[str, Any]]:
+    """Write unlabeled individual PNGs with opaque deterministic IDs for blind letter review.
+
+    No model name, scroll ID, or Forward/Reverse/Shifted label appears in the filename or pixels.
+    All conditions for a segment/model share the forward display window so controls are not
+    contrast-amplified.
+    """
+    from PIL import Image
+
+    low, high = _display_window(ct_slice, maps["forward"])
+    height, width = ct_slice.shape
+    scale = min(1.0, max_side / max(height, width))
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    blinded_dir.mkdir(parents=True, exist_ok=True)
+
+    entries: list[dict[str, Any]] = []
+    for condition, arr in sorted(maps.items()):
+        token = hashlib.sha256(
+            f"{seed}|{sample_id}|{segment_id}|{model_name}|{condition}".encode()
+        ).hexdigest()[:12]
+        filename = f"panel_{token}.png"
+        out_path = blinded_dir / filename
+        img = Image.fromarray(_stretch(arr, low, high)).resize(size, Image.Resampling.BOX)
+        img.save(out_path)
+        entries.append(
+            {
+                "opaque_id": token,
+                "file": f"blinded/{filename}",
+                "sample_id": sample_id,
+                "segment_id": segment_id,
+                "model": model_name,
+                "condition": condition,
+                "display_window": [low, high],
+            }
+        )
+    return entries
+
+
 def save_tiff(path: Path, probability: np.ndarray) -> None:
     import tifffile
 
@@ -769,10 +1072,55 @@ def save_tiff(path: Path, probability: np.ndarray) -> None:
 # ------------------------------------------------------------------------------------------
 
 
-def run_segment_model(tier_name, seg, volume, labels, entry, manifest, args, device, run_dir):
+def array_sha256(arr: np.ndarray) -> str:
+    return hashlib.sha256(np.ascontiguousarray(arr).tobytes()).hexdigest()
+
+
+def format_metric(value: float | None, spec: str = ".4f") -> str:
+    return "NA" if value is None else format(value, spec)
+
+
+def format_done_line(ident: str, model_name: str, record: dict[str, Any]) -> str:
+    """Human-readable progress line that safely prints ``NA`` for empty/single-class ROIs."""
+    line = f"[done] {ident} {model_name}: {record['seconds']['total']:.0f}s"
+    if record["vram"]:
+        line += f" peak VRAM {record['vram']['peak_allocated_mib']:.0f} MiB"
+    if record["metrics"]:
+        fwd = record["metrics"]["forward"]
+        line += (
+            f" | n={fwd['n_ink']}/{fwd['n_pixels']}"
+            f" AUC {format_metric(fwd['auc'])}"
+            f" bAcc {format_metric(fwd['bacc@0.5'])}"
+            f" Dice {format_metric(fwd['dice_best'])}"
+            f" bg@80 {format_metric(fwd['bg_at_80_recall'], '.3f')}"
+            f" | reverse AUC {format_metric(record['reverse_depth_auc'])}"
+        )
+    return line
+
+
+def run_segment_model(
+    tier_name,
+    seg,
+    volume,
+    fetch_origin: tuple[int, int],
+    sv_inventory: dict[str, Any] | None,
+    labels,
+    entry,
+    manifest,
+    args,
+    device,
+    run_dir,
+    blinded_key_entries: list[dict[str, Any]],
+):
     import torch
 
     depth = volume.shape[0]
+    native_hw = (int(seg["surface_volume_shape_zyx"][1]), int(seg["surface_volume_shape_zyx"][2]))
+    roi_bounds = (
+        fi.validate_roi_bounds(native_hw, (args.roi[0], args.roi[1], args.roi[2], args.roi[3]))
+        if args.roi is not None
+        else None
+    )
     plan = plan_windows(depth, entry["input_depth"], args.z_offsets, args.control_shift)
     predict = make_predict(entry, device, args.tta)
     common = {
@@ -780,6 +1128,9 @@ def run_segment_model(tier_name, seg, volume, labels, entry, manifest, args, dev
         "stride": entry["stride"],
         "batch_size": entry["batch_size"],
         "workers": args.workers,
+        "parent_hw": native_hw,
+        "roi_bounds": roi_bounds,
+        "fetch_origin": fetch_origin,
     }
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -794,10 +1145,16 @@ def run_segment_model(tier_name, seg, volume, labels, entry, manifest, args, dev
         tick = time.perf_counter()
         window = volume[layers[0] : layers[-1] + 1]
         result, tiles = fi.sliding_window_predict(window, predict, reverse=True, **common)
+        if tiles["tiles_evaluated"] + tiles["tiles_skipped_empty"] != tiles["tiles"]:
+            raise RuntimeError(f"tile count reconciliation failed: {tiles}")
+        if tiles["tiles"] > 0 and tiles["tiles_evaluated"] == 0 and window.any():
+            raise RuntimeError(
+                f"zero tiles evaluated on non-empty window for {seg['sample_id']}/{seg['long_id']}"
+            )
         for name, value in result.items():
             sums[name] = sums[name] + value if name in sums else value
         timings[f"forward+reverse@z{offset:+d}"] = time.perf_counter() - tick
-    maps = {name: value / len(plan["forward"]) for name, value in sums.items()}
+    maps = {name: (value / len(plan["forward"])).astype(np.float32) for name, value in sums.items()}
 
     # Shifted-Z control: forward order, window moved along the surface normal.
     for label, spec in plan["shifted"].items():
@@ -821,25 +1178,45 @@ def run_segment_model(tier_name, seg, volume, labels, entry, manifest, args, dev
         else None
     )
 
-    ct_slice = volume[depth // 2]
+    fetch_y0, fetch_x0 = fetch_origin
+    if roi_bounds is not None:
+        r0, r1, c0, c1 = roi_bounds
+        ct_slice = volume[depth // 2, r0 - fetch_y0 : r1 - fetch_y0, c0 - fetch_x0 : c1 - fetch_x0]
+    else:
+        ct_slice = volume[depth // 2]
     papyrus = ct_slice > 0
+    prediction_hashes = {
+        name: {
+            "float32_sha256": array_sha256(arr.astype(np.float32, copy=False)),
+            "uint8_sha256": array_sha256(fi.to_uint8(arr)),
+        }
+        for name, arr in sorted(maps.items())
+    }
     record: dict[str, Any] = {
         "tier": tier_name,
         "sample_id": seg["sample_id"],
         "segment": seg["long_id"],
         "model": entry["name"],
+        "surface_volume_inventory_verified": sv_inventory is not None,
+        "surface_volume_inventory": sv_inventory,
         "settings": {
             "patch_size": entry["patch_size"],
             "stride": entry["stride"],
             "batch_size": entry["batch_size"],
             "tta": args.tta,
             "z_offsets": args.z_offsets,
-            "amp": entry["info"]["amp"],
+            "control_shift": args.control_shift,
+            "roi": args.roi,
+            "requested_amp": entry["info"]["requested_amp"],
+            "effective_amp": entry["info"]["effective_amp"],
+            "autocast_enabled": entry["info"]["autocast_enabled"],
+            "amp": entry["info"]["effective_amp"],
         },
         "windows": plan,
         "tiles": tiles,
         "seconds": {"total": elapsed, **timings},
         "vram": vram,
+        "prediction_sha256": prediction_hashes,
         "label_free": {n: metrics.label_free_stats(m, papyrus) for n, m in maps.items()},
         "correlation_with_forward": {
             n: metrics.pearson(maps["forward"], m, papyrus) for n, m in maps.items() if n != "forward"
@@ -864,7 +1241,10 @@ def run_segment_model(tier_name, seg, volume, labels, entry, manifest, args, dev
         record["reverse_depth_auc"] = record["metrics"]["reverse"]["auc"]
     uri = (seg.get("published_predictions") or {}).get(entry["name"])
     if uri and not args.skip_parity:
-        record["published_parity"] = published_parity(uri, maps)
+        pub_inv = (seg.get("published_predictions_inventory") or {}).get(entry["name"])
+        record["published_parity"] = published_parity(
+            uri, maps, roi=args.roi, expected_inventory=pub_inv
+        )
 
     stem = f"{seg['sample_id']}_{seg['segment_id']}_{entry['name']}"
     if not args.no_png:
@@ -879,6 +1259,17 @@ def run_segment_model(tier_name, seg, volume, labels, entry, manifest, args, dev
             png, ct_slice, panels, pixel_size_um=float(seg["pixel_size_um"])
         )
         record["outputs"]["png"] = png.relative_to(run_dir).as_posix()
+        blinded = save_blinded_panels(
+            run_dir / "blinded",
+            ct_slice,
+            maps,
+            sample_id=seg["sample_id"],
+            segment_id=seg["segment_id"],
+            model_name=entry["name"],
+            seed=args.seed,
+        )
+        blinded_key_entries.extend(blinded)
+        record["outputs"]["blinded_panels"] = [item["file"] for item in blinded]
     if not args.no_tif:
         for name, value in maps.items():
             tif = run_dir / "pred" / f"{stem}_{name}.tif"
@@ -888,7 +1279,7 @@ def run_segment_model(tier_name, seg, volume, labels, entry, manifest, args, dev
 
 
 # ------------------------------------------------------------------------------------------
-# Environment, receipts, CLI
+# Environment, receipts, parity-receipt link, CLI
 # ------------------------------------------------------------------------------------------
 
 
@@ -902,15 +1293,128 @@ def package_versions() -> dict[str, str | None]:
     return versions
 
 
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
 def repo_head() -> str | None:
     try:
         done = subprocess.run(
-            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=30, check=False,
+            ["git", "-C", str(repo_root()), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
+
+
+def validate_run_id(run_id: str) -> str:
+    if not _RUN_ID_RE.fullmatch(run_id) or run_id in {".", ".."}:
+        raise ValueError(
+            f"invalid --run-id {run_id!r}: must match {_RUN_ID_RE.pattern} with no path separators"
+        )
+    return run_id
+
+
+def check_workstation_guard(*, platform_name: str | None = None, os_name: str | None = None) -> None:
+    """Refuse heavy PyTorch execution on the Windows workstation (INVARIANTS.md / AGENTS.md)."""
+    p = (platform_name if platform_name is not None else platform.system()).lower()
+    o = (os_name if os_name is not None else os.name).lower()
+    if o == "nt" or p.startswith("win"):
+        raise SystemExit(
+            "Refusing to run heavy PyTorch inference on the Windows workstation. "
+            "INVARIANTS.md / AGENTS.md: run this script on Google Colab Pro+ Blackwell "
+            "(use --dry-run locally)."
+        )
+
+
+def check_target_free_space_before_mkdir(targets: list[Path], min_free_gb: float) -> dict[str, float]:
+    """Check free space on each target path's drive BEFORE creating any directory."""
+    if min_free_gb < MIN_FREE_GB_FLOOR:
+        raise ValueError(
+            f"min_free_gb={min_free_gb} is below mandatory floor {MIN_FREE_GB_FLOOR} GB"
+        )
+    observed: dict[str, float] = {}
+    for target in targets:
+        free = free_space_gb(target)
+        observed[str(target)] = round(free, 2)
+        if free < min_free_gb:
+            raise SystemExit(
+                f"{target}: only {free:.1f} GB free (< {min_free_gb:.1f} GB); "
+                "refusing to create directories or write outputs"
+            )
+    return observed
+
+
+def verify_parity_receipt(
+    receipt_path: Path,
+    *,
+    expected_freeze_digest: str,
+    required_models: list[str],
+    expected_checkpoints: dict[str, Any],
+    expected_code_sha256: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Validate a pre-holdout Villa activation parity & deterministic replay receipt."""
+    data = benchmark.load_json_strict(receipt_path)
+    if not isinstance(data, dict):
+        raise TypeError(f"{receipt_path}: parity receipt must be a JSON object")
+    if data.get("all_passed") is not True:
+        raise ValueError(f"{receipt_path}: parity receipt did not pass (all_passed != true)")
+    if data.get("villa_commit") != VILLA_PINNED_COMMIT:
+        raise ValueError(
+            f"{receipt_path}: villa_commit {data.get('villa_commit')!r} != {VILLA_PINNED_COMMIT!r}"
+        )
+    if data.get("freeze_digest") != expected_freeze_digest:
+        raise ValueError(
+            f"{receipt_path}: freeze_digest {data.get('freeze_digest')!r} "
+            f"!= manifest freeze {expected_freeze_digest!r}"
+        )
+    if expected_code_sha256 is not None and data.get("code_sha256") != expected_code_sha256:
+        raise ValueError(
+            f"{receipt_path}: code_sha256 in parity receipt does not match current repository code "
+            "(re-run scripts/colab_villa_parity_check.py on this commit)"
+        )
+    per_model = data.get("models") or {}
+    for name in required_models:
+        entry = per_model.get(name)
+        if not isinstance(entry, dict) or entry.get("passed") is not True:
+            raise ValueError(f"{receipt_path}: model {name!r} did not pass pre-holdout parity")
+        if entry.get("replay_match") is not True:
+            raise ValueError(f"{receipt_path}: model {name!r} did not pass deterministic replay")
+        pinned_sha = (expected_checkpoints.get(name) or {}).get("sha256")
+        if pinned_sha and entry.get("checkpoint_sha256") != pinned_sha:
+            raise ValueError(
+                f"{receipt_path}: model {name!r} checkpoint_sha256 mismatch vs frozen manifest"
+            )
+    return {
+        "path": str(receipt_path),
+        "sha256": sha256_file(receipt_path),
+        "villa_commit": data["villa_commit"],
+        "models_verified": sorted(required_models),
+    }
+
+
+def deterministic_results_digest(records: list[dict[str, Any]]) -> str:
+    """Timing-free, path-free canonical SHA-256 of scored metrics and prediction array hashes."""
+    stripped = [
+        {
+            "tier": r["tier"],
+            "sample_id": r["sample_id"],
+            "segment": r["segment"],
+            "model": r["model"],
+            "tiles": r["tiles"],
+            "prediction_sha256": r["prediction_sha256"],
+            "label_free": r["label_free"],
+            "correlation_with_forward": r["correlation_with_forward"],
+            "metrics": r["metrics"],
+            "reverse_depth_auc": r.get("reverse_depth_auc"),
+        }
+        for r in records
+    ]
+    return benchmark.canonical_sha256(stripped)
 
 
 def upstream_self_check() -> dict[str, Any]:
@@ -950,17 +1454,45 @@ def upstream_self_check() -> dict[str, Any]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--manifest", required=True, type=Path, help="benchmark manifest.json")
+    parser.add_argument(
+        "--expected-freeze-digest",
+        default=None,
+        help="independently approved 64-hex FREEZE.json digest (required for reportable runs)",
+    )
+    parser.add_argument(
+        "--expected-commit",
+        default=None,
+        help="independently approved 40-hex git HEAD commit (required for reportable runs)",
+    )
+    parser.add_argument(
+        "--parity-receipt",
+        type=Path,
+        default=None,
+        help="parity_receipt.json from scripts/colab_villa_parity_check.py (required for reportable runs)",
+    )
     parser.add_argument("--models", default="", help="comma-separated checkpoint names (default: all)")
     parser.add_argument("--tiers", default="", help="comma-separated tier names (default: all)")
     parser.add_argument("--segments", default="", help="comma-separated substrings of sample/long_id")
     parser.add_argument("--z-offsets", default="0", help="e.g. 0 or -2,0,2 (maps are averaged)")
     parser.add_argument("--tta", type=int, default=1, choices=fi.TTA_CHOICES)
-    parser.add_argument("--control-shift", type=int, default=None,
-                        help="shifted-Z control distance in layers (default: frozen manifest value)")
-    parser.add_argument("--patch-size", type=int, default=None,
-                        help="override the checkpoint's training patch size (marks run non-primary)")
-    parser.add_argument("--roi", default=None, metavar="Y0,Y1,X0,X1",
-                        help="smoke test on a crop of every segment (results not reportable)")
+    parser.add_argument(
+        "--control-shift",
+        type=int,
+        default=None,
+        help="shifted-Z control distance in layers (default: frozen manifest value)",
+    )
+    parser.add_argument(
+        "--patch-size",
+        type=int,
+        default=None,
+        help="override the checkpoint's training patch size (marks run non-primary)",
+    )
+    parser.add_argument(
+        "--roi",
+        default=None,
+        metavar="Y0,Y1,X0,X1",
+        help="smoke test on a parent-grid crop of every segment (results not reportable)",
+    )
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--amp", default="auto", choices=("auto", "fp16", "bf16", "off"))
     parser.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
@@ -969,17 +1501,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, default=Path("/content/outputs"))
     parser.add_argument("--checkpoint-dir", type=Path, default=Path("/content/checkpoints"))
     parser.add_argument("--run-id", default=None)
-    parser.add_argument("--min-free-gb", type=float, default=10.0)
+    parser.add_argument("--min-free-gb", type=float, default=MIN_FREE_GB_FLOOR)
     parser.add_argument("--no-png", action="store_true")
     parser.add_argument("--no-tif", action="store_true")
     parser.add_argument("--zip", action="store_true", help="bundle the run directory as <run_id>.zip")
-    parser.add_argument("--skip-parity", action="store_true",
-                        help="do not compare with the team's published prediction TIFFs")
-    parser.add_argument("--allow-dirty-freeze", action="store_true",
-                        help="run although the sealed files are not committed (results not reportable)")
+    parser.add_argument(
+        "--skip-parity",
+        action="store_true",
+        help="do not compare with the team's published prediction TIFFs",
+    )
     parser.add_argument("--allow-unexpected-keys", action="store_true")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="verify the freeze and print the plan; no torch, S3 or writes")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="verify the freeze and print the plan; no torch, S3 or writes",
+    )
     # argparse reads "-2,0,2" as an unknown flag; glue it to its option so the documented
     # `--z-offsets -2,0,2` works as typed.
     tokens = list(sys.argv[1:] if argv is None else argv)
@@ -996,6 +1532,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--z-offsets must be comma-separated integers")
     if not args.z_offsets or len(set(args.z_offsets)) != len(args.z_offsets):
         parser.error("--z-offsets must be a non-empty list of distinct integers")
+    if args.batch_size is not None and args.batch_size < 1:
+        parser.error("--batch-size must be >= 1")
+    if args.patch_size is not None and args.patch_size < 1:
+        parser.error("--patch-size must be >= 1")
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+    if args.min_free_gb < MIN_FREE_GB_FLOOR:
+        parser.error(f"--min-free-gb must be >= {MIN_FREE_GB_FLOOR}")
+    if args.expected_freeze_digest is not None and not _HEX64_RE.fullmatch(
+        args.expected_freeze_digest
+    ):
+        parser.error("--expected-freeze-digest must be 64 lowercase hex characters")
+    if args.expected_commit is not None and not _HEX40_RE.fullmatch(args.expected_commit):
+        parser.error("--expected-commit must be 40 lowercase hex characters")
+    if args.run_id is not None:
+        try:
+            validate_run_id(args.run_id)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.roi is not None:
         try:
             args.roi = [int(v) for v in args.roi.split(",")]
@@ -1012,8 +1567,9 @@ def main(argv: list[str] | None = None) -> int:
     # 1. The freeze is verified before anything is downloaded, loaded or scored.
     manifest, freeze = benchmark.load_frozen_manifest(args.manifest)
     git_state = benchmark.git_freeze_state(args.manifest)
+    frozen_shift = int(manifest["negative_controls"]["shifted_z"]["requested_shift_layers"])
     if args.control_shift is None:
-        args.control_shift = int(manifest["negative_controls"]["shifted_z"]["requested_shift_layers"])
+        args.control_shift = frozen_shift
     if args.control_shift <= 0:
         raise SystemExit("--control-shift must be positive: the shifted-Z control is mandatory")
     unknown = [m for m in args.models if m not in manifest["checkpoints"]]
@@ -1029,41 +1585,108 @@ def main(argv: list[str] | None = None) -> int:
         for _, seg in segments
     }
 
+    if args.expected_freeze_digest and freeze["freeze_digest"] != args.expected_freeze_digest:
+        raise SystemExit(
+            f"Freeze digest mismatch: FREEZE.json has {freeze['freeze_digest']}, "
+            f"expected {args.expected_freeze_digest}"
+        )
+    if args.expected_commit and git_state.get("head") != args.expected_commit:
+        raise SystemExit(
+            f"Git commit mismatch: HEAD is {git_state.get('head')}, expected {args.expected_commit}"
+        )
+
     primary = manifest["inference"]["primary_setting"]
-    reasons = []
+    reasons: list[str] = []
     if git_state["state"] != "committed":
-        reasons.append(f"sealed files are not committed in git ({git_state['state']})")
+        reasons.append(f"git seal state is not committed ({git_state['state']})")
+    if not args.expected_freeze_digest:
+        reasons.append("--expected-freeze-digest not supplied to pin an approved freeze")
+    if not args.expected_commit:
+        reasons.append("--expected-commit not supplied to pin the approved repository commit")
+    if not args.parity_receipt:
+        reasons.append("--parity-receipt not supplied (pre-holdout Villa parity not linked)")
     if args.z_offsets != primary["z_offsets"] or args.tta != primary["tta"]:
         reasons.append("not the frozen primary setting (z_offsets / tta)")
-    if args.patch_size:
+    if args.control_shift != frozen_shift:
+        reasons.append(
+            f"--control-shift {args.control_shift} overrides frozen manifest shift {frozen_shift}"
+        )
+    if args.patch_size is not None:
         reasons.append("--patch-size overrides the checkpoint's patch size")
-    if args.roi:
-        reasons.append("--roi scores a crop on its own tile grid, not the whole segment")
+    if args.roi is not None:
+        reasons.append("--roi scores a sub-region crop rather than the whole segment")
     if args.amp != "auto":
         reasons.append("--amp overrides the checkpoint's mixed precision")
     if args.allow_unexpected_keys:
         reasons.append("--allow-unexpected-keys was set")
+    if any("surface_volume_inventory" not in seg for _, seg in segments):
+        reasons.append("manifest does not pin S3 surface-volume content inventories")
+    if any(
+        manifest["tiers"][tier].get("requires_labels") and "inventory" not in (seg.get("labels") or {})
+        for tier, seg in segments
+    ):
+        reasons.append("manifest does not pin S3 label content inventories")
+
+    control_limitation = {
+        "shifted_z_is_off_sheet": False,
+        "requested_shift_layers": args.control_shift,
+        "frozen_shift_layers": frozen_shift,
+        "note": manifest["negative_controls"]["shifted_z"]["limitation"],
+    }
+    code_digests = benchmark.code_file_digests(repo_root())
 
     if args.dry_run:
-        print(json.dumps({
-            "benchmark_id": manifest["benchmark_id"],
-            "freeze_digest": freeze["freeze_digest"],
-            "freeze_git_state": git_state,
-            "models": model_names,
-            "segments": [f"{tier}:{seg['sample_id']}/{seg['long_id']}" for tier, seg in segments],
-            "windows": plans,
-            "reportable": not reasons,
-            "not_reportable_because": reasons,
-        }, indent=2))
+        print(
+            json.dumps(
+                {
+                    "benchmark_id": manifest["benchmark_id"],
+                    "freeze_digest": freeze["freeze_digest"],
+                    "freeze_git_state": git_state,
+                    "code_sha256": code_digests,
+                    "models": model_names,
+                    "segments": [f"{tier}:{seg['sample_id']}/{seg['long_id']}" for tier, seg in segments],
+                    "windows": plans,
+                    "control_limitation": control_limitation,
+                    "reportable": not reasons,
+                    "not_reportable_because": reasons,
+                },
+                indent=2,
+                allow_nan=False,
+            )
+        )
         return 0
 
-    if git_state["state"] == "dirty" and not args.allow_dirty_freeze:
+    # 2. Hard gates BEFORE touching PyTorch, S3, checkpoints, or the filesystem.
+    check_workstation_guard()
+    if git_state["state"] != "committed":
         raise SystemExit(
-            "The sealed benchmark files differ from git HEAD or are untracked:\n"
+            f"Refusing to evaluate held-out data: git seal state is {git_state['state']!r}.\n"
             f"{git_state['detail']}\n"
-            "INVARIANTS.md rule 3: commit FREEZE.json before scoring a held-out split. "
-            "(--allow-dirty-freeze runs anyway and marks the results not reportable.)"
+            "INVARIANTS.md rule 3 requires both FREEZE.json and the executed scoring code to be "
+            "cleanly committed in git before reading held-out inputs."
         )
+    parity_link = None
+    if args.parity_receipt is not None:
+        try:
+            parity_link = verify_parity_receipt(
+                args.parity_receipt,
+                expected_freeze_digest=freeze["freeze_digest"],
+                required_models=model_names,
+                expected_checkpoints=manifest["checkpoints"],
+                expected_code_sha256=code_digests,
+            )
+        except (benchmark.FreezeError, TypeError, ValueError, OSError) as exc:
+            raise SystemExit(f"Invalid --parity-receipt: {exc}") from exc
+
+    run_id = validate_run_id(
+        args.run_id or f"{manifest['benchmark_id']}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    )
+    out_root = args.out_dir.resolve()
+    ckpt_root = args.checkpoint_dir.resolve()
+    run_dir = (out_root / run_id).resolve()
+    if run_dir.parent != out_root:
+        raise SystemExit(f"Resolved run directory {run_dir} escapes --out-dir {out_root}")
+    disk_free = check_target_free_space_before_mkdir([out_root, ckpt_root], args.min_free_gb)
 
     try:
         import torch
@@ -1073,88 +1696,144 @@ def main(argv: list[str] | None = None) -> int:
             "do not install PyTorch on the Windows workstation's C: drive."
         ) from exc
 
-    # 2. Disk guard, seeds, device.
-    run_id = args.run_id or f"{manifest['benchmark_id']}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
-    run_dir = args.out_dir / run_id
-    for target in (args.out_dir, args.checkpoint_dir):
-        target.mkdir(parents=True, exist_ok=True)
-        free_gb = shutil.disk_usage(target).free / 2**30
-        if free_gb < args.min_free_gb:
-            raise SystemExit(f"{target}: only {free_gb:.1f} GB free (< {args.min_free_gb} GB)")
+    # 3. Early Zarr v3 + S3 preflight BEFORE downloading checkpoints or creating outputs.
+    preflight = preflight_runtime_and_s3(segments, manifest)
+    print(f"[preflight] ok: zarr {preflight['zarr_version']}", flush=True)
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    ckpt_root.mkdir(parents=True, exist_ok=True)
     run_dir.mkdir(parents=True, exist_ok=False)
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     use_cuda = args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available())
     if args.device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("--device cuda requested but CUDA is unavailable")
     device = torch.device("cuda" if use_cuda else "cpu")
+    if device.type != "cuda":
+        reasons.append("running on CPU (FP16 autocast disabled; does not match CUDA FP16 recipe)")
     started_utc = datetime.now(UTC).isoformat()
     wall_start = time.perf_counter()
     self_check = upstream_self_check()
 
-    # 3. Checkpoints: pinned revision, SHA-256 verified against the frozen manifest.
+    # 4. Checkpoints: pinned revision, SHA-256 verified against the frozen manifest.
     checkpoints, models = {}, []
     for name in model_names:
-        checkpoints[name] = fetch_checkpoint(name, manifest["checkpoints"][name], args.checkpoint_dir)
+        checkpoints[name] = fetch_checkpoint(name, manifest["checkpoints"][name], ckpt_root)
         if not checkpoints[name]["sha256_verified_against_freeze"]:
             reasons.append(f"{name}: no SHA-256 pinned in the manifest")
         entry = load_model(name, checkpoints[name], manifest, args, device)
-        entry["batch_size"] = args.batch_size or max(
-            1, min(32, (8 * 384 * 384) // entry["patch_size"] ** 2)
+        entry["batch_size"] = (
+            args.batch_size
+            if args.batch_size is not None
+            else max(1, min(32, (8 * 384 * 384) // entry["patch_size"] ** 2))
         )
         checkpoints[name]["model"] = entry["info"]
         models.append(entry)
-        print(f"[model] {name}: patch {entry['patch_size']} stride {entry['stride']} "
-              f"amp {entry['info']['amp']} params {entry['info']['parameters']:,}", flush=True)
+        print(
+            f"[model] {name}: patch {entry['patch_size']} stride {entry['stride']} "
+            f"amp {entry['info']['effective_amp']} (autocast={entry['info']['autocast_enabled']}) "
+            f"params {entry['info']['parameters']:,}",
+            flush=True,
+        )
 
-    # 4. Segments x models.
+    # 5. Segments x models.
     records: list[dict[str, Any]] = []
+    blinded_key_entries: list[dict[str, Any]] = []
     level = manifest["inference"]["surface_volume_level"]
+    model_grids = [(entry["patch_size"], entry["stride"]) for entry in models]
     for tier_name, seg in segments:
         ident = f"{seg['sample_id']}/{seg['long_id']}"
         tick = time.perf_counter()
-        volume = load_surface_volume(seg, level, args.roi)
+        native_hw = (int(seg["surface_volume_shape_zyx"][1]), int(seg["surface_volume_shape_zyx"][2]))
+        fetch_bounds = compute_union_fetch_bounds(native_hw, args.roi, model_grids)
+        volume, fetch_origin, sv_inv = load_surface_volume(seg, level, fetch_bounds)
         labels = None
         if manifest["tiers"][tier_name].get("requires_labels"):
             labels = load_labels(seg, args.roi)
-        print(f"[data] {ident}: volume {volume.shape} in {time.perf_counter() - tick:.0f}s"
-              + (f", labels level {labels['info']['label_level']}" if labels else ""), flush=True)
+        print(
+            f"[data] {ident}: slab {volume.shape} origin {fetch_origin} in {time.perf_counter() - tick:.0f}s"
+            + (f", labels level {labels['info']['label_level']}" if labels else ""),
+            flush=True,
+        )
         for entry in models:
             record = run_segment_model(
-                tier_name, seg, volume, labels, entry, manifest, args, device, run_dir
+                tier_name,
+                seg,
+                volume,
+                fetch_origin,
+                sv_inv,
+                labels,
+                entry,
+                manifest,
+                args,
+                device,
+                run_dir,
+                blinded_key_entries,
             )
             records.append(record)
-            line = f"[done] {ident} {entry['name']}: {record['seconds']['total']:.0f}s"
-            if record["vram"]:
-                line += f" peak VRAM {record['vram']['peak_allocated_mib']:.0f} MiB"
-            if record["metrics"]:
-                fwd = record["metrics"]["forward"]
-                line += (f" | AUC {fwd['auc']:.4f} bAcc {fwd['bacc@0.5']:.4f} "
-                         f"Dice {fwd['dice_best']:.4f} bg@80 {fwd['bg_at_80_recall']:.3f} "
-                         f"| reverse AUC {record['reverse_depth_auc']:.4f}")
-            print(line, flush=True)
+            print(format_done_line(ident, entry["name"], record), flush=True)
         del volume, labels
 
-    # 5. Reports.
+    # 6. Reports (all written with allow_nan=False).
+    if blinded_key_entries:
+        blinded_key_path = run_dir / "blinded_key.json"
+        blinded_key_path.write_text(
+            json.dumps(
+                {
+                    "note": "Keep this key sealed until blind visual inspection of blinded/*.png is complete.",
+                    "benchmark_id": manifest["benchmark_id"],
+                    "run_id": run_id,
+                    "panels": blinded_key_entries,
+                },
+                indent=2,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+
+    det_digest = deterministic_results_digest(records)
+    metrics_payload = {
+        "benchmark_id": manifest["benchmark_id"],
+        "run_id": run_id,
+        "freeze_digest": freeze["freeze_digest"],
+        "freeze_git_state": git_state,
+        "repo_head": repo_head(),
+        "code_sha256": code_digests,
+        "reportable": not reasons,
+        "not_reportable_because": reasons,
+        "control_limitation": control_limitation,
+        "protocol_comparison": manifest.get("protocol_comparison"),
+        "deterministic_results_sha256": det_digest,
+        "results": records,
+    }
     metrics_path = run_dir / "metrics.json"
     metrics_path.write_text(
-        json.dumps({"benchmark_id": manifest["benchmark_id"], "run_id": run_id,
-                    "freeze_digest": freeze["freeze_digest"], "results": records}, indent=2),
-        encoding="utf-8",
+        json.dumps(metrics_payload, indent=2, allow_nan=False), encoding="utf-8"
     )
     receipt = {
         "run_id": run_id,
         "benchmark_id": manifest["benchmark_id"],
         "freeze_digest": freeze["freeze_digest"],
+        "expected_freeze_digest": args.expected_freeze_digest,
+        "expected_commit": args.expected_commit,
         "freeze_verified_before_scoring": True,
         "freeze_git_state": git_state,
         "repo_head": repo_head(),
+        "code_sha256": code_digests,
+        "pre_holdout_villa_parity": parity_link,
+        "preflight": preflight,
+        "disk_free_gb_before_run": disk_free,
         "reportable": not reasons,
         "not_reportable_because": reasons,
+        "control_limitation": control_limitation,
+        "protocol_comparison": manifest.get("protocol_comparison"),
         "started_utc": started_utc,
         "finished_utc": datetime.now(UTC).isoformat(),
         "wall_seconds": time.perf_counter() - wall_start,
@@ -1181,7 +1860,11 @@ def main(argv: list[str] | None = None) -> int:
                 torch.cuda.get_device_properties(0).total_memory / 2**20 if use_cuda else None
             ),
             "cuda": torch.version.cuda,
-            "cudnn_deterministic": True,
+            "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+            "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+            "cuda_matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+            "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
+            "float32_matmul_precision": torch.get_float32_matmul_precision(),
         },
         "upstream_parity": {
             "reference": manifest["inference"]["reference"],
@@ -1193,9 +1876,12 @@ def main(argv: list[str] | None = None) -> int:
                 "reverse control flips the normalized patch instead of re-normalizing it",
             ],
         },
+        "deterministic_results_sha256": det_digest,
         "metrics_sha256": sha256_file(metrics_path),
     }
-    (run_dir / "run_receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    (run_dir / "run_receipt.json").write_text(
+        json.dumps(receipt, indent=2, allow_nan=False), encoding="utf-8"
+    )
     print(f"[out] {run_dir} (reportable: {receipt['reportable']})", flush=True)
     if args.zip:
         archive = shutil.make_archive(str(run_dir), "zip", root_dir=run_dir)

@@ -13,9 +13,16 @@ from typing import Any
 import numpy as np
 
 
+def _require_finite(values: np.ndarray, name: str = "scores") -> np.ndarray:
+    arr = np.asarray(values)
+    if arr.size and not np.isfinite(arr).all():
+        raise ValueError(f"{name} contains non-finite values (NaN or Inf)")
+    return arr
+
+
 def roc_auc(scores: np.ndarray, positive: np.ndarray) -> float | None:
     """Exact ROC AUC (Mann-Whitney U with average ranks for ties) over all given pixels."""
-    scores = np.asarray(scores).ravel()
+    scores = _require_finite(scores, "scores").ravel()
     positive = np.asarray(positive, dtype=bool).ravel()
     n_pos = int(positive.sum())
     n_neg = positive.size - n_pos
@@ -44,14 +51,16 @@ def confusion(predicted: np.ndarray, positive: np.ndarray) -> tuple[int, int, in
 
 
 def balanced_accuracy(scores: np.ndarray, positive: np.ndarray, threshold: float) -> float | None:
-    tp, fp, fn, tn = confusion(np.asarray(scores) >= threshold, positive)
+    scores = _require_finite(scores, "scores")
+    tp, fp, fn, tn = confusion(scores >= threshold, positive)
     if tp + fn == 0 or tn + fp == 0:
         return None
     return 0.5 * (tp / (tp + fn) + tn / (tn + fp))
 
 
 def dice(scores: np.ndarray, positive: np.ndarray, threshold: float) -> float | None:
-    tp, fp, fn, _ = confusion(np.asarray(scores) >= threshold, positive)
+    scores = _require_finite(scores, "scores")
+    tp, fp, fn, _ = confusion(scores >= threshold, positive)
     if tp + fn == 0:
         return None
     return 2 * tp / (2 * tp + fp + fn)
@@ -61,6 +70,7 @@ def best_dice(
     scores: np.ndarray, positive: np.ndarray, thresholds: Sequence[float]
 ) -> tuple[float | None, float | None]:
     """Highest Dice over ``thresholds`` and the threshold that achieved it (first on ties)."""
+    scores = _require_finite(scores, "scores")
     best: tuple[float | None, float | None] = (None, None)
     for threshold in thresholds:
         value = dice(scores, positive, threshold)
@@ -77,7 +87,7 @@ def background_at_recall(
     Returns ``(background_fraction, threshold)``. Lower is better: it is the share of blank
     papyrus that would be painted as ink at a fixed ink recall.
     """
-    scores = np.asarray(scores).ravel()
+    scores = _require_finite(scores, "scores").ravel()
     positive = np.asarray(positive, dtype=bool).ravel()
     if not positive.any() or positive.all():
         return None, None
@@ -101,7 +111,7 @@ def score_segment(
             f"shape mismatch: probability {probability.shape}, ink {ink.shape}, "
             f"region {region.shape}"
         )
-    scores = np.asarray(probability)[region]
+    scores = _require_finite(np.asarray(probability)[region], "probability")
     positive = np.asarray(ink, dtype=bool)[region]
     dice_value, dice_threshold = best_dice(scores, positive, dice_thresholds)
     background, recall_threshold = background_at_recall(scores, positive, bg_recall)
@@ -120,7 +130,7 @@ def score_segment(
 
 def label_free_stats(probability: np.ndarray, region: np.ndarray) -> dict[str, Any]:
     """Summary of a probability map where there are no labels (qualitative tier, controls)."""
-    values = np.asarray(probability)[np.asarray(region, dtype=bool)]
+    values = _require_finite(np.asarray(probability)[np.asarray(region, dtype=bool)], "probability")
     if values.size == 0:
         return {"n_pixels": 0, "mean": None, "p99": None, "fraction_at_or_above_0.5": None}
     return {
@@ -134,8 +144,8 @@ def label_free_stats(probability: np.ndarray, region: np.ndarray) -> dict[str, A
 def pearson(a: np.ndarray, b: np.ndarray, region: np.ndarray) -> float | None:
     """Pearson correlation of two maps inside ``region`` (``None`` if either is constant)."""
     mask = np.asarray(region, dtype=bool)
-    x = np.asarray(a)[mask].astype(np.float64)
-    y = np.asarray(b)[mask].astype(np.float64)
+    x = _require_finite(np.asarray(a)[mask], "a").astype(np.float64)
+    y = _require_finite(np.asarray(b)[mask], "b").astype(np.float64)
     if x.size < 2 or x.std() == 0 or y.std() == 0:
         return None
     return float(np.corrcoef(x, y)[0, 1])

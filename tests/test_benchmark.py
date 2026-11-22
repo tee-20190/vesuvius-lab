@@ -14,7 +14,9 @@ from vesuvius_lab.benchmark import (
     build_freeze,
     canonical_sha256,
     check_manifest_against_metadata,
+    code_file_digests,
     git_freeze_state,
+    inventory_digest,
     iter_segments,
     load_frozen_manifest,
     load_json_strict,
@@ -29,6 +31,7 @@ from vesuvius_lab.catalog import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CROSS_SCROLL_V1 = REPO_ROOT / "configs" / "benchmarks" / "cross_scroll_v1"
+CROSS_SCROLL_V2 = REPO_ROOT / "configs" / "benchmarks" / "cross_scroll_v2"
 SEG_PATH = "PHercX/segments/1-a/surface-volumes/9um-volume-10.zarr/"
 LABEL_PATH = "PHercX/segments/1-a/ink-labels/2um-volume-11/20260918/"
 
@@ -264,7 +267,7 @@ def test_catalog_check_reports_each_mismatch() -> None:
     seg["pixel_size_um"] = 2.403
     seg["long_id"] = "1-b"
     problems = "\n".join(check_manifest_against_metadata(manifest, mini_metadata()))
-    assert "URI not in catalog metadata" in problems
+    assert "URI not associated with this segment" in problems
     assert "pixel_size_um 2.403 != catalog 9.0" in problems
     assert "long_id is '1-a' in the catalog" in problems
 
@@ -273,6 +276,103 @@ def test_catalog_check_reports_each_mismatch() -> None:
     assert "sample not in catalog metadata" in check_manifest_against_metadata(
         manifest, mini_metadata()
     )[0]
+
+
+def test_catalog_check_rejects_swapped_segment_uris_and_wrong_volume() -> None:
+    root = [{"url": "s3://vesuvius-challenge-open-data"}]
+    meta = mini_metadata()
+    seg2_sv = "PHercX/segments/2-b/surface-volumes/9um-volume-10.zarr/"
+    seg2_lb = "PHercX/segments/2-b/ink-labels/2um-volume-11/20260918/"
+    meta["samples"]["PHercX"]["segments"]["1"]["data"][0]["parameters"] = {"target_volume": "10"}
+    meta["samples"]["PHercX"]["segments"]["2"] = {
+        "long_id": "2-b",
+        "data": [
+            {
+                "type": "layers-zarr",
+                "parameters": {"target_volume": "10"},
+                "origins": [{"path": seg2_sv, "access_roots": root}],
+            },
+            {
+                "type": "ink-labels",
+                "parameters": {"target_volume": "11", "label_set": "20260918"},
+                "origins": [{"path": seg2_lb, "access_roots": root}],
+            },
+        ],
+    }
+    manifest = mini_manifest()
+    # Swap segment 1's label URI to segment 2's label URI (both exist in catalog!).
+    manifest["tiers"]["quantitative"]["segments"][0]["labels"]["uri"] = S3_BUCKET_PREFIX + seg2_lb
+    problems = check_manifest_against_metadata(manifest, meta)
+    assert any("URI not associated with this segment (ink-labels)" in p for p in problems)
+
+    # Wrong catalog target_volume on layers-zarr is caught.
+    meta["samples"]["PHercX"]["segments"]["1"]["data"][0]["parameters"] = {"target_volume": "999"}
+    manifest = mini_manifest()
+    problems = check_manifest_against_metadata(manifest, meta)
+    assert any("target_volume='999', expected '10'" in p for p in problems)
+
+
+def test_inventory_digest_and_code_digests() -> None:
+    d1 = inventory_digest([("b", 10, '"etag2"'), ("a", 5, '"etag1"')])
+    d2 = inventory_digest([("/a", 5, "etag1"), ("b", 10, "etag2")])
+    assert d1 == d2
+    assert d1["object_count"] == 2 and d1["total_bytes"] == 15 and len(d1["sha256"]) == 64
+    assert d1["sha256"] != inventory_digest([("a", 5, "etag1"), ("b", 11, "etag2")])["sha256"]
+
+    digests = code_file_digests(REPO_ROOT)
+    assert "src/vesuvius_lab/metrics.py" in digests
+    assert "scripts/colab_blackwell_baseline.py" in digests
+    assert all(len(v) == 64 for v in digests.values())
+
+
+def test_git_freeze_state_detects_modified_code_outside_benchmark_dir(tmp_path: Path) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    bench = write_benchmark(repo / "configs" / "bench")
+    write_freeze(bench)
+    (repo / "metrics.py").write_text("x = 1\n", encoding="utf-8")
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    git("add", ".")
+    git("commit", "-m", "init")
+
+    clean = git_freeze_state(bench)
+    assert clean["state"] == "committed" and clean["benchmark_clean"] and clean["repo_clean"]
+
+    # Editing scoring code outside the benchmark directory must break the committed seal.
+    (repo / "metrics.py").write_text("x = 2\n", encoding="utf-8")
+    dirty = git_freeze_state(bench)
+    assert dirty["state"] == "dirty"
+    assert dirty["benchmark_clean"] is True
+    assert dirty["repo_clean"] is False
+    assert "metrics.py" in dirty["detail"]
+
+
+def test_freeze_verify_cli_enforces_git_state_and_pins(tmp_path: Path) -> None:
+    from vesuvius_lab import cli
+
+    bench = write_benchmark(tmp_path / "bench")
+    write_freeze(bench)
+    # Outside git -> state is unknown -> exit code 2 without --allow-uncommitted.
+    assert cli.main(["freeze-verify", str(bench)]) == 2
+    assert cli.main(["freeze-verify", str(bench), "--allow-uncommitted"]) == 0
+    assert (
+        cli.main(
+            ["freeze-verify", str(bench), "--allow-uncommitted", "--expected-digest", "0" * 64]
+        )
+        == 2
+    )
 
 
 def test_git_state_is_unknown_outside_a_repository(tmp_path: Path) -> None:
@@ -343,3 +443,32 @@ def test_cross_scroll_v1_contents() -> None:
     for spec in checkpoints.values():
         assert len(spec["revision"]) == 40  # pinned to an immutable Hugging Face commit
         assert spec["sha256"] is not None
+
+
+def test_cross_scroll_v2_freeze_and_inventories() -> None:
+    manifest, freeze = load_frozen_manifest(CROSS_SCROLL_V2)
+    assert manifest["benchmark_id"] == freeze["benchmark_id"] == "cross_scroll_v2"
+    assert manifest["supersedes"] == "cross_scroll_v1"
+    on_disk = (CROSS_SCROLL_V2 / FREEZE_FILENAME).read_bytes().replace(b"\r\n", b"\n")
+    assert on_disk == (json.dumps(build_freeze(CROSS_SCROLL_V2), indent=2, sort_keys=True) + "\n").encode()
+    assert manifest["negative_controls"]["shifted_z"]["off_sheet"] is False
+    assert "protocol_comparison" in manifest
+    for tier_name, seg in iter_segments(manifest):
+        inv = seg["surface_volume_inventory"]
+        assert inv["object_count"] > 0 and inv["total_bytes"] > 0 and len(inv["sha256"]) == 64
+        if manifest["tiers"][tier_name].get("requires_labels"):
+            assert seg["labels"]["annotated_on"] == "unknown"
+            assert seg["labels"]["registration"] == "transferred"
+            lb_inv = seg["labels"]["inventory"]
+            for key in (
+                "inklabels_zarr_json",
+                "inklabels_level_2",
+                "supervision_zarr_json",
+                "supervision_level_2",
+            ):
+                assert len(lb_inv[key]["sha256"]) == 64
+    ik = manifest["checkpoints"]["argus_v3_ik_clean"]
+    assert ik["training_ledger"]["trained_sources_count"] == 59
+    assert ik["training_ledger"]["held_back_sources_count"] == 5
+    assert "PHerc0841" not in ik["training_ledger"]["trained_scrolls"]
+    assert "PHerc0343P" in ik["training_ledger"]["held_back_scrolls"]

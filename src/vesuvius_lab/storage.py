@@ -104,5 +104,7 @@ def write_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
         **payload,
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
-    receipt_path.write_text(json.dumps(enriched, indent=2, sort_keys=True), encoding="utf-8")
+    receipt_path.write_text(
+        json.dumps(enriched, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8"
+    )
     return receipt_path

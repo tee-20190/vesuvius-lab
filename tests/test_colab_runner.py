@@ -19,12 +19,22 @@ from vesuvius_lab.benchmark import FreezeError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNNER_PATH = REPO_ROOT / "scripts" / "colab_blackwell_baseline.py"
+PARITY_PATH = REPO_ROOT / "scripts" / "colab_villa_parity_check.py"
 CROSS_SCROLL_V1 = REPO_ROOT / "configs" / "benchmarks" / "cross_scroll_v1"
+CROSS_SCROLL_V2 = REPO_ROOT / "configs" / "benchmarks" / "cross_scroll_v2"
 
 
 @pytest.fixture(scope="module")
 def runner() -> ModuleType:
     spec = importlib.util.spec_from_file_location("colab_blackwell_baseline", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def parity_mod() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("colab_villa_parity_check", PARITY_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -72,7 +82,22 @@ def test_argument_parsing(runner: ModuleType) -> None:
     assert args.z_offsets == [-2, 0, 2] and args.tta == 8
     assert runner.parse_args(["--manifest", "m.json"]).z_offsets == [0]
     assert runner.parse_args(["--manifest", "m.json", "--z-offsets=-2,0,2"]).z_offsets == [-2, 0, 2]
-    for bad in (["--tta", "4"], ["--z-offsets", "0,0"], ["--z-offsets", "a"], ["--z-offsets"]):
+    for bad in (
+        ["--tta", "4"],
+        ["--z-offsets", "0,0"],
+        ["--z-offsets", "a"],
+        ["--z-offsets"],
+        ["--batch-size", "0"],
+        ["--batch-size", "-1"],
+        ["--patch-size", "0"],
+        ["--workers", "0"],
+        ["--min-free-gb", "10"],
+        ["--run-id", "../escape"],
+        ["--run-id", "a/b"],
+        ["--expected-freeze-digest", "nothex"],
+        ["--expected-commit", "short"],
+        ["--allow-dirty-freeze"],
+    ):
         with pytest.raises(SystemExit):
             runner.parse_args(["--manifest", "m.json", *bad])
 
@@ -252,3 +277,183 @@ def test_inference_contract_from_checkpoint_config(runner: ModuleType) -> None:
              "image_normalization": {"mode": "robust_mad", "percentile_lower": 2, "percentile_upper": 98}},
             manifest,
         )
+
+
+def test_audit_hardening_guards(runner: ModuleType, tmp_path: Path, capsys) -> None:
+    import numpy as np
+    from PIL import Image
+
+    # 1. Windows workstation execution is refused without --dry-run.
+    with pytest.raises(SystemExit, match="Windows workstation"):
+        runner.check_workstation_guard(platform_name="Windows", os_name="nt")
+    runner.check_workstation_guard(platform_name="Linux", os_name="posix")
+
+    # 2. Control-shift override marks dry-run non-reportable, and off_sheet=False is explicit.
+    code = runner.main(
+        [
+            "--manifest",
+            str(CROSS_SCROLL_V2 / "manifest.json"),
+            "--control-shift",
+            "1",
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["reportable"] is False
+    assert any("--control-shift" in r for r in plan["not_reportable_because"])
+    assert plan["control_limitation"]["shifted_z_is_off_sheet"] is False
+    for window in plan["windows"].values():
+        assert window["shifted"]["shifted_minus"]["off_sheet"] is False
+        assert window["shifted"]["shifted_plus"]["off_sheet"] is False
+
+    # 3. Effective precision never reports FP16 when autocast is off on CPU.
+    cpu_prec = runner.effective_precision_info("fp16", "cpu")
+    assert cpu_prec == {
+        "requested_amp": "fp16",
+        "autocast_enabled": False,
+        "effective_amp": "fp32",
+    }
+    cuda_prec = runner.effective_precision_info("fp16", "cuda")
+    assert cuda_prec == {
+        "requested_amp": "fp16",
+        "autocast_enabled": True,
+        "effective_amp": "fp16",
+    }
+
+    # 4. Exact alias matching rejects unrelated equal-valued tensors (Codex NIT).
+    assert (
+        runner.canonical_alias_target("network.shared_encoder.stem.convs.0.all_modules.0.weight")
+        == "network.shared_encoder.stem.convs.0.conv.weight"
+    )
+    assert (
+        runner.canonical_alias_target("network.shared_decoder.encoder.stem.convs.0.all_modules.1.bias")
+        == "network.shared_encoder.stem.convs.0.norm.bias"
+    )
+    assert runner.canonical_alias_target("unrelated.extra.weight") is None
+    expected_keys = {"network.shared_encoder.stem.convs.0.conv.weight"}
+    t = np.ones((2, 2), dtype=np.float32)
+    aliases, unexplained = runner.classify_extra_keys(
+        expected_keys,
+        {
+            "network.shared_encoder.stem.convs.0.conv.weight": t,
+            "network.shared_encoder.stem.convs.0.all_modules.0.weight": t.copy(),
+            "rogue.head.weight": t.copy(),
+        },
+        equal_fn=np.array_equal,
+    )
+    assert aliases == ["network.shared_encoder.stem.convs.0.all_modules.0.weight"]
+    assert unexplained == ["rogue.head.weight"]
+
+    # 5. Formatting None metrics (empty/single-class ROI) prints NA instead of raising TypeError.
+    line = runner.format_done_line(
+        "PHerc0841/seg",
+        "ink_9um",
+        {
+            "seconds": {"total": 1.2},
+            "vram": None,
+            "metrics": {
+                "forward": {
+                    "n_ink": 0,
+                    "n_pixels": 100,
+                    "auc": None,
+                    "bacc@0.5": None,
+                    "dice_best": None,
+                    "bg_at_80_recall": None,
+                }
+            },
+            "reverse_depth_auc": None,
+        },
+    )
+    assert "AUC NA" in line and "n=0/100" in line
+
+    # 6. Blinded panels omit condition/model/scroll text in filenames and preserve image dimensions.
+    ct = np.full((64, 64), 120, dtype=np.uint8)
+    maps = {
+        "forward": np.full((64, 64), 0.7, dtype=np.float32),
+        "reverse": np.full((64, 64), 0.3, dtype=np.float32),
+    }
+    blinded = runner.save_blinded_panels(
+        tmp_path / "blinded",
+        ct,
+        maps,
+        sample_id="PHerc0841",
+        segment_id="seg1",
+        model_name="argus_v3",
+        seed=0,
+    )
+    assert len(blinded) == 2
+    for item in blinded:
+        assert "forward" not in item["file"] and "reverse" not in item["file"]
+        assert "argus" not in item["file"] and "PHerc" not in item["file"]
+        assert Image.open(tmp_path / item["file"]).size == (64, 64)
+
+    # 7. Parity receipt verification validates all required models, freeze digest, and villa commit.
+    manifest = json.loads((CROSS_SCROLL_V2 / "manifest.json").read_text(encoding="utf-8"))
+    freeze = json.loads((CROSS_SCROLL_V2 / "FREEZE.json").read_text(encoding="utf-8"))
+    receipt_path = tmp_path / "parity_receipt.json"
+    receipt_payload = {
+        "all_passed": True,
+        "villa_commit": runner.VILLA_PINNED_COMMIT,
+        "freeze_digest": freeze["freeze_digest"],
+        "code_sha256": {"scripts/colab_blackwell_baseline.py": "a" * 64},
+        "models": {
+            "ink_9um": {
+                "passed": True,
+                "replay_match": True,
+                "checkpoint_sha256": manifest["checkpoints"]["ink_9um"]["sha256"],
+            }
+        },
+    }
+    receipt_path.write_text(json.dumps(receipt_payload), encoding="utf-8")
+    link = runner.verify_parity_receipt(
+        receipt_path,
+        expected_freeze_digest=freeze["freeze_digest"],
+        required_models=["ink_9um"],
+        expected_checkpoints=manifest["checkpoints"],
+        expected_code_sha256={"scripts/colab_blackwell_baseline.py": "a" * 64},
+    )
+    assert link["models_verified"] == ["ink_9um"]
+    with pytest.raises(ValueError, match="code_sha256"):
+        runner.verify_parity_receipt(
+            receipt_path,
+            expected_freeze_digest=freeze["freeze_digest"],
+            required_models=["ink_9um"],
+            expected_checkpoints=manifest["checkpoints"],
+            expected_code_sha256={"scripts/colab_blackwell_baseline.py": "b" * 64},
+        )
+    with pytest.raises(ValueError, match="did not pass"):
+        runner.verify_parity_receipt(
+            receipt_path,
+            expected_freeze_digest=freeze["freeze_digest"],
+            required_models=["ink_9um", "argus_v3"],
+            expected_checkpoints=manifest["checkpoints"],
+        )
+
+
+def test_published_parity_slices_roi_for_comparison(
+    runner: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    full_pub = np.arange(100 * 120, dtype=np.uint32).reshape(100, 120) % 256
+    full_pub = full_pub.astype(np.uint8)
+    monkeypatch.setattr(runner, "read_published_tiff", lambda _uri: full_pub)
+    roi = [20, 60, 30, 90]
+    sub = full_pub[20:60, 30:90].astype(np.float32) / 255.0
+    out = runner.published_parity(
+        "s3://vesuvius-challenge-open-data/fake.tif",
+        {"forward": sub, "reverse": np.zeros_like(sub)},
+        roi=roi,
+    )
+    assert out["available"] is True and out["roi"] == roi
+    assert out["forward"]["comparable"] is True
+    assert out["forward"]["mean_abs_diff_levels"] == 0.0
+    assert out["closest_direction"] == "forward"
+
+
+def test_parity_script_imports_and_validates_synthetic_batch(parity_mod: ModuleType) -> None:
+    batch = parity_mod.make_synthetic_input_batch(17, 64, seed=0, batch_size=2)
+    assert batch.shape == (2, 1, 17, 64, 64)
+    assert batch.dtype == batch.dtype.type(0).dtype
+    assert "torch" not in sys.modules

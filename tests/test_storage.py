@@ -60,3 +60,32 @@ def test_sha256_and_receipt(tmp_path: Path) -> None:
     receipt = write_receipt(tmp_path / "receipt.json", {"sha256": digest})
     assert receipt.exists()
     assert digest in receipt.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="Out of range float"):
+        write_receipt(tmp_path / "nan.json", {"bad": float("nan")})
+
+
+def test_doctor_and_freeze_write_obey_disk_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vesuvius_lab import cli
+
+    data_root = tmp_path / "uncreated_data_root"
+    failing_cfg = StorageConfig(
+        data_root=data_root,
+        min_c_drive_free_gb=999_999.0,
+        min_data_drive_free_gb=999_999.0,
+        aws_open_data_bucket="vesuvius-challenge-open-data",
+        aws_open_data_http_base="https://vesuvius-challenge-open-data.s3.amazonaws.com",
+        aws_region="us-east-1",
+        metadata_url="https://example.invalid/metadata.min.json",
+    )
+    monkeypatch.setattr(cli, "load_storage_config", lambda: failing_cfg)
+
+    assert cli.main(["doctor"]) == 2
+    assert not data_root.exists()
+
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    (bench / "manifest.json").write_text("{}", encoding="utf-8")
+    assert cli.main(["freeze-write", str(bench)]) == 2
+    assert not (bench / "FREEZE.json").exists()

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -279,28 +280,57 @@ def iter_segments(manifest: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
-def _collect_s3_paths(raw_metadata: dict[str, Any]) -> set[str]:
-    """Every bucket-relative origin path published in the AWS Open Data ``metadata.json``."""
+def _item_s3_paths(item: dict[str, Any]) -> set[str]:
+    """Bucket-relative AWS Open Data S3 paths attached to one catalog data item."""
     paths: set[str] = set()
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            origins = node.get("origins")
-            if isinstance(origins, list):
-                for origin in origins:
-                    roots = [str(r.get("url") or "") for r in origin.get("access_roots") or []]
-                    if origin.get("path") and any(
-                        r.rstrip("/") + "/" == S3_BUCKET_PREFIX for r in roots
-                    ):
-                        paths.add(str(origin["path"]).strip("/"))
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(raw_metadata)
+    for origin in item.get("origins") or []:
+        roots = [str(r.get("url") or "") for r in origin.get("access_roots") or []]
+        if origin.get("path") and any(r.rstrip("/") + "/" == S3_BUCKET_PREFIX for r in roots):
+            paths.add(str(origin["path"]).strip("/"))
     return paths
+
+
+def _match_segment_asset(
+    seg_data: list[dict[str, Any]],
+    uri: str,
+    *,
+    expected_type: str,
+    expected_target_volume: str | None = None,
+    expected_label_set: str | None = None,
+) -> str | None:
+    """Return an error string unless ``uri`` belongs to this segment with matching asset metadata."""
+    rel = uri.removeprefix(S3_BUCKET_PREFIX).strip("/")
+    matching_type_items = [item for item in seg_data if item.get("type") == expected_type]
+    for item in matching_type_items:
+        if rel not in _item_s3_paths(item):
+            continue
+        params = item.get("parameters") or {}
+        if (
+            expected_target_volume is not None
+            and "target_volume" in params
+            and str(params["target_volume"]) != str(expected_target_volume)
+        ):
+            return (
+                f"URI {uri} has catalog target_volume={params['target_volume']!r}, "
+                f"expected {expected_target_volume!r}"
+            )
+        if (
+            expected_label_set is not None
+            and "label_set" in params
+            and str(params["label_set"]) != str(expected_label_set)
+        ):
+            return (
+                f"URI {uri} has catalog label_set={params['label_set']!r}, "
+                f"expected {expected_label_set!r}"
+            )
+        return None
+    # Distinguish a wrong asset type on the same segment from a URI absent on this segment.
+    for item in seg_data:
+        if rel in _item_s3_paths(item):
+            return (
+                f"URI {uri} has catalog type {item.get('type')!r}, expected {expected_type!r}"
+            )
+    return f"URI not associated with this segment ({expected_type}) in catalog metadata: {uri}"
 
 
 def check_manifest_against_metadata(
@@ -308,10 +338,9 @@ def check_manifest_against_metadata(
 ) -> list[str]:
     """Cross-check manifest URIs and scan facts against the official catalog metadata.
 
-    Returns a list of human-readable problems (empty means every URI, volume, pixel size and
-    energy in the manifest is present in ``raw_metadata``).
+    Every URI is verified against its own ``(sample_id, segment_id, asset_type, target_volume)``
+    entry rather than a global path set, so swapping assets between segments fails verification.
     """
-    known_paths = _collect_s3_paths(raw_metadata)
     samples = raw_metadata.get("samples") or {}
     problems: list[str] = []
     for tier_name, seg in iter_segments(manifest):
@@ -339,25 +368,91 @@ def check_manifest_against_metadata(
                 problems.append(
                     f"{ident}: energy_kev {seg['energy_kev']} != catalog {props.get('energy_keV')}"
                 )
-        for uri in _segment_uris(seg):
-            if uri.removeprefix(S3_BUCKET_PREFIX).strip("/") not in known_paths:
-                problems.append(f"{ident}: URI not in catalog metadata: {uri}")
+        if seg_meta is None:
+            continue
+        seg_data = [item for item in (seg_meta.get("data") or []) if isinstance(item, dict)]
+        err = _match_segment_asset(
+            seg_data,
+            seg["surface_volume_uri"],
+            expected_type="layers-zarr",
+            expected_target_volume=seg["volume_id"],
+        )
+        if err:
+            problems.append(f"{ident}: {err}")
+        labels = seg.get("labels") or {}
+        if labels.get("uri"):
+            err = _match_segment_asset(
+                seg_data,
+                labels["uri"],
+                expected_type="ink-labels",
+                expected_target_volume=labels.get("label_volume_id"),
+                expected_label_set=labels.get("label_set"),
+            )
+            if err:
+                problems.append(f"{ident}: {err}")
+        for model_name, pub_uri in sorted((seg.get("published_predictions") or {}).items()):
+            err = _match_segment_asset(
+                seg_data,
+                pub_uri,
+                expected_type="ink-detection",
+                expected_target_volume=seg["volume_id"],
+            )
+            if err:
+                problems.append(f"{ident} ({model_name}): {err}")
     return problems
 
 
-def git_freeze_state(benchmark_dir: str | Path) -> dict[str, Any]:
-    """Report whether the sealed files are committed and unmodified in git.
+def inventory_digest(entries: Sequence[tuple[str, int, str]]) -> dict[str, Any]:
+    """Deterministic content inventory digest over ``(rel_path, size_bytes, etag)`` tuples."""
+    rows = [
+        [str(rel).lstrip("/"), int(size), str(etag).strip('"')]
+        for rel, size, etag in sorted(entries, key=lambda item: str(item[0]).lstrip("/"))
+    ]
+    total_bytes = sum(row[1] for row in rows)
+    payload = json.dumps(rows, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode(
+        "ascii"
+    )
+    return {
+        "object_count": len(rows),
+        "total_bytes": total_bytes,
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
 
-    A freeze that hashes correctly but was regenerated locally is self-consistent yet proves
-    nothing; ``state == "committed"`` is what shows it existed before scoring.
-    ``state`` is one of ``committed`` / ``dirty`` / ``unknown`` (git or the repository missing).
+
+def code_file_digests(repo_root: str | Path) -> dict[str, str]:
+    """LF-normalized SHA-256 digests of the benchmark scoring and inference code."""
+    root = Path(repo_root).resolve()
+    rel_paths = (
+        "src/vesuvius_lab/benchmark.py",
+        "src/vesuvius_lab/catalog.py",
+        "src/vesuvius_lab/flat_inference.py",
+        "src/vesuvius_lab/metrics.py",
+        "src/vesuvius_lab/storage.py",
+        "scripts/colab_blackwell_baseline.py",
+        "scripts/colab_villa_parity_check.py",
+    )
+    digests: dict[str, str] = {}
+    for rel in rel_paths:
+        path = root / rel
+        if path.is_file():
+            normalized = path.read_bytes().replace(b"\r\n", b"\n")
+            digests[rel] = hashlib.sha256(normalized).hexdigest()
+    return digests
+
+
+def git_freeze_state(benchmark_dir: str | Path) -> dict[str, Any]:
+    """Report whether BOTH the sealed benchmark files AND the repository code are committed/clean.
+
+    A freeze that hashes correctly proves nothing if scoring code or the freeze itself was edited
+    locally. ``state == "committed"`` holds only when HEAD is known, ``FREEZE.json`` and
+    ``manifest.json`` are tracked, and the repository working tree has no uncommitted changes.
     """
     benchmark_dir = resolve_benchmark_dir(benchmark_dir).resolve()
 
-    def git(*args: str) -> str | None:
+    def git(cwd: Path, *args: str) -> str | None:
         try:
             done = subprocess.run(
-                ["git", "-C", str(benchmark_dir), *args],
+                ["git", "-C", str(cwd), *args],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -367,17 +462,51 @@ def git_freeze_state(benchmark_dir: str | Path) -> dict[str, Any]:
             return None
         return done.stdout.strip() if done.returncode == 0 else None
 
-    head = git("rev-parse", "HEAD")
-    if head is None:
-        return {"state": "unknown", "head": None, "detail": "not a git checkout (or git missing)"}
-    status = git("status", "--porcelain", "--", ".")
-    tracked = git("ls-files", "--", FREEZE_FILENAME, MANIFEST_FILENAME)
-    if status is None or tracked is None:
-        return {"state": "unknown", "head": head, "detail": "git status failed"}
+    head = git(benchmark_dir, "rev-parse", "HEAD")
+    top_level = git(benchmark_dir, "rev-parse", "--show-toplevel")
+    if head is None or top_level is None:
+        return {
+            "state": "unknown",
+            "head": None,
+            "benchmark_clean": False,
+            "repo_clean": False,
+            "detail": "not a git checkout (or git missing)",
+        }
+    bench_status = git(benchmark_dir, "status", "--porcelain", "--", ".")
+    tracked = git(benchmark_dir, "ls-files", "--", FREEZE_FILENAME, MANIFEST_FILENAME)
+    repo_status = git(Path(top_level), "status", "--porcelain")
+    if bench_status is None or tracked is None or repo_status is None:
+        return {
+            "state": "unknown",
+            "head": head,
+            "benchmark_clean": False,
+            "repo_clean": False,
+            "detail": "git status failed",
+        }
     untracked_seal = {FREEZE_FILENAME, MANIFEST_FILENAME} - {
         Path(line).name for line in tracked.splitlines()
     }
-    if status or untracked_seal:
-        detail = status or f"not tracked by git: {sorted(untracked_seal)}"
-        return {"state": "dirty", "head": head, "detail": detail}
-    return {"state": "committed", "head": head, "detail": ""}
+    benchmark_clean = not bool(bench_status or untracked_seal)
+    repo_clean = not bool(repo_status)
+    if not benchmark_clean or not repo_clean:
+        details: list[str] = []
+        if untracked_seal:
+            details.append(f"seal files not tracked by git: {sorted(untracked_seal)}")
+        if bench_status:
+            details.append(f"benchmark dirty:\n{bench_status}")
+        if repo_status:
+            details.append(f"repository working tree dirty:\n{repo_status}")
+        return {
+            "state": "dirty",
+            "head": head,
+            "benchmark_clean": benchmark_clean,
+            "repo_clean": repo_clean,
+            "detail": "\n".join(details),
+        }
+    return {
+        "state": "committed",
+        "head": head,
+        "benchmark_clean": True,
+        "repo_clean": True,
+        "detail": "",
+    }

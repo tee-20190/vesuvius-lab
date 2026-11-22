@@ -125,3 +125,27 @@ def test_label_free_stats_and_pearson() -> None:
     assert metrics.pearson(probability, 2 * probability + 1, full) == pytest.approx(1.0)
     assert metrics.pearson(probability, -probability, full) == pytest.approx(-1.0)
     assert metrics.pearson(probability, np.full((2, 2), 0.5), full) is None
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_nonfinite_scores_are_rejected_everywhere(bad: float) -> None:
+    # Regression for Codex BLOCKER: background=0, positive=NaN used to earn AUC 1.0!
+    scores = np.array([0.0, bad], dtype=np.float32)
+    truth = np.array([False, True], dtype=bool)
+    region = np.array([True, True], dtype=bool)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.roc_auc(scores, truth)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.balanced_accuracy(scores, truth, 0.5)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.dice(scores, truth, 0.5)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.best_dice(scores, truth, (0.5,))
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.background_at_recall(scores, truth, 0.8)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.score_segment(scores, truth, region)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.label_free_stats(scores, region)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.pearson(scores, np.array([0.1, 0.2]), region)

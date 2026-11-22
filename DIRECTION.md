@@ -65,16 +65,17 @@ This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DIS
 - [x] Initialize clean git repo (`C:\dev\projects\active\vesuvius`) + heavy data root (`D:\vesuvius_data`).
 - [x] Fetch & index live 45-sample AWS Open Data catalog (`s3://vesuvius-challenge-open-data`, CC BY-NC 4.0).
 - [x] Stream real OME-Zarr multiscale cross-section slices from an eligible unread scroll (`PHerc0125`) directly to `D:\vesuvius_data\slices\` without downloading the full volume.
-- [ ] Review official `ScrollPrize/villa` codebase (`vesuvius/ink_detection` + `VC3D` + Hugging Face `scrollprize` canonical checkpoints) and verify exact unclaimed First Letters scroll statuses on `scrollprize.org` & Vesuvius Discord.
+- [x] Review official `ScrollPrize/villa` codebase (`vesuvius/ink_detection` + `VC3D` + Hugging Face `scrollprize` & community SOTA checkpoints: `argus-v3`, `argus-v3-ik-clean`, `reader-v3`) and verify exact unclaimed First Letters scroll statuses on `scrollprize.org/prizes` & `/winners` (`2026-11-21`).
 
 ### Phase 1 — Baseline Reproduction & Cross-Scroll Holdout Benchmark (Days 3–14)
-- [x] Freeze the sealed cross-scroll holdout **`cross_scroll_v1`** (`configs/benchmarks/cross_scroll_v1/manifest.json` + SHA-256 `FREEZE.json`, checked by `uv run vesuvius-lab freeze-verify configs/benchmarks/cross_scroll_v1`):
-  - **Quantitative never-seen tier:** `PHerc0841` native `9.366 um` / `113 keV`, 3 segments, scored against the team ink labels (pixel AUC, bAcc@0.5, best Dice, background at 80% recall, reversed-depth AUC).
-  - **Qualitative blind-reproduction tier:** the claimed First Letters segments of `PHerc0343`, `PHerc0211` and `PHerc0306B` (no labels, visual review only).
-  - **Pinned checkpoints:** `scrollprize/ink_9um`, `domenicor046/reader-v3`, `ruiconte/argus-v3`, `l1t-w1n/argus-v3-ik-clean` (Hugging Face revision + SHA-256 each).
-- [ ] Run the baselines on Google Colab Pro+ Blackwell with `scripts/colab_blackwell_baseline.py` (pure PyTorch, streams from AWS S3 `us-east-1`; reversed-depth and shifted-Z controls on every segment). Runner written and unit-tested; **not yet run on GPU**.
-- [ ] Build a true off-sheet negative control. The public surface volumes are only 28–31 layers deep, so a shifted 17-layer window still contains the surface; INVARIANTS rule 5(b) needs a surface volume re-rendered away from the sheet.
-- [ ] Inspect existing precomputed `surface-prediction-zarr` layers (`surface-m7-L0-th0.2.zarr`) on eligible unread scrolls (`PHerc0125`, `PHerc0191`, `PHerc0257`, etc.) to rank scroll scan quality, wrap separation, and crush severity.
+- [x] Freeze the sealed cross-scroll holdout **`cross_scroll_v2`** (`configs/benchmarks/cross_scroll_v2/manifest.json` + SHA-256 `FREEZE.json`, superseding `cross_scroll_v1` prior to any GPU scoring; checked by `uv run vesuvius-lab freeze-verify configs/benchmarks/cross_scroll_v2 --check-catalog`):
+  - **Quantitative benchmark tier:** `PHerc0841` native `9.366 um` / `113 keV`, 3 segments (pinned S3 chunk + label inventories), scored against team ink labels (`registration=transferred`, `annotated_on=unknown`; pixel AUC, bAcc@0.5, descriptive best Dice, descriptive background at 80% recall, reversed-depth AUC).
+  - **Qualitative blind-reproduction tier:** the claimed First Letters segments of `PHerc0343` (same-scroll fragment `PHerc0343P` inherited/trained exposure documented; qualitative pipeline reproduction only), `PHerc0211`, and `PHerc0306B` (no labels, blinded visual review only).
+  - **Pinned checkpoints:** `scrollprize/ink_9um`, `domenicor046/reader-v3`, `ruiconte/argus-v3`, `l1t-w1n/argus-v3-ik-clean` (Hugging Face revision, SHA-256, and verified training-ledger provenance).
+- [ ] Run pre-holdout Villa activation parity & deterministic replay gate (`scripts/colab_villa_parity_check.py`) on Google Colab Pro+ Blackwell against pinned `ScrollPrize/villa@c8f3ba45` before touching any held-out segment.
+- [ ] Run the sealed `cross_scroll_v2` baselines on Google Colab Pro+ Blackwell with `scripts/colab_blackwell_baseline.py` (pure PyTorch, streams from AWS S3 `us-east-1`, verifies frozen S3 content inventories and `--parity-receipt`; reversed-depth, shifted-Z controls, and unlabeled blinded-review panels). Runner hardened and unit-tested; **not yet run on GPU**.
+- [ ] Build a true off-sheet negative control. The public surface volumes are only 28–31 layers deep, so a shifted 17-layer window still contains the surface (`off_sheet: false`); INVARIANTS rule 5(b) needs a surface volume re-rendered away from the sheet.
+- [x] Inspect existing precomputed `surface-prediction-zarr` layers (`surface-m7-L0-th0.2.zarr`) across all 19 eligible unread scrolls (`D:\vesuvius_data\slices\unclaimed_19_first_letters_contact_sheet.png`) to rank scroll scan quality, wrap separation, and crush severity (`#1 PHerc1203` jackpot band `z0 = 9,000–14,500`, `#2 PHerc0813`, `#3 PHerc0358`, `#4 PHerc0191`).
 
 ### Phase 2 — First Monthly Prize / First Letters Push (Days 15–60)
 - [ ] Target **one concrete bottleneck** where cross-model iteration + Blackwell compute can beat baseline cleanly:

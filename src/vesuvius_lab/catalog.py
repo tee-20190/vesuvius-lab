@@ -119,6 +119,34 @@ def validate_prize_volume(sample_id: str, volume_id: str, track: PrizeTrack) -> 
         )
 
 
+def eligible_volume_id(sample_id: str, track: PrizeTrack) -> str | None:
+    """Return the single eligible volume ID for ``sample_id`` on ``track``, or ``None``."""
+    if track not in _ELIGIBLE_BY_TRACK:
+        raise ValueError(f"Unknown prize track {track!r}; expected one of {get_args(PrizeTrack)}.")
+    return _ELIGIBLE_BY_TRACK[track].get(str(sample_id))
+
+
+def validate_prize_uri(sample_id: str, volume_id: str, source_url: str, track: PrizeTrack) -> None:
+    """Validate both ``(sample_id, volume_id)`` eligibility and the resolved S3 source URI."""
+    validate_prize_volume(sample_id, volume_id, track)
+    url = str(source_url or "")
+    if not url.startswith("s3://vesuvius-challenge-open-data/"):
+        raise ValueError(
+            f"{sample_id}/{volume_id}: prize source URI {url!r} must be under "
+            "s3://vesuvius-challenge-open-data/"
+        )
+    if volume_id not in url:
+        raise ValueError(
+            f"{sample_id}/{volume_id}: resolved URI {url!r} does not reference volume {volume_id}"
+        )
+    for bad_sample, bad_vol in HIGHER_RES_NON_PRIZE_VOLUMES:
+        if bad_sample == sample_id and bad_vol in url:
+            raise ValueError(
+                f"{sample_id}: resolved URI {url!r} references higher-resolution non-prize "
+                f"volume {bad_vol}"
+            )
+
+
 @dataclass(frozen=True)
 class VolumeEntry:
     volume_id: str

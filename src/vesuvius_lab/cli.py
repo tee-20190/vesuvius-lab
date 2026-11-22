@@ -31,13 +31,18 @@ from .stream import render_scroll_preview
 def _cmd_doctor(_args: argparse.Namespace) -> int:
     cfg = load_storage_config()
     status = check_disk_guards(cfg)
-    dirs = ensure_data_dirs(cfg, enforce_guards=False)
+    if status["ok"]:
+        dirs = {k: str(v) for k, v in ensure_data_dirs(cfg, enforce_guards=True).items()}
+    else:
+        # Never create directories when disk safety guards fail (INVARIANTS.md rule 2).
+        dirs = {"root": str(cfg.data_root)}
     report = {
         "disk_guards": status,
-        "data_dirs": {k: str(v) for k, v in dirs.items()},
+        "data_dirs": dirs,
+        "dirs_created": bool(status["ok"]),
         "metadata_url": cfg.metadata_url,
     }
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if status["ok"] else 2
 
 
@@ -108,8 +113,9 @@ def _cmd_preview(args: argparse.Namespace) -> int:
         level=args.level,
         axis=args.axis,
         slice_index=args.slice_index,
+        prize_track=args.prize_track,
     )
-    print(json.dumps(asdict(res), indent=2))
+    print(json.dumps(asdict(res), indent=2, allow_nan=False))
     return 0
 
 
@@ -127,6 +133,15 @@ def _cmd_prize_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_freeze_write(args: argparse.Namespace) -> int:
+    status = check_disk_guards(load_storage_config())
+    if not status["ok"]:
+        print(
+            f"FREEZE NOT WRITTEN: disk safety guard tripped "
+            f"(C: free={status['c_drive_free_gb']} GB < {status['c_drive_min_gb']} GB or "
+            f"data drive free={status['data_drive_free_gb']} GB < {status['data_drive_min_gb']} GB).",
+            file=sys.stderr,
+        )
+        return 2
     try:
         out_path = write_freeze(args.benchmark_dir, force=args.force)
     except FreezeError as exc:
@@ -142,15 +157,27 @@ def _cmd_freeze_verify(args: argparse.Namespace) -> int:
     except FreezeError as exc:
         print(f"FREEZE VERIFICATION FAILED: {exc}", file=sys.stderr)
         return 2
+    git_state = git_freeze_state(args.benchmark_dir)
+    pin_problems: list[str] = []
+    if args.expected_digest and freeze["freeze_digest"] != args.expected_digest:
+        pin_problems.append(
+            f"freeze_digest {freeze['freeze_digest']} != expected {args.expected_digest}"
+        )
+    if args.expected_commit and git_state.get("head") != args.expected_commit:
+        pin_problems.append(
+            f"git HEAD {git_state.get('head')} != expected {args.expected_commit}"
+        )
+    git_ok = git_state["state"] == "committed" or args.allow_uncommitted
     report = {
         "benchmark_id": freeze["benchmark_id"],
         "freeze_digest": freeze["freeze_digest"],
         "files": freeze["files"],
         "sealed": freeze["sealed"],
-        "git": git_freeze_state(args.benchmark_dir),
-        "verified": True,
+        "git": git_state,
+        "pin_problems": pin_problems,
+        "verified": not pin_problems and git_ok,
     }
-    exit_code = 0
+    exit_code = 0 if (not pin_problems and git_ok) else 2
     if args.check_catalog:
         raw_path = load_storage_config().data_root / "catalog" / "metadata_raw.json"
         if not raw_path.is_file():
@@ -160,12 +187,18 @@ def _cmd_freeze_verify(args: argparse.Namespace) -> int:
             manifest, json.loads(raw_path.read_text(encoding="utf-8"))
         )
         report["catalog_check"] = {"metadata": str(raw_path), "problems": problems}
-        exit_code = 2 if problems else 0
-    print(json.dumps(report, indent=2))
-    if report["git"]["state"] != "committed":
+        if problems:
+            report["verified"] = False
+            exit_code = 2
+    print(json.dumps(report, indent=2, allow_nan=False))
+    for msg in pin_problems:
+        print(f"ERROR: {msg}", file=sys.stderr)
+    if git_state["state"] != "committed":
+        level = "WARNING" if args.allow_uncommitted else "ERROR"
         print(
-            f"WARNING: sealed files are not committed in git ({report['git']['state']}). "
-            "The hashes match, but only a committed freeze shows it predates scoring.",
+            f"{level}: git seal state is {git_state['state']!r} "
+            f"(benchmark_clean={git_state['benchmark_clean']}, repo_clean={git_state['repo_clean']}). "
+            "Commit both the sealed files and scoring code before evaluating held-out data.",
             file=sys.stderr,
         )
     return exit_code
@@ -197,6 +230,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev = sub.add_parser("preview", help="Stream a single 2D OME-Zarr cross-section slice to D:.")
     p_prev.add_argument("sample_id", help="Scroll ID, e.g. PHerc0125.")
     p_prev.add_argument("--volume-id", default=None, help="Specific volume ID (optional).")
+    p_prev.add_argument(
+        "--prize-track",
+        default=None,
+        choices=("first_letters", "grand_prize"),
+        help="Enforce prize volume & URI eligibility for this track before streaming.",
+    )
     p_prev.add_argument("--level", type=int, default=3, help="OME-Zarr pyramid level (default: 3).")
     p_prev.add_argument("--axis", choices=("z", "y", "x"), default="z", help="Slice axis (default: z).")
     p_prev.add_argument("--slice-index", type=int, default=None, help="Index along axis (default: middle).")
@@ -212,16 +251,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_prize.set_defaults(func=_cmd_prize_check)
 
     p_fw = sub.add_parser("freeze-write", help="Seal a benchmark directory with FREEZE.json.")
-    p_fw.add_argument("benchmark_dir", type=Path, help="e.g. configs/benchmarks/cross_scroll_v1")
+    p_fw.add_argument("benchmark_dir", type=Path, help="e.g. configs/benchmarks/cross_scroll_v2")
     p_fw.add_argument("--force", action="store_true", help="Replace an existing FREEZE.json.")
     p_fw.set_defaults(func=_cmd_freeze_write)
 
     p_fv = sub.add_parser("freeze-verify", help="Strictly verify a benchmark against FREEZE.json.")
-    p_fv.add_argument("benchmark_dir", type=Path, help="e.g. configs/benchmarks/cross_scroll_v1")
+    p_fv.add_argument("benchmark_dir", type=Path, help="e.g. configs/benchmarks/cross_scroll_v2")
     p_fv.add_argument(
         "--check-catalog",
         action="store_true",
         help="Also check every manifest URI against the cached AWS catalog metadata.",
+    )
+    p_fv.add_argument(
+        "--expected-digest",
+        default=None,
+        help="Fail unless FREEZE.json freeze_digest matches this 64-hex SHA-256.",
+    )
+    p_fv.add_argument(
+        "--expected-commit",
+        default=None,
+        help="Fail unless git HEAD matches this 40-hex commit SHA.",
+    )
+    p_fv.add_argument(
+        "--allow-uncommitted",
+        action="store_true",
+        help="Allow dirty/unknown git state (for pre-commit local hash inspection only).",
     )
     p_fv.set_defaults(func=_cmd_freeze_verify)
 

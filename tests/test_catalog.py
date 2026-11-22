@@ -10,11 +10,16 @@ from vesuvius_lab.catalog import (
     FIRST_LETTERS_ELIGIBLE_VOLUMES,
     GRAND_PRIZE_ELIGIBLE_VOLUMES,
     HIGHER_RES_NON_PRIZE_VOLUMES,
+    ScrollSummary,
+    VolumeEntry,
+    eligible_volume_id,
     load_or_fetch_catalog,
     parse_catalog,
+    validate_prize_uri,
     validate_prize_volume,
 )
 from vesuvius_lab.storage import StorageConfig
+from vesuvius_lab.stream import _pick_aws_volume
 
 
 def test_parse_catalog_identifies_first_letters_and_aws_origins() -> None:
@@ -210,3 +215,58 @@ def test_cached_catalog_prize_flags_are_recomputed(tmp_path: Path) -> None:
     assert by_id["PHerc1447"].grand_prize_candidate is True
     assert by_id["PHerc0175A"].first_letters_candidate is True
     assert by_id["PHerc0175A"].grand_prize_candidate is False
+
+
+def test_preview_volume_selection_enforces_prize_track_and_avoids_rescan() -> None:
+    rescan = VolumeEntry(
+        volume_id="20260319130212",
+        scan_id="scan_hi",
+        pixel_size_um=2.403,
+        energy_kev=77.0,
+        license_name="CC BY-NC 4.0",
+        ome_zarr_url="s3://vesuvius-challenge-open-data/PHerc1203/volumes/20260319130212-2.403um.zarr/",
+        ome_zarr_path="PHerc1203/volumes/20260319130212-2.403um.zarr/",
+        surface_prediction_url=None,
+        surface_prediction_path=None,
+    )
+    eligible = VolumeEntry(
+        volume_id="20250820131727",
+        scan_id="scan_9um",
+        pixel_size_um=9.362,
+        energy_kev=113.0,
+        license_name="CC BY-NC 4.0",
+        ome_zarr_url="s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um.zarr/",
+        ome_zarr_path="PHerc1203/volumes/20250820131727-9.362um.zarr/",
+        surface_prediction_url=None,
+        surface_prediction_path=None,
+    )
+    # Put the 2.403 um rescan FIRST (simulating a reordered cache).
+    scroll = ScrollSummary(
+        sample_id="PHerc1203",
+        sample_type="scroll",
+        num_scans=2,
+        num_volumes=2,
+        num_segments=0,
+        first_letters_candidate=True,
+        has_aws_open_data=True,
+        has_surface_prediction=False,
+        primary_pixel_size_um=2.403,
+        volumes=[rescan, eligible],
+        grand_prize_candidate=True,
+    )
+    assert eligible_volume_id("PHerc1203", "first_letters") == "20250820131727"
+    # Even without --prize-track, default selection avoids the 2.403 um rescan.
+    assert _pick_aws_volume(scroll).volume_id == "20250820131727"
+    # With --prize-track, selecting the eligible volume succeeds...
+    assert _pick_aws_volume(scroll, prize_track="first_letters").volume_id == "20250820131727"
+    # ...while explicitly requesting the 2.403 um rescan is rejected.
+    with pytest.raises(ValueError, match=r"2\.403 um higher-resolution rescan"):
+        _pick_aws_volume(scroll, volume_id="20260319130212", prize_track="grand_prize")
+    # validate_prize_uri catches a URI mismatch even if volume_id looks right.
+    with pytest.raises(ValueError, match="does not reference volume"):
+        validate_prize_uri(
+            "PHerc1203",
+            "20250820131727",
+            "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20260319130212-2.403um.zarr/",
+            "grand_prize",
+        )
