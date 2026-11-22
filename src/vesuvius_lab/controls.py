@@ -43,6 +43,10 @@ def mean_profile(stack: np.ndarray, *, step: int = PROFILE_STEP) -> np.ndarray:
     return sample[:, covered].mean(axis=1) if covered.any() else sample.mean(axis=1)
 
 
+class UnevaluableProfile(ValueError):
+    """The CT survey cannot identify a falling sheet face."""
+
+
 def face_fall(profile: np.ndarray, offsets: np.ndarray) -> dict[str, Any]:
     """Where the sheet's face is along the normal: the steepest fall of ``profile`` near the middle.
 
@@ -68,6 +72,10 @@ def face_fall(profile: np.ndarray, offsets: np.ndarray) -> dict[str, Any]:
         raise ValueError(f"a {profile.size}-layer profile is too short for the face search")
     steps = np.diff(profile)
     index = low + int(np.argmin(steps[low:high]))
+    if not np.isfinite(profile).all() or steps[index] >= 0:
+        raise UnevaluableProfile(
+            "no finite, positive-contrast falling face in the CT search interval"
+        )
     before, here, after = steps[index - 1], steps[index], steps[index + 1]
     curvature = before - 2.0 * here + after
     shift = float(np.clip(0.5 * (before - after) / curvature, -0.5, 0.5)) if curvature > 0 else 0.0
@@ -126,6 +134,7 @@ def gap_offsets(
     half_span: int,
     min_abs_offset: float,
     max_cell_spread: float,
+    measured: np.ndarray | None = None,
 ) -> GapField:
     """Follow the air gap beside the sheet, cell by cell, on whichever side has one.
 
@@ -146,6 +155,10 @@ def gap_offsets(
         raise ValueError("offsets must ascend by one voxel")
     span = 2 * half_span + 1
     below = (profiles <= air_max) & valid[None]
+    if measured is not None:
+        if measured.shape != profiles.shape:
+            raise ValueError("one measured support bit is required per CT profile sample")
+        below &= measured
     feasible = np.zeros_like(below)
     if offsets.size >= span:
         feasible[half_span : offsets.size - half_span] = _run_ending(below)[span - 1 :] >= span
@@ -187,9 +200,13 @@ def gap_offsets(
     )
 
 
-def clearance(layers: np.ndarray, valid: np.ndarray, air_max: int) -> np.ndarray:
+def clearance(
+    layers: np.ndarray, valid: np.ndarray, air_max: int, *, measured: np.ndarray
+) -> np.ndarray:
     """Pixels whose every sampled layer is at or below ``air_max`` (and that were sampled)."""
-    return valid & (layers.max(axis=0) <= air_max)
+    if measured.shape != layers.shape:
+        raise ValueError("one measured support bit is required per CT layer sample")
+    return valid & measured.all(axis=0) & (layers.max(axis=0) <= air_max)
 
 
 def _neighbourhood_count(mask: np.ndarray, radius: int) -> np.ndarray:

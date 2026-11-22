@@ -7,6 +7,7 @@ so the four verified pitfalls are exercised without a GPU, a network or the real
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -32,8 +33,11 @@ CONSTANTS = {
     "sampling": "mesh-bridged-8-smoothed-1.5", "sheet_level": 1,
 }
 UNIT_SPEC = {
-    "name": UNIT, "rows": [11, 23], "level": 1, "cell_planes": [184, 360],
-    "level_shape_zyx": [10487, 3311, 3311],
+    "name": UNIT,
+    "rows": [11, 23],
+    "level": 1,
+    "cell_planes": [184, 360],
+    "level_shape_zyx": [64, 4, 4],
 }
 
 
@@ -93,14 +97,24 @@ def make_hx(root: Path, *, free_gib=200.0, volume=VOLUME, extra_env_root=None):
         for first, last, low, high in planned:
             folder = nodes_folder / f"{'band' if band else 'rows'}-{first:04d}-{last:04d}"
             if not done(folder, "sheets-method"):
-                yield {"row": row, "level": 1, "shape": [10487, 3311, 3311], "rows": (first, last),
-                       "planes": (low, high), "out": folder}
+                yield {
+                    "row": row,
+                    "level": 1,
+                    "shape": [64, 4, 4],
+                    "rows": (first, last),
+                    "planes": (low, high),
+                    "out": folder,
+                }
 
     def fetch_chunk(job):
         log.append(f"fetch {job['out'].name}")
         work = roots.DETECTION_WORK / SAMPLE / job["row"]["volume"] / f"L1-{job['rows'][0]:04d}-{job['rows'][1]:04d}"
         work.mkdir(parents=True, exist_ok=True)
-        (work / "meta.json").write_text(json.dumps({"source": "PHerc0139/volumes/x.zarr//1"}))
+        (work / "meta.json").write_text(
+            json.dumps(
+                {"source": "PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr//1"}
+            )
+        )
         return work
 
     def detect_chunk(job, fetched):
@@ -111,6 +125,8 @@ def make_hx(root: Path, *, free_gib=200.0, volume=VOLUME, extra_env_root=None):
             "rows": list(job["rows"]), "unit_rows": 12, "cell_planes": list(job["planes"]),
             "method": "sheets-method",
         }))
+        (job["out"] / "nodes.zst").write_bytes(b"detected nodes")
+        (job["out"] / "cells.zst").write_bytes(b"detected cells")
         return 0
 
     def units(samples, band=False, volume_arg=None):
@@ -159,10 +175,60 @@ def make_hx(root: Path, *, free_gib=200.0, volume=VOLUME, extra_env_root=None):
     return hx
 
 
+META = {
+    "shape": [64, 4, 4],
+    "chunks": [2, 2, 2],
+    "dtype": "|u1",
+    "fill_value": 0,
+    "order": "C",
+    "filters": None,
+    "dimension_separator": "/",
+    "compressor": None,
+    "zarr_format": 2,
+}
+META_BYTES = json.dumps(META).encode()
+BRICK_BYTES = {
+    key: bytes(range(i * 8, i * 8 + 8)) for i, key in enumerate(("11/0/0", "11/0/1", "22/1/1"))
+}
+INVENTORY = driver.canonical_hash(
+    [
+        [key, len(data), hashlib.md5(data, usedforsecurity=False).hexdigest()]
+        for key, data in BRICK_BYTES.items()
+    ]
+)
+CONTENT_DIGEST = hashlib.sha256(
+    b"".join(key.encode() + b":" + data for key, data in BRICK_BYTES.items())
+).hexdigest()
+
+
+@pytest.fixture(autouse=True)
+def level_metadata(monkeypatch):
+    monkeypatch.setattr(driver, "read_level_metadata", lambda source: META_BYTES)
+
+
 def request(root: Path, **extra):
     return {
-        "sample": SAMPLE, "volume": VOLUME, "voxel_um": 9.362, "data_root": str(root),
-        "unit": UNIT_SPEC, "expected_constants": CONSTANTS, "expected_raw_source": SOURCE, **extra,
+        "sample": SAMPLE,
+        "volume": VOLUME,
+        "voxel_um": 9.362,
+        "data_root": str(root),
+        "stage_id": "stage-v2",
+        "freeze_digest": "d" * 64,
+        "brick_inventory": {
+            "present": 3,
+            "absent": 45,
+            "sha256": INVENTORY,
+            "content_sha256": CONTENT_DIGEST,
+        },
+        "level_1": {
+            "shape_zyx": META["shape"],
+            "chunks": META["chunks"],
+            "zarray_sha256": hashlib.sha256(META_BYTES).hexdigest(),
+        },
+        "unit": UNIT_SPEC,
+        "expected_constants": CONSTANTS,
+        "expected_raw_source": SOURCE,
+        **extra,
     }
 
 
@@ -291,7 +357,10 @@ def test_detect_fetches_only_the_declared_unit_after_the_gpu_check(tmp_path, fre
     # the bricks are gone by now; their digest was kept beside the fit and comes back with the resumed report
     assert resumed["ct_bricks"] == bricks
     kept = Path(request(tmp_path)["data_root"]) / f"stage1_ct_bricks_{UNIT}.json"
-    assert json.loads(kept.read_text()) == bricks
+    assert json.loads(kept.read_text())["ct_bricks"] == bricks
+    guard.check_units(
+        resumed, sample=SAMPLE, volume=VOLUME, unit=UNIT, stage="nodes", request=request(tmp_path)
+    )
     kept.unlink()
     with pytest.raises(driver.DriverError, match="cannot be tied to the CT bricks"):
         driver.detect(request(tmp_path), make_hx(tmp_path))
@@ -311,8 +380,12 @@ def test_detect_refuses_a_unit_that_is_not_the_declared_one(tmp_path, free_space
 
 def test_the_default_band_can_never_be_selected(tmp_path):
     band_job = {
-        "row": {"sample": SAMPLE, "volume": VOLUME}, "rows": (11, 23), "level": 1, "planes": (184, 360),
-        "shape": [10487, 3311, 3311], "out": tmp_path / "band-0011-0023",
+        "row": {"sample": SAMPLE, "volume": VOLUME},
+        "rows": (11, 23),
+        "level": 1,
+        "planes": (184, 360),
+        "shape": [64, 4, 4],
+        "out": tmp_path / "band-0011-0023",
     }
     band_request = request(tmp_path, unit={**UNIT_SPEC, "name": "band-0011-0023"})
     with pytest.raises(driver.DriverError, match="band-"):
@@ -796,14 +869,15 @@ def test_preflight_report_is_checked_from_the_outside_too(tmp_path):
         )
 
 
-def test_unit_reports_must_be_bound_to_the_pinned_scan_and_unit(tmp_path):
-    report = {
-        "scans_present": {"nodes": [[SAMPLE, VOLUME]], "level": []},
-        "record": {"sample": SAMPLE, "volume": VOLUME},
-        "units_present": [UNIT],
-        "unit_folder": str(tmp_path / SAMPLE / VOLUME / "nodes" / UNIT),
+def test_unit_reports_must_be_bound_to_the_pinned_scan_and_unit(tmp_path, free_space):
+    report = driver.detect(request(tmp_path), make_hx(tmp_path))
+    kwargs = {
+        "sample": SAMPLE,
+        "volume": VOLUME,
+        "unit": UNIT,
+        "stage": "nodes",
+        "request": request(tmp_path),
     }
-    kwargs = {"sample": SAMPLE, "volume": VOLUME, "unit": UNIT, "stage": "nodes"}
     guard.check_units(report, **kwargs)
     for change, message in (
         ({"scans_present": {"nodes": [[SAMPLE, VOLUME], [SAMPLE, OTHER_VOLUME]]}}, "scans other than"),
@@ -815,3 +889,135 @@ def test_unit_reports_must_be_bound_to_the_pinned_scan_and_unit(tmp_path):
             guard.check_units({**report, **change}, **kwargs)
     with pytest.raises(guard.GuardError, match="is not"):
         guard.check_units(report, **{**kwargs, "stage": "pieces"})
+
+
+@pytest.mark.parametrize("change", ["empty", "node", "brick_hash", "stage", "layout"])
+def test_resume_verifies_completed_ct_and_node_receipt(tmp_path, free_space, change):
+    req, hx = request(tmp_path), make_hx(tmp_path)
+    report = driver.detect(req, hx)
+    path = Path(report["node_receipt_path"])
+    receipt = json.loads(path.read_bytes())
+    if change == "node":
+        (Path(report["unit_folder"]) / "nodes.zst").write_bytes(b"altered nodes")
+    else:
+        if change == "empty":
+            receipt = {}
+        elif change == "brick_hash":
+            receipt["ct_bricks"]["content_sha256"] = "0" * 64
+        elif change == "stage":
+            receipt["stage_id"] += "-different"
+        else:
+            receipt["level_1"]["layout"]["chunks"] = [1, 2, 3]
+        path.write_text(json.dumps(receipt))
+        if change in ("stage", "layout", "empty", "brick_hash"):
+            path.with_suffix(".sha256").write_text(driver.sha256_file(path))
+    with pytest.raises(driver.DriverError):
+        driver.detect(req, hx)
+    with pytest.raises(guard.GuardError):
+        guard.check_units(
+            report, sample=SAMPLE, volume=VOLUME, unit=UNIT, stage="nodes", request=req
+        )
+
+
+@pytest.mark.parametrize("bad", ["source", "shape", "chunks", "metadata", "rows", "inventory", "content", "count"])
+def test_wrong_level_one_never_reaches_detection(tmp_path, free_space, monkeypatch, bad):
+    req, hx = request(tmp_path), make_hx(tmp_path)
+    if bad == "metadata":
+        req["level_1"]["zarray_sha256"] = "0" * 64
+    elif bad == "rows":
+        req["unit"] = {**req["unit"], "rows": [10, 22]}
+    elif bad in ("inventory", "content"):
+        key = "sha256" if bad == "inventory" else "content_sha256"
+        req["brick_inventory"][key] = "0" * 64
+    elif bad == "count":
+        req["brick_inventory"]["present"] += 1
+    else:
+
+        def bad_store(folder):
+            store = FakeStore(folder)
+            setattr(
+                store,
+                {"chunks": "brick"}.get(bad, bad),
+                {"source": "PHerc0139/volumes/x.zarr//1", "shape": (63, 4, 4), "chunks": (1, 2, 2)}[
+                    bad
+                ],
+            )
+            return store
+
+        hx.brick_store.BrickStore = bad_store
+    with pytest.raises(driver.DriverError):
+        driver.detect(req, hx)
+    assert not any(event.startswith("detect ") for event in hx.log)
+
+
+def test_preexisting_axis_prevents_first_fit_dispatch(tmp_path, free_space):
+    hx = make_hx(tmp_path)
+    driver.detect(request(tmp_path), hx)
+    axis = hx.roots.LEVEL_ROUTE / SAMPLE / VOLUME / "sheet" / "axis.json"
+    axis.parent.mkdir(parents=True)
+    axis.write_text("[]")
+    with pytest.raises(driver.DriverError, match="published scroll axis"):
+        driver.pieces(request(tmp_path), hx)
+    assert not any(event.startswith("levels ") for event in hx.log)
+
+
+def test_post_dispatch_rejects_axis_written_during_fit(tmp_path, free_space):
+    hx = make_hx(tmp_path)
+    spec = request(tmp_path)
+    driver.detect(spec, hx)
+    original = hx.run_levels.run
+
+    def contaminated_fit(*args, **kwargs):
+        original(*args, **kwargs)
+        axis = hx.roots.LEVEL_ROUTE / SAMPLE / VOLUME / "sheet" / "axis.json"
+        axis.parent.mkdir(parents=True)
+        axis.write_text("[]")
+
+    hx.run_levels.run = contaminated_fit
+    with pytest.raises(driver.DriverError, match="published scroll axis"):
+        driver.pieces(spec, hx)
+    assert sum(event.startswith("levels ") for event in hx.log) == 1
+
+
+def test_cached_published_segments_cannot_enter_the_fit(tmp_path, free_space):
+    hx = make_hx(tmp_path)
+    spec = request(tmp_path)
+    driver.detect(spec, hx)
+    imported = hx.roots.LEVEL_ROUTE / SAMPLE / VOLUME / "segments"
+    imported.mkdir(parents=True)
+    with pytest.raises(driver.DriverError, match="non-CT"):
+        driver.pieces(spec, hx)
+    assert not any(event.startswith("levels ") for event in hx.log)
+
+
+def test_bridge_cap_and_smoothed_locked_coordinate_report(tmp_path, free_space):
+    hx, unit_folder = fitted_unit(tmp_path, free_space)
+    folder, _, _ = write_piece(unit_folder, "piece-0007", hole=False)
+    r, c = np.mgrid[:25, :25]
+    surface = np.array([100 + 16 * c, 200 + 0 * r, 300 + 16 * r], np.float32)
+    quality = np.ones(r.shape, np.uint8)
+    quality[1:-1, 1:-1] = driver.UNKNOWN
+    np.save(folder / "quality.npy", quality)
+    fitted = np.where(quality[None] != driver.UNKNOWN, surface, -1)
+    hx.sampler.load_surface = lambda path: (fitted, {})
+    hx.sampler.readable_mesh = lambda *args: (
+        surface + np.array([0, 17.75, 0], np.float32)[:, None, None]
+    )
+    out = tmp_path / "export"
+    report = driver.export(
+        request(
+            tmp_path,
+            out_dir=str(out),
+            sampling_mesh={"cells": 1.5, "reach": 8},
+            box_low_xyz=[0, 0, 0],
+            box_high_xyz=[1000, 1000, 1000],
+        ),
+        hx,
+    )
+    entry = report["exported"][0]
+    mesh = tifxyz.load_verified(out / "piece-0007", entry["sampling_sha256"]).mesh
+    support = mesh.meta["sampling_support"]
+    assert support["bridge_nodes_over_cap_removed"] == 49 and not mesh.valid[9:16, 9:16].any()
+    assert entry["cells"]["bridged_for_sampling"] == 529 - 49
+    assert support["max_retained_bridge_distance"] == 8
+    assert support["locked_coordinate_displacement_vox_max"] == 17.75

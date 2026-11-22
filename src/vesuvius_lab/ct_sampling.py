@@ -19,6 +19,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
@@ -119,7 +120,7 @@ class ChunkedVolume:
         while len(self._cache) > self._max:
             self._cache.popitem(last=False)
 
-    def read_box(self, low: Sequence[int], high: Sequence[int]) -> np.ndarray:
+    def read_box(self, low: Sequence[int], high: Sequence[int], *, with_support: bool = False):
         """The half-open box ``[low, high)`` in ``(z, y, x)``; zeros outside the array."""
         low = [int(v) for v in low]
         high = [int(v) for v in high]
@@ -129,6 +130,7 @@ class ChunkedVolume:
         if int(np.prod(size, dtype=np.int64)) > MAX_BOX_VOXELS:
             raise VolumeError(f"box {size} exceeds {MAX_BOX_VOXELS} voxels; read it in tiles")
         out = np.zeros(size, dtype=np.uint8)
+        measured = np.zeros(size, dtype=bool) if with_support else None
         spans = [
             range(max(a, 0) // c, min(-(-min(b, s) // c), g)) if min(b, s) > max(a, 0) else range(0)
             for a, b, s, c, g in zip(low, high, self.spec.shape, self.spec.chunks, self._grid)
@@ -145,7 +147,9 @@ class ChunkedVolume:
                 target.append(slice(first - a, last - a))
                 source.append(slice(first - i * c, last - i * c))
             out[tuple(target)] = chunk[tuple(source)]
-        return out
+            if measured is not None:
+                measured[tuple(target)] = True
+        return (out, measured) if with_support else out
 
     def inventory(self) -> list[list[Any]]:
         """``[key, size_bytes, sha256 | "absent"]`` of every chunk read so far, sorted by key."""
@@ -164,9 +168,12 @@ class ChunkedVolume:
         }
 
 
-def disk_cached(fetch: ChunkFetcher, cache_dir: Path) -> ChunkFetcher:
-    """Keep fetched chunks under ``cache_dir`` so a rerun does not download them again."""
-    cache_dir = Path(cache_dir)
+def disk_cached(
+    fetch: ChunkFetcher, cache_dir: Path, *, array_uri: str, zarray_sha256: str
+) -> ChunkFetcher:
+    """A level's URI and raw metadata digest namespace both present and absent chunk records."""
+    identity = json.dumps([array_uri.rstrip("/"), zarray_sha256], separators=(",", ":")).encode()
+    cache_dir = Path(cache_dir) / hashlib.sha256(identity).hexdigest()
 
     def cached(index: ChunkIndex) -> bytes | None:
         path = cache_dir / str(index[0]) / str(index[1]) / str(index[2])
@@ -180,8 +187,9 @@ def disk_cached(fetch: ChunkFetcher, cache_dir: Path) -> ChunkFetcher:
         if raw is None:
             marker.touch()
         else:
-            partial = path.with_name(path.name + ".part")
-            partial.write_bytes(raw)
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                partial = Path(stream.name)
+                stream.write(raw)
             partial.replace(path)
         return raw
 
@@ -210,18 +218,23 @@ def open_s3_volume(
     *,
     expected: ArraySpec | None = None,
     cache_dir: Path | None = None,
+    expected_zarray_sha256: str | None = None,
     **volume_options: Any,
 ) -> ChunkedVolume:
     """Open one array level, checking its ``.zarray`` against the pre-declared shape."""
     import s3fs
 
     fs = s3fs.S3FileSystem(**storage_options)
-    spec = parse_zarray(fs.cat_file(array_uri.removeprefix("s3://").rstrip("/") + "/.zarray"))
+    metadata = fs.cat_file(array_uri.removeprefix("s3://").rstrip("/") + "/.zarray")
+    digest = hashlib.sha256(metadata).hexdigest()
+    if expected_zarray_sha256 is not None and digest != expected_zarray_sha256:
+        raise VolumeError(f"{array_uri}: .zarray SHA-256 {digest} differs from the freeze")
+    spec = parse_zarray(metadata)
     if expected is not None and spec != expected:
         raise VolumeError(f"{array_uri}: array is {spec}, the pre-declared layout is {expected}")
     fetch = s3_chunk_fetcher(array_uri, storage_options)
     if cache_dir is not None:
-        fetch = disk_cached(fetch, cache_dir)
+        fetch = disk_cached(fetch, cache_dir, array_uri=array_uri, zarray_sha256=digest)
     return ChunkedVolume(spec, fetch, **volume_options)
 
 
@@ -230,20 +243,29 @@ def open_s3_volume(
 # ------------------------------------------------------------------------------------------
 
 
-def sample_trilinear(volume: ChunkedVolume, x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+def sample_trilinear(
+    volume: ChunkedVolume, x: np.ndarray, y: np.ndarray, z: np.ndarray, *, with_support=False
+):
     """CT at float voxel coordinates (any shape, one read box); float32 in ``[0, 255]``."""
     x, y, z = (np.asarray(v, dtype=np.float64) for v in (x, y, z))
     if not (x.shape == y.shape == z.shape):
         raise ValueError(f"coordinate shapes differ: {x.shape}, {y.shape}, {z.shape}")
     if x.size == 0:
-        return np.zeros(x.shape, dtype=np.float32)
+        empty = np.zeros(x.shape, dtype=np.float32)
+        return (empty, empty.astype(bool)) if with_support else empty
     if not (np.isfinite(x).all() and np.isfinite(y).all() and np.isfinite(z).all()):
         raise ValueError("sample coordinates must be finite")
     whole = [np.floor(v).astype(np.int64) for v in (z, y, x)]
     part = [v - w for v, w in zip((z, y, x), whole)]
     low = [int(w.min()) for w in whole]
     high = [int(w.max()) + 2 for w in whole]
-    box = volume.read_box(low, high)
+    measured = None
+    if with_support:
+        box, measured = volume.read_box(low, high, with_support=True)
+        measured = measured.ravel()
+    else:
+        box = volume.read_box(low, high)
+    support = np.ones(x.shape, dtype=bool) if with_support else None
     _, ny, nx = box.shape
     flat = box.reshape(-1)
     base = ((whole[0] - low[0]) * ny + (whole[1] - low[1])) * nx + (whole[2] - low[2])
@@ -256,8 +278,12 @@ def sample_trilinear(volume: ChunkedVolume, x: np.ndarray, y: np.ndarray, z: np.
                     * (part[1] if dy else 1 - part[1])
                     * (part[2] if dx else 1 - part[2])
                 )
-                out += weight * flat[base + (dz * ny + dy) * nx + dx]
-    return out.astype(np.float32)
+                corner = base + (dz * ny + dy) * nx + dx
+                out += weight * flat[corner]
+                if with_support:
+                    support &= (weight == 0) | measured[corner]
+    values = out.astype(np.float32)
+    return (values, support) if with_support else values
 
 
 def sample_layers(
@@ -268,7 +294,8 @@ def sample_layers(
     offsets: Sequence[float],
     *,
     tile: int = 256,
-) -> np.ndarray:
+    with_support: bool = False,
+):
     """``[L, h, w]`` uint8 stack: layer ``l`` is the CT at ``points + offsets[l] * normals``.
 
     Values are rounded to nearest, as HerculeX's sampler does. Invalid pixels stay 0. The
@@ -287,6 +314,7 @@ def sample_layers(
         raise ValueError("offsets must be a non-empty list of finite numbers")
     height, width = valid.shape
     stack = np.zeros((steps.size, height, width), dtype=np.uint8)
+    measured = np.zeros(stack.shape, dtype=bool) if with_support else None
     extremes = np.array([steps.min(), steps.max()])
 
     def block(y0: int, y1: int, x0: int, x1: int) -> None:
@@ -310,7 +338,10 @@ def sample_layers(
                 block(y0, y1, middle, x1)
             return
         position = origin[:, None, :] + steps[None, :, None] * direction[:, None, :]
-        values = sample_trilinear(volume, position[0], position[1], position[2])
+        values = sample_trilinear(volume, *position, with_support=with_support)
+        if with_support:
+            values, support = values
+            measured[(slice(None), *window)][:, keep] = support
         sampled = np.zeros((steps.size, *keep.shape), dtype=np.uint8)
         sampled[:, keep] = np.clip(np.rint(values), 0, 255).astype(np.uint8)
         stack[(slice(None), *window)] = sampled
@@ -318,4 +349,4 @@ def sample_layers(
     for y0 in range(0, height, tile):
         for x0 in range(0, width, tile):
             block(y0, min(y0 + tile, height), x0, min(x0 + tile, width))
-    return stack
+    return (stack, measured) if with_support else stack

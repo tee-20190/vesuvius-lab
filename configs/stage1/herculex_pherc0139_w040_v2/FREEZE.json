@@ -1,0 +1,49 @@
+{
+  "algorithm": "sha256",
+  "canonicalization": "json: sort_keys, separators=(',', ':'), ensure_ascii",
+  "files": {
+    "manifest.json": "24a7edc5489be71e416dd006a7606fe68ff482e38f749036ab6b119bfe06630e"
+  },
+  "freeze_digest": "0506e9f0207aba645ba4fba6f47de1eb5248863c430d025fcad0fbadd52a3ef8",
+  "freeze_format": 1,
+  "sealed": {
+    "air_gap_max_fraction": 0.02,
+    "checkpoints": {
+      "argus_v3": "2d887d2bffaadcefae1507bea269e04e1e79c47a6320cce6071d701b4089bbe3",
+      "argus_v3_ik_clean": "6d1d0ebe25a4aabad7f434adb5cdc732fd1b1673c763e07a6969229e83617c60",
+      "reader_v3": "ea405417450abd8ace1b8ff79ebce3adb646c5e48ab95da46844d77efe984d8a"
+    },
+    "ct": "PHerc0139:20250728140407",
+    "gating_model": "argus_v3_ik_clean",
+    "herculex_commit": "9f59e9669a2273e3bed6bbc39b519604f2a675b3",
+    "min_auc_on_covered": 0.8,
+    "min_supervised_coverage": 0.5,
+    "reference_crop": {
+      "cols": [
+        1280,
+        3328
+      ],
+      "mesh_xyz_bounds": [
+        [
+          3426,
+          2283,
+          3069
+        ],
+        [
+          4444,
+          4031,
+          5218
+        ]
+      ],
+      "rows": [
+        768,
+        2816
+      ],
+      "supervised_ink_px": 220227,
+      "supervised_px": 450144
+    },
+    "reference_segment": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102",
+    "work_unit": "rows-0011-0023"
+  },
+  "stage_id": "stage1_herculex_pherc0139_w040_v2"
+}

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import zipfile
 from pathlib import Path
@@ -32,6 +33,7 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 STAGE1_CODE_FILES: tuple[str, ...] = (
     "src/vesuvius_lab/blind_review.py",
+    "src/vesuvius_lab/cli.py",
     "src/vesuvius_lab/controls.py",
     "src/vesuvius_lab/ct_sampling.py",
     "src/vesuvius_lab/herculex_driver.py",
@@ -94,6 +96,10 @@ def _require(condition: bool, message: str) -> None:
 def validate_manifest(manifest: Any) -> None:
     """Structural and arithmetic checks every consumer relies on. Raises :class:`Stage1Error`."""
     _require(isinstance(manifest, dict), "manifest must be a JSON object")
+    _require(
+        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2),
+        "unsupported Stage 1 manifest format",
+    )
     missing = [key for key in _REQUIRED if key not in manifest]
     _require(not missing, f"manifest is missing required keys: {missing}")
     hx, ct, ref = manifest["herculex"], manifest["ct"], manifest["reference"]
@@ -178,6 +184,60 @@ def validate_manifest(manifest: Any) -> None:
              "sampling.candidate.depth_alignment.profile_lattice_px must be >= 1")
     _require(set(manifest["blind_review"]["models_in_bundle"]) <= set(models), "models_in_bundle must be inference models")
     _require(acceptance["coverage"]["supervised_px"] == crop["supervised_px"], "acceptance.coverage.supervised_px must equal the crop's")
+
+    if manifest["manifest_format"] == 2:
+        review = manifest["blind_review"]
+        readers = review["reader_criteria"]
+        _require(
+            isinstance(review["min_independent_readers"], int)
+            and review["min_independent_readers"] >= 2,
+            "at least two independent readers are required",
+        )
+        _require(
+            readers["primary_model"] == inference["primary_model"]
+            and set(readers["companion_models"]) == set(models) - {inference["primary_model"]}
+            and set(review["models_in_bundle"]) == set(models),
+            "reader model roles disagree",
+        )
+        loc = readers["localization"]
+        _require(
+            all(0 < loc[k] <= 1 for k in ("min_ink_recall", "min_precision", "min_iou"))
+            and loc["min_enrichment"] > 1
+            and 0 < loc["max_box_union_area"] < 1,
+            "invalid localization thresholds",
+        )
+        _require(
+            acceptance["same_winding"]["require_fitted_support"] is True,
+            "fitted support must gate winding",
+        )
+        _require(
+            acceptance["candidate_calibration"]["require_all_contributing_pieces"] is True,
+            "all contributing pieces must have an evaluable raw CT calibration",
+        )
+        uri = ct["uri"].removeprefix("s3://vesuvius-challenge-open-data/")
+        _require(
+            uri.startswith(ct["sample_id"] + "/volumes/")
+            and ct["http_source_level_1"]
+            == f"https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/{uri}/1",
+            "CT URI and canonical level-1 source disagree",
+        )
+        counts = ct["unit_brick_inventory"]
+        slots = (last - first) * int(
+            np.prod(
+                [
+                    -(-s // c)
+                    for s, c in zip(ct["level_1"]["shape_zyx"][1:], ct["level_1"]["chunks"][1:])
+                ]
+            )
+        )
+        _require(
+            counts["present"] > 0
+            and counts["absent"] >= 0
+            and counts["present"] + counts["absent"] == slots
+            and all(bool(_HEX64.fullmatch(counts[k])) for k in ("sha256", "content_sha256")),
+            "invalid level-1 inventory",
+        )
+        _require(hx["sampling_mesh"]["reach"] <= 8, "bridge cap exceeds eight grid steps")
 
 
 def air_gap_half_span(manifest: dict[str, Any]) -> int:
@@ -544,6 +604,36 @@ def evaluate_reference_render(acceptance: dict[str, Any], model: str, scores: di
     ]
 
 
+def claim_air_pixels(surface, centres, eligible, claimed, *, grid_pixels=None, claimed_grid=None):
+    """Assign a rasterized native-voxel footprint to one evaluated pixel in stable panel order.
+
+    Both the fitted surface anchor and the sampled air centre must be new. Coordinates in
+    this scan fit in 21 signed bits per axis. Row-major order breaks ties within a panel.
+    """
+    take = np.zeros(eligible.size, dtype=bool)
+    indices = np.flatnonzero(eligible)
+
+    def keys(points):
+        xyz = np.floor(points.reshape(3, -1)[:, indices].astype(np.float64) + 0.5).astype(np.int64)
+        if np.any(np.abs(xyz) >= (1 << 20)):
+            raise ValueError("physical coordinate exceeds the voxel key range")
+        x, y, z = xyz + (1 << 20)
+        return ((x << 42) | (y << 21) | z).tolist()
+
+    anchors, air = claimed
+    for pixel, anchor, centre in zip(indices, keys(surface), keys(centres)):
+        grid_pixel = None if grid_pixels is None else int(grid_pixels.flat[pixel])
+        if grid_pixel is not None and grid_pixel in claimed_grid:
+            continue
+        if anchor not in anchors and centre not in air:
+            if grid_pixel is not None:
+                claimed_grid.add(grid_pixel)
+            anchors.add(anchor)
+            air.add(centre)
+            take[pixel] = True
+    return take.reshape(eligible.shape)
+
+
 def evaluate_model(acceptance: dict[str, Any], model: str, scores: dict[str, Any], air_gap: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Apply the pre-declared pixel tolerances to one model's measurements."""
     gating = model == acceptance["gating_model"]
@@ -577,6 +667,18 @@ def evaluate_model(acceptance: dict[str, Any], model: str, scores: dict[str, Any
     return rows
 
 
+def evaluate_calibration(pieces: list[dict[str, Any]]) -> dict[str, Any]:
+    """A flat or unmeasured registered piece cannot disappear from the stage decision."""
+    used = [piece for piece in pieces if piece["contributes"]]
+    evaluated = sum(piece["calibration"]["evaluable"] is True for piece in used)
+    return _criterion(
+        "candidate_raw_ct_face_calibration",
+        {"evaluable": evaluated, "contributing": len(used)},
+        True if used and evaluated == len(used) else None,
+        "every contributing piece must have a supported face from its pre-registration CT survey",
+    )
+
+
 def evaluate_winding(acceptance: dict[str, Any], pieces: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Same-winding agreement over the fitted pieces that contribute registered pixels."""
     spec = acceptance["same_winding"]
@@ -590,12 +692,33 @@ def evaluate_winding(acceptance: dict[str, Any], pieces: list[dict[str, Any]]) -
     shares = np.array([p["winding"]["share_within_tolerance"] for p in used])
     consistency = float((weights * shares).sum() / weights.sum())
     worst = float(max(abs(p["winding"]["median_offset_vox"]) for p in used))
-    return [
-        _criterion("same_winding_consistency", consistency, consistency >= spec["min_consistency_of_contributing_pieces"],
-                   f"node-weighted share within tolerance of each piece's own median offset >= {spec['min_consistency_of_contributing_pieces']}"),
-        _criterion("same_winding_offset", worst, worst <= spec["max_abs_median_offset_vox"],
-                   f"largest |median offset| of a contributing piece <= {spec['max_abs_median_offset_vox']} voxels"),
+    checks = [
+        _criterion(
+            "same_winding_consistency",
+            consistency,
+            consistency >= spec["min_consistency_of_contributing_pieces"],
+            f"node-weighted share within tolerance of each piece's own median offset >= {spec['min_consistency_of_contributing_pieces']}",
+        ),
+        _criterion(
+            "same_winding_offset",
+            worst,
+            worst <= spec["max_abs_median_offset_vox"],
+            f"largest |median offset| of a contributing piece <= {spec['max_abs_median_offset_vox']} voxels",
+        ),
     ]
+    if spec.get("require_fitted_support"):
+        tested = sum(p["winding"]["tested_fitted_nodes"] for p in used)
+        good = sum(p["winding"]["consistent_fitted_nodes"] for p in used)
+        share = good / tested if tested else None
+        checks.append(
+            _criterion(
+                "same_winding_fitted_support",
+                share,
+                _at_least(share, spec["min_consistency_of_contributing_pieces"]),
+                "consistent fitted nodes / all fitted nodes in the reference footprint",
+            )
+        )
+    return checks
 
 
 def summarize(criteria: list[dict[str, Any]]) -> dict[str, Any]:
@@ -611,6 +734,104 @@ def summarize(criteria: list[dict[str, Any]]) -> dict[str, Any]:
 # ------------------------------------------------------------------------------------------
 # Sampling windows, canvas validity, panels and archives
 # ------------------------------------------------------------------------------------------
+
+
+def parse_json_bytes(raw):
+    """Strict JSON from the same immutable bytes whose SHA-256 the receipt records."""
+    return json.loads(
+        raw,
+        object_pairs_hook=benchmark._reject_duplicate_keys,
+        parse_constant=benchmark._reject_constant,
+    )
+
+
+def create_run_signer(path):
+    """Create an exclusive run-private Ed25519 seed outside the run archive."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(key.private_bytes_raw())
+        f.flush()
+        os.fsync(f.fileno())
+    return key.public_key().public_bytes_raw().hex()
+
+
+def sign_artifact(payload, signer_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.from_private_bytes(Path(signer_path).read_bytes())
+    return {
+        **payload,
+        "signature": {
+            "algorithm": "Ed25519",
+            "public_key": key.public_key().public_bytes_raw().hex(),
+            "value": key.sign(benchmark.canonical_json_bytes(payload)).hex(),
+        },
+    }
+
+
+def verify_signature(artifact, public_key):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    signature = artifact.get("signature", {})
+    try:
+        if signature.get("algorithm") != "Ed25519" or signature.get("public_key") != public_key:
+            raise ValueError("signer differs from the public bundle")
+        payload = {k: v for k, v in artifact.items() if k != "signature"}
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key)).verify(
+            bytes.fromhex(signature["value"]), benchmark.canonical_json_bytes(payload)
+        )
+    except (KeyError, TypeError, ValueError, InvalidSignature) as exc:
+        raise Stage1Error("invalid Ed25519 artifact signature") from exc
+
+
+def verify_pixel_receipt(path, manifest, freeze, bundle, commitment):
+    """Authenticate the run, its key and metrics, then independently apply the sealed pixel gates."""
+    receipt_bytes = Path(path).read_bytes()
+    receipt = parse_json_bytes(receipt_bytes)
+    public = bundle["manifest"]["decision_public_key"]
+    verify_signature(receipt, public)
+    for field in ("stage_id", "freeze_digest"):
+        _require(
+            receipt.get(field) == freeze[field] == commitment.get(field),
+            f"pixel receipt {field} mismatch",
+        )
+    _require(
+        receipt["run_id"] == commitment["run_id"]
+        and receipt["seal_verified_before_any_candidate_output"] is True
+        and receipt["repo_head"] == receipt["expected_commit"]
+        and receipt["expected_freeze_digest"] == freeze["freeze_digest"],
+        "pixel receipt run or prospective seal mismatch",
+    )
+    _require(
+        receipt["blinded_bundle"]["key_sha256"] == commitment["key_sha256"]
+        and receipt["blinded_bundle"]["bundle_sha256"] == bundle["sha256"],
+        "pixel receipt bundle/key mismatch",
+    )
+    metrics_path = Path(path).with_name("metrics.json")
+    metrics_bytes = metrics_path.read_bytes()
+    data = parse_json_bytes(metrics_bytes)
+    _require(
+        hashlib.sha256(metrics_bytes).hexdigest() == receipt["metrics_sha256"]
+        and all(data[k] == receipt[k] for k in ("stage_id", "freeze_digest", "run_id")),
+        "pixel metrics binding mismatch",
+    )
+    accept = manifest["acceptance"]
+    criteria = evaluate_reference(accept["reference_parity"], data["reference_precheck"])
+    criteria.append(evaluate_calibration(data["pieces"]))
+    criteria += evaluate_winding(accept, data["pieces"])
+    for model in manifest["inference"]["models"]:
+        criteria += evaluate_model(
+            accept, model, data["scores"][model], data["air_gap"]["pooled"][model]
+        )
+    result = summarize(criteria)
+    _require(
+        receipt["acceptance"] == {k: v for k, v in result.items() if k != "criteria"},
+        "pixel gate summary mismatch",
+    )
+    return receipt, result, hashlib.sha256(receipt_bytes).hexdigest()
 
 
 def stack_offsets(center: float, depth: int, shifts: list[float]) -> tuple[list[float], list[int]]:

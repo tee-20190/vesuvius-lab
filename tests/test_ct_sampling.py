@@ -120,12 +120,13 @@ def test_disk_cache_serves_repeat_reads_without_fetching(tmp_path):
         calls.append(index)
         return None if index == (0, 0, 1) else bytes([7]) * 8
 
-    cached = cs.disk_cached(fetch, tmp_path)
+    cached = cs.disk_cached(fetch, tmp_path, array_uri="s3://bucket/a/0", zarray_sha256="a" * 64)
     assert cached((0, 0, 0)) == bytes([7]) * 8 and cached((0, 0, 1)) is None
     assert cached((0, 0, 0)) == bytes([7]) * 8 and cached((0, 0, 1)) is None
     assert calls == [(0, 0, 0), (0, 0, 1)]
-    assert (tmp_path / "0" / "0" / "0").read_bytes() == bytes([7]) * 8
-    assert (tmp_path / "0" / "0" / "1.absent").is_file()
+    cache = next(tmp_path.iterdir())
+    assert (cache / "0" / "0" / "0").read_bytes() == bytes([7]) * 8
+    assert (cache / "0" / "0" / "1.absent").is_file()
 
 
 def test_trilinear_is_exact_on_a_linear_field():
@@ -205,3 +206,24 @@ def test_a_sparse_lattice_over_a_large_surface_is_read_in_small_boxes(monkeypatc
     monkeypatch.setattr(cs, "BLOCK_VOXEL_BUDGET", 10**12)
     whole = array_volume(array, chunks=(32, 32, 32), max_cached_chunks=4096)
     assert np.array_equal(cs.sample_layers(whole, points, normals, np.ones(rows.shape, dtype=bool), offsets, tile=64), layers)
+
+
+def test_cache_separates_volume_level_metadata_and_absence(tmp_path):
+    def cached(uri, digest, value):
+        return cs.disk_cached(lambda index: value, tmp_path, array_uri=uri, zarray_sha256=digest)(
+            (0, 0, 0)
+        )
+
+    assert cached("s3://bucket/A/0", "a" * 64, None) is None
+    assert cached("s3://bucket/B/0", "a" * 64, b"B") == b"B"
+    assert cached("s3://bucket/A/0", "b" * 64, b"C") == b"C"
+    assert cached("s3://bucket/A/0", "a" * 64, b"wrong") is None
+
+
+def test_measured_support_requires_every_positive_weight_corner():
+    vol = array_volume(np.zeros((4, 4, 4), np.uint8), chunks=(2, 2, 2), absent={(0, 0, 1)})
+    x = np.array([1.0, 1.000001, 0.0, -0.000001, 3.0])
+    _, supported = cs.sample_trilinear(
+        vol, x, np.array([0.0, 0.0, 0.0, 0.0, 3.0]), np.zeros(5), with_support=True
+    )
+    assert supported.tolist() == [True, False, True, False, True]

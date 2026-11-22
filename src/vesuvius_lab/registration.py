@@ -21,10 +21,17 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.spatial import cKDTree
 
-from .tifxyz import Tifxyz, bilinear_nodes, grid_cells, node_tangents, pixel_offset_of
+from .tifxyz import (
+    QUALITY_LOCKED,
+    Tifxyz,
+    bilinear_nodes,
+    grid_cells,
+    node_tangents,
+    pixel_offset_of,
+)
 
-_SEED_PAIRS_PER_CHUNK = 16_000_000
 LATERAL_PER_DISTANCE = 0.1
 
 
@@ -41,18 +48,24 @@ class Projection:
     ok: np.ndarray  # [N] foot lies inside a fully valid cell and is a true closest point
 
 
-def _nearest(points: np.ndarray, targets: np.ndarray) -> np.ndarray:
-    """Index of the nearest target for each point (chunked, exact)."""
-    centre = targets.mean(axis=0)
-    p = points - centre
-    t = targets - centre
-    t_sq = (t * t).sum(axis=1)
-    chunk = max(1, _SEED_PAIRS_PER_CHUNK // max(1, len(t)))
-    out = np.empty(len(p), dtype=np.int64)
-    for start in range(0, len(p), chunk):
-        block = p[start : start + chunk]
-        out[start : start + chunk] = np.argmin(t_sq[None, :] - 2.0 * (block @ t.T), axis=1)
-    return out
+@dataclass
+class ProjectionGrid:
+    """Index of every valid four-corner cell. Reuse the reference index across fitted pieces."""
+
+    cells: np.ndarray
+    row: np.ndarray
+    col: np.ndarray
+    tree: cKDTree
+
+    @classmethod
+    def of(cls, mesh):
+        xyz, valid = np.asarray(mesh.xyz, dtype=np.float64), mesh.valid
+        cells = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
+        r, c = np.nonzero(cells)
+        centres = (
+            0.25 * (xyz[:, r, c] + xyz[:, r + 1, c] + xyz[:, r, c + 1] + xyz[:, r + 1, c + 1]).T
+        )
+        return cls(cells, r, c, cKDTree(centres))
 
 
 def _evaluate(xyz: np.ndarray, row: np.ndarray, col: np.ndarray):
@@ -74,6 +87,7 @@ def project_points(
     points: np.ndarray,
     mesh: Tifxyz,
     *,
+    index: ProjectionGrid | None = None,
     iterations: int = 20,
     lateral_tolerance: float = 0.5,
 ) -> Projection:
@@ -100,14 +114,12 @@ def project_points(
     )
     if count == 0 or height < 2 or width < 2:
         return empty
-    cells = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
-    if not cells.any():
+    grid = index if index is not None else ProjectionGrid.of(mesh)
+    cells = grid.cells
+    if not grid.row.size:
         return empty
-    ci, cj = np.nonzero(cells)
-    centres = 0.25 * (xyz[:, ci, cj] + xyz[:, ci + 1, cj] + xyz[:, ci, cj + 1] + xyz[:, ci + 1, cj + 1]).T
-    seed = _nearest(points, centres)
-    row = ci[seed] + 0.5
-    col = cj[seed] + 0.5
+    seed = grid.tree.query(points)[1]
+    row, col = grid.row[seed] + 0.5, grid.col[seed] + 0.5
     alive = np.ones(count, dtype=bool)
     for _ in range(iterations):
         position, along_rows, along_cols, i, j = _evaluate(xyz, row, col)
@@ -241,6 +253,7 @@ def window_mapping(
     pixel_convention: str,
     max_abs_offset: float,
     max_cell_spread: float,
+    face_supports=None,
 ) -> WindowMapping:
     """Register every pixel of ``rows x cols`` to the qualifying piece closest to the reference.
 
@@ -274,11 +287,15 @@ def window_mapping(
         qualifies = inside & (np.abs(offset) <= max_abs_offset)
         if not qualifies.any():
             continue
+        row = bilinear_nodes(match.row, row_cells, col_cells)
+        col = bilinear_nodes(match.col, row_cells, col_cells)
+        if face_supports is not None:
+            qualifies[qualifies] = face_supports[index].at(row[qualifies], col[qualifies])
         seen[source_ids[index]] = seen.get(source_ids[index], np.zeros(shape, dtype=bool)) | qualifies
         better = qualifies & (np.abs(offset) < np.abs(best.offset))
         best.owner[better] = index
-        best.row[better] = bilinear_nodes(match.row, row_cells, col_cells)[better]
-        best.col[better] = bilinear_nodes(match.col, row_cells, col_cells)[better]
+        best.row[better] = row[better]
+        best.col[better] = col[better]
         best.offset[better] = offset[better]
         best.cosine[better] = bilinear_nodes(match.cosine, row_cells, col_cells)[better]
     for mask in seen.values():
@@ -317,6 +334,82 @@ def sample_image(image: np.ndarray, valid: np.ndarray, y: np.ndarray, x: np.ndar
         (1 - fj) * image[i1, j] + fj * image[i1, j1]
     )
     return np.where(ok, values, 0.0).astype(np.float32), ok
+
+
+def fitted_winding_support(
+    piece, reference, *, search_distance, min_abs_cosine, tolerance, median, index=None
+):
+    """Reverse-project fitted nodes so an off-sheet portion cannot disappear from the denominator.
+
+    Only a tangential overhang at an outer reference edge or hole is outside the footprint.
+    Every other valid fitted node counts, including unsupported normals and rejected landings.
+    """
+    normals, known = reference_normals(piece, normal_convention="row_cross_col")
+    points = piece.xyz[:, piece.valid].T
+    found = project_points(points, reference, index=index)
+    r, c = found.row, found.col
+    h, w = reference.grid_shape
+    i, j = np.clip(np.floor(r).astype(int), 0, h - 2), np.clip(np.floor(c).astype(int), 0, w - 2)
+    cells = (
+        reference.valid[:-1, :-1]
+        & reference.valid[1:, :-1]
+        & reference.valid[:-1, 1:]
+        & reference.valid[1:, 1:]
+    )
+    padded = np.pad(cells, 1)
+    edge = (
+        ((r - i < 1e-6) & ~padded[i, j + 1])
+        | ((i + 1 - r < 1e-6) & ~padded[i + 2, j + 1])
+        | ((c - j < 1e-6) & ~padded[i + 1, j])
+        | ((j + 1 - c < 1e-6) & ~padded[i + 1, j + 2])
+    )
+    outside = edge & (found.lateral > 0.5 + LATERAL_PER_DISTANCE * found.distance)
+    tested = ~outside
+    cosine = (found.normal * normals[:, piece.valid].T).sum(axis=1)
+    accepted = (
+        tested
+        & found.ok
+        & known[piece.valid]
+        & (found.distance <= search_distance)
+        & (np.abs(cosine) >= min_abs_cosine)
+    )
+    offset = ((points - found.foot) * found.normal).sum(axis=1)
+    consistent = (
+        accepted & (np.abs(offset - median) <= tolerance)
+        if median is not None
+        else np.zeros_like(tested)
+    )
+    return {
+        "fitted_nodes": len(points),
+        "outside_reference_footprint": int(outside.sum()),
+        "tested_fitted_nodes": int(tested.sum()),
+        "accepted_fitted_nodes": int(accepted.sum()),
+        "rejected_or_unmatched_fitted_nodes": int((tested & ~accepted).sum()),
+        "consistent_fitted_nodes": int(consistent.sum()),
+        "share_consistent_of_tested": float(consistent.sum() / tested.sum())
+        if tested.any()
+        else None,
+    }
+
+
+def locked_landings(mesh, row, col):
+    """Test the four actual source nodes of each fractional grid landing."""
+    h, w = mesh.grid_shape
+    i, j = (
+        np.clip(np.floor(row).astype(int), 0, h - 2),
+        np.clip(np.floor(col).astype(int), 0, w - 2),
+    )
+    locked = mesh.quality == QUALITY_LOCKED
+    return (
+        (row >= 0)
+        & (col >= 0)
+        & (row <= h - 1)
+        & (col <= w - 1)
+        & locked[i, j]
+        & locked[i + 1, j]
+        & locked[i, j + 1]
+        & locked[i + 1, j + 1]
+    )
 
 
 def winding_consistency(match: NodeMatch, tolerance: float) -> dict[str, Any]:

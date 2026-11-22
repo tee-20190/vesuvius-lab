@@ -12,7 +12,7 @@ Colab setup (GPU runtime; run ``uv run vesuvius-lab doctor`` on the workstation 
     %cd /content/vesuvius
     !git checkout <commit>
     !pip install -q "zarr>=3.0,<4" "s3fs>=2024.10" "fsspec>=2024.10" huggingface_hub tifffile \
-        scikit-learn pillow numpy timm einops uv
+        scikit-learn "shapely>=2.1,<3" "scipy>=1.14" "cryptography>=43" "filelock>=3.16" pillow numpy timm einops uv
     !pip install -q --no-deps -e .
     %env VESUVIUS_DATA_DIR=/content/vesuvius_data
 
@@ -30,7 +30,7 @@ Colab setup (GPU runtime; run ``uv run vesuvius-lab doctor`` on the workstation 
         --villa-src /content/villa/vesuvius/src --out-dir /content/parity
 
     !python scripts/colab_stage1_herculex.py \
-        --stage-dir configs/stage1/herculex_pherc0139_w040_v1 \
+        --stage-dir configs/stage1/herculex_pherc0139_w040_v2 \
         --expected-freeze-digest <stage freeze_digest> --expected-commit <commit> \
         --parity-receipt /content/parity/parity_receipt.json --zip
 
@@ -74,6 +74,7 @@ try:
     from vesuvius_lab import (
         benchmark,
         blind_review,
+        cli,
         controls,
         herculex_driver,
         mesh_audit,
@@ -132,6 +133,8 @@ def stage_plan(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def export_box(manifest: dict[str, Any]) -> list[list[float]]:
     """The coordinate box handed to the HerculeX export step: crop bounds grown by the margin."""
+    if manifest["manifest_format"] == 2:
+        return manifest["herculex"]["export_box_xyz"]
     low, high = manifest["reference"]["crop"]["mesh_xyz_bounds"]
     margin = manifest["registration"]["piece_box_margin_vox"]
     return [[v - margin for v in low], [v + margin for v in high]]
@@ -142,6 +145,7 @@ def expected_code_paths() -> dict[str, Path]:
     modules = {
         "src/vesuvius_lab/benchmark.py": benchmark,
         "src/vesuvius_lab/blind_review.py": blind_review,
+        "src/vesuvius_lab/cli.py": cli,
         "src/vesuvius_lab/controls.py": controls,
         "src/vesuvius_lab/ct_sampling.py": cs,
         "src/vesuvius_lab/flat_inference.py": fi,
@@ -232,9 +236,16 @@ class HerculexSession:
             "volume": self.ct["volume_id"],
             "voxel_um": self.ct["pixel_size_um"],
             "data_root": str(self.data),
-            "unit": {key: unit[key] for key in ("name", "rows", "level", "cell_planes", "level_shape_zyx")},
+            "unit": {
+                key: unit[key]
+                for key in ("name", "rows", "level", "cell_planes", "level_shape_zyx")
+            },
             "expected_constants": self.hx["expected_constants"],
             "expected_raw_source": self.ct["http_source_level_1"],
+            "level_1": self.ct["level_1"],
+            "brick_inventory": self.ct["unit_brick_inventory"],
+            "stage_id": manifest["stage_id"],
+            "freeze_digest": freeze["freeze_digest"],
         }
         self.keep_bricks = bool(args.keep_bricks)
 
@@ -256,7 +267,7 @@ class HerculexSession:
         """Detect the one unit, fit its levels, and read every piece's binding back."""
         names = {"sample": self.ct["sample_id"], "volume": self.ct["volume_id"], "unit": self.hx["work_unit"]["name"]}
         detect = self.call("detect", keep_bricks=self.keep_bricks)
-        guard.check_units(detect, stage="nodes", **names)
+        guard.check_units(detect, stage="nodes", request=self.common, **names)
         pieces = self.call("pieces", min_free_gib=self.hx["min_free_gib"]["before_fit_and_export"])
         guard.check_units(pieces, stage="pieces", **names)
         inventory = self.call("inventory", inventory_path=str(self.work / "fitted_inventory.json"))
@@ -330,9 +341,14 @@ def open_reference(manifest: dict[str, Any], run_dir: Path, args: argparse.Names
     if zarray != ct_spec["level_0"]["zarray_sha256"]:
         raise SystemExit(f"CT level-0 .zarray is {zarray}, the pinned one is {ct_spec['level_0']['zarray_sha256']}")
     ct = cs.open_s3_volume(
-        f"{ct_spec['uri']}/0", S3_OPTIONS,
-        expected=cs.ArraySpec(tuple(ct_spec["level_0"]["shape_zyx"]), tuple(ct_spec["level_0"]["chunks"])),
-        cache_dir=args.ct_cache_dir, max_cached_chunks=args.ct_cache_chunks,
+        f"{ct_spec['uri']}/0",
+        S3_OPTIONS,
+        expected=cs.ArraySpec(
+            tuple(ct_spec["level_0"]["shape_zyx"]), tuple(ct_spec["level_0"]["chunks"])
+        ),
+        expected_zarray_sha256=ct_spec["level_0"]["zarray_sha256"],
+        cache_dir=args.ct_cache_dir,
+        max_cached_chunks=args.ct_cache_chunks,
     )
     return {
         "mesh": mesh, "ink": labels["inklabels"], "supervised": labels["supervision"], "stack": stack, "ct": ct,
@@ -373,40 +389,95 @@ def render_reference_window(ref: dict[str, Any], manifest: dict[str, Any], roi: 
     }
 
 
-def render_candidate(piece: dict[str, Any], ref: dict[str, Any], manifest: dict[str, Any], rows, cols) -> dict[str, Any]:
-    """CT stack of a region of one fitted piece, from its reloaded sampling mesh.
+def calibrate_piece(mesh, ct, manifest) -> dict[str, Any]:
+    """Survey the entire saved grid on a piece-anchored lattice before any reference projection."""
+    settings = manifest["sampling"]["candidate"]
+    alignment = settings["depth_alignment"]
+    height, width = mesh.pixel_shape
+    step = int(alignment["profile_lattice_px"])
+    patch = tifxyz.pixel_surface(
+        mesh,
+        (0, height),
+        (0, width),
+        step=step,
+        normal_convention=settings["normal_convention"],
+        pixel_convention=settings["pixel_convention"],
+    )
+    centre = stage1.volume_centre_xy(ct.spec.shape)
+    facing = stage1.inward_statistics(patch.points, patch.normals, patch.valid, centre)
+    sign = facing["sign"]
+    survey = np.arange(alignment["survey_offsets_vox"][0], alignment["survey_offsets_vox"][1] + 1)
+    result = {
+        "orientation": {**facing, "applied_sign": sign, "axis_xy": list(centre)},
+        "tile_grid_origin": [0, 0],
+        "parent_hw": [height, width],
+        "profile_lattice_px": step,
+        "profile_columns_measured": 0,
+    }
+    if sign and facing["mean_cosine"] != 0:
+        values, measured = cs.sample_layers(
+            ct, patch.points, sign * patch.normals, patch.valid, survey, tile=64, with_support=True
+        )
+        complete = measured.all(axis=0)
+        result["profile_columns_measured"] = int(complete.sum())
+        if complete.any():
+            try:
+                fall = controls.face_fall(values[:, complete].mean(axis=1), survey)
+            except controls.UnevaluableProfile as exc:
+                return {**result, "evaluable": False, "reason": str(exc)}
+            return {
+                **result,
+                "evaluable": True,
+                "depth_alignment": {
+                    **fall,
+                    "window_center_vox": fall["face_position_vox"]
+                    + alignment["window_center_minus_face_vox"],
+                },
+            }
+    return {**result, "evaluable": False, "reason": "no supported oriented CT profile"}
 
-    Orientation and depth come from the piece and the CT alone: the normal is turned towards the
-    scan's XY centre and the window is placed from the piece's own CT profile.
-    """
+
+def render_candidate(piece, ref, manifest, rows, cols) -> dict[str, Any]:
+    """Render a window using the calibration of the entire saved mesh."""
+    mesh = piece["sampling"].mesh
+    calibration = piece.get("calibration") or calibrate_piece(mesh, ref["ct"], manifest)
+    if not calibration["evaluable"]:
+        raise controls.UnevaluableProfile(calibration["reason"])
     sampling = manifest["sampling"]
     settings = sampling["candidate"]
-    mesh = piece["sampling"].mesh  # a VerifiedMesh's mesh: read back from disk, hashes checked
     patch = tifxyz.pixel_surface(
-        mesh, rows, cols, normal_convention=settings["normal_convention"], pixel_convention=settings["pixel_convention"]
+        mesh,
+        rows,
+        cols,
+        normal_convention=settings["normal_convention"],
+        pixel_convention=settings["pixel_convention"],
     )
-    centre = stage1.volume_centre_xy(ref["ct"].spec.shape)
-    facing = stage1.inward_statistics(patch.points, patch.normals, patch.valid, centre)
-    sign = facing["sign"] or 1
-    normals = patch.normals * np.float32(sign)
-    alignment = settings["depth_alignment"]
-    survey = np.arange(alignment["survey_offsets_vox"][0], alignment["survey_offsets_vox"][1] + 1, dtype=np.float64)
-    step = int(alignment["profile_lattice_px"])
-    coarse = (slice(None, None, step), slice(None, None, step))
-    profile_stack = cs.sample_layers(
-        ref["ct"], patch.points[(slice(None), *coarse)], normals[(slice(None), *coarse)], patch.valid[coarse], survey,
-        tile=sampling["render_tile_px"],
-    )
-    fall = controls.face_fall(controls.mean_profile(profile_stack, step=1), survey)
-    center = fall["face_position_vox"] + alignment["window_center_minus_face_vox"]
+    normals = patch.normals * np.float32(calibration["orientation"]["applied_sign"])
+    center = calibration["depth_alignment"]["window_center_vox"]
     offsets, starts = stage1.stack_offsets(center, sampling["model_depth"], sampling["depth_shifts_vox"])
-    stack = cs.sample_layers(ref["ct"], patch.points, normals, patch.valid, offsets, tile=sampling["render_tile_px"])
+    stack, measured = cs.sample_layers(
+        ref["ct"],
+        patch.points,
+        normals,
+        patch.valid,
+        offsets,
+        tile=sampling["render_tile_px"],
+        with_support=True,
+    )
+    valid = patch.valid & measured.all(axis=0)
     locked = patch.valid & tifxyz.locked_pixels(mesh, rows, cols, pixel_convention=settings["pixel_convention"])
     return {
-        "stack": stack, "starts": starts, "points": patch.points, "normals": normals, "valid": patch.valid, "locked": locked,
-        "origin": (int(rows[0]), int(cols[0])), "offsets": offsets,
-        "orientation": {**facing, "applied_sign": int(sign), "axis_xy": list(centre)},
-        "depth_alignment": {**{k: v for k, v in fall.items() if k != "profile"}, "window_center_vox": center, "profile": fall["profile"]},
+        "stack": stack,
+        "starts": starts,
+        "points": patch.points,
+        "normals": normals,
+        "valid": valid,
+        "surface_valid": patch.valid,
+        "locked": locked,
+        "origin": (int(rows[0]), int(cols[0])),
+        "offsets": offsets,
+        "orientation": calibration["orientation"],
+        "depth_alignment": calibration["depth_alignment"],
     }
 
 
@@ -428,12 +499,24 @@ def build_air_gap(ct: cs.ChunkedVolume, points: np.ndarray, normals: np.ndarray,
     lattice = np.ix_(index_r, index_c)
     reach = int(air["profile_reach_vox"])
     profile_offsets = np.arange(-reach, reach + 1, dtype=np.float64)
-    profiles = cs.sample_layers(
-        ct, points[(slice(None), *lattice)], normals[(slice(None), *lattice)], valid[lattice], profile_offsets, tile=64
+    profiles, profile_support = cs.sample_layers(
+        ct,
+        points[(slice(None), *lattice)],
+        normals[(slice(None), *lattice)],
+        valid[lattice],
+        profile_offsets,
+        tile=64,
+        with_support=True,
     )
     field = controls.gap_offsets(
-        profiles, valid[lattice], profile_offsets, air_max=air["air_max_u8"], half_span=span,
-        min_abs_offset=air["min_abs_offset_vox"], max_cell_spread=air["max_cell_spread_vox"],
+        profiles,
+        valid[lattice],
+        profile_offsets,
+        measured=profile_support,
+        air_max=air["air_max_u8"],
+        half_span=span,
+        min_abs_offset=air["min_abs_offset_vox"],
+        max_cell_spread=air["max_cell_spread_vox"],
     )
     row_cells = tifxyz.grid_cells(0, height, strides[0], nodes[0])
     col_cells = tifxyz.grid_cells(0, width, strides[1], nodes[1])
@@ -442,28 +525,66 @@ def build_air_gap(ct: cs.ChunkedVolume, points: np.ndarray, normals: np.ndarray,
     both = tifxyz.bilinear_nodes(field.offsets, row_cells, col_cells)
     shift = np.where(side == 1, both[1], both[0]).astype(np.float32)
     moved = points + shift[None] * normals
-    layers = cs.sample_layers(ct, moved, normals, usable, np.arange(-span, span + 1, dtype=np.float64), tile=sampling["render_tile_px"])
-    cleared = controls.clearance(layers, usable, air["air_max_u8"])
+    layers, support = cs.sample_layers(
+        ct,
+        moved,
+        normals,
+        usable,
+        np.arange(-span, span + 1, dtype=np.float64),
+        tile=sampling["render_tile_px"],
+        with_support=True,
+    )
+    cleared = controls.clearance(layers, usable, air["air_max_u8"], measured=support)
     guard_layers = int(air["guard_vox"])
     _, starts = stage1.stack_offsets(0.0, sampling["model_depth"], sampling["depth_shifts_vox"])
     return {
         "stack": layers[guard_layers : layers.shape[0] - guard_layers],
         "starts": starts,
+        "centres": moved,
         "cleared": cleared,
         "scored": controls.erode(cleared, int(air["erosion_px"])),
         "info": {
             **field.info,
             "usable_fraction": float(usable.mean()),
             "cleared_fraction": float(cleared.mean()),
-            "max_sampled_value_in_cleared": int(layers[:, cleared].max()) if cleared.any() else None,
+            "max_sampled_value_in_cleared": int(layers[:, cleared].max())
+            if cleared.any()
+            else None,
             "verified_layers": int(layers.shape[0]),
         },
     }
 
 
+def inference_coverage(window, rendered, entry, tiles):
+    """Recover the footprints of the evaluated tiles on the parity-bound scheduler's ROI."""
+    parent = rendered.get("parent_hw", window.shape[1:])
+    roi = rendered.get("roi", (0, parent[0], 0, parent[1]))
+    shape = roi[1] - roi[0], roi[3] - roi[2]
+    if not tiles["tiles_evaluated"] or (
+        not tiles["tiles_skipped_empty"] and entry["stride"] <= entry["patch_size"]
+    ):
+        return np.full(shape, bool(tiles["tiles_evaluated"]), dtype=bool)
+    size = entry["patch_size"]
+    fy, fx = rendered.get("fetch_origin", (0, 0))
+    coverage = np.zeros(shape, dtype=bool)
+    evaluated = 0
+    for y, x in fi.intersecting_tile_origins(parent, size, entry["stride"], roi):
+        h, w = min(size, parent[0] - y), min(size, parent[1] - x)
+        if fi.read_padded_patch(window, y - fy, x - fx, size, valid_h=h, valid_w=w).any():
+            evaluated += 1
+            coverage[
+                max(y - roi[0], 0) : min(y + h, roi[1]) - roi[0],
+                max(x - roi[2], 0) : min(x + w, roi[3]) - roi[2],
+            ] = True
+    if evaluated != tiles["tiles_evaluated"]:
+        raise RuntimeError("inference coverage disagrees with the evaluated tile count")
+    return coverage
+
+
 def predict_maps(rendered: dict[str, Any], entry: dict[str, Any], predict, depth: int, workers: int) -> dict[str, np.ndarray]:
     """Forward and reversed-depth maps, averaged over the depth-shifted windows of one stack."""
     sums: dict[str, np.ndarray] = {}
+    coverage = None
     for start in rendered["starts"]:
         maps, tiles = fi.sliding_window_predict(
             rendered["stack"][start : start + depth], predict, patch_size=entry["patch_size"], stride=entry["stride"],
@@ -472,9 +593,19 @@ def predict_maps(rendered: dict[str, Any], entry: dict[str, Any], predict, depth
         )
         if tiles["tiles_evaluated"] + tiles["tiles_skipped_empty"] != tiles["tiles"]:
             raise RuntimeError(f"tile count reconciliation failed: {tiles}")
+        current = inference_coverage(
+            rendered["stack"][start : start + depth], rendered, entry, tiles
+        )
+        coverage = current if coverage is None else coverage & current
         for name, value in maps.items():
             sums[name] = sums[name] + value if name in sums else value
-    return {name: (value / len(rendered["starts"])).astype(np.float32) for name, value in sums.items()}
+    return {
+        **{
+            name: (value / len(rendered["starts"])).astype(np.float32)
+            for name, value in sums.items()
+        },
+        "coverage": coverage,
+    }
 
 
 # ------------------------------------------------------------------------------------------
@@ -484,9 +615,6 @@ def predict_maps(rendered: dict[str, Any], entry: dict[str, Any], predict, depth
 
 def load_pieces(export: dict[str, Any], ref: dict[str, Any], manifest: dict[str, Any], run_dir: Path) -> list[dict[str, Any]]:
     """Reload every exported mesh from disk against its hashes and register it to the reference."""
-    registration, conventions = manifest["registration"], manifest["reference"]["conventions"]
-    mesh = ref["mesh"].mesh
-    normals, known = reg.reference_normals(mesh, normal_convention=conventions["normal"], normal_sign=conventions["normal_sign"])
     pieces = []
     for entry in export["exported"]:
         fitted_copy = run_dir / "meshes" / "fitted" / entry["piece"]
@@ -501,18 +629,52 @@ def load_pieces(export: dict[str, Any], ref: dict[str, Any], manifest: dict[str,
             raise SystemExit(f"sampling mesh {entry['piece']} does not derive from its fitted mesh")
         if fitted.mesh.quality is None or sampling.mesh.quality is None:
             raise SystemExit(f"mesh {entry['piece']} was reloaded without its quality.npy (LOCKED / INTERPOLATED)")
+        pieces.append(
+            {
+                "name": entry["piece"],
+                "fitted": fitted,
+                "sampling": sampling,
+                "cells": entry["cells"],
+                "source": mesh_audit.source_id(sampling.mesh),
+                "calibration": calibrate_piece(sampling.mesh, ref["ct"], manifest),
+            }
+        )
+    # Every saved block now has a CT-only calibration and tile grid.
+    registration, conventions = manifest["registration"], manifest["reference"]["conventions"]
+    mesh = ref["mesh"].mesh
+    normals, known = reg.reference_normals(
+        mesh, normal_convention=conventions["normal"], normal_sign=conventions["normal_sign"]
+    )
+    ref_index = reg.ProjectionGrid.of(mesh)
+    for piece in pieces:
         found = reg.match_reference_nodes(
-            mesh, normals, known, sampling.mesh, search_distance=registration["search_distance_vox"],
+            mesh,
+            normals,
+            known,
+            piece["sampling"].mesh,
+            search_distance=registration["search_distance_vox"],
             min_abs_cosine=registration["min_abs_normal_cosine"],
         )
-        pieces.append({
-            # A match is four reference-grid arrays. Most exported pieces are fragments of other
-            # windings that no reference node lands on; for those only the summary is kept.
-            "name": entry["piece"], "fitted": fitted, "sampling": sampling, "cells": entry["cells"],
-            "match": found if found.ok.any() else None,
-            "source": mesh_audit.source_id(sampling.mesh),
-            "winding": reg.winding_consistency(found, registration["winding_consistency_tolerance_vox"]),
-        })
+        piece["match"] = found if found.ok.any() else None
+        piece["winding"] = reg.winding_consistency(
+            found, registration["winding_consistency_tolerance_vox"]
+        )
+        median = piece["winding"]["median_offset_vox"]
+        if median is not None:
+            median *= conventions["normal_sign"] * (
+                1 if conventions["normal"] == "row_cross_col" else -1
+            )
+        piece["winding"].update(
+            reg.fitted_winding_support(
+                piece["fitted"].mesh,
+                mesh,
+                index=ref_index,
+                search_distance=registration["search_distance_vox"],
+                min_abs_cosine=registration["min_abs_normal_cosine"],
+                tolerance=registration["winding_consistency_tolerance_vox"],
+                median=median,
+            )
+        )
     return pieces
 
 
@@ -525,9 +687,17 @@ def register_crop(pieces: list[dict[str, Any]], ref: dict[str, Any], manifest: d
         "max_cell_spread": registration["max_cell_spread_fitted_steps"],
     }
     rows, cols = tuple(crop["rows"]), tuple(crop["cols"])
+    if any("face_support" not in p for p in pieces):
+        audit_pieces(pieces, manifest)
     near = [index for index, piece in enumerate(pieces) if piece["match"] is not None]
     first = reg.window_mapping(
-        ref["mesh"].mesh, [pieces[i]["match"] for i in near], [pieces[i]["source"] for i in near], rows, cols, **kwargs
+        ref["mesh"].mesh,
+        [pieces[i]["match"] for i in near],
+        [pieces[i]["source"] for i in near],
+        rows,
+        cols,
+        face_supports=[pieces[i]["face_support"] for i in near],
+        **kwargs,
     )
     owned = np.bincount(first.owner[first.owner >= 0], minlength=len(near))
     keep = [index for position, index in enumerate(near) if owned[position] >= registration["min_matched_px_per_piece"]]
@@ -537,7 +707,13 @@ def register_crop(pieces: list[dict[str, Any]], ref: dict[str, Any], manifest: d
         pieces[index]["registered_px_before_selection"] = int(owned[position])
         pieces[index]["contributes"] = index in keep
     final = reg.window_mapping(
-        ref["mesh"].mesh, [pieces[i]["match"] for i in keep], [pieces[i]["source"] for i in keep], rows, cols, **kwargs
+        ref["mesh"].mesh,
+        [pieces[i]["match"] for i in keep],
+        [pieces[i]["source"] for i in keep],
+        rows,
+        cols,
+        face_supports=[pieces[i]["face_support"] for i in keep],
+        **kwargs,
     )
     return final, keep
 
@@ -547,40 +723,35 @@ def audit_pieces(pieces: list[dict[str, Any]], manifest: dict[str, Any]) -> dict
     spec, voxel = manifest["geometry_audit"], manifest["ct"]["pixel_size_um"]
     seam_spec = {key: spec[key] for key in ("max_edge_deviation_vox", "min_edge_ratio", "max_edge_ratio")}
     seams = [mesh_audit.seam_edges(piece["fitted"].mesh, **seam_spec) for piece in pieces]
-    first = [
-        mesh_audit.audit_mesh(piece["sampling"].mesh, voxel_um=voxel, seam_rows=rows, seam_cols=cols)
-        for piece, (rows, cols) in zip(pieces, seams)
-    ]
-    order = sorted(range(len(pieces)), key=lambda i: (-first[i][0]["area_cm2"]["counted"], pieces[i]["name"]))
-    duplicates = mesh_audit.duplicate_coverage(
-        [pieces[i]["sampling"].mesh for i in order], [first[i][1] for i in order], spec["duplicate_radius_vox"]
-    )
-    reports = {}
-    for position, index in enumerate(order):
-        piece, (rows, cols) = pieces[index], seams[index]
-        sampled, _ = mesh_audit.audit_mesh(
-            piece["sampling"].mesh, voxel_um=voxel, seam_rows=rows, seam_cols=cols, duplicate=duplicates[position]
+    reports = {p["name"]: {"contributes": p.get("contributes", False)} for p in pieces}
+    for kind in ("sampling", "fitted"):
+        meshes = [piece[kind].mesh for piece in pieces]
+        masks = [
+            mesh_audit.audit_mesh(mesh, voxel_um=voxel, seam_rows=r, seam_cols=c)[1]
+            for mesh, (r, c) in zip(meshes, seams)
+        ]
+        supports = mesh_audit.face_union(
+            meshes, masks, spec["duplicate_radius_vox"], spec["min_abs_normal_cosine"]
         )
-        as_fitted, _ = mesh_audit.audit_mesh(
-            piece["fitted"].mesh, voxel_um=voxel, seam_rows=rows, seam_cols=cols, duplicate=duplicates[position]
-        )
-        reports[piece["name"]] = {"sampling_mesh": sampled, "fitted_mesh": as_fitted, "contributes": piece.get("contributes", False)}
+        for piece, mesh, (r, c), support in zip(pieces, meshes, seams, supports):
+            report, _ = mesh_audit.audit_mesh(
+                mesh, voxel_um=voxel, seam_rows=r, seam_cols=c, support=support
+            )
+            reports[piece["name"]][kind + "_mesh"] = report
+            if kind == "sampling":
+                piece["face_support"] = support
     total = sum(r["sampling_mesh"]["area_cm2"]["counted"] for r in reports.values())
     return {"settings": spec, "pieces": reports, "counted_area_cm2_all_exported_pieces": total}
 
 
-def candidate_region(piece: dict[str, Any], mapping: reg.WindowMapping, slot: int, margin: int) -> tuple[tuple[int, int], tuple[int, int]] | None:
-    """The pixel rectangle of a piece that the crop registers to, grown by a context margin."""
-    mine = mapping.owner == slot
-    if not mine.any():
+def candidate_region(
+    piece: dict[str, Any], mapping: reg.WindowMapping, slot: int
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """The entire saved block has a single fixed inference and blind-panel grid."""
+    if not (mapping.owner == slot).any():
         return None
-    mesh = piece["sampling"].mesh
-    limit = mesh.pixel_shape
-    y = mapping.row[mine] * mesh.stride
-    x = mapping.col[mine] * mesh.stride
-    rows = (max(0, int(np.floor(y.min())) - margin), min(limit[0], int(np.ceil(y.max())) + 1 + margin))
-    cols = (max(0, int(np.floor(x.min())) - margin), min(limit[1], int(np.ceil(x.max())) + 1 + margin))
-    return rows, cols
+    h, w = piece["calibration"]["parent_hw"]
+    return (0, h), (0, w)
 
 
 def to_canvas(image: np.ndarray, valid: np.ndarray, origin: tuple[int, int], mapping: reg.WindowMapping, slot: int, stride: float):
@@ -741,6 +912,8 @@ def main(argv: list[str] | None = None) -> int:
             if registry["checkpoints"][name]["sha256"] != inference["checkpoint_sha256"][name]:
                 raise SystemExit(f"{name}: registry checkpoint SHA-256 differs from the one this stage pinned")
     problems = admission_problems(args, git_state, checkout_error)
+    if manifest["manifest_format"] != 2:
+        problems.append("the v1 seal is historical; execution requires the v2 protocol")
     plan = stage_plan(manifest)
 
     if args.dry_run:
@@ -885,7 +1058,8 @@ def main(argv: list[str] | None = None) -> int:
             "ct_stack_canvas_origin": None if origin is None else [int(origin[0]), int(origin[1])],
         }
         for model, maps in maps_by_model.items():
-            for direction, value in maps.items():
+            for direction in ("forward", "reverse"):
+                value = maps[direction]
                 baseline.save_tiff(run_dir / "pred" / f"{stem}_{model}_{direction}.tif", value)
                 hashes[f"{model}_{direction}_float32_sha256"] = baseline.array_sha256(value)
         return hashes
@@ -941,8 +1115,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 8. Reload every mesh from disk, register to the reference, audit the geometry.
     pieces = load_pieces(export, ref, manifest, run_dir)
-    mapping, keep = register_crop(pieces, ref, manifest)
     audit = audit_pieces(pieces, manifest)
+    mapping, keep = register_crop(pieces, ref, manifest)
+    for piece in pieces:
+        audit["pieces"][piece["name"]]["contributes"] = piece["contributes"]
     geometry_dir = run_dir / "geometry"
     geometry_dir.mkdir(parents=True, exist_ok=True)
     np.save(geometry_dir / "crop_owner.npy", mapping.owner)
@@ -952,29 +1128,35 @@ def main(argv: list[str] | None = None) -> int:
     tick = lap("registration_and_audit", tick)
 
     # 9. Fitted pieces, rendered from their reloaded sampling meshes; scored on the canvas.
-    margin = manifest["sampling"]["render_margin_px"]
     candidate_canvas = {name: {d: np.zeros(supervised.shape, dtype=np.float32) for d in ("forward", "reverse")} for name in models}
     covered = np.zeros(supervised.shape, dtype=bool)
     covered_locked = np.zeros(supervised.shape, dtype=bool)
     candidates = []
     for slot, index in enumerate(keep):
         piece = pieces[index]
-        region = candidate_region(piece, mapping, slot, margin)
-        if region is None:
+        region = candidate_region(piece, mapping, slot)
+        if region is None or not piece["calibration"]["evaluable"]:
             continue
         rendered = render_candidate(piece, ref, manifest, *region)
+        stride = piece["sampling"].mesh.stride
+        y, x = np.ogrid[region[0][0] : region[0][1], region[1][0] : region[1][1]]
+        face_ok = piece["face_support"].at(*np.broadcast_arrays(y / stride, x / stride))
+        rendered["surface_valid"] = rendered["valid"]
+        rendered["valid"] = rendered["valid"] & face_ok
+        rendered["stack"][:, ~rendered["valid"]] = 0
         maps = infer(rendered)
         outputs[f"candidate_{piece['name']}"] = save(f"candidate_{piece['name']}", maps, rendered)
-        stride = piece["sampling"].mesh.stride
         for name in models:
             for direction in ("forward", "reverse"):
                 mine, values, ok = to_canvas(maps[name][direction], rendered["valid"], rendered["origin"], mapping, slot, stride)
                 candidate_canvas[name][direction][mine] = values
         # Which registered crop pixels this region rendered is the same for every model and direction;
         # of those, which sit on cells the fit locked at all four nodes (nothing interpolated or bridged).
+        ok &= piece["face_support"].at(mapping.row[mine], mapping.col[mine])
         covered[mine] = ok
-        _, on_locked, _ = to_canvas(rendered["locked"].astype(np.float32), rendered["valid"], rendered["origin"], mapping, slot, stride)
-        covered_locked[mine] = ok & (on_locked >= 0.999)
+        covered_locked[mine] = ok & reg.locked_landings(
+            piece["sampling"].mesh, mapping.row[mine], mapping.col[mine]
+        )
         turn = reg.display_orientation(piece["match"], ref["mesh"].mesh.stride, stride) or reg.Dihedral(False, False, False)
         piece.update({"orientation": rendered["orientation"], "depth_alignment": rendered["depth_alignment"],
                       "display_orientation": turn.to_json(), "region": [list(region[0]), list(region[1])]})
@@ -987,20 +1169,27 @@ def main(argv: list[str] | None = None) -> int:
     # its region), kept if enough of the tile rendered, ranked by the labelled pixels they hold.
     tiles = []
     for cand in candidates:
-        mine = (mapping.owner == cand["slot"]) & supervised
+        mine = (mapping.owner == cand["slot"]) & supervised & covered
         rendered, turn = cand["rendered"], cand["turn"]
-        y, x = turn.map_points(
-            mapping.row[mine] * cand["stride"] - rendered["origin"][0],
-            mapping.col[mine] * cand["stride"] - rendered["origin"][1], rendered["valid"].shape,
-        )
-        turned_valid = turn.apply(rendered["valid"])
-        for ty, tx in stage1.tiles_inside(turned_valid.shape, panel):
+        y = mapping.row[mine] * cand["stride"] - rendered["origin"][0]
+        x = mapping.col[mine] * cand["stride"] - rendered["origin"][1]
+        for ty, tx in stage1.tiles_inside(rendered["valid"].shape, panel):
             inside = (y >= ty) & (y < ty + panel) & (x >= tx) & (x < tx + panel)
-            tiles.append({
-                "cand": cand, "origin": (ty, tx), "supervised_px": int(inside.sum()),
-                "shown_fraction": float(stage1.extract_tile(turned_valid, ty, tx, panel, False).mean()),
-                "y": y - ty, "x": x - tx, "ink": ink[mine], "blank": blank[mine],
-            })
+            local_y, local_x = turn.map_points(y[inside] - ty, x[inside] - tx, (panel, panel))
+            tiles.append(
+                {
+                    "cand": cand,
+                    "origin": (ty, tx),
+                    "supervised_px": int(inside.sum()),
+                    "shown_fraction": float(
+                        stage1.extract_tile(rendered["valid"], ty, tx, panel, False).mean()
+                    ),
+                    "y": local_y,
+                    "x": local_x,
+                    "ink": ink[mine][inside],
+                    "blank": blank[mine][inside],
+                }
+            )
     tiles = sorted(
         (
             t for t in tiles
@@ -1015,23 +1204,51 @@ def main(argv: list[str] | None = None) -> int:
     for tile in tiles:
         cand, (ty, tx) = tile["cand"], tile["origin"]
         turn, rendered = cand["turn"], cand["rendered"]
-        turned = {name: {"forward": stage1.extract_tile(turn.apply(cand["maps"][name]["forward"]), ty, tx, panel, 0.0)} for name in models}
-        shown = stage1.extract_tile(turn.apply(rendered["valid"]), ty, tx, panel, False)
-        owned = stage1.extract_tile(turn.apply(cand["owned"]), ty, tx, panel, False)
-        points = stage1.extract_tile(turn.apply(rendered["points"]), ty, tx, panel, 0.0)
-        normals = stage1.extract_tile(turn.apply(rendered["normals"]), ty, tx, panel, 0.0)
+
+        def tile_of(array, fill, turn=turn, ty=ty, tx=tx):
+            return turn.apply(stage1.extract_tile(array, ty, tx, panel, fill))
+
+        turned = {name: {"forward": tile_of(cand["maps"][name]["forward"], 0.0)} for name in models}
+        shown = tile_of(rendered["valid"], False)
+        owned = tile_of(cand["owned"], False)
+        points = tile_of(rendered["points"], 0.0)
+        normals = tile_of(rendered["normals"], 0.0)
+        panel_valid = stage1.extract_tile(rendered["surface_valid"], ty, tx, panel, False)
+        area = cand["piece"]["face_support"].window_area((ty, tx), panel_valid, cand["stride"])
         add_panels(
-            panels, key, turned, shown, panel_type="candidate", display=review["display"], models=review["models_in_bundle"],
-            surface=cand["piece"]["name"], tile_origin_in_turned_region=[ty, tx], display_orientation=turn.to_json(),
+            panels,
+            key,
+            turned,
+            shown,
+            panel_type="candidate",
+            display=review["display"],
+            models=review["models_in_bundle"],
+            surface=cand["piece"]["name"],
+            tile_origin_in_saved_piece=[ty, tx],
+            display_orientation=turn.to_json(),
             registered_supervised_px=tile["supervised_px"],
             owned_fraction_of_shown=float((shown & owned).sum() / max(int(shown.sum()), 1)),
-            label_grid=panel_label_grid(tile["ink"], tile["blank"], tile["y"], tile["x"], panel, cells),
-            area_cm2=mesh_audit.window_area_cm2(points, shown, manifest["ct"]["pixel_size_um"]),
+            label_grid=panel_label_grid(
+                tile["ink"], tile["blank"], tile["y"], tile["x"], panel, cells
+            ),
+            area_cm2=area * (manifest["ct"]["pixel_size_um"] * 1e-4) ** 2,
         )
-        air_sources.append({
-            "surface": f"fitted {cand['piece']['name']}", "origin": [ty, tx], "points": points, "normals": normals,
-            "valid": shown, "owned": owned,
-        })
+        mesh = cand["piece"]["sampling"].mesh
+        block_row, block_col = mesh.meta.get("block", (0, 0))
+        pixel_y = int(block_row * mesh.stride) + ty + np.arange(panel, dtype=np.int64)
+        pixel_x = int(block_col * mesh.stride) + tx + np.arange(panel, dtype=np.int64)
+        air_sources.append(
+            {
+                "source_id": cand["piece"]["source"],
+                "grid_pixels": turn.apply((pixel_y[:, None] << 32) | pixel_x[None, :]),
+                "surface": f"fitted {cand['piece']['name']}",
+                "origin": [ty, tx],
+                "points": points,
+                "normals": normals,
+                "valid": shown,
+                "owned": owned,
+            }
+        )
     tick = lap("fitted_renders", tick)
 
     # 10. True off-sheet controls: each fitted panel's surface moved into the air gap and verified.
@@ -1048,6 +1265,8 @@ def main(argv: list[str] | None = None) -> int:
             })
     air_metrics = {name: {"cleared_px": 0, "at_or_above": 0, "sum": 0.0} for name in models}
     built = []
+    claimed = (set(), set())
+    source_grids = {}
     for number, source in enumerate(air_sources):
         control = build_air_gap(ref["ct"], source["points"], source["normals"], source["valid"], manifest)
         maps = infer(control)
@@ -1055,12 +1274,33 @@ def main(argv: list[str] | None = None) -> int:
         # Panels of neighbouring blocks show the same strip of sheet; a pixel is counted in the pooled
         # metric only under the block that owns it, so no place in the air is counted twice.
         scored = control["scored"] & source["owned"]
+        unique = stage1.claim_air_pixels(
+            source["points"],
+            control["centres"],
+            scored,
+            claimed,
+            grid_pixels=source.get("grid_pixels"),
+            claimed_grid=source_grids.setdefault(source.get("source_id"), set()),
+        )
         for name in models:
-            values = maps[name]["forward"][scored]
+            values = maps[name]["forward"][unique & maps[name]["coverage"]]
+            if name == inference["primary_model"]:
+                primary_count = values.size
             air_metrics[name]["cleared_px"] += int(values.size)
             air_metrics[name]["at_or_above"] += int((values >= threshold).sum())
             air_metrics[name]["sum"] += float(values.sum())
-        built.append({"number": number, "source": source, "control": control, "maps": maps, "scored_px": int(scored.sum())})
+        evaluated = np.logical_and.reduce([maps[name]["coverage"] for name in models])
+        control["cleared"] &= evaluated
+        control["info"]["cleared_fraction"] = float(control["cleared"].mean())
+        built.append(
+            {
+                "number": number,
+                "source": source,
+                "control": control,
+                "maps": maps,
+                "scored_px": int(primary_count),
+            }
+        )
     # Every control counts towards the pooled pixel metric. The reader's bundle takes the clearest ones.
     ranked = sorted(built, key=lambda item: (-item["control"]["info"]["cleared_fraction"], item["number"]))
     bundle_air = [
@@ -1112,7 +1352,14 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     # 12. Scores and the pre-declared acceptance.
-    scores, criteria = {}, [*reference_criteria, *stage1.evaluate_winding(accept, pieces)]
+    scores, criteria = (
+        {},
+        [
+            *reference_criteria,
+            stage1.evaluate_calibration(pieces),
+            *stage1.evaluate_winding(accept, pieces),
+        ],
+    )
     region = supervised & covered
     for name in models:
         scores[name] = stage1.score_crop(
@@ -1138,8 +1385,15 @@ def main(argv: list[str] | None = None) -> int:
     bundle_report = None
     issued = bundle_paths(out_root, run_id)
     if panels:
+        signer = out_root / f"{run_id}_decision_signer.key"
+        public = stage1.create_run_signer(signer)
         bundle = blind_review.write_bundle(
-            issued["bundle"], panels, bundle_id=blind_review.new_panel_id(), pixel_size_um=review["pixel_size_um"],
+            issued["bundle"],
+            panels,
+            bundle_id=blind_review.new_panel_id(),
+            pixel_size_um=review["pixel_size_um"],
+            binding={k: freeze[k] for k in ("stage_id", "freeze_digest")},
+            public_key=public,
         )
         commitment = blind_review.write_key(
             issued["key"], issued["commitment"], bundle=bundle, entries=key,
@@ -1152,13 +1406,27 @@ def main(argv: list[str] | None = None) -> int:
     # 14. Reports (all written with allow_nan=False).
     inventory_path = stage1.write_json(run_dir / "ct_read_inventory.json", ref["ct"].inventory())
     piece_reports = [
-        {key_: piece.get(key_) for key_ in (
-            "name", "cells", "winding", "registered_px_before_selection", "contributes", "orientation",
-            "depth_alignment", "display_orientation", "region",
-        )} | {
+        {
+            key_: piece.get(key_)
+            for key_ in (
+                "name",
+                "cells",
+                "calibration",
+                "winding",
+                "registered_px_before_selection",
+                "contributes",
+                "orientation",
+                "depth_alignment",
+                "display_orientation",
+                "region",
+            )
+        }
+        | {
             "source": list(piece["source"]),
-            "fitted_sha256": piece["fitted"].file_sha256, "sampling_sha256": piece["sampling"].file_sha256,
+            "fitted_sha256": piece["fitted"].file_sha256,
+            "sampling_sha256": piece["sampling"].file_sha256,
             "sampling_content_sha256": piece["sampling"].content_sha256,
+            "sampling_support": piece["sampling"].mesh.meta.get("sampling_support"),
             "normal_agrees_with_reference": piece["winding"].get("normal_agreement_sign"),
         }
         for piece in pieces
@@ -1221,6 +1489,8 @@ def main(argv: list[str] | None = None) -> int:
             "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
         },
     }
+    if bundle_report:
+        receipt = stage1.sign_artifact(stage1.jsonable(receipt), signer)
     stage1.write_json(run_dir / "run_receipt.json", receipt)
     print(f"[out] {run_dir}", flush=True)
     print(f"[out] pixel-level gating criteria passed: {acceptance['all_gating_criteria_passed']} "

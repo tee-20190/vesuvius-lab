@@ -111,15 +111,19 @@ def test_duplicate_coverage_excludes_the_second_source_only():
     sibling = make_mesh(shifted, 16, source=1, piece=1000001)
     elsewhere = make_mesh(first.xyz + np.array([30.0, 0, 0], dtype=np.float32)[:, None, None], 16, source=4, piece=4)
     counted = [run(mesh)[1] for mesh in (first, second, sibling, elsewhere)]
-    masks = audit.duplicate_coverage([first, second, sibling, elsewhere], counted, radius=8.0)
-    assert not masks[0].any()  # first to claim the region keeps it
-    assert masks[1].all()  # a different source covering it again is duplicate coverage
-    assert not masks[2].any()  # a block of the same source overlaps by design
-    assert not masks[3].any()  # a sheet 30 voxels away is another winding, not a duplicate
-    report, final = run(second, duplicate=masks[1])
+    supports = audit.face_union([first, second, sibling, elsewhere], counted, 8.0, 0.95)
+    # The sibling extends the first patch by 5 voxels in-plane. The second overlaps their union.
+    areas = [(s.areas * s.fraction).sum() for s in supports]
+    assert areas == pytest.approx([96 * 96, 0, 5 * 96, 96 * 96])
+    seam_rows, seam_cols = audit.seam_edges(second, **SEAM)
+    report, final = audit.audit_mesh(
+        second, voxel_um=VOXEL_UM, seam_rows=seam_rows, seam_cols=seam_cols, support=supports[1]
+    )
     assert not final.any() and report["faces"]["duplicate_coverage"] == 36
     assert report["area_cm2"]["counted"] == 0.0
-    assert report["area_cm2"]["excluded_duplicate_coverage"] == pytest.approx(36 * 256 * CM2_PER_VOXEL2)
+    assert report["area_cm2"]["excluded_duplicate_coverage"] == pytest.approx(
+        36 * 256 * CM2_PER_VOXEL2
+    )
 
 
 def test_covered_faces_uses_true_distance():
@@ -136,3 +140,42 @@ def test_window_area_is_the_physical_footprint():
     valid = patch.valid.copy()
     valid[:, :33] = False
     assert audit.window_area_cm2(patch.points, valid, VOXEL_UM) == pytest.approx(64 * 31 * CM2_PER_VOXEL2)
+
+
+def test_shifted_stride16_geometry_has_exact_order_invariant_union():
+    a = plane_mesh(17, 17, 16, source=1)
+    b = plane_mesh(17, 17, 16, origin=(10, 28, 38), source=2)
+    for meshes in ([a, b], [b, a]):
+        supports = audit.face_union(meshes, [run(m)[1] for m in meshes], 8, 0.95)
+        assert sum((s.areas * s.fraction).sum() for s in supports) == pytest.approx(69568)
+        assert sum(
+            s.window_area((0, 0), np.ones((257, 257), bool), 16) for s in supports
+        ) == pytest.approx(69568)
+
+
+@pytest.mark.parametrize(("distance", "expected"), [(1, 256), (8, 256), (9, 512)])
+def test_parallel_faces_near_the_normal_distance_boundary(distance, expected):
+    patches = [plane_mesh(2, 2, 16, source=1),
+               plane_mesh(2, 2, 16, origin=(10 + distance, 20, 30), source=2)]
+    for order in (patches, patches[::-1]):
+        supports = audit.face_union(order, [run(mesh)[1] for mesh in order], 8, 0.95)
+        assert sum((s.areas * s.fraction).sum() for s in supports) == pytest.approx(expected)
+
+
+def test_neighbour_within_one_voxel_is_found_in_both_orders():
+    others = np.array([[0.0, 0.0, 0.0], [7.0, 7.0, 7.0]])
+    for points in (others, others[::-1]):
+        assert audit.covered_faces(np.array([[8.0, 7.0, 7.0]]), points, 8).item()
+
+
+def test_seven_stepped_plane_seams_excluded_from_panel_area_and_scoring():
+    plane = plane_mesh(8, 8, 16)
+    xyz = plane.xyz.copy()
+    xyz[0, :, 4:] += 20
+    mesh = make_mesh(xyz, 16)
+    report, counted = run(mesh)
+    support = audit.face_union([mesh], [counted], 8, 0.95)[0]
+    assert report["faces"]["seam_jump"] == 7
+    assert report["area_cm2"]["counted"] / CM2_PER_VOXEL2 == pytest.approx(10752)
+    assert support.window_area((0, 0), np.ones((113, 113), bool), 16) == pytest.approx(10752)
+    assert not support.at(np.array([1.5]), np.array([3.5])).item()

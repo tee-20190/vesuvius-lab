@@ -1,6 +1,6 @@
 """The code that runs INSIDE the pinned HerculeX interpreter (standard library + NumPy only).
 
-``herculex_guard`` passes this file's source to HerculeX's own Python with ``-c``, with the
+``herculex_guard`` passes this file's source to HerculeX's own Python on stdin, with the
 HerculeX checkout as working directory, so ``import unwrapping...`` resolves exactly as
 ``./run.sh MODULE`` resolves it. Nothing from ``vesuvius_lab`` is importable there and nothing
 here may import it; no ``sys.path`` is touched on either side.
@@ -34,14 +34,18 @@ import http.client
 import importlib
 import importlib.metadata
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import traceback
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 GIB = 2**30
 PIECE_FILES = ("x.tif", "y.tif", "z.tif", "quality.npy", "meta.json")
@@ -320,34 +324,201 @@ def select_job(jobs: list[dict[str, Any]], request: dict[str, Any]) -> dict[str,
     return job
 
 
-def store_identity(store, rows: tuple[int, int]) -> dict[str, Any]:
-    """What a fetched brick store holds for a range of z rows, independent of fetch order."""
+def read_level_metadata(source):
+    with urlopen(source + "/.zarray", timeout=60) as response:
+        return response.read()
+
+
+def level_metadata(request):
+    source = request["expected_raw_source"]
+    body = read_level_metadata(source)
+    pin = request["level_1"]
+    digest = hashlib.sha256(body).hexdigest()
+    expected = {
+        "shape": pin["shape_zyx"],
+        "chunks": pin["chunks"],
+        "dtype": "|u1",
+        "fill_value": 0,
+        "order": "C",
+        "filters": None,
+        "dimension_separator": "/",
+        "compressor": None,
+        "zarr_format": 2,
+    }
+    if (
+        digest != pin["zarray_sha256"]
+        or json.loads(body) != expected
+        or request["unit"]["level_shape_zyx"] != expected["shape"]
+    ):
+        raise DriverError("level-1 .zarray digest or layout differs from the freeze")
+    return {"source": source, "zarray_sha256": digest, "layout": expected}
+
+
+def canonical_hash(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
+
+def node_hashes(out):
+    names = {"record.json", "nodes.zst", "cells.zst"}
+    if {p.name for p in out.iterdir()} != names or any((out / n).is_symlink() for n in names):
+        raise DriverError(f"{out}: expected exactly the packed node payloads and record")
+    return {name: sha256_file(out / name) for name in sorted(names)}
+
+
+def store_identity(store, request):
+    """Verify the brick bytes against the frozen SHA-256 inventory of key/size/S3 ETag."""
+    rows, pin = request["unit"]["rows"], request["level_1"]
+    shape, chunks = pin["shape_zyx"], pin["chunks"]
+    grid = tuple(-(-n // c) for n, c in zip(shape, chunks))
+    expected_key = urlsplit(request["expected_raw_source"]).path.strip("/")
+    # Pinned HerculeX stores a bucket-relative product path with a double slash before the level.
+    if (
+        not isinstance(store.source, str)
+        or "/".join(filter(None, store.source.split("/"))) != expected_key
+        or list(store.shape) != shape
+        or list(store.brick) != chunks
+        or store.offsets.shape != grid
+        or store.size != math.prod(chunks)
+        or not (0 <= rows[0] < rows[1] <= grid[0])
+    ):
+        raise DriverError(
+            "brick source, shape, chunks, offset grid or row range differs from frozen level-1 layout"
+        )
     digest = hashlib.sha256()
-    present = absent = unknown = 0
-    grid = store.offsets.shape
-    for z in range(rows[0], rows[1]):
+    entries = []
+    absent = 0
+    for z in range(*rows):
         for y in range(grid[1]):
             for x in range(grid[2]):
                 offset = int(store.offsets[z, y, x])
-                if offset >= 0:
-                    present += 1
-                    digest.update(f"{z}/{y}/{x}:".encode())
-                    digest.update(store.read_brick((z, y, x)).tobytes())
-                elif offset == -2:
+                if offset == -2:
                     absent += 1
-                else:
-                    unknown += 1
+                    continue
+                if offset < 0:
+                    raise DriverError(f"CT brick {z}/{y}/{x} was never fetched")
+                key = f"{z}/{y}/{x}"
+                raw = store.read_brick((z, y, x)).tobytes()
+                if len(raw) != store.size:
+                    raise DriverError(f"short brick {key}")
+                entries.append([key, len(raw), hashlib.md5(raw, usedforsecurity=False).hexdigest()])
+                digest.update((key + ":").encode())
+                digest.update(raw)
     return {
-        "source": store.source,
-        "shape_zyx": [int(v) for v in store.shape],
-        "brick": [int(v) for v in store.brick],
-        "z_rows": [int(rows[0]), int(rows[1])],
-        "bricks_present": present,
+        "source": request["expected_raw_source"],
+        "shape_zyx": shape,
+        "brick": chunks,
+        "z_rows": rows,
+        "bricks_present": len(entries),
         "bricks_absent_masked": absent,
-        "bricks_unknown": unknown,
-        "bytes_present": present * int(store.size),
+        "bricks_unknown": 0,
+        "bytes_present": len(entries) * store.size,
+        "inventory_sha256": canonical_hash(sorted(entries)),
         "content_sha256": digest.hexdigest(),
     }
+
+
+def check_bricks(bricks, request):
+    pin, counts = request["level_1"], request["brick_inventory"]
+    rows = request["unit"]["rows"]
+    expected = {
+        "source": request["expected_raw_source"],
+        "shape_zyx": pin["shape_zyx"],
+        "brick": pin["chunks"],
+        "z_rows": rows,
+        "bricks_present": counts["present"],
+        "bricks_absent_masked": counts["absent"],
+        "bricks_unknown": 0,
+        "bytes_present": counts["present"] * math.prod(pin["chunks"]),
+        "inventory_sha256": counts["sha256"],
+        "content_sha256": counts["content_sha256"],
+    }
+    slots = (rows[1] - rows[0]) * math.prod(
+        -(-s // c) for s, c in zip(pin["shape_zyx"][1:], pin["chunks"][1:])
+    )
+    if (
+        counts["present"] <= 0
+        or counts["present"] + counts["absent"] != slots
+        or not isinstance(bricks, dict)
+        or set(bricks) != set(expected)
+        or canonical_hash(bricks) != canonical_hash(expected)
+    ):
+        raise DriverError(
+            "CT brick counts, digest or layout do not match the frozen brick inventory"
+        )
+
+
+def node_receipt(request, metadata, bricks, out):
+    check_bricks(bricks, request)
+    return {
+        "schema": 2,
+        "stage_id": request["stage_id"],
+        "freeze_digest": request["freeze_digest"],
+        "sample": request["sample"],
+        "volume": request["volume"],
+        "unit": request["unit"],
+        "level_1": metadata,
+        "ct_bricks": bricks,
+        "node_sha256": node_hashes(out),
+    }
+
+
+def durable_write(path, data):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    if os.name == "posix":
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def verify_node_receipt(path, request, metadata, out):
+    try:
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if path.with_suffix(".sha256").read_text() != digest:
+            raise DriverError("CT/node receipt digest differs from the completed detection")
+        receipt = json.loads(raw)
+        if not isinstance(receipt, dict):
+            raise DriverError("invalid CT/node receipt schema")
+        expected = node_receipt(request, metadata, receipt.get("ct_bricks"), out)
+        if raw != json.dumps(expected, sort_keys=True, indent=1).encode():
+            raise DriverError("invalid CT/node receipt encoding, schema or node payload hashes")
+    except (OSError, ValueError) as exc:
+        raise DriverError(f"{out} cannot be tied to the CT bricks: {exc}") from exc
+    return receipt, digest
+
+
+def check_fit_inputs(hx, sample, volume):
+    check_raw_ct_only(catalog_row(hx, sample, volume), sample, volume)
+    scan = Path(hx.roots.LEVEL_ROUTE) / sample / volume
+    axis = scan / "sheet" / "axis.json"
+    if axis.exists() or axis.is_symlink():
+        raise DriverError(f"prohibited cached published scroll axis: {axis}")
+    # This single-unit route never needs an imported scan-wide curl or another node route.
+    nodes = scan / "nodes"
+    expected = Path(hx.roots.NODE_ROUTE) / sample / volume / "nodes"
+    if (scan / "curl.json").exists() or (
+        (nodes.exists() or nodes.is_symlink()) and nodes.resolve() != expected.resolve()
+    ):
+        raise DriverError("prohibited cached scan-wide curl or foreign node inputs")
+    # The pinned single-unit fit produces only its nodes link and its pieces subtree.
+    if scan.is_dir():
+        extra = [p.name for p in scan.iterdir() if p.name not in {"sheet", "nodes", "pieces"}]
+        sheet = scan / "sheet"
+        if (
+            extra
+            or sheet.is_symlink()
+            or (sheet.exists() and (not sheet.is_dir() or any(sheet.iterdir())))
+        ):
+            raise DriverError(f"prohibited cached non-CT inputs in the isolated fit route: {scan}")
 
 
 def fetch_with_retries(hx: SimpleNamespace, job: dict[str, Any]) -> Path:
@@ -378,6 +549,8 @@ def detect(request: dict[str, Any], hx: SimpleNamespace | None = None) -> dict[s
             f"catalog resolves {sample}:{volume} to {source} at {row['voxel_um']} um, the pre-declared "
             f"source is {request['expected_raw_source']} at {request['voxel_um']} um"
         )
+    metadata = level_metadata(request)
+    check_fit_inputs(hx, sample, volume)
     catalog_file = Path(hx.roots.SCAN_CATALOG) / "metadata.json"
     nodes = hx.roots.stage_folder(
         hx.roots.scan_folder(sample, volume, route=hx.roots.NODE_ROUTE), "nodes"
@@ -393,12 +566,7 @@ def detect(request: dict[str, Any], hx: SimpleNamespace | None = None) -> dict[s
     identity_path = Path(request["data_root"]) / f"stage1_ct_bricks_{unit['name']}.json"
     done = hx.stage_queue.done(out, hx.detect_nodes.METHOD, hx.detect_nodes.SAME_OUTPUT)
     if done:
-        if not identity_path.is_file():
-            raise DriverError(
-                f"{out} is finished but {identity_path.name} is missing from the data root: this fit cannot be "
-                "tied to the CT bricks it was detected from. Use a fresh --herculex-data."
-            )
-        report["ct_bricks"] = json.loads(identity_path.read_text())
+        receipt, receipt_hash = verify_node_receipt(identity_path, request, metadata, out)
     else:
         free = free_gib(Path(hx.roots.NODE_ROUTE))
         if free < hx.detect_nodes.FLOOR_GIB:
@@ -415,12 +583,17 @@ def detect(request: dict[str, Any], hx: SimpleNamespace | None = None) -> dict[s
         try:
             folder = fetch_with_retries(hx, job)
             store = hx.brick_store.BrickStore(folder)
-            report["ct_bricks"] = store_identity(store, tuple(job["rows"]))
-            if report["ct_bricks"]["bricks_unknown"]:
-                raise DriverError(f"{report['ct_bricks']['bricks_unknown']} CT bricks were never fetched")
-            identity_path.write_text(json.dumps(report["ct_bricks"], indent=1, sort_keys=True))  # before detection uses them
+            bricks = store_identity(store, request)
+            check_bricks(bricks, request)
             if hx.detect_nodes.detect_chunk(job, Fetched(folder)):
                 raise DriverError(f"sheet detection failed on {unit['name']} (see the log above)")
+            if not hx.stage_queue.done(out, hx.detect_nodes.METHOD, hx.detect_nodes.SAME_OUTPUT):
+                raise DriverError(f"{out} has no finished record after detection")
+            receipt = node_receipt(request, metadata, bricks, out)
+            encoded = json.dumps(receipt, sort_keys=True, indent=1).encode()
+            receipt_hash = hashlib.sha256(encoded).hexdigest()
+            durable_write(identity_path, encoded)
+            durable_write(identity_path.with_suffix(".sha256"), receipt_hash.encode())
             if not request.get("keep_bricks"):
                 shutil.rmtree(folder, ignore_errors=True)
         finally:
@@ -438,6 +611,10 @@ def detect(request: dict[str, Any], hx: SimpleNamespace | None = None) -> dict[s
         raise DriverError(f"the scan holds units {units}; exactly [{unit['name']!r}] is allowed")
     report.update(
         {
+            "ct_bricks": receipt["ct_bricks"],
+            "node_receipt": receipt,
+            "node_receipt_sha256": receipt_hash,
+            "node_receipt_path": str(identity_path),
             "resumed_finished_unit": bool(done),
             "record": record,
             "record_sha256": sha256_file(out / hx.stage_queue.RECORD),
@@ -470,6 +647,9 @@ def pieces(request: dict[str, Any], hx: SimpleNamespace | None = None) -> dict[s
         # a band-* unit would change which units it skips.
         raise DriverError(f"the scan holds units {units}; exactly [{unit['name']!r}] is allowed")
     out = Path(hx.roots.LEVEL_ROUTE) / sample / volume / "pieces" / unit["name"]
+    check_fit_inputs(hx, sample, volume)
+    receipt_path = Path(request["data_root"]) / f"stage1_ct_bricks_{unit['name']}.json"
+    verify_node_receipt(receipt_path, request, level_metadata(request), nodes / unit["name"])
     done = hx.stage_queue.done(out, hx.run_levels.METHOD, hx.run_levels.SAME_OUTPUT)
     if not done:
         check_free(hx, request)
@@ -481,10 +661,7 @@ def pieces(request: dict[str, Any], hx: SimpleNamespace | None = None) -> dict[s
             raise DriverError(f"{out} has no finished record after the level fit")
     record = hx.stage_queue.record_of(out)
     check_binding(f"pieces unit {out.name}", record, sample, volume, "volume")
-    check_raw_ct_only(catalog_row(hx, sample, volume), sample, volume)
-    published_axis = Path(hx.roots.LEVEL_ROUTE) / sample / volume / "sheet" / "axis.json"
-    if published_axis.exists():
-        raise DriverError(f"{published_axis} exists: the level fit read a published scroll axis, not CT alone")
+    check_fit_inputs(hx, sample, volume)
     centres = record.get("centres") or {}
     summary = {key: record.get(key) for key in (
         "sample", "volume", "voxel_um", "level", "chunks", "cell_planes", "nodes", "placed",
@@ -600,6 +777,23 @@ def export(request: dict[str, Any], hx: SimpleNamespace | None = None) -> dict[s
         valid = readable[0] > 0
         if (fitted_valid & ~valid).any():
             raise DriverError(f"piece {folder.name}: readable_mesh dropped fitted cells")
+        from scipy.ndimage import distance_transform_edt
+
+        locked = fitted_quality == LOCKED
+        distance = distance_transform_edt(~locked) if locked.any() else np.full(valid.shape, np.inf)
+        bridged = valid & ~fitted_valid
+        rejected = bridged & (distance > settings["reach"])
+        valid = valid & ~rejected
+        displacements = np.linalg.norm(readable[:, locked] - xyz[:, locked], axis=0)
+        support = {
+            "max_bridge_distance_grid_steps": settings["reach"],
+            "bridge_nodes_over_cap_removed": int(rejected.sum()),
+            "max_retained_bridge_distance": float(distance[bridged & valid].max(initial=0)),
+            "locked_coordinate_displacement_vox_max": float(displacements.max(initial=0)),
+            "locked_coordinate_displacement_vox_mean": float(displacements.mean())
+            if locked.any()
+            else None,
+        }
         quality = np.where(valid, np.where(fitted_quality == LOCKED, LOCKED, INTERPOLATED), UNKNOWN).astype(np.uint8)
         target = out_root / folder.name
         if target.exists():
@@ -616,6 +810,7 @@ def export(request: dict[str, Any], hx: SimpleNamespace | None = None) -> dict[s
                     **meta,
                     "sampling_mesh": hx.sampler.SAMPLING,
                     "margin_extension": "none",
+                    "sampling_support": support,
                     "derived_from_piece": folder.name,
                     "derived_from_sha256": fitted_sha256,
                 },

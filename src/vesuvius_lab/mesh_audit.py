@@ -1,4 +1,4 @@
-"""3D geometry audit of tifxyz meshes: area and distortion over honest faces only (NumPy).
+"""3D geometry audit of tifxyz meshes over valid, seam-free, once-counted faces.
 
 A face is one grid cell (four nodes, two triangles). It is counted only if all four nodes are
 valid and none of its four edges is a seam jump. Blocks cut from one HerculeX piece overlap by
@@ -12,10 +12,16 @@ fitted mesh is passed on to the audit of its sampling mesh (same grid).
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import shapely
+from scipy.spatial import cKDTree
+from shapely.affinity import affine_transform
+from shapely.geometry import Polygon
 
 from .tifxyz import QUALITY_LOCKED, Tifxyz
 
@@ -159,6 +165,7 @@ def audit_mesh(
     seam_rows: np.ndarray,
     seam_cols: np.ndarray,
     duplicate: np.ndarray | None = None,
+    support: FaceSupport | None = None,
 ) -> tuple[dict[str, Any], np.ndarray]:
     """Area and distortion of one mesh over counted faces; returns ``(report, counted_mask)``.
 
@@ -168,6 +175,12 @@ def audit_mesh(
     owned = owned_faces(mesh)
     duplicate = np.zeros_like(owned) if duplicate is None else duplicate
     counted = faces.complete & ~faces.seam & owned & ~duplicate
+    retained = (
+        faces.area.copy() if support is None else (support.fraction * support.areas).sum(axis=2)
+    )
+    if support is not None:
+        duplicate = counted & (retained == 0)
+        counted &= ~duplicate
     cm2 = (voxel_um * 1e-4) ** 2
     report: dict[str, Any] = {
         "grid_shape": list(mesh.grid_shape),
@@ -181,10 +194,11 @@ def audit_mesh(
             "counted": int(counted.sum()),
         },
         "area_cm2": {
-            "counted": float(faces.area[counted].sum() * cm2),
+            "counted": float(retained[counted].sum() * cm2),
             "excluded_seam_jump": float(faces.area[faces.seam & owned].sum() * cm2),
             "excluded_duplicate_coverage": float(
-                faces.area[faces.complete & ~faces.seam & owned & duplicate].sum() * cm2
+                (faces.area[faces.complete & ~faces.seam & owned].sum() - retained[counted].sum())
+                * cm2
             ),
         },
         "distortion": {
@@ -201,72 +215,203 @@ def audit_mesh(
         locked = mesh.quality == QUALITY_LOCKED
         all_locked = locked[:-1, :-1] & locked[1:, :-1] & locked[:-1, 1:] & locked[1:, 1:]
         report["faces"]["counted_all_nodes_locked"] = int((counted & all_locked).sum())
-        report["area_cm2"]["counted_all_nodes_locked"] = float(faces.area[counted & all_locked].sum() * cm2)
+        report["area_cm2"]["counted_all_nodes_locked"] = float(
+            retained[counted & all_locked].sum() * cm2
+        )
     return report, counted
 
 
-def _cell_keys(points: np.ndarray, size: float) -> np.ndarray:
-    cells = np.floor(points / size).astype(np.int64) + (1 << 20)
-    return (cells[:, 0] << 42) | (cells[:, 1] << 21) | cells[:, 2]
+def covered_faces(centres, others, radius):
+    """Exact neighbour lookup, including every point in a crowded bucket."""
+    if not len(others):
+        return np.zeros(len(centres), bool)
+    return cKDTree(others).query(centres)[0] <= radius
 
 
-def covered_faces(centres: np.ndarray, others: np.ndarray, radius: float) -> np.ndarray:
-    """Which of ``centres`` ``[N, 3]`` lie within ``radius`` voxels of any of ``others`` ``[M, 3]``.
+_UNIT = Polygon([(0, 0), (1, 0), (0, 1)])
+_EPS = 1e-12
 
-    Exact for surfaces sampled no finer than ``radius`` (one point per hash cell), which holds
-    for face centres one stride apart when ``radius`` is half a stride.
+
+@dataclass
+class FaceSupport:
+    """Retained area of both triangles per grid cell, with exact partial polygons in barycentric coordinates."""
+
+    fraction: np.ndarray
+    areas: np.ndarray
+    partial: dict
+
+    def at(self, row, col):
+        """Membership of piece-grid positions, with the last node assigned to the last cell."""
+        h, w = self.fraction.shape[:2]
+        i, j = (
+            np.clip(np.floor(row).astype(int), 0, h - 1),
+            np.clip(np.floor(col).astype(int), 0, w - 1),
+        )
+        u, v = col - j, row - i
+        half = (u + v > 1).astype(int)
+        retained = (self.fraction[i, j, half] > 0) & (u >= 0) & (v >= 0) & (u <= 1) & (v <= 1)
+        partial = retained & (self.fraction[i, j, half] < 1)
+        if partial.any():
+            ids = np.ravel_multi_index((i[partial], j[partial], half[partial]), self.fraction.shape)
+            order = np.argsort(ids, kind="stable")
+            cells = ids[order]
+            pixels = np.flatnonzero(partial)[order]
+            boundaries = np.r_[0, np.flatnonzero(np.diff(cells)) + 1, len(cells)]
+            for start, stop in itertools.pairwise(boundaries):
+                select = pixels[start:stop]
+                key = np.unravel_index(cells[start], self.fraction.shape)
+                x, y = u.flat[select], v.flat[select]
+                if key[2]:
+                    x, y = 1 - x, 1 - y
+                retained.flat[select] = shapely.intersects_xy(self.partial[key], x, y)
+        return retained
+
+    def window_area(self, origin, valid, stride):
+        """Voxel squared in the panel's valid pixel quads, clipped against retained face polygons."""
+        quads = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
+        if not quads.any():
+            return 0.0
+        y0, x0 = np.array(origin) / stride
+        h, w = np.array(quads.shape) / stride
+        footprint = shapely.box(x0, y0, x0 + w, y0 + h)
+        if not quads.all():
+            edges = np.diff(np.pad(quads.astype(np.int8), ((0, 0), (1, 1))), axis=1)
+            row, left = np.nonzero(edges == 1)
+            _, right = np.nonzero(edges == -1)
+            footprint = shapely.union_all(
+                shapely.box(
+                    x0 + left / stride,
+                    y0 + row / stride,
+                    x0 + right / stride,
+                    y0 + (row + 1) / stride,
+                )
+            )
+        i, j, k = np.nonzero(self.fraction)
+        inside = (i + 1 > y0) & (i < y0 + h) & (j + 1 > x0) & (j < x0 + w)
+        total = 0.0
+        for r, c, side in zip(i[inside], j[inside], k[inside]):
+            local = self.partial.get((r, c, side), _UNIT)
+            sign = 1 - 2 * side
+            geom = affine_transform(local, [sign, 0, 0, sign, c + side, r + side])
+            total += 2 * self.areas[r, c, side] * footprint.intersection(geom).area
+        return float(total)
+
+
+def _slab(vertices, distances, radius):
+    """Clip a triangle in the target plane's coordinates to the two normal-distance halfspaces."""
+    poly = list(zip(vertices, distances))
+    for sign in (1, -1):
+        output = []
+        for (a, da), (b, db) in zip(poly, poly[1:] + poly[:1]):
+            ina, inb = sign * da <= radius, sign * db <= radius
+            if ina:
+                output.append((a, da))
+            if ina != inb:
+                t = (sign * radius - da) / (db - da)
+                output.append((a + t * (b - a), sign * radius))
+        poly = output
+    return Polygon([v for v, _ in poly]) if len(poly) >= 3 else Polygon()
+
+
+def face_union(meshes, counted, radius, min_abs_normal_cosine):
+    """Once-counted union of eligible 3-D triangles in deterministic priority order.
+
+    Project earlier retained geometry orthogonally onto each later triangle. Only sections
+    within the distance slab and normal tolerance participate. The tree is a broad phase;
+    polygon clipping, including partial overlap, determines the retained area.
     """
-    if len(centres) == 0 or len(others) == 0:
-        return np.zeros(len(centres), dtype=bool)
-    order = np.argsort(_cell_keys(others, radius), kind="stable")
-    keys = _cell_keys(others, radius)[order]
-    unique, first = np.unique(keys, return_index=True)
-    representatives = others[order][first]
-    found = np.zeros(len(centres), dtype=bool)
-    for dx in (-1, 0, 1):
-        for dy in (-1, 0, 1):
-            for dz in (-1, 0, 1):
-                shifted = centres + np.array([dx, dy, dz]) * radius
-                wanted = _cell_keys(shifted, radius)
-                slot = np.minimum(np.searchsorted(unique, wanted), len(unique) - 1)
-                hit = unique[slot] == wanted
-                distance = np.linalg.norm(representatives[slot] - centres, axis=1)
-                found |= hit & (distance <= radius)
-    return found
-
-
-def duplicate_coverage(meshes: list[Tifxyz], counted: list[np.ndarray], radius: float) -> list[np.ndarray]:
-    """Per-mesh masks of counted faces that an earlier mesh of a different source already covers.
-
-    Meshes are taken in the order given, so a region two source pieces both cover stays counted
-    for the first and is excluded for the second. Pairs whose bounding boxes are further apart
-    than ``radius`` are skipped without comparing faces.
-    """
-    centres, boxes = [], []
-    for mesh, mask in zip(meshes, counted):
-        points = np.asarray(mesh.xyz, dtype=np.float64)
-        centre = 0.25 * (points[:, :-1, :-1] + points[:, 1:, :-1] + points[:, :-1, 1:] + points[:, 1:, 1:])
-        centres.append(centre)
-        mine = centre[:, mask]
-        boxes.append((mine.min(axis=1) - radius, mine.max(axis=1) + radius) if mine.size else None)
-    masks = []
-    for index, mesh in enumerate(meshes):
-        mask = np.zeros(counted[index].shape, dtype=bool)
-        if boxes[index] is not None:
-            mine = centres[index][:, counted[index]].T
-            flat = np.flatnonzero(counted[index])
-            low, high = boxes[index]
-            for earlier in range(index):
-                if boxes[earlier] is None or source_id(meshes[earlier]) == source_id(mesh):
+    supports = [
+        FaceSupport(np.zeros((*mask.shape, 2)), np.zeros((*mask.shape, 2)), {}) for mask in counted
+    ]
+    order = sorted(
+        range(len(meshes)),
+        key=lambda i: (
+            source_id(meshes[i]),
+            meshes[i].meta.get("piece", -1),
+            hashlib.sha256(meshes[i].xyz.tobytes() + counted[i].tobytes()).digest(),
+        ),
+    )
+    vertices, indices = [], []
+    for index in order:
+        xyz = meshes[index].xyz.transpose(1, 2, 0)
+        r, c = np.nonzero(counted[index])
+        p, q, t, b = xyz[r, c], xyz[r, c + 1], xyz[r + 1, c], xyz[r + 1, c + 1]
+        vertices.append(
+            np.stack([np.stack([p, q, t], axis=1), np.stack([b, t, q], axis=1)], axis=1).reshape(
+                -1, 3, 3
+            )
+        )
+        indices.extend((index, int(y), int(x), k) for y, x in zip(r, c) for k in (0, 1))
+    if not indices:
+        return supports
+    tri = np.concatenate(vertices).astype(np.float64)
+    base = tri[:, 0]
+    u, v = tri[:, 1] - base, tri[:, 2] - base
+    cross = np.cross(u, v)
+    magnitude = np.linalg.norm(cross, axis=1)
+    normal = cross / np.maximum(magnitude[:, None], 1e-30)
+    dual = np.stack([np.cross(v, normal), np.cross(normal, u)], axis=1) / np.maximum(
+        magnitude[:, None, None], 1e-30
+    )
+    centres = tri.mean(axis=1)
+    extent = np.linalg.norm(tri - centres[:, None], axis=2).max(axis=1)
+    max_extent = extent.max()
+    tree = cKDTree(centres)
+    fractions = np.ones(len(tri))
+    partial = {}
+    # The bulk rejection avoids polygon operations for disjoint neighbours on a regular sheet.
+    for start in range(0, len(tri), 256):
+        end = min(start + 256, len(tri))
+        groups = tree.query_ball_point(centres[start:end], extent[start:end] + max_extent + radius)
+        targets = np.repeat(np.arange(start, end), [len(group) for group in groups])
+        sources = np.concatenate(groups).astype(int)
+        parallel = np.abs((normal[targets] * normal[sources]).sum(axis=1)) >= min_abs_normal_cosine
+        earlier = (sources < targets) & parallel
+        targets, sources = targets[earlier], sources[earlier]
+        delta = tri[sources] - base[targets, None]
+        uv = delta @ dual[targets].transpose(0, 2, 1)
+        dz = (delta * normal[targets, None]).sum(axis=2)
+        keep = (
+            (dz.min(1) <= radius)
+            & (dz.max(1) >= -radius)
+            & (uv.max(axis=1) > _EPS).all(1)
+            & (uv.min(axis=1) < 1 - _EPS).all(1)
+            & (uv.sum(2).min(1) < 1 - _EPS)
+        )
+        pairs = {}
+        for target, src, coords, dist in zip(targets[keep], sources[keep], uv[keep], dz[keep]):
+            pairs.setdefault(target, []).append((src, coords, dist))
+        for target in range(start, end):
+            if magnitude[target] <= _EPS:
+                fractions[target] = 0
+                continue
+            clips = []
+            for src, coords, dist in pairs.get(target, ()):
+                if fractions[src] == 0:
                     continue
-                if (boxes[earlier][0] > high).any() or (boxes[earlier][1] < low).any():
-                    continue
-                theirs = centres[earlier][:, counted[earlier] & ~masks[earlier]].T
-                hit = covered_faces(mine, theirs, radius)
-                if hit.any():
-                    mask.ravel()[flat[hit]] = True
-        masks.append(mask)
-    return masks
+                shape = _slab(coords, dist, radius)
+                if src in partial:
+                    p, q, t = coords
+                    x, y = q - p, t - p
+                    shape = shape.intersection(
+                        affine_transform(partial[src], [x[0], y[0], x[1], y[1], *p])
+                    )
+                if not shape.is_empty:
+                    clips.append(shape)
+            if clips:
+                rest = _UNIT.difference(shapely.union_all(clips))
+                fraction = 2 * rest.area
+                if fraction <= _EPS:
+                    fractions[target] = 0
+                elif fraction < 1 - _EPS:
+                    fractions[target], partial[target] = fraction, rest
+    for n, (index, r, c, k) in enumerate(indices):
+        support = supports[index]
+        support.fraction[r, c, k] = fractions[n]
+        support.areas[r, c, k] = magnitude[n] / 2
+        if n in partial:
+            support.partial[r, c, k] = partial[n]
+    return supports
 
 
 def window_area_cm2(points: np.ndarray, valid: np.ndarray, voxel_um: float) -> float:

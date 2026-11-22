@@ -24,7 +24,7 @@ from vesuvius_lab import benchmark, stage1, tifxyz
 from vesuvius_lab import ct_sampling as cs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v1"
+STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v2"
 SAMPLE, VOLUME = "PHerc0139", "20250728140407"
 
 
@@ -83,8 +83,11 @@ def test_plan_follows_from_the_sealed_manifest(runner, manifest):
 def test_dry_run_verifies_the_seal_and_lists_what_is_missing(runner, capsys):
     assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["stage_id"] == "stage1_herculex_pherc0139_w040_v1" and len(report["freeze_digest"]) == 64
-    assert report["single_checkout_verified"] is True and len(report["code_sha256"]) == 17
+    assert (
+        report["stage_id"] == "stage1_herculex_pherc0139_w040_v2"
+        and len(report["freeze_digest"]) == 64
+    )
+    assert report["single_checkout_verified"] is True and len(report["code_sha256"]) == 18
     assert report["admissible"] is False
     for flag in ("--expected-freeze-digest", "--expected-commit", "--parity-receipt"):
         assert f"{flag} not supplied" in report["not_admissible_because"]
@@ -274,7 +277,6 @@ def scene(runner, manifest, tmp_path_factory):
     small["reference"]["labels"]["shape"] = [160, 240]
     small["reference"]["crop"].update({"rows": [20, 120], "cols": [20, 200]})
     small["registration"]["min_matched_px_per_piece"] = 500
-    small["sampling"]["render_margin_px"] = 16
     small["sampling"]["render_tile_px"] = 64
     reference = cylinder_mesh(REF_RADIUS, REF_STRIDE, 8, 12, z0=REF_Z0, theta0=REF_THETA0)
     tifxyz.write_tifxyz(run_dir / "reference_mesh", reference)
@@ -334,7 +336,7 @@ def run_candidate(runner, scene, name, mesh):
     out = {"pieces": pieces, "mapping": mapping, "keep": keep, "ink": ink, "supervised": supervised}
     if not keep:
         return out
-    region = runner.candidate_region(pieces[keep[0]], mapping, 0, manifest["sampling"]["render_margin_px"])
+    region = runner.candidate_region(pieces[keep[0]], mapping, 0)
     rendered = runner.render_candidate(pieces[keep[0]], ref, manifest, *region)
     maps = runner.predict_maps(rendered, scene["entry"], stand_in_network, manifest["sampling"]["model_depth"], 1)
     canvas = {d: np.zeros(ink.shape, dtype=np.float32) for d in maps}
@@ -382,13 +384,19 @@ def test_a_fitted_ridge_mesh_is_registered_oriented_depth_aligned_and_scored(run
     assert (result["mapping"].owner == 0).all() and (result["mapping"].sources == 1).all()
     # orientation: this grid's row x col normal already faces the axis
     assert rendered["orientation"]["applied_sign"] == 1 and rendered["orientation"]["share_inward"] == 1.0
-    # depth: from radius 202 the sheet is whole up to offset +3 (radius 199) and half gone at +4. The
-    # face is found near +3.7 and the window centred 0.88 before it: within a third of a voxel of
-    # radius 199.5, where the reference window (reference + 0.5) is centred.
+    # The full-piece survey sees a sheet with its written face at radius 198. The
+    # continuous-cylinder centre is the distance to that face plus the sealed offset.
     align = rendered["depth_alignment"]
     assert align["fall_offset_vox"] == 3.0 and 3.4 < align["face_position_vox"] < 4.0
     assert align["window_center_vox"] == pytest.approx(align["face_position_vox"] - 0.88)
-    assert abs(align["window_center_vox"] - 2.5) < 0.5
+    ideal = (
+        FIT_RADIUS
+        - 198.0
+        + scene["manifest"]["sampling"]["candidate"]["depth_alignment"][
+            "window_center_minus_face_vox"
+        ]
+    )
+    assert abs(align["window_center_vox"] - ideal) < 0.25
     assert rendered["offsets"] == pytest.approx([align["window_center_vox"] - 8 + k for k in range(17)])
     scores = stage1.score_crop(
         reference_probability=reference_render[1]["forward"], candidate_probability=result["canvas"]["forward"],
@@ -496,7 +504,11 @@ def test_depth_averaging_is_the_mean_over_the_shifted_windows(runner):
 
     rendered = {"stack": stack, "starts": [0, 2, 4]}
     maps = runner.predict_maps(rendered, {"patch_size": 32, "stride": 16, "batch_size": 4}, first_layer, 17, 1)
-    assert set(maps) == {"forward", "reverse"} and np.allclose(maps["forward"], 0.25)
+    assert (
+        maps["coverage"].all()
+        and set(maps) == {"forward", "reverse", "coverage"}
+        and np.allclose(maps["forward"], 0.25)
+    )
     assert len(seen) == 6 and all(shape == (1, 1, 17, 32, 32) for shape in seen)  # 3 windows x 2 directions
 
 
@@ -625,7 +637,7 @@ def wide(manifest, tmp_path_factory):
     small["reference"]["crop"].update({"rows": [20, 120], "cols": [20, 200]})
     # Only what depends on the size of the scene is scaled down; every other sealed value is used as it is.
     small["registration"]["min_matched_px_per_piece"] = 500
-    small["sampling"].update({"render_margin_px": 16, "render_tile_px": 64})
+    small["sampling"]["render_tile_px"] = 64
     small["controls"]["panel_px"] = small["blind_review"]["panel_px"] = 48
     small["controls"]["window_selection"].update({"lattice_px": 16, "min_separation_px": 32})
     small["blind_review"]["min_supervised_px_per_candidate_panel"] = 500
@@ -684,13 +696,23 @@ def stand_in_session(pieces, events, bridged=None):
     return Session
 
 
+def synthetic_freeze(manifest):
+    original = benchmark.load_json_strict(STAGE_DIR / "FREEZE.json")
+    body = {k: v for k, v in original.items() if k != "freeze_digest"}
+    body.update(
+        files={"manifest.json": benchmark.canonical_sha256(manifest)},
+        sealed=stage1._seal_summary(manifest),
+    )
+    return {**body, "freeze_digest": benchmark.canonical_sha256(body)}
+
+
 def stand_in_run(
     runner, monkeypatch, tmp_path, wide, *, pieces, small=None, gpu=GPU, extra=(), bridged=None, events=None,
     network=None, narrow_gap=False,
 ):
     """Run main() with a stand-in for the GPU, HerculeX, S3 and the checkpoints. Returns the event order."""
     small = wide["manifest"] if small is None else small
-    freeze = benchmark.load_json_strict(STAGE_DIR / "FREEZE.json")
+    freeze = synthetic_freeze(small)
     models = small["inference"]["models"]
     events = [] if events is None else events
     network = stand_in_network if network is None else network
@@ -812,7 +834,10 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
 
     # receipt: what ran, bound to what
     assert receipt["freeze_digest"] == receipt["expected_freeze_digest"] and receipt["repo_head"] == "c" * 40
-    assert len(receipt["code_sha256"]) == 17 and receipt["hardware_parity"]["gpu"] == GPU == receipt["environment"]["gpu"]
+    assert (
+        len(receipt["code_sha256"]) == 18
+        and receipt["hardware_parity"]["gpu"] == GPU == receipt["environment"]["gpu"]
+    )
     assert "traceback" not in receipt["herculex"]["fit"]["detect"] and "exported" not in receipt["herculex"]["export"]
     assert [entry["piece"] for entry in receipt["herculex"]["exported_pieces"]] == list(pieces)
     assert receipt["metrics_sha256"] == runner.storage.sha256_file(run_dir / "metrics.json")
@@ -854,18 +879,44 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
     donors = {kind: {entry["masked_like_air_gap"] for entry in by_kind[kind]} - {None} for kind in ("known_text_positive", "blank_papyrus")}
     assert len(donors["known_text_positive"]) == len(donors["blank_papyrus"]) == 1 and donors["known_text_positive"] != donors["blank_papyrus"]
     text = {"known_text_positive", "candidate"}
-    verdict = {"bundle_sha256": bundle["sha256"], "reviewer": "oracle", "panels": [
-        {"panel_id": panel_id, "score": 3 if kinds[panel_id] in text else 0,
-         "stroke_regions_norm_xyxy": [[0.0, 0.0, 1.0, 1.0]] if kinds[panel_id] in text else [], "notes": ""}
-        for panel_id in bundle["panel_ids"]
-    ]}
+    verdict = {
+        "stage_binding_sha256": bundle["manifest"]["stage_binding_sha256"],
+        "independent": True,
+        "bundle_sha256": bundle["sha256"],
+        "reviewer": "oracle",
+        "panels": [
+            {
+                "panel_id": panel_id,
+                "score": 3 if kinds[panel_id] in text else 0,
+                "stroke_regions_norm_xyxy": [[0.0, 0.0, 1.0, 1.0]]
+                if kinds[panel_id] in text
+                else [],
+                "notes": "",
+            }
+            for panel_id in bundle["panel_ids"]
+        ],
+    }
     (tmp_path / "verdict.json").write_text(json.dumps(verdict), encoding="utf-8")
+    votes = []
+    for reader in ("oracle-a", "oracle-b"):
+        path = tmp_path / f"{reader}.json"
+        path.write_text(json.dumps({**verdict, "reviewer": reader}))
+        runner.blind_review.commit_verdict(paths["bundle"], path)
+        votes.append(path)
     scored = runner.blind_review.unseal_and_score(
-        paths["bundle"], tmp_path / "verdict.json", run_dir / "blinded_key.json", paths["commitment"],
-        small["blind_review"]["reader_criteria"],
+        paths["bundle"],
+        votes,
+        run_dir / "blinded_key.json",
+        paths["commitment"],
+        small,
+        synthetic_freeze(small),
+        run_dir / "run_receipt.json",
     )
-    assert scored["result"]["all_gating_criteria_passed"] is True
-    assert scored["result"]["by_type"]["candidate"]["median_ink_recall_of_text_panels"] == 1.0
+    assert scored["advance"] is False and scored["passing_readers"] == 0
+    for score in scored["readers"].values():
+        primary = score["by_model"][small["inference"]["primary_model"]]
+        assert primary["by_type"]["candidate"]["median_ink_recall_of_text_panels"] == 1.0
+        assert all(not row["localized"] for row in primary["panels"] if row["panel_type"] in text)
 
     # archives in parts, and the run id never issues a second bundle
     assert (out / f"{RUN_ID}.part01.zip").is_file() and (out / f"{RUN_ID}_fitted_unit.part01.zip").is_file()
@@ -921,3 +972,132 @@ def test_main_refuses_a_gpu_other_than_the_parity_verified_one(runner, monkeypat
     with pytest.raises(SystemExit, match="Target GPU mismatch"):
         stand_in_run(runner, monkeypatch, tmp_path, wide, pieces={}, gpu="Another GPU")
     assert not (tmp_path / "out").exists() and not (tmp_path / "herculex_data").exists()  # nothing was created
+
+
+def test_absent_ct_cannot_clear_or_pass_even_when_all_50_chunks_return_zero(runner, manifest):
+    ct = cs.ChunkedVolume(cs.ArraySpec((256, 640, 640), (128, 128, 128)), lambda index: None)
+    y, x = np.mgrid[0:456, 0:456]
+    points = np.array([x + 80, y + 80, np.full_like(y, 128)], dtype=np.float32)
+    normals = np.zeros_like(points)
+    normals[2] = 1
+    valid = np.ones(y.shape, bool)
+    control = runner.build_air_gap(ct, points, normals, valid, manifest)
+
+    def no_tiles(batch):
+        pytest.fail("empty stacks must never reach model inference")
+
+    maps = runner.predict_maps(
+        control, {"patch_size": 64, "stride": 32, "batch_size": 2}, no_tiles, 17, 1
+    )
+    assert ct.inventory_digest()["chunks_absent"] == ct.inventory_digest()["chunks_read"] == 50
+    assert not control["cleared"].any() and not maps["coverage"].any()
+    count = (control["scored"] & maps["coverage"]).sum()
+    scores = {
+        "reference": {"auc": 1.0, "blank_fraction_at_or_above_threshold": 0.0},
+        "reference_reverse_auc": 0.0,
+    }
+    gates = stage1.evaluate_model(
+        manifest["acceptance"],
+        manifest["inference"]["primary_model"],
+        scores,
+        {"cleared_px": int(count), "fraction_at_or_above_threshold": None},
+    )
+    assert count == 0 and [g["passed"] for g in gates[-2:]] == [False, None]
+
+
+def test_only_evaluated_tiles_have_coverage(runner):
+    stack = np.zeros((17, 16, 32), np.uint8)
+    stack[0, 0, 0] = 1
+    maps = runner.predict_maps(
+        {"stack": stack, "starts": [0]},
+        {"patch_size": 16, "stride": 16, "batch_size": 2},
+        lambda b: np.zeros((len(b), 16, 16), np.float32),
+        17,
+        1,
+    )
+    assert maps["coverage"][:, :16].all() and not maps["coverage"][:, 16:].any()
+    assert not maps["forward"].any()
+
+
+def test_alternating_column_coincident_blocks_claim_961_unique_pixels(runner):
+    y, x = np.mgrid[0:31, 0:31]
+    mapping = SimpleNamespace(owner=x % 2, row=y / 16, col=x / 16)
+    points = np.array([x, y, np.full_like(x, 40)], np.float32)
+    claims = (set(), set())
+    counts = []
+    for slot in range(2):
+        raster = runner.owned_pixels(mapping, slot, 16, (0, 0), x.shape)
+        counts.append(stage1.claim_air_pixels(points, points + 10, raster, claims).sum())
+    assert sum(counts) == len(claims[0]) == len(claims[1]) == 961
+
+
+def test_survey_and_candidate_grid_independent_of_scoring_footprint(runner, manifest, tmp_path):
+    from synthetic import plane_mesh
+
+    mesh = plane_mesh(49, 9, 16, origin=(120, 20, 20))
+
+    def fetch(index):
+        z, _y, x = np.indices((32, 32, 32)) + (np.array(index) * 32)[:, None, None, None]
+        edge = np.where(z < 384, 119, 114)
+        return np.where((x >= edge) & (x <= 125), 150, 40).astype(np.uint8).tobytes()
+
+    ct = cs.ChunkedVolume(cs.ArraySpec((832, 192, 192), (32, 32, 32)), fetch)
+    spec = copy.deepcopy(manifest)
+    spec["reference"]["crop"].update(rows=[0, 384], cols=[0, 120])
+    spec["registration"]["min_matched_px_per_piece"] = 1
+    entry = write_exported(tmp_path / "fitted", tmp_path / "sampling", "piece-0012", mesh)
+    stacks, origins, centres = [], [], []
+    for start in (0, 320):
+        reference = plane_mesh(25, 9, 16, origin=(120, 20, 20 + start))
+        ref = {"mesh": SimpleNamespace(mesh=reference), "ct": ct}
+        pieces = runner.load_pieces({"exported": [entry]}, ref, spec, tmp_path / f"run-{start}")
+        mapping, keep = runner.register_crop(pieces, ref, spec)
+        assert keep == [0]
+        region = runner.candidate_region(pieces[0], mapping, 0)
+        calibration = pieces[0]["calibration"]
+        origins.append(
+            runner.fi.intersecting_tile_origins(
+                calibration["parent_hw"], 64, 32, (*region[0], *region[1])
+            )
+        )
+        rendered = runner.render_candidate(pieces[0], ref, spec, (start, start + 384), (0, 120))
+        stacks.append(rendered["stack"])
+        centres.append(rendered["depth_alignment"]["window_center_vox"])
+    assert origins[0] == origins[1] and centres[0] == centres[1]
+    assert (
+        stacks[0].shape[0] == 17 and stacks[0][:, 320:384].tobytes() == stacks[1][:, :64].tobytes()
+    )
+
+
+def test_unsupported_candidate_is_unevaluable(runner, manifest):
+    mesh = fitted_mesh()
+    for fetch in (lambda index: None, lambda index: bytes([40]) * 32**3):
+        ct = cs.ChunkedVolume(cs.ArraySpec((256, 600, 600), (32, 32, 32)), fetch)
+        c = runner.calibrate_piece(mesh, ct, manifest)
+        assert not c["evaluable"] and "depth_alignment" not in c
+        gate = stage1.evaluate_calibration(
+            [
+                {"contributes": True, "calibration": c},
+                {"contributes": True, "calibration": {"evaluable": True}},
+            ]
+        )
+        assert gate["passed"] is None and not stage1.summarize([gate])["all_gating_criteria_passed"]
+
+
+def test_sibling_blocks_with_different_smoothed_coordinates_share_one_source_grid():
+    y, x = np.mgrid[:3, :3]
+    grid = (y.astype(np.int64) << 32) | x
+    points = np.array([x, y, x * 0 + 20], np.float32)
+    claimed, grid_claims = (set(), set()), set()
+    sizes = [
+        stage1.claim_air_pixels(
+            points + shift,
+            points + shift + 10,
+            np.ones(x.shape, bool),
+            claimed,
+            grid_pixels=grid,
+            claimed_grid=grid_claims,
+        ).sum()
+        for shift in (0, 4)
+    ]
+    assert sizes == [9, 0]

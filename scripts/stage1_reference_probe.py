@@ -17,7 +17,7 @@ the other labelled segments); those numbers stand as recorded there.
 No fitted mesh and no ink model is involved, so running it never looks at a candidate output.
 It streams about 1.5 GB of CT chunks into the data root's cache on first use.
 
-    uv run python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v1
+    uv run python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v2
     uv run --with "zarr>=3" python scripts/stage1_reference_probe.py --stage-dir ... --labels
 """
 
@@ -67,14 +67,26 @@ def open_inputs(manifest: dict[str, Any], cache: Path) -> dict[str, Any]:
         for name in ref["mesh"]["sha256"]:
             (mesh_dir / name).write_bytes(fs.cat_file(f"{ref['mesh']['uri'].removeprefix('s3://')}/{name}"))
     return {
+        "cache": cache,
         "mesh": tifxyz.load_verified(mesh_dir, ref["mesh"]["sha256"]).mesh,
         "ct": cs.open_s3_volume(
-            f"{ct['uri']}/0", S3_OPTIONS, cache_dir=cache / "ct_L0", max_cached_chunks=2500,
-            expected=cs.ArraySpec(tuple(ct["level_0"]["shape_zyx"]), tuple(ct["level_0"]["chunks"])),
+            f"{ct['uri']}/0",
+            S3_OPTIONS,
+            cache_dir=cache / "ct_L0",
+            max_cached_chunks=2500,
+            expected_zarray_sha256=ct["level_0"]["zarray_sha256"],
+            expected=cs.ArraySpec(
+                tuple(ct["level_0"]["shape_zyx"]), tuple(ct["level_0"]["chunks"])
+            ),
         ),
         "stack": cs.open_s3_volume(
-            ref["surface_stack"]["uri"], S3_OPTIONS, cache_dir=cache / "stack_L0", max_cached_chunks=512,
-            expected=cs.ArraySpec(tuple(ref["surface_stack"]["shape_zyx"]), tuple(ref["surface_stack"]["chunks"])),
+            ref["surface_stack"]["uri"],
+            S3_OPTIONS,
+            cache_dir=cache / "stack_L0",
+            max_cached_chunks=512,
+            expected=cs.ArraySpec(
+                tuple(ref["surface_stack"]["shape_zyx"]), tuple(ref["surface_stack"]["chunks"])
+            ),
         ),
     }
 
@@ -146,7 +158,18 @@ def label_windows(inputs: dict[str, Any], manifest: dict[str, Any]) -> dict[str,
     ref = manifest["reference"]
     arrays = {}
     for name in ("inklabels", "supervision"):
-        array = np.asarray(zarr.open_array(f"{ref['labels']['uri']}/{name}.zarr/{ref['labels']['level']}", mode="r", storage_options=S3_OPTIONS)[:])
+        cached = inputs["cache"] / f"w040_{name}_L0.npy"
+        array = (
+            np.load(cached, allow_pickle=False)
+            if cached.is_file()
+            else np.asarray(
+                zarr.open_array(
+                    f"{ref['labels']['uri']}/{name}.zarr/{ref['labels']['level']}",
+                    mode="r",
+                    storage_options=S3_OPTIONS,
+                )[:]
+            )
+        )
         if hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest() != ref["labels"][name]["decoded_uint8_sha256"]:
             raise SystemExit(f"{name}: decoded labels do not match the sealed SHA-256")
         arrays[name] = array > 0

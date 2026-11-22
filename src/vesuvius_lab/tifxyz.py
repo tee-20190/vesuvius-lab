@@ -273,10 +273,10 @@ def pixel_offset_of(convention: str) -> float:
 
 
 def grid_cells(
-    start: int, stop: int, stride: float, nodes: int, pixel_offset: float = 0.0
+    start: int, stop: int, stride: float, nodes: int, pixel_offset: float = 0.0, step: int = 1
 ) -> tuple[np.ndarray, np.ndarray]:
     """Grid cell and in-cell fraction of each pixel in ``[start, stop)`` along one axis."""
-    position = (np.arange(start, stop, dtype=np.float64) + pixel_offset) / stride
+    position = (np.arange(start, stop, step, dtype=np.float64) + pixel_offset) / stride
     if position.size and (position[0] < 0 or position[-1] > nodes - 1 + 1e-9):
         raise ValueError(
             f"pixels [{start}, {stop}) leave the grid of {nodes} nodes at stride {stride}"
@@ -337,6 +337,7 @@ def pixel_surface(
     normal_convention: str,
     pixel_convention: str,
     normal_sign: int = 1,
+    step: int = 1,
 ) -> SurfacePatch:
     """Positions and unit normals at every render pixel of ``rows x cols`` (half-open ranges).
 
@@ -359,8 +360,8 @@ def pixel_surface(
     if not (0 <= r0 < r1 and 0 <= c0 < c1):
         raise ValueError(f"pixel range {rows} x {cols} is empty or negative")
     t_row, t_col, known = node_tangents(mesh.xyz, mesh.valid)
-    row_cells = grid_cells(r0, r1, mesh.stride, height, offset)
-    col_cells = grid_cells(c0, c1, mesh.stride, width, offset)
+    row_cells = grid_cells(r0, r1, mesh.stride, height, offset, step)
+    col_cells = grid_cells(c0, c1, mesh.stride, width, offset, step)
     valid = cell_mask(known, row_cells, col_cells)
     points = bilinear_nodes(np.asarray(mesh.xyz, dtype=np.float64), row_cells, col_cells)
     along_rows = bilinear_nodes(t_row, row_cells, col_cells)

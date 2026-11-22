@@ -198,3 +198,51 @@ def test_display_orientation_undoes_how_a_piece_is_laid_out(transpose, flip_rows
 def test_display_orientation_needs_enough_matched_nodes():
     empty = reg.NodeMatch(*(np.zeros((3, 3)),) * 4, np.zeros((3, 3), bool))
     assert reg.display_orientation(empty, 20, 16) is None
+
+
+def test_displaced_656_of_1681_fitted_nodes_fail_winding():
+    from synthetic import plane_mesh
+
+    from vesuvius_lab import stage1
+
+    ref = plane_mesh(41, 41, 16)
+    xyz = ref.xyz.copy()
+    xyz[0, :, 25:] += 60
+    piece = make_mesh(xyz, 16)
+    normals, known = reg.reference_normals(ref, normal_convention="row_cross_col")
+    forward = reg.match_reference_nodes(
+        ref, normals, known, piece, search_distance=40, min_abs_cosine=0.9
+    )
+    report = reg.winding_consistency(forward, 4)
+    report.update(
+        reg.fitted_winding_support(
+            piece,
+            ref,
+            search_distance=40,
+            min_abs_cosine=0.9,
+            tolerance=4,
+            median=report["median_offset_vox"],
+        )
+    )
+    assert report["share_within_tolerance"] == 1 and report["tested_fitted_nodes"] == 1681
+    assert report["rejected_or_unmatched_fitted_nodes"] >= 656
+    acceptance = {
+        "same_winding": {
+            "min_consistency_of_contributing_pieces": 0.95,
+            "max_abs_median_offset_vox": 5,
+            "require_fitted_support": True,
+        }
+    }
+    assert not stage1.summarize(
+        stage1.evaluate_winding(acceptance, [{"contributes": True, "winding": report}])
+    )["all_gating_criteria_passed"]
+
+
+def test_near_boundary_mixed_four_node_cell_is_never_locked():
+    from synthetic import plane_mesh
+
+    mesh = plane_mesh(3, 3, 16)
+    mesh.quality[0, 0] = 2
+    assert reg.locked_landings(
+        mesh, np.array([15.9995 / 16, 1.0]), np.array([0.5, 0.5])
+    ).tolist() == [False, True]

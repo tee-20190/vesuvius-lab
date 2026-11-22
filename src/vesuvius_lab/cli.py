@@ -24,7 +24,7 @@ from .catalog import (
     save_catalog,
     validate_prize_volume,
 )
-from .storage import check_disk_guards, ensure_data_dirs, load_storage_config, write_receipt
+from .storage import check_disk_guards, ensure_data_dirs, load_storage_config
 from .stream import render_scroll_preview
 
 
@@ -269,17 +269,27 @@ def _cmd_verdict_validate(args: argparse.Namespace) -> int:
     from . import blind_review
 
     try:
-        receipt = blind_review.validate_verdict(args.bundle, args.verdict)
+        if not _disk_guard_allows_writing("READER COMMITMENT"):
+            return 2
+        receipt = blind_review.commit_verdict(args.bundle, args.verdict)
     except blind_review.VerdictError as exc:
-        print(f"VERDICT REJECTED ({len(exc.problems)} problem(s)); the key stays sealed:", file=sys.stderr)
+        print(
+            f"VERDICT REJECTED ({len(exc.problems)} problem(s)); the key stays sealed:",
+            file=sys.stderr,
+        )
         for problem in exc.problems:
             print(f"  - {problem}", file=sys.stderr)
         return 2
     print(json.dumps(receipt, indent=2, allow_nan=False))
     if args.receipt:
-        if not _disk_guard_allows_writing("VALIDATION RECEIPT"):
+        try:
+            with blind_review.FileLock(str(args.receipt) + ".lock"):
+                blind_review.write_immutable(
+                    args.receipt, json.dumps(receipt, indent=2, sort_keys=True).encode()
+                )
+        except (blind_review.VerdictError, OSError) as exc:
+            print(f"Validation receipt refused: {exc}", file=sys.stderr)
             return 2
-        write_receipt(args.receipt, receipt)
     return 0
 
 
@@ -288,25 +298,45 @@ def _cmd_verdict_score(args: argparse.Namespace) -> int:
 
     try:
         manifest, freeze = stage1.load_sealed(args.stage_dir)
-        result = blind_review.unseal_and_score(
-            args.bundle, args.verdict, args.key, args.commitment, manifest["blind_review"]["reader_criteria"]
-        )
-    except blind_review.VerdictError as exc:
-        print("NOT SCORED; the key was not used:", file=sys.stderr)
-        for problem in exc.problems:
-            print(f"  - {problem}", file=sys.stderr)
-        return 2
-    except (stage1.Stage1Error, FreezeError) as exc:
-        print(f"NOT SCORED: {exc}", file=sys.stderr)
-        return 2
-    result["stage_id"] = manifest["stage_id"]
-    result["freeze_digest"] = freeze["freeze_digest"]
-    print(json.dumps(result["result"]["criteria"], indent=2, allow_nan=False))
-    if args.out:
-        if not _disk_guard_allows_writing("SCORED RESULT"):
+        if manifest["manifest_format"] != 2:
+            raise stage1.Stage1Error("unsealing requires the bound v2 review protocol")
+        if not _disk_guard_allows_writing("ADVANCE DECISION"):
             return 2
-        write_receipt(args.out, result)
-    return 0 if result["result"]["all_gating_criteria_passed"] else 3
+        pixel = args.pixel_receipt or args.key.with_name("run_receipt.json")
+        decision = blind_review.unseal_and_score(
+            args.bundle, args.verdict, args.key, args.commitment, manifest, freeze, pixel
+        )
+        signer = args.signer or pixel.parent.parent / (decision["run_id"] + "_decision_signer.key")
+        signed = stage1.sign_artifact(decision, signer)
+        stage1.verify_signature(signed, decision["decision_public_key"])
+        raw = json.dumps(signed, indent=2, sort_keys=True, allow_nan=False).encode()
+        out = pixel.with_name("advance_decision.json")
+        with blind_review.FileLock(str(out) + ".lock"):
+            blind_review.write_immutable(out, raw)
+            if args.out and args.out.resolve() != out.resolve():
+                blind_review.write_immutable(args.out, raw)
+        print(
+            json.dumps(
+                {
+                    "advance": decision["advance"],
+                    "passing_readers": decision["passing_readers"],
+                    "decision": str(out),
+                },
+                indent=2,
+            )
+        )
+        return 0 if decision["advance"] else 3
+    except (
+        blind_review.VerdictError,
+        stage1.Stage1Error,
+        FreezeError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        print(f"STAGE 1 DECISION REFUSED: {exc}", file=sys.stderr)
+        return 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -385,7 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fv.set_defaults(func=_cmd_freeze_verify)
 
     p_sf = sub.add_parser("stage1-freeze", help="Seal a Stage 1 directory (manifest.json) with FREEZE.json.")
-    p_sf.add_argument("stage_dir", type=Path, help="e.g. configs/stage1/herculex_pherc0139_w040_v1")
+    p_sf.add_argument("stage_dir", type=Path, help="e.g. configs/stage1/herculex_pherc0139_w040_v2")
     p_sf.add_argument("--force", action="store_true", help="Replace an existing FREEZE.json.")
     p_sf.set_defaults(func=_cmd_stage1_freeze)
 
@@ -407,14 +437,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_vs = sub.add_parser(
         "verdict-score",
-        help="Validate a verdict, then open the committed key and apply the pre-declared reader criteria.",
+        aliases=["stage1-advance"],
+        help="Verify committed readers and pixel evidence, then sign the unified advance decision.",
     )
     p_vs.add_argument("bundle", type=Path)
-    p_vs.add_argument("verdict", type=Path)
+    p_vs.add_argument(
+        "verdict",
+        type=Path,
+        nargs="+",
+        help="all immutable verdicts committed with verdict-validate",
+    )
     p_vs.add_argument("--key", type=Path, required=True, help="blinded_key.json from the run directory")
     p_vs.add_argument("--commitment", type=Path, required=True, help="<run_id>_blinded_commitment.json")
     p_vs.add_argument("--stage-dir", type=Path, required=True, help="the sealed Stage 1 directory")
     p_vs.add_argument("--out", type=Path, default=None, help="write the scored result here")
+    p_vs.add_argument(
+        "--pixel-receipt", type=Path, help="signed run_receipt.json (default beside the key)"
+    )
+    p_vs.add_argument(
+        "--signer", type=Path, help="run-private Ed25519 seed (default beside the run directory)"
+    )
     p_vs.set_defaults(func=_cmd_verdict_score)
 
     return parser

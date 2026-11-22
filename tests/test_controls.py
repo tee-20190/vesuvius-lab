@@ -185,13 +185,19 @@ def test_air_gap_window_is_verified_clear_on_the_sampled_stack():
     assert field.ok.all() and (field.side >= 0).all()
     assert np.isin(field.offsets[0], (13.0, 14.0)).all() and np.isin(field.offsets[1], (-13.0, -14.0)).all()
     window = [14 + layer for layer in range(-9, 10)]
-    layers = cs.sample_layers(volume, patch.points, patch.normals, patch.valid, window, tile=32)
-    assert controls.clearance(layers, patch.valid, 72).all()
+    layers, measured = cs.sample_layers(
+        volume, patch.points, patch.normals, patch.valid, window, tile=32, with_support=True
+    )
+    assert controls.clearance(layers, patch.valid, 72, measured=measured).all()
     # The same window on the sheet, or straddling the inner winding, is not clear.
-    on_sheet = cs.sample_layers(volume, patch.points, patch.normals, patch.valid, range(-9, 10), tile=32)
-    assert not controls.clearance(on_sheet, patch.valid, 72).any()
-    straddling = cs.sample_layers(volume, patch.points, patch.normals, patch.valid, range(32, 51), tile=32)
-    assert not controls.clearance(straddling, patch.valid, 72).any()
+    on_sheet, measured = cs.sample_layers(
+        volume, patch.points, patch.normals, patch.valid, range(-9, 10), tile=32, with_support=True
+    )
+    assert not controls.clearance(on_sheet, patch.valid, 72, measured=measured).any()
+    straddling, measured = cs.sample_layers(
+        volume, patch.points, patch.normals, patch.valid, range(32, 51), tile=32, with_support=True
+    )
+    assert not controls.clearance(straddling, patch.valid, 72, measured=measured).any()
 
 
 def test_clearance_needs_every_layer_clear_and_a_sampled_pixel():
@@ -199,7 +205,7 @@ def test_clearance_needs_every_layer_clear_and_a_sampled_pixel():
     layers[3, 1, 2] = 65  # one tissue-level sample in one layer
     valid = np.ones((4, 4), dtype=bool)
     valid[0, 0] = False
-    clear = controls.clearance(layers, valid, 64)
+    clear = controls.clearance(layers, valid, 64, measured=np.ones_like(layers, dtype=bool))
     assert not clear[1, 2] and not clear[0, 0] and clear.sum() == 14
 
 
@@ -261,3 +267,20 @@ def test_select_windows_takes_the_best_non_overlapping_allowed_windows():
     assert controls.select_windows(score, allowed, size=128, step=16, count=1, exclude=[], margin=0) == []
     with pytest.raises(ValueError, match="same shape"):
         controls.select_windows(score, allowed[:, :5], size=16, step=16, count=1, exclude=[], margin=0)
+
+
+@pytest.mark.parametrize("bad_layer", range(19))
+def test_both_guards_and_all_interior_layers_need_support(bad_layer):
+    layers = np.zeros((19, 2, 2), np.uint8)
+    measured = np.ones_like(layers, bool)
+    measured[bad_layer, 0, 0] = False
+    assert controls.clearance(layers, np.ones((2, 2), bool), 72, measured=measured).tolist() == [
+        [False, True],
+        [True, True],
+    ]
+
+
+def test_flat_and_nonfinite_profiles_are_unevaluable():
+    for profile in (np.zeros(31), np.full(31, 50.0), np.full(31, np.nan), np.arange(31)):
+        with pytest.raises(controls.UnevaluableProfile):
+            controls.face_fall(profile, np.arange(-15, 16))

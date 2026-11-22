@@ -163,7 +163,7 @@ def run_driver(
 ) -> dict[str, Any]:
     """Run one driver command inside HerculeX's interpreter and return its report.
 
-    The driver's source is passed with ``-c`` and the checkout is the working directory, which
+    The driver's source is passed on stdin and the checkout is the working directory, which
     is how ``./run.sh MODULE`` makes HerculeX's modules importable.
     """
     work_dir = Path(work_dir)
@@ -176,10 +176,13 @@ def run_driver(
         json.dumps({**request, "command": command, "report_path": str(report_path)}, indent=1, sort_keys=True),
         encoding="utf-8",
     )
-    source = Path(herculex_driver.__file__).read_text(encoding="utf-8")
-    with open(work_dir / f"{command}.log", "w", encoding="utf-8") as log:
+    with (
+        Path(herculex_driver.__file__).open("rb") as source,
+        open(work_dir / f"{command}.log", "w", encoding="utf-8") as log,
+    ):
         child = subprocess.Popen(
-            [str(python), "-c", source, str(request_path)],
+            [str(python), "-", str(request_path)],
+            stdin=source,
             cwd=str(herculex_root),
             env=dict(env),
             stdout=subprocess.PIPE,
@@ -250,7 +253,15 @@ def check_preflight(report: dict[str, Any], *, data_root: Path, declared: Mappin
         raise GuardError(f"HerculeX's C kernels were not all built before the fetch: {report.get('c_kernels_built')}")
 
 
-def check_units(report: dict[str, Any], *, sample: str, volume: str, unit: str, stage: str) -> None:
+def check_units(
+    report: dict[str, Any],
+    *,
+    sample: str,
+    volume: str,
+    unit: str,
+    stage: str,
+    request: dict[str, Any] | None = None,
+) -> None:
     """A stage touched one scan and one unit, bound to the pinned volume.
 
     ``stage`` is the HerculeX folder the unit lives in: ``"nodes"`` or ``"pieces"``.
@@ -267,6 +278,26 @@ def check_units(report: dict[str, Any], *, sample: str, volume: str, unit: str, 
         raise GuardError(f"units present {report['units_present']}, expected only {unit}")
     if Path(report.get("unit_folder", "")).parts[-4:] != (sample, volume, stage, unit):
         raise GuardError(f"unit folder {report.get('unit_folder')} is not .../{sample}/{volume}/{stage}/{unit}")
+    if stage == "nodes":
+        if request is None:
+            raise GuardError("a frozen CT request is required to verify the node receipt")
+        path = Path(request["data_root"]) / f"stage1_ct_bricks_{unit}.json"
+        out = Path(report["unit_folder"])
+        if not _inside(str(out), Path(request["data_root"]).resolve()):
+            raise GuardError("node payload is outside the bound CT root")
+        try:
+            metadata = herculex_driver.level_metadata(request)
+            receipt, digest = herculex_driver.verify_node_receipt(path, request, metadata, out)
+        except herculex_driver.DriverError as exc:
+            raise GuardError(str(exc)) from exc
+        if (
+            report.get("node_receipt") != receipt
+            or report.get("node_receipt_sha256") != digest
+            or report.get("ct_bricks") != receipt["ct_bricks"]
+        ):
+            raise GuardError(
+                "reported CT identity disagrees with the verified durable node receipt"
+            )
 
 
 def check_floors(preflight: dict[str, Any], *, min_free_gib: float) -> None:

@@ -142,7 +142,7 @@ def test_committed_stage_directory_is_sealed():
 def test_code_digests_cover_stage_and_parity_bound_files():
     digests = stage1.code_file_digests(REPO_ROOT)
     assert set(digests) == set(stage1.STAGE1_CODE_FILES) | set(benchmark.REQUIRED_CODE_FILES)
-    assert len(digests) == 17 and all(len(v) == 64 for v in digests.values())
+    assert len(digests) == 18 and all(len(v) == 64 for v in digests.values())
     # the seven files the hardware parity receipt binds are hashed exactly as that receipt hashes them
     assert {k: digests[k] for k in benchmark.REQUIRED_CODE_FILES} == benchmark.code_file_digests(REPO_ROOT)
 

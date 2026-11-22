@@ -1,12 +1,12 @@
-"""Blinded review bundles and strict 1-to-1 verdict validation (NumPy, Pillow, standard library).
+"""Blinded review bundles and the two-reader Stage 1 advance decision.
 
 The bundle a blind reader receives is one zip holding equally sized, equally scaled, equally
 mapped grayscale panels under random ids, a manifest of those ids, and the scoring instructions.
 What each panel is lives in a separate key file that never enters the bundle. A commitment file
 records the SHA-256 of both, so the key can be shown later to be the one written with the bundle.
 
-A reader's verdict is accepted only if it scores every panel id of the manifest exactly once in
-the fixed schema; only then is the key opened (:func:`unseal_and_score`).
+Each verdict must score every panel ID exactly once. Opening the key requires the full committed
+roster of independent readers and a verified pixel receipt for the same stage and freeze.
 """
 
 from __future__ import annotations
@@ -16,23 +16,28 @@ import io
 import json
 import math
 import secrets
+import unicodedata
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import shapely
+from filelock import FileLock
 from PIL import Image
 
+from . import benchmark, stage1
 from .benchmark import canonical_sha256, load_json_strict
+from .herculex_driver import durable_write
 from .storage import sha256_file
 
 BUNDLE_FORMAT = "vesuvius-lab blinded review bundle"
-BUNDLE_VERSION = 1
+BUNDLE_VERSION = 2
 PANEL_TYPES = ("candidate", "known_text_positive", "blank_papyrus", "air_gap")
 SCORES = (0, 1, 2, 3)
 VERDICT_PANEL_KEYS = ("panel_id", "score", "stroke_regions_norm_xyxy", "notes")
-VERDICT_TOP_KEYS = ("bundle_sha256", "reviewer", "panels")
+VERDICT_TOP_KEYS = ("bundle_sha256", "stage_binding_sha256", "independent", "reviewer", "panels")
 MANIFEST_NAME = "manifest.json"
 README_NAME = "README.txt"
 _ZIP_TIME = (1980, 1, 1, 0, 0, 0)
@@ -48,7 +53,7 @@ For EVERY panel listed in manifest.json give exactly one entry:
 
   {
     "panel_id": "<exact manifest id>",
-    "score": 0,
+    "score": 2,
     "stroke_regions_norm_xyxy": [[0.12, 0.34, 0.56, 0.48]],
     "notes": "..."
   }
@@ -64,9 +69,13 @@ score of 1 or more, and none for a score of 0.
 
 Return one JSON file:
 
-  {"bundle_sha256": "<SHA-256 of this zip>", "reviewer": "<who you are>", "panels": [ ... ]}
+  {"bundle_sha256": "<SHA-256 of this zip>", "stage_binding_sha256": "<copy from manifest>",
+   "reviewer": "<your independent reader ID>", "independent": true, "panels": [ ... ]}
 
-Do not ask for, open, or infer the key before your verdict has been validated.
+Set independent to true only if you reviewed the panels independently, without access to the key
+or other readers' judgments. Submit your final file for immutable commitment before unsealing.
+
+The issuing team opens the key after the full reader roster has committed.
 """
 
 
@@ -123,6 +132,8 @@ def write_bundle(
     *,
     bundle_id: str,
     pixel_size_um: float,
+    binding: dict[str, str],
+    public_key: str,
 ) -> dict[str, Any]:
     """Write the reader's zip. Returns ``{"sha256", "manifest"}``.
 
@@ -148,6 +159,8 @@ def write_bundle(
         "format": BUNDLE_FORMAT,
         "version": BUNDLE_VERSION,
         "bundle_id": bundle_id,
+        "stage_binding_sha256": canonical_sha256(binding),
+        "decision_public_key": public_key,
         "panel_size_px": [int(height), int(width)],
         "pixel_size_um": float(pixel_size_um),
         "panel_count": len(entries),
@@ -159,7 +172,7 @@ def write_bundle(
     files[README_NAME] = INSTRUCTIONS.encode("utf-8")
     bundle_path = Path(bundle_path)
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_STORED) as archive:
+    with zipfile.ZipFile(bundle_path, "x", compression=zipfile.ZIP_STORED) as archive:
         for name in sorted(files):
             archive.writestr(zipfile.ZipInfo(name, date_time=_ZIP_TIME), files[name])
     return {"sha256": sha256_file(bundle_path), "manifest": manifest}
@@ -169,7 +182,8 @@ def read_bundle(bundle_path: Path) -> dict[str, Any]:
     """Read and verify a bundle: exact file set, panel hashes, and no key material inside."""
     problems: list[str] = []
     try:
-        with zipfile.ZipFile(bundle_path) as archive:
+        raw = Path(bundle_path).read_bytes()
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             names = archive.namelist()
             payload = {name: archive.read(name) for name in names}
     except (OSError, zipfile.BadZipFile) as exc:
@@ -179,14 +193,28 @@ def read_bundle(bundle_path: Path) -> dict[str, Any]:
     if MANIFEST_NAME not in payload:
         raise VerdictError([f"{bundle_path}: no {MANIFEST_NAME}"])
     try:
-        manifest = json.loads(payload[MANIFEST_NAME])
+        manifest = stage1.parse_json_bytes(payload[MANIFEST_NAME])
     except ValueError as exc:
         raise VerdictError([f"{bundle_path}: {MANIFEST_NAME} is not JSON ({exc})"]) from exc
+    if not isinstance(manifest, dict):
+        raise VerdictError(["bundle manifest must be an object"])
     if manifest.get("format") != BUNDLE_FORMAT or manifest.get("version") != BUNDLE_VERSION:
         problems.append(f"unsupported bundle format {manifest.get('format')!r} v{manifest.get('version')!r}")
     entries = manifest.get("panels")
     if not isinstance(entries, list) or not entries:
         raise VerdictError([*problems, "manifest lists no panels"])
+    if not all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("panel_id"), str)
+        and entry.get("file") == f"panels/{entry['panel_id']}.png"
+        for entry in entries
+    ):
+        raise VerdictError(["invalid public panel entry"])
+    if manifest.get("panel_count") != len(entries) or any(
+        not isinstance(manifest.get(k), str) or not stage1._HEX64.fullmatch(manifest[k])
+        for k in ("stage_binding_sha256", "decision_public_key")
+    ):
+        raise VerdictError(["invalid public panel count, stage binding or decision public key"])
     ids = [entry.get("panel_id") for entry in entries]
     if len(set(ids)) != len(ids):
         problems.append("manifest panel ids are not unique")
@@ -201,7 +229,7 @@ def read_bundle(bundle_path: Path) -> dict[str, Any]:
             problems.append(f"panel {entry.get('panel_id')}: image does not match its manifest hash")
     if problems:
         raise VerdictError(problems)
-    return {"sha256": sha256_file(Path(bundle_path)), "manifest": manifest, "panel_ids": ids}
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "manifest": manifest, "panel_ids": ids}
 
 
 def write_key(
@@ -220,6 +248,9 @@ def write_key(
     for entry in entries:
         if entry.get("panel_type") not in PANEL_TYPES:
             raise ValueError(f"panel {entry.get('panel_id')}: unknown panel_type {entry.get('panel_type')!r}")
+    binding = {k: (extra or {}).get(k) for k in ("stage_id", "freeze_digest")}
+    if canonical_sha256(binding) != bundle["manifest"]["stage_binding_sha256"]:
+        raise VerdictError(["key stage/freeze binding differs from the bundle"])
     key = {
         "note": "Sealed. Open only after every blind verdict has passed verdict-validate.",
         "bundle_sha256": bundle["sha256"],
@@ -231,6 +262,8 @@ def write_key(
     key_path.parent.mkdir(parents=True, exist_ok=True)
     key_path.write_text(json.dumps(key, indent=1, sort_keys=True, allow_nan=False), encoding="utf-8")
     commitment = {
+        **binding,
+        "run_id": key["run_id"],
         "bundle_sha256": bundle["sha256"],
         "bundle_id": bundle["manifest"]["bundle_id"],
         "key_sha256": sha256_file(key_path),
@@ -271,6 +304,10 @@ def check_verdict(verdict: Any, bundle: dict[str, Any]) -> list[str]:
         return ["verdict must be a JSON object"]
     if sorted(verdict) != sorted(VERDICT_TOP_KEYS):
         problems.append(f"verdict keys must be exactly {list(VERDICT_TOP_KEYS)}, got {sorted(verdict)}")
+    if verdict.get("independent") is not True:
+        problems.append("the reader must attest independent review")
+    if verdict.get("stage_binding_sha256") != bundle["manifest"]["stage_binding_sha256"]:
+        problems.append("verdict stage/freeze binding mismatch")
     if verdict.get("bundle_sha256") != bundle["sha256"]:
         problems.append(
             f"bundle_sha256 {verdict.get('bundle_sha256')!r} is not this bundle's {bundle['sha256']}"
@@ -316,29 +353,62 @@ def check_verdict(verdict: Any, bundle: dict[str, Any]) -> list[str]:
     return problems
 
 
-def validate_verdict(bundle_path: Path, verdict_path: Path) -> dict[str, Any]:
-    """Validate a verdict file 1-to-1 against a bundle; returns the validation receipt.
-
-    Raises :class:`VerdictError` listing every problem. Reads the bundle and the verdict only.
-    """
-    bundle = read_bundle(bundle_path)
+def _validated(bundle, raw):
     try:
-        verdict = load_json_strict(Path(verdict_path))
-    except Exception as exc:
-        raise VerdictError([f"{verdict_path}: {exc}"]) from exc
+        verdict = stage1.parse_json_bytes(raw)
+    except ValueError as exc:
+        raise VerdictError([f"invalid verdict JSON: {exc}"]) from exc
     problems = check_verdict(verdict, bundle)
     if problems:
         raise VerdictError(problems)
-    return {
+    receipt = {
         "validated": True,
         "bundle_sha256": bundle["sha256"],
-        "bundle_id": bundle["manifest"].get("bundle_id"),
+        "bundle_id": bundle["manifest"]["bundle_id"],
+        "stage_binding_sha256": bundle["manifest"]["stage_binding_sha256"],
         "panel_count": len(bundle["panel_ids"]),
-        "verdict_sha256": sha256_file(Path(verdict_path)),
+        "verdict_sha256": hashlib.sha256(raw).hexdigest(),
         "verdict_canonical_sha256": canonical_sha256(verdict),
         "reviewer": verdict["reviewer"],
-        "validated_utc": datetime.now(UTC).isoformat(),
     }
+    return verdict, receipt
+
+
+def validate_verdict(bundle_path, verdict_path):
+    return _validated(read_bundle(bundle_path), Path(verdict_path).read_bytes())[1]
+
+
+def _reader_id(name):
+    return unicodedata.normalize("NFKC", name).strip().casefold()
+
+
+def _ledger(bundle_path, bundle):
+    return Path(bundle_path).parent / ("reader-commits-" + bundle["sha256"])
+
+
+def write_immutable(path, raw):
+    if path.exists():
+        if path.read_bytes() != raw:
+            raise VerdictError([f"immutable commitment differs: {path.name}"])
+    else:
+        durable_write(path, raw)
+
+
+def commit_verdict(bundle_path, verdict_path):
+    """Persist the exact validated bytes once under the normalized reader ID, before unsealing."""
+    bundle = read_bundle(bundle_path)
+    raw = Path(verdict_path).read_bytes()
+    verdict, receipt = _validated(bundle, raw)
+    ledger = _ledger(bundle_path, bundle)
+    ledger.mkdir(exist_ok=True)
+    name = canonical_sha256(_reader_id(verdict["reviewer"])) + ".verdict"
+    with FileLock(str(ledger / "review.lock")):
+        snapshot = ledger / name
+        if (ledger / "roster.json").exists() and not snapshot.exists():
+            raise VerdictError(["reader roster already sealed"])
+        write_immutable(snapshot, raw)
+        write_immutable(snapshot.with_suffix(".sha256"), receipt["verdict_sha256"].encode())
+    return {**receipt, "committed_file": str(snapshot)}
 
 
 # ------------------------------------------------------------------------------------------
@@ -375,7 +445,18 @@ def localization(regions: list[list[float]], grid: dict[str, Any]) -> dict[str, 
         marked |= ((centre >= y0) & (centre <= y1))[:, None] & ((centre >= x0) & (centre <= x1))[None, :]
     ink = np.asarray(grid["ink_px"], dtype=np.float64)
     blank = np.asarray(grid["blank_px"], dtype=np.float64)
+    tp, fp = float(ink[marked].sum()), float(blank[marked].sum())
+    precision = tp / (tp + fp) if tp + fp else None
+    prevalence = ink.sum() / (ink.sum() + blank.sum()) if ink.sum() and blank.sum() else None
     return {
+        "box_union_area": float(
+            shapely.union_all([shapely.box(*bounds) for bounds in regions]).area
+        ),
+        "precision": precision,
+        "iou": tp / (ink.sum() + fp) if ink.sum() else None,
+        "enrichment": float(precision / prevalence)
+        if precision is not None and prevalence is not None
+        else None,
         "marked_cell_share": float(marked.mean()),
         "labelled_ink_px": int(ink.sum()),
         "labelled_blank_px": int(blank.sum()),
@@ -470,6 +551,32 @@ def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[s
         "median share of labelled ink inside the reader's boxes, over fitted-mesh panels scored as "
         f"text, must be >= {criteria['candidate_min_median_ink_recall']}",
     )
+    if "localization" in criteria:
+        bounds = criteria["localization"]
+        for kind in ("known_text_positive", "candidate"):
+            called = [
+                r
+                for r in rows
+                if r["panel_type"] == kind and r["score"] >= criteria["text_score_min"]
+            ]
+            passed = []
+            for r in called:
+                loc = r.get("localization", {})
+                specific = (
+                    all(
+                        loc.get(k) is not None and loc[k] >= bounds["min_" + k]
+                        for k in ("ink_recall", "precision", "iou", "enrichment")
+                    )
+                    and loc["box_union_area"] <= bounds["max_box_union_area"]
+                )
+                r["localized"] = bool(specific)
+                passed.append(specific)
+            check(
+                kind + "_spatial_localization",
+                sum(passed),
+                all(passed) if called else None,
+                "every panel called text must meet all four localization minima and the union box-area cap",
+            )
     gating = [c for c in checks if c["gating"]]
     return {
         "reviewer": verdict["reviewer"],
@@ -482,28 +589,108 @@ def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[s
 
 
 def unseal_and_score(
-    bundle_path: Path,
-    verdict_path: Path,
-    key_path: Path,
-    commitment_path: Path,
-    criteria: dict[str, Any],
-) -> dict[str, Any]:
-    """Validate first; only a valid verdict opens the key. Then check the key and score.
-
-    The key file is not read at all unless validation passes, and it must be the key the
-    commitment recorded for this bundle.
-    """
-    receipt = validate_verdict(bundle_path, verdict_path)
+    bundle_path, verdict_paths, key_path, commitment_path, manifest, freeze, pixel_path
+):
+    """Freeze the complete roster and verify public evidence before the first read of the key."""
+    bundle = read_bundle(bundle_path)
+    binding = {k: freeze[k] for k in ("stage_id", "freeze_digest")}
+    review = manifest["blind_review"]
+    paths = [verdict_paths] if isinstance(verdict_paths, (Path, str)) else verdict_paths
+    if len(paths) < max(2, review["min_independent_readers"]):
+        raise VerdictError(
+            ["at least two distinct independently committed readers are required before unsealing"]
+        )
+    if (
+        manifest["stage_id"] != binding["stage_id"]
+        or canonical_sha256(binding) != bundle["manifest"]["stage_binding_sha256"]
+        or canonical_sha256(manifest) != freeze["files"]["manifest.json"]
+        or canonical_sha256({k: v for k, v in freeze.items() if k != "freeze_digest"})
+        != binding["freeze_digest"]
+    ):
+        raise VerdictError(["bundle stage/freeze binding mismatch"])
     commitment = load_json_strict(Path(commitment_path))
-    problems = []
-    if commitment.get("bundle_sha256") != receipt["bundle_sha256"]:
-        problems.append("commitment was written for a different bundle")
-    if commitment.get("key_sha256") != sha256_file(Path(key_path)):
-        problems.append("key file does not match the SHA-256 committed when the bundle was written")
-    if problems:
-        raise VerdictError(problems)
-    key = load_json_strict(Path(key_path))
-    if key.get("bundle_sha256") != receipt["bundle_sha256"]:
-        raise VerdictError(["key was written for a different bundle"])
-    verdict = load_json_strict(Path(verdict_path))
-    return {"validation": receipt, "result": score_verdict(key, verdict, criteria)}
+    if (
+        any(commitment.get(k) != v for k, v in binding.items())
+        or commitment.get("bundle_sha256") != bundle["sha256"]
+        or commitment.get("bundle_id") != bundle["manifest"]["bundle_id"]
+        or commitment.get("panel_count") != len(bundle["panel_ids"])
+    ):
+        raise VerdictError(["commitment belongs to a different bundle, stage or freeze"])
+    receipt, pixel, receipt_hash = stage1.verify_pixel_receipt(
+        pixel_path, manifest, freeze, bundle, commitment
+    )
+    ledger = _ledger(bundle_path, bundle)
+    if not ledger.is_dir():
+        raise VerdictError(["first commit independent verdicts with verdict-validate"])
+    votes, roster = {}, {}
+    with FileLock(str(ledger / "review.lock")):
+        for path in paths:
+            raw = Path(path).read_bytes()
+            vote, valid = _validated(bundle, raw)
+            reader = _reader_id(vote["reviewer"])
+            snapshot = ledger / (canonical_sha256(reader) + ".verdict")
+            if reader in roster or not snapshot.is_file() or snapshot.read_bytes() != raw:
+                raise VerdictError(
+                    ["expected distinct readers with matching immutable verdict files"]
+                )
+            if snapshot.with_suffix(".sha256").read_text() != valid["verdict_sha256"]:
+                raise VerdictError(["committed verdict SHA-256 mismatch"])
+            votes[reader], roster[reader] = vote, valid["verdict_sha256"]
+        if len(roster) != len(list(ledger.glob("*.verdict"))):
+            raise VerdictError(["supply the entire committed reader roster"])
+        roster_bytes = benchmark.canonical_json_bytes(
+            {"bundle_sha256": bundle["sha256"], **binding, "readers": roster}
+        )
+        # The issuing run remembers its roster even if the public ZIP is copied to another directory.
+        run_roster = Path(pixel_path).with_name("blind_unseal_roster.json")
+        with FileLock(str(run_roster) + ".lock"):
+            write_immutable(run_roster, roster_bytes)
+            write_immutable(ledger / "roster.json", roster_bytes)
+    raw = Path(key_path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != commitment["key_sha256"]:
+        raise VerdictError(["key file does not match the SHA-256 committed for the bundle"])
+    key = stage1.parse_json_bytes(raw)
+    if any(
+        key.get(k) != commitment[k] for k in (*binding, "bundle_id", "bundle_sha256", "run_id")
+    ) or sorted(p["panel_id"] for p in key["panels"]) != sorted(bundle["panel_ids"]):
+        raise VerdictError(["key stage/freeze, run, bundle or panels mismatch"])
+    criteria = review["reader_criteria"]
+    primary = criteria["primary_model"]
+    models = [primary, *criteria["companion_models"]]
+    if any(
+        p.get("model") not in models or p.get("panel_type") not in PANEL_TYPES
+        for p in key["panels"]
+    ):
+        raise VerdictError(["undeclared model or panel type in the key"])
+    readers = {}
+    for reader, vote in sorted(votes.items()):
+        scores = {
+            model: score_verdict(
+                {"panels": [p for p in key["panels"] if p["model"] == model]}, vote, criteria
+            )
+            for model in models
+        }
+        readers[reader] = {
+            "verdict_sha256": roster[reader],
+            "by_model": scores,
+            "passed": scores[primary]["all_gating_criteria_passed"],
+        }
+    passed = sum(r["passed"] for r in readers.values())
+    return {
+        **binding,
+        "schema": "stage1-advance-v2",
+        "run_id": receipt["run_id"],
+        "bundle_sha256": bundle["sha256"],
+        "key_sha256": commitment["key_sha256"],
+        "pixel_receipt_sha256": receipt_hash,
+        "decision_public_key": bundle["manifest"]["decision_public_key"],
+        "metrics_sha256": receipt["metrics_sha256"],
+        "pixel_gates": pixel,
+        "readers": readers,
+        "roster_sha256": hashlib.sha256(roster_bytes).hexdigest(),
+        "primary_model": primary,
+        "passing_readers": passed,
+        "required_readers": review["min_independent_readers"],
+        "advance": pixel["all_gating_criteria_passed"]
+        and passed >= review["min_independent_readers"],
+    }
