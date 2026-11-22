@@ -8,7 +8,7 @@ import os
 import shutil
 import tomllib
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -100,7 +100,7 @@ def sha256_file(path: Path) -> str:
 
 def write_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
     enriched = {
-        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+        "recorded_at_utc": datetime.now(UTC).isoformat(),
         **payload,
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)

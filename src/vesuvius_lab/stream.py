@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -66,7 +65,7 @@ def _open_s3_zarr_group(s3_url: str, region: str) -> Any:
 
         store = FsspecStore(fs=fs, path=clean_path, read_only=True)
         return zarr.open_group(store=store, mode="r")
-    except Exception:
+    except (ImportError, AttributeError, TypeError, ValueError):
         # Zarr v2 fallback
         mapper = fs.get_mapper(clean_path)
         return zarr.open_group(store=mapper, mode="r")
