@@ -98,8 +98,13 @@ def test_storage_rejects_c_drive_repo_root_and_nan_thresholds(
 
     with pytest.raises(ValueError, match="inside the git repository"):
         validate_workstation_data_root(REPO_ROOT / "data", os_name="posix")
-    with pytest.raises(ValueError, match="points to C:"):
+    with pytest.raises(ValueError, match="outside approved workstation data root"):
         validate_workstation_data_root(Path("C:/some_data_dir"), os_name="nt")
+    with pytest.raises(ValueError, match="outside approved workstation data root"):
+        validate_workstation_data_root(Path("E:/other"), os_name="nt")
+    assert validate_workstation_data_root(Path("D:/vesuvius_data"), os_name="nt") == Path(
+        "D:/vesuvius_data"
+    ).resolve()
 
     monkeypatch.setenv("VESUVIUS_DATA_DIR", str(REPO_ROOT / "bad_data"))
     with pytest.raises(ValueError, match="inside the git repository"):

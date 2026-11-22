@@ -215,21 +215,24 @@ def main(argv: list[str] | None = None) -> int:
     fp16_tol = runner.PARITY_FP16_TOLERANCES
 
     manifest, freeze = benchmark.load_frozen_manifest(args.manifest)
+    git_state = benchmark.git_freeze_state(args.manifest)
     villa_commit = verify_villa_commit(args.villa_src)
     unknown = [m for m in args.models if m not in manifest["checkpoints"]]
     if unknown:
         raise SystemExit(f"unknown models {unknown}; registry has {sorted(manifest['checkpoints'])}")
     model_names = args.models or list(manifest["checkpoints"])
 
-    imported_module_paths = [
-        Path(mod.__file__)
-        for mod in (benchmark, catalog, fi, metrics, storage)
-        if getattr(mod, "__file__", None)
-    ]
+    expected_code_paths = {
+        "scripts/colab_villa_parity_check.py": Path(__file__),
+        "scripts/colab_blackwell_baseline.py": Path(runner.__file__),
+        "src/vesuvius_lab/benchmark.py": Path(benchmark.__file__),
+        "src/vesuvius_lab/catalog.py": Path(catalog.__file__),
+        "src/vesuvius_lab/flat_inference.py": Path(fi.__file__),
+        "src/vesuvius_lab/metrics.py": Path(metrics.__file__),
+        "src/vesuvius_lab/storage.py": Path(storage.__file__),
+    }
     checkout_root = benchmark.verify_single_checkout(
-        args.manifest,
-        runner_path=Path(__file__),
-        module_paths=imported_module_paths,
+        args.manifest, expected_paths=expected_code_paths
     )
     code_digests = benchmark.code_file_digests(checkout_root)
 
@@ -239,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "benchmark_id": manifest["benchmark_id"],
                     "freeze_digest": freeze["freeze_digest"],
+                    "freeze_git_state": git_state,
                     "villa_commit": villa_commit,
                     "code_sha256": code_digests,
                     "models": model_names,
@@ -252,6 +256,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     runner.check_workstation_guard()
+    if git_state["state"] != "committed":
+        raise SystemExit(
+            f"Refusing to run pre-holdout parity check on {git_state['state']!r} checkout.\n"
+            f"{git_state['detail']}\n"
+            "Commit all code and FREEZE.json before generating parity_receipt.json."
+        )
     out_dir = args.out_dir.resolve()
     ckpt_dir = args.checkpoint_dir.resolve()
     runner.check_target_free_space_before_mkdir([out_dir, ckpt_dir], args.min_free_gb)
@@ -378,6 +388,8 @@ def main(argv: list[str] | None = None) -> int:
     receipt = {
         "benchmark_id": manifest["benchmark_id"],
         "freeze_digest": freeze["freeze_digest"],
+        "freeze_git_state": git_state,
+        "repo_head": git_state["head"],
         "villa_commit": villa_commit,
         "code_sha256": code_digests,
         "seed": args.seed,

@@ -430,16 +430,22 @@ def test_audit_hardening_guards(runner: ModuleType, tmp_path: Path, capsys) -> N
                         "passed": True,
                         "diffs": {
                             "depth_fusion_max_abs": 1e-7,
+                            "depth_fusion_mean_abs": 1e-8,
                             "logits_max_abs": 1e-6,
+                            "logits_mean_abs": 1e-7,
                             "probs_max_abs": 1e-7,
+                            "probs_mean_abs": 1e-8,
                         },
                     },
                     "deployment_amp": {
                         "passed": True,
                         "diffs": {
                             "depth_fusion_max_abs": 1e-4,
+                            "depth_fusion_mean_abs": 1e-5,
                             "logits_max_abs": 5e-4,
+                            "logits_mean_abs": 5e-5,
                             "probs_max_abs": 1e-4,
+                            "probs_mean_abs": 1e-5,
                         },
                     },
                 }
@@ -494,6 +500,159 @@ def test_audit_hardening_guards(runner: ModuleType, tmp_path: Path, capsys) -> N
         lambda r: r["code_sha256"].update({"scripts/colab_blackwell_baseline.py": "b" * 64}),
         "code_sha256",
     )
+    assert_receipt_rejected(
+        lambda r: r["models"]["ink_9um"]["fp32"]["diffs"].update(logits_mean_abs=1.0),
+        "exceeds logits_max_abs",
+    )
+    assert_receipt_rejected(
+        lambda r: r["models"]["ink_9um"]["fp32"]["diffs"].pop("logits_mean_abs"),
+        "logits_mean_abs is missing",
+    )
+    # Non-finite mean_abs passed directly to _verify_parity_mode_report is also rejected.
+    bad_mode = good_receipt()["models"]["ink_9um"]["fp32"]
+    bad_mode["diffs"]["logits_mean_abs"] = float("inf")
+    with pytest.raises(ValueError, match="finite non-negative"):
+        runner._verify_parity_mode_report(
+            "fp32",
+            bad_mode,
+            runner.PARITY_FP32_TOLERANCES,
+            receipt_path=receipt_path,
+            model_name="ink_9um",
+        )
+
+
+def test_gpu_mismatch_blocks_before_s3_preflight_and_preflight_checks_pinned_level(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    manifest = json.loads((CROSS_SCROLL_V2 / "manifest.json").read_text(encoding="utf-8"))
+    freeze = json.loads((CROSS_SCROLL_V2 / "FREEZE.json").read_text(encoding="utf-8"))
+    code_hashes = runner.benchmark.code_file_digests(REPO_ROOT)
+
+    # 1. Preflight must reject a live label level != frozen pinned level before reading pixels.
+    seg = manifest["tiers"]["quantitative_never_seen"]["segments"][0]
+    read_calls: list[str] = []
+
+    class FakeArr:
+        shape = (28, 4220, 4760)
+
+        def __getitem__(self, _idx):
+            read_calls.append("read")
+            return 0
+
+    fake_zarr = types.SimpleNamespace(__version__="3.1.0")
+    monkeypatch.setitem(sys.modules, "zarr", fake_zarr)
+    monkeypatch.setattr(runner, "open_s3_array", lambda _u, _c="": FakeArr())
+    monkeypatch.setattr(
+        runner, "label_levels", lambda _u: {"0": (8440, 9520), "1": (4220, 4760), "2": (2110, 2380)}
+    )
+    with pytest.raises(RuntimeError, match="preflight: picked label level '1' != frozen inventory level '2'"):
+        runner.preflight_runtime_and_s3([("quantitative_never_seen", seg)], manifest)
+
+    # 2. Mismatched live GPU must abort BEFORE preflight_runtime_and_s3 is ever called.
+    monkeypatch.setattr(runner, "check_workstation_guard", lambda **_kw: None)
+    monkeypatch.setattr(
+        runner.benchmark,
+        "git_freeze_state",
+        lambda _p: {
+            "state": "committed",
+            "head": "a" * 40,
+            "top_level": str(REPO_ROOT),
+            "benchmark_clean": True,
+            "repo_clean": True,
+            "detail": "",
+        },
+    )
+    monkeypatch.setattr(runner, "check_target_free_space_before_mkdir", lambda _t, _m: {})
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda _i: "NVIDIA T4",
+        ),
+        device=lambda name: types.SimpleNamespace(type=name),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    preflight_called = False
+
+    def boom(*_args, **_kwargs):
+        nonlocal preflight_called
+        preflight_called = True
+        raise AssertionError("preflight must not run before GPU match")
+
+    monkeypatch.setattr(runner, "preflight_runtime_and_s3", boom)
+    receipt_path = tmp_path / "parity.json"
+    receipt_path.write_text(
+        json.dumps(
+            {
+                "all_passed": True,
+                "villa_commit": runner.VILLA_PINNED_COMMIT,
+                "freeze_digest": freeze["freeze_digest"],
+                "code_sha256": code_hashes,
+                "environment": {
+                    "device": "cuda",
+                    "gpu": "NVIDIA RTX PRO 6000 Blackwell",
+                    "cudnn_deterministic": True,
+                    "cudnn_benchmark": False,
+                    "cuda_matmul_allow_tf32": False,
+                    "cudnn_allow_tf32": False,
+                },
+                "models": {
+                    "ink_9um": {
+                        "passed": True,
+                        "effective_amp": "fp16",
+                        "replay_match": True,
+                        "replay_run1_sha256": "1" * 64,
+                        "replay_run2_sha256": "1" * 64,
+                        "checkpoint_sha256": manifest["checkpoints"]["ink_9um"]["sha256"],
+                        "fp32": {
+                            "passed": True,
+                            "diffs": {
+                                "depth_fusion_max_abs": 1e-7,
+                                "depth_fusion_mean_abs": 1e-8,
+                                "logits_max_abs": 1e-6,
+                                "logits_mean_abs": 1e-7,
+                                "probs_max_abs": 1e-7,
+                                "probs_mean_abs": 1e-8,
+                            },
+                        },
+                        "deployment_amp": {
+                            "passed": True,
+                            "diffs": {
+                                "depth_fusion_max_abs": 1e-4,
+                                "depth_fusion_mean_abs": 1e-5,
+                                "logits_max_abs": 5e-4,
+                                "logits_mean_abs": 5e-5,
+                                "probs_max_abs": 1e-4,
+                                "probs_mean_abs": 1e-5,
+                            },
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="Target GPU mismatch"):
+        runner.main(
+            [
+                "--manifest",
+                str(CROSS_SCROLL_V2 / "manifest.json"),
+                "--expected-freeze-digest",
+                freeze["freeze_digest"],
+                "--expected-commit",
+                "a" * 40,
+                "--parity-receipt",
+                str(receipt_path),
+                "--models",
+                "ink_9um",
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--checkpoint-dir",
+                str(tmp_path / "ckpt"),
+            ]
+        )
+    assert not preflight_called
 
 
 def test_admission_gate_blocks_missing_pins_before_s3(

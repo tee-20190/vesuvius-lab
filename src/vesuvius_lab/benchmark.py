@@ -473,25 +473,36 @@ def code_file_digests(repo_root: str | Path) -> dict[str, str]:
 def verify_single_checkout(
     benchmark_dir: str | Path,
     *,
-    runner_path: str | Path,
-    module_paths: Sequence[str | Path],
+    expected_paths: dict[str, str | Path],
 ) -> Path:
-    """Confirm the manifest, runner script, and all imported scoring modules live in one checkout."""
+    """Confirm the manifest, runner, and imported scoring modules resolve to their EXACT tracked files.
+
+    Checking exact file identity (rather than directory containment) prevents an untracked
+    non-editable wheel inside ``.venv/Lib/site-packages`` from masquerading as the canonical
+    ``src/`` files in the same git checkout.
+    """
     git_state = git_freeze_state(benchmark_dir)
     top_level_str = git_state.get("top_level")
     if not top_level_str:
         raise FreezeError(f"cannot determine git checkout root for {benchmark_dir}")
     top_level = Path(top_level_str).resolve()
     resolved_bench = resolve_benchmark_dir(benchmark_dir).resolve()
-    checks = [("benchmark_dir", resolved_bench), ("runner", Path(runner_path).resolve())]
-    checks.extend((f"module:{Path(p).name}", Path(p).resolve()) for p in module_paths)
-    outside = [
-        f"{label}={path}" for label, path in checks if not path.is_relative_to(top_level)
-    ]
-    if outside:
+    if not resolved_bench.is_relative_to(top_level):
         raise FreezeError(
-            f"executing code does not match the manifest's git checkout ({top_level}): "
-            + ", ".join(outside)
+            f"benchmark directory {resolved_bench} lies outside git root {top_level}"
+        )
+    mismatches: list[str] = []
+    for rel, actual in sorted(expected_paths.items()):
+        expected_file = (top_level / rel).resolve()
+        actual_file = Path(actual).resolve()
+        if not expected_file.is_file():
+            mismatches.append(f"{rel}: expected tracked file missing at {expected_file}")
+        elif actual_file != expected_file:
+            mismatches.append(f"{rel}: loaded from {actual_file}, expected {expected_file}")
+    if mismatches:
+        raise FreezeError(
+            f"executing code does not resolve to the exact tracked files in {top_level}: "
+            + "; ".join(mismatches)
         )
     return top_level
 

@@ -15,6 +15,7 @@ from typing import Any
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "storage.toml"
 REPO_ROOT = Path(__file__).resolve().parents[2].resolve()
+APPROVED_WINDOWS_DATA_ROOT = Path("D:/vesuvius_data")
 SUBDIRS = ("cache", "catalog", "checkpoints", "outputs", "slices")
 
 
@@ -30,7 +31,7 @@ class StorageConfig:
 
 
 def validate_workstation_data_root(data_root: Path, *, os_name: str | None = None) -> Path:
-    """Refuse Windows workstation data roots on ``C:`` or inside the git repository."""
+    """Enforce that workstation data lives strictly inside ``D:\\vesuvius_data`` (never repo/other drives)."""
     resolved = Path(data_root).resolve()
     is_windows = (os_name if os_name is not None else os.name) == "nt"
     if resolved == REPO_ROOT or resolved.is_relative_to(REPO_ROOT):
@@ -38,11 +39,13 @@ def validate_workstation_data_root(data_root: Path, *, os_name: str | None = Non
             f"data_root {resolved} lies inside the git repository {REPO_ROOT}; "
             "all data and outputs must live outside the repo (INVARIANTS.md rule 1)."
         )
-    if is_windows and resolved.drive.upper() == "C:":
-        raise ValueError(
-            f"data_root {resolved} points to C:; on Windows all data must live on D: "
-            "(AGENTS.md / INVARIANTS.md)."
-        )
+    if is_windows:
+        approved = APPROVED_WINDOWS_DATA_ROOT.resolve()
+        if resolved != approved and not resolved.is_relative_to(approved):
+            raise ValueError(
+                f"data_root {resolved} is outside approved workstation data root {approved}; "
+                "on Windows all data must live under D:\\vesuvius_data (AGENTS.md / INVARIANTS.md)."
+            )
     return resolved
 
 

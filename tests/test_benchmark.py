@@ -357,12 +357,27 @@ def test_inventory_digest_code_digests_and_single_checkout(tmp_path: Path) -> No
     with pytest.raises(FreezeError, match="missing required scoring/inference files"):
         code_file_digests(tmp_path)
 
-    # Split-checkout (runner or module outside manifest git root) must fail.
-    with pytest.raises(FreezeError, match="executing code does not match"):
+    # Split-checkout (runner outside manifest git root) AND untracked .venv site-packages module
+    # inside the same checkout must both fail exact tracked-file identity check.
+    with pytest.raises(FreezeError, match="does not resolve to the exact tracked files"):
         verify_single_checkout(
             CROSS_SCROLL_V2,
-            runner_path=tmp_path / "foreign_runner.py",
-            module_paths=[REPO_ROOT / "src" / "vesuvius_lab" / "metrics.py"],
+            expected_paths={
+                "scripts/colab_blackwell_baseline.py": tmp_path / "foreign_runner.py",
+                "src/vesuvius_lab/metrics.py": REPO_ROOT / "src" / "vesuvius_lab" / "metrics.py",
+            },
+        )
+    with pytest.raises(FreezeError, match="does not resolve to the exact tracked files"):
+        verify_single_checkout(
+            CROSS_SCROLL_V2,
+            expected_paths={
+                "src/vesuvius_lab/metrics.py": REPO_ROOT
+                / ".venv"
+                / "Lib"
+                / "site-packages"
+                / "vesuvius_lab"
+                / "metrics.py",
+            },
         )
 
 

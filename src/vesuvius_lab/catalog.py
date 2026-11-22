@@ -74,6 +74,32 @@ HIGHER_RES_NON_PRIZE_VOLUMES: dict[tuple[str, str], float] = {
     ("PHerc0846A", "20260319102732"): 2.403,
 }
 
+# Official AWS Open Data CT OME-Zarr URLs for all 21 eligible prize (sample_id, volume_id) pairs,
+# verified from live metadata_raw.json on PRIZE_LISTS_VERIFIED.
+PRIZE_ELIGIBLE_OME_ZARR_URLS: dict[tuple[str, str], str] = {
+    ("PHerc0125", "20250821151825"): "s3://vesuvius-challenge-open-data/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc0175A", "20250521115057"): "s3://vesuvius-challenge-open-data/PHerc0175A/volumes/20250521115057-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc0175B", "20250521125822"): "s3://vesuvius-challenge-open-data/PHerc0175B/volumes/20250521125822-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc0191", "20250821151635"): "s3://vesuvius-challenge-open-data/PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc0211", "20250821151803"): "s3://vesuvius-challenge-open-data/PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc0257", "20250821151750"): "s3://vesuvius-challenge-open-data/PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc0268", "20251110183117"): "s3://vesuvius-challenge-open-data/PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc0358", "20250821151737"): "s3://vesuvius-challenge-open-data/PHerc0358/volumes/20250821151737-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc0483A", "20250521140913"): "s3://vesuvius-challenge-open-data/PHerc0483A/volumes/20250521140913-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc0483B", "20251124083638"): "s3://vesuvius-challenge-open-data/PHerc0483B/volumes/20251124083638-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc0490A", "20250521151210"): "s3://vesuvius-challenge-open-data/PHerc0490A/volumes/20250521151210-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc0490B", "20250521151215"): "s3://vesuvius-challenge-open-data/PHerc0490B/volumes/20250521151215-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc0800", "20250521135224"): "s3://vesuvius-challenge-open-data/PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc0813", "20250821151723"): "s3://vesuvius-challenge-open-data/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc0826", "20250821151701"): "s3://vesuvius-challenge-open-data/PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc0846A", "20250728152254"): "s3://vesuvius-challenge-open-data/PHerc0846A/volumes/20250728152254-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc0846B", "20250804142305"): "s3://vesuvius-challenge-open-data/PHerc0846B/volumes/20250804142305-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc1203", "20250820131727"): "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/",
+    ("PHerc1218", "20250521120456"): "s3://vesuvius-challenge-open-data/PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc1447", "20250521151220"): "s3://vesuvius-challenge-open-data/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr/",
+    ("PHerc1545", "20250821151648"): "s3://vesuvius-challenge-open-data/PHerc1545/volumes/20250821151648-9.362um-1.2m-113keV-masked.zarr/",
+}
+
 _ELIGIBLE_BY_TRACK: dict[str, dict[str, str]] = {
     "first_letters": FIRST_LETTERS_ELIGIBLE_VOLUMES,
     "grand_prize": GRAND_PRIZE_ELIGIBLE_VOLUMES,
@@ -131,40 +157,19 @@ def validate_prize_uri(
     volume_id: str,
     source_url: str,
     track: PrizeTrack,
-    *,
-    expected_ome_zarr_url: str | None = None,
 ) -> None:
-    """Validate ``(sample_id, volume_id)`` eligibility and that ``source_url`` is the CT OME-Zarr."""
+    """Validate ``(sample_id, volume_id)`` eligibility and exact official CT OME-Zarr URL."""
     validate_prize_volume(sample_id, volume_id, track)
-    url = str(source_url or "").strip()
-    prefix = f"s3://vesuvius-challenge-open-data/{sample_id}/volumes/"
-    if not url.startswith(prefix):
+    url = str(source_url or "").strip().rstrip("/")
+    official = PRIZE_ELIGIBLE_OME_ZARR_URLS.get((str(sample_id), str(volume_id)))
+    if official is None:
         raise ValueError(
-            f"{sample_id}/{volume_id}: prize CT source URI {url!r} must be an official "
-            f"CT OME-Zarr under {prefix!r} (not a prediction, surface, or segment asset)"
+            f"{sample_id}/{volume_id}: no pinned official CT OME-Zarr URL on record"
         )
-    rel = url.removeprefix(prefix)
-    forbidden_parts = ("/representations/", "/predictions/", "/surfaces/", "/segments/")
-    if any(part in url for part in forbidden_parts) or not rel.rstrip("/").endswith(".zarr"):
+    if url != official.rstrip("/"):
         raise ValueError(
-            f"{sample_id}/{volume_id}: resolved URI {url!r} is not a CT OME-Zarr volume"
-        )
-    if volume_id not in rel:
-        raise ValueError(
-            f"{sample_id}/{volume_id}: resolved URI {url!r} does not reference volume {volume_id}"
-        )
-    for bad_sample, bad_vol in HIGHER_RES_NON_PRIZE_VOLUMES:
-        if bad_sample == sample_id and bad_vol in url:
-            raise ValueError(
-                f"{sample_id}: resolved URI {url!r} references higher-resolution non-prize "
-                f"volume {bad_vol}"
-            )
-    if expected_ome_zarr_url is not None and url.rstrip("/") != str(expected_ome_zarr_url).rstrip(
-        "/"
-    ):
-        raise ValueError(
-            f"{sample_id}/{volume_id}: resolved URI {url!r} does not match catalog CT "
-            f"OME-Zarr {expected_ome_zarr_url!r}"
+            f"{sample_id}/{volume_id}: resolved URI {source_url!r} does not match the official "
+            f"CT OME-Zarr {official!r}"
         )
 
 

@@ -235,8 +235,11 @@ def test_preview_volume_selection_enforces_prize_track_and_avoids_rescan() -> No
         pixel_size_um=9.362,
         energy_kev=113.0,
         license_name="CC BY-NC 4.0",
-        ome_zarr_url="s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um.zarr/",
-        ome_zarr_path="PHerc1203/volumes/20250820131727-9.362um.zarr/",
+        ome_zarr_url=(
+            "s3://vesuvius-challenge-open-data/PHerc1203/volumes/"
+            "20250820131727-9.362um-1.2m-113keV-masked.zarr/"
+        ),
+        ome_zarr_path="PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/",
         surface_prediction_url=None,
         surface_prediction_path=None,
     )
@@ -263,7 +266,7 @@ def test_preview_volume_selection_enforces_prize_track_and_avoids_rescan() -> No
     with pytest.raises(ValueError, match=r"2\.403 um higher-resolution rescan"):
         _pick_aws_volume(scroll, volume_id="20260319130212", prize_track="grand_prize")
     # validate_prize_uri catches a URI mismatch even if volume_id looks right.
-    with pytest.raises(ValueError, match="does not reference volume"):
+    with pytest.raises(ValueError, match="does not match the official CT OME-Zarr"):
         validate_prize_uri(
             "PHerc1203",
             "20250820131727",
@@ -271,7 +274,7 @@ def test_preview_volume_selection_enforces_prize_track_and_avoids_rescan() -> No
             "grand_prize",
         )
     # Surface-prediction Zarr is rejected as a prize CT OME-Zarr source even with matching volume ID.
-    with pytest.raises(ValueError, match="official CT OME-Zarr"):
+    with pytest.raises(ValueError, match="does not match the official CT OME-Zarr"):
         validate_prize_uri(
             "PHerc1203",
             "20250820131727",
@@ -279,3 +282,13 @@ def test_preview_volume_selection_enforces_prize_track_and_avoids_rescan() -> No
             "20250820131727-surface-m7-L0-th0.2.zarr/",
             "first_letters",
         )
+    # Unlisted CT-looking URL in a tampered cache is also rejected.
+    tampered = VolumeEntry(
+        **{
+            **eligible.__dict__,
+            "ome_zarr_url": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-unlisted.zarr/",
+        }
+    )
+    tampered_scroll = ScrollSummary(**{**scroll.__dict__, "volumes": [tampered]})
+    with pytest.raises(ValueError, match="does not match the official CT OME-Zarr"):
+        _pick_aws_volume(tampered_scroll, prize_track="first_letters")

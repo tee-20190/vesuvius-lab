@@ -671,6 +671,12 @@ def preflight_runtime_and_s3(
         )
     level = manifest["inference"]["surface_volume_level"]
     first_tier, first_seg = segments[0]
+    first_sv_inv = first_seg.get("surface_volume_inventory")
+    if first_sv_inv and str(level) != str(first_sv_inv["level"]):
+        raise RuntimeError(
+            f"preflight: surface volume level {level!r} != frozen inventory level "
+            f"{first_sv_inv['level']!r}"
+        )
     sv_arr = open_s3_array(first_seg["surface_volume_uri"], level)
     _ = np.asarray(sv_arr[0, :1, :1])
     report: dict[str, Any] = {
@@ -685,6 +691,12 @@ def preflight_runtime_and_s3(
             levels = label_levels(f"{base}/inklabels.zarr")
             native_hw = tuple(seg["surface_volume_shape_zyx"][1:])
             lvl, _, _ = fi.pick_label_level(levels, native_hw)
+            pinned_inv = seg["labels"].get("inventory")
+            if pinned_inv and str(lvl) != str(pinned_inv["level"]):
+                raise RuntimeError(
+                    f"preflight: picked label level {lvl!r} != frozen inventory level "
+                    f"{pinned_inv['level']!r}; refusing to probe an unverified label level"
+                )
             lb_arr = open_s3_array(f"{base}/inklabels.zarr", lvl)
             _ = np.asarray(lb_arr[:1, :1])
             report["label_probe_segment"] = f"{tier_name}:{seg['sample_id']}/{seg['long_id']}"
@@ -1425,16 +1437,39 @@ def _verify_parity_mode_report(
     diffs = report.get("diffs")
     if not isinstance(diffs, dict):
         raise TypeError(f"{receipt_path}: model {model_name!r} {mode_name} missing diffs dict")
+    # Every recorded difference (including mean_abs and any extra fields) must be finite and >= 0.
+    for diff_key, diff_val in diffs.items():
+        if (
+            not isinstance(diff_val, (int, float))
+            or isinstance(diff_val, bool)
+            or not math.isfinite(diff_val)
+            or float(diff_val) < 0.0
+        ):
+            raise ValueError(
+                f"{receipt_path}: model {model_name!r} {mode_name}.{diff_key}={diff_val!r} "
+                "must be a finite non-negative number"
+            )
     for metric_key, max_allowed in tolerances.items():
         val = diffs.get(metric_key)
-        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+        if val is None:
             raise ValueError(
-                f"{receipt_path}: model {model_name!r} {mode_name}.{metric_key} is missing or non-finite"
+                f"{receipt_path}: model {model_name!r} {mode_name}.{metric_key} is missing"
             )
-        if val < 0.0 or float(val) > max_allowed:
+        if float(val) > max_allowed:
             raise ValueError(
                 f"{receipt_path}: model {model_name!r} {mode_name}.{metric_key}={val:.3e} "
                 f"exceeds tolerance {max_allowed:.3e}"
+            )
+        mean_key = metric_key.replace("_max_abs", "_mean_abs")
+        mean_val = diffs.get(mean_key)
+        if mean_val is None:
+            raise ValueError(
+                f"{receipt_path}: model {model_name!r} {mode_name}.{mean_key} is missing"
+            )
+        if float(mean_val) > float(val) + 1e-12:
+            raise ValueError(
+                f"{receipt_path}: model {model_name!r} {mode_name}.{mean_key}={mean_val:.3e} "
+                f"exceeds {metric_key}={val:.3e}"
             )
 
 
@@ -1771,17 +1806,18 @@ def main(argv: list[str] | None = None) -> int:
         "frozen_shift_layers": frozen_shift,
         "note": manifest["negative_controls"]["shifted_z"]["limitation"],
     }
-    imported_module_paths = [
-        Path(mod.__file__)
-        for mod in (benchmark, catalog, fi, metrics, storage)
-        if getattr(mod, "__file__", None)
-    ]
+    expected_code_paths = {
+        "scripts/colab_blackwell_baseline.py": Path(__file__),
+        "src/vesuvius_lab/benchmark.py": Path(benchmark.__file__),
+        "src/vesuvius_lab/catalog.py": Path(catalog.__file__),
+        "src/vesuvius_lab/flat_inference.py": Path(fi.__file__),
+        "src/vesuvius_lab/metrics.py": Path(metrics.__file__),
+        "src/vesuvius_lab/storage.py": Path(storage.__file__),
+    }
     checkout_error: str | None = None
     try:
         checkout_root = benchmark.verify_single_checkout(
-            args.manifest,
-            runner_path=Path(__file__),
-            module_paths=imported_module_paths,
+            args.manifest, expected_paths=expected_code_paths
         )
         code_digests = benchmark.code_file_digests(checkout_root)
     except benchmark.FreezeError as exc:
@@ -1872,6 +1908,23 @@ def main(argv: list[str] | None = None) -> int:
             "do not install PyTorch on the Windows workstation's C: drive."
         ) from exc
 
+    # Verify live CUDA GPU matches the pre-holdout parity receipt BEFORE touching S3 or writing.
+    use_cuda = args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available())
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("--device cuda requested but CUDA is unavailable")
+    device = torch.device("cuda" if use_cuda else "cpu")
+    if device.type != "cuda":
+        raise SystemExit(
+            "Sealed evaluation requires a CUDA GPU matching the pre-holdout parity receipt "
+            "(CPU disables FP16 autocast)."
+        )
+    live_gpu = torch.cuda.get_device_name(0)
+    if live_gpu != parity_link["gpu"]:
+        raise SystemExit(
+            f"Target GPU mismatch: live GPU {live_gpu!r} != parity receipt GPU "
+            f"{parity_link['gpu']!r}. Re-run scripts/colab_villa_parity_check.py on this runtime."
+        )
+
     # 3. Early Zarr v3 + S3 preflight BEFORE downloading checkpoints or creating outputs.
     preflight = preflight_runtime_and_s3(segments, manifest)
     print(f"[preflight] ok: zarr {preflight['zarr_version']}", flush=True)
@@ -1888,21 +1941,6 @@ def main(argv: list[str] | None = None) -> int:
     torch.backends.cudnn.benchmark = False
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    use_cuda = args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available())
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise SystemExit("--device cuda requested but CUDA is unavailable")
-    device = torch.device("cuda" if use_cuda else "cpu")
-    if device.type != "cuda":
-        raise SystemExit(
-            "Sealed evaluation requires a CUDA GPU matching the pre-holdout parity receipt "
-            "(CPU disables FP16 autocast)."
-        )
-    live_gpu = torch.cuda.get_device_name(0)
-    if live_gpu != parity_link["gpu"]:
-        raise SystemExit(
-            f"Target GPU mismatch: live GPU {live_gpu!r} != parity receipt GPU "
-            f"{parity_link['gpu']!r}. Re-run scripts/colab_villa_parity_check.py on this runtime."
-        )
     started_utc = datetime.now(UTC).isoformat()
     wall_start = time.perf_counter()
     self_check = upstream_self_check()
