@@ -530,7 +530,8 @@ def test_gpu_mismatch_blocks_before_s3_preflight_and_preflight_checks_pinned_lev
     freeze = json.loads((CROSS_SCROLL_V2 / "FREEZE.json").read_text(encoding="utf-8"))
     code_hashes = runner.benchmark.code_file_digests(REPO_ROOT)
 
-    # 1. Preflight must reject a live label level != frozen pinned level before reading pixels.
+    # 1. Preflight must reject a live label level != frozen pinned level OR missing pins
+    #    BEFORE reading ANY CT or label pixel (zero reads).
     seg = manifest["tiers"]["quantitative_never_seen"]["segments"][0]
     read_calls: list[str] = []
 
@@ -547,8 +548,22 @@ def test_gpu_mismatch_blocks_before_s3_preflight_and_preflight_checks_pinned_lev
     monkeypatch.setattr(
         runner, "label_levels", lambda _u: {"0": (8440, 9520), "1": (4220, 4760), "2": (2110, 2380)}
     )
-    with pytest.raises(RuntimeError, match="preflight: picked label level '1' != frozen inventory level '2'"):
+    with pytest.raises(
+        RuntimeError, match="preflight: picked label level '1' != frozen inventory level '2'"
+    ):
         runner.preflight_runtime_and_s3([("quantitative_never_seen", seg)], manifest)
+    assert read_calls == []
+
+    # Missing CT or label inventory pins must also abort with zero pixel reads.
+    seg_no_sv_pin = {k: v for k, v in seg.items() if k != "surface_volume_inventory"}
+    with pytest.raises(RuntimeError, match="missing pinned surface_volume_inventory"):
+        runner.preflight_runtime_and_s3([("quantitative_never_seen", seg_no_sv_pin)], manifest)
+    assert read_calls == []
+
+    seg_no_lb_pin = {**seg, "labels": {k: v for k, v in seg["labels"].items() if k != "inventory"}}
+    with pytest.raises(RuntimeError, match="missing pinned labels.inventory"):
+        runner.preflight_runtime_and_s3([("quantitative_never_seen", seg_no_lb_pin)], manifest)
+    assert read_calls == []
 
     # 2. Mismatched live GPU must abort BEFORE preflight_runtime_and_s3 is ever called.
     monkeypatch.setattr(runner, "check_workstation_guard", lambda **_kw: None)

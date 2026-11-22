@@ -671,12 +671,42 @@ def preflight_runtime_and_s3(
         )
     level = manifest["inference"]["surface_volume_level"]
     first_tier, first_seg = segments[0]
-    first_sv_inv = first_seg.get("surface_volume_inventory")
-    if first_sv_inv and str(level) != str(first_sv_inv["level"]):
-        raise RuntimeError(
-            f"preflight: surface volume level {level!r} != frozen inventory level "
-            f"{first_sv_inv['level']!r}"
-        )
+
+    # Require and validate pinned CT & label levels across ALL selected segments BEFORE reading
+    # ANY CT or label pixels.
+    label_probe: tuple[str, dict[str, Any], str] | None = None
+    for tier_name, seg in segments:
+        sv_inv = seg.get("surface_volume_inventory")
+        if not sv_inv or "level" not in sv_inv:
+            raise RuntimeError(
+                f"preflight: {seg['sample_id']}/{seg['long_id']} is missing pinned "
+                "surface_volume_inventory.level; refusing to probe unpinned CT data"
+            )
+        if str(level) != str(sv_inv["level"]):
+            raise RuntimeError(
+                f"preflight: {seg['sample_id']}/{seg['long_id']} surface volume level {level!r} "
+                f"!= frozen inventory level {sv_inv['level']!r}"
+            )
+        if manifest["tiers"][tier_name].get("requires_labels"):
+            pinned_inv = (seg.get("labels") or {}).get("inventory")
+            if not pinned_inv or "level" not in pinned_inv:
+                raise RuntimeError(
+                    f"preflight: {seg['sample_id']}/{seg['long_id']} is missing pinned "
+                    "labels.inventory.level; refusing to probe unpinned labels"
+                )
+            base = seg["labels"]["uri"].rstrip("/")
+            levels = label_levels(f"{base}/inklabels.zarr")
+            native_hw = tuple(seg["surface_volume_shape_zyx"][1:])
+            lvl, _, _ = fi.pick_label_level(levels, native_hw)
+            if str(lvl) != str(pinned_inv["level"]):
+                raise RuntimeError(
+                    f"preflight: picked label level {lvl!r} != frozen inventory level "
+                    f"{pinned_inv['level']!r}; refusing to probe an unverified label level"
+                )
+            if label_probe is None:
+                label_probe = (tier_name, seg, lvl)
+
+    # Both CT and label level pins verified: now probe one CT pixel and (if labeled) one label pixel.
     sv_arr = open_s3_array(first_seg["surface_volume_uri"], level)
     _ = np.asarray(sv_arr[0, :1, :1])
     report: dict[str, Any] = {
@@ -685,23 +715,13 @@ def preflight_runtime_and_s3(
         "ct_probe_shape": list(sv_arr.shape),
         "label_probe_segment": None,
     }
-    for tier_name, seg in segments:
-        if manifest["tiers"][tier_name].get("requires_labels"):
-            base = seg["labels"]["uri"].rstrip("/")
-            levels = label_levels(f"{base}/inklabels.zarr")
-            native_hw = tuple(seg["surface_volume_shape_zyx"][1:])
-            lvl, _, _ = fi.pick_label_level(levels, native_hw)
-            pinned_inv = seg["labels"].get("inventory")
-            if pinned_inv and str(lvl) != str(pinned_inv["level"]):
-                raise RuntimeError(
-                    f"preflight: picked label level {lvl!r} != frozen inventory level "
-                    f"{pinned_inv['level']!r}; refusing to probe an unverified label level"
-                )
-            lb_arr = open_s3_array(f"{base}/inklabels.zarr", lvl)
-            _ = np.asarray(lb_arr[:1, :1])
-            report["label_probe_segment"] = f"{tier_name}:{seg['sample_id']}/{seg['long_id']}"
-            report["label_probe_level"] = lvl
-            break
+    if label_probe is not None:
+        tier_name, seg, lvl = label_probe
+        base = seg["labels"]["uri"].rstrip("/")
+        lb_arr = open_s3_array(f"{base}/inklabels.zarr", lvl)
+        _ = np.asarray(lb_arr[:1, :1])
+        report["label_probe_segment"] = f"{tier_name}:{seg['sample_id']}/{seg['long_id']}"
+        report["label_probe_level"] = lvl
     return report
 
 
