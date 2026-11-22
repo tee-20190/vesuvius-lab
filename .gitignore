@@ -1,0 +1,50 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.key
+
+# Heavy data, volumetric caches, model weights & scratch outputs
+# (All heavy artifacts belong strictly in D:\vesuvius_data, NEVER inside this repo)
+data/
+cache/
+checkpoints/
+weights/
+outputs/
+slices/
+*.zarr/
+*.tif
+*.tiff
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.onnx
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.obj
+*.ply
+*.png
+*.jpg
+*.mp4
+*.zip
+*.tar.gz
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

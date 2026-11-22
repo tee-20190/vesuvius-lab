@@ -1,0 +1,14 @@
+[storage]
+# All volumetric chunks, catalogs, checkpoints, and rendered previews live on D: (1.57 TB free).
+# Never write large downloads or model weights to C: (low free space).
+data_root = "D:/vesuvius_data"
+min_c_drive_free_gb = 15.0
+min_data_drive_free_gb = 50.0
+
+[remote]
+aws_open_data_bucket = "vesuvius-challenge-open-data"
+aws_open_data_http_base = "https://vesuvius-challenge-open-data.s3.amazonaws.com"
+aws_region = "us-east-1"
+metadata_url = "https://vesuvius-challenge-open-data.s3.amazonaws.com/metadata.min.json"
+official_monorepo = "https://github.com/ScrollPrize/villa"
+official_hf_org = "https://huggingface.co/scrollprize"
