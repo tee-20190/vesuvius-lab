@@ -1,0 +1,3 @@
+# Sealed benchmark files keep LF everywhere. FREEZE hashes are taken over canonical JSON and do
+# not depend on line endings, but identical bytes on every platform keeps diffs honest.
+configs/benchmarks/** text eol=lf

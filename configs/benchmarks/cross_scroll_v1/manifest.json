@@ -1,0 +1,283 @@
+{
+  "benchmark_id": "cross_scroll_v1",
+  "manifest_format": 1,
+  "created": "2026-11-21",
+  "description": "Sealed cross-scroll holdout for ink-detection baselines. Tier 1 scores public checkpoints against team ink labels on PHerc0841, a scroll none of them trained on. Tier 2 re-renders the segments behind three recently claimed First Letters results; it has no labels and is reviewed blind, never scored.",
+  "data_license": "CC BY-NC 4.0 (AWS Open Data: vesuvius-challenge-open-data, us-east-1, anonymous)",
+  "catalog_source": {
+    "url": "https://vesuvius-challenge-open-data.s3.amazonaws.com/metadata.min.json",
+    "retrieved": "2026-11-21"
+  },
+  "inference": {
+    "reference": "ScrollPrize/villa@c8f3ba45 vesuvius/ink_detection/inference/infer.py (flat inference)",
+    "surface_volume_level": "0",
+    "input_depth": 17,
+    "z_window": "centered; start = depth // 2 - input_depth // 2 (upper centre for even excess)",
+    "normalization": {
+      "mode": "robust_mad",
+      "percentile_lower": 1.0,
+      "percentile_upper": 99.0
+    },
+    "patch_size": "each checkpoint's training crop_size (read from its config), as upstream",
+    "overlap": 0.5,
+    "blend_mode": "hann",
+    "primary_setting": {
+      "z_offsets": [
+        0
+      ],
+      "tta": 1
+    }
+  },
+  "scoring": {
+    "positive": "inklabels > 0",
+    "eval_region": "supervision > 0",
+    "label_resample": "nearest neighbour from the label pyramid level closest in size to the native surface-volume grid (index = floor(i * label_size / native_size))",
+    "metrics": [
+      "auc",
+      "bacc@0.5",
+      "dice_best",
+      "bg_at_80_recall",
+      "reverse_depth_auc"
+    ],
+    "bacc_threshold": 0.5,
+    "dice_thresholds": [
+      0.3,
+      0.35,
+      0.4,
+      0.45,
+      0.5,
+      0.55,
+      0.6,
+      0.65,
+      0.7
+    ],
+    "bg_recall": 0.8,
+    "note": "dice_best and bg_at_80_recall pick their threshold on the scored pixels, as the published reader-v3 / argus numbers do. They rank models; they are not operating points."
+  },
+  "negative_controls": {
+    "reverse_depth": "same 17 layers in reversed order",
+    "shifted_z": {
+      "requested_shift_layers": 6,
+      "policy": "window start moved by -shift and +shift, each clamped to the largest shift that keeps all 17 layers inside the volume",
+      "limitation": "the surface volumes are 28 layers (9.36 um) or 31 layers (8.64 um) deep, so a shifted 17-layer window still contains the nominal surface layer. This is a depth-misalignment control, not a fully off-sheet render."
+    }
+  },
+  "tiers": {
+    "quantitative_never_seen": {
+      "purpose": "pixel metrics against team ink labels on a scroll no registered checkpoint trained on",
+      "requires_labels": true,
+      "segments": [
+        {
+          "sample_id": "PHerc0841",
+          "segment_id": "20260220213127",
+          "long_id": "20260220213127-w00",
+          "volume_id": "20250821151531",
+          "pixel_size_um": 9.366,
+          "energy_kev": 113.0,
+          "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220213127-w00/surface-volumes/9.366um-1.2m-113keV-volume-20250821151531.zarr/",
+          "surface_volume_shape_zyx": [
+            28,
+            4220,
+            4760
+          ],
+          "labels": {
+            "uri": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220213127-w00/ink-labels/2.403um-volume-20260319124803/20260918/",
+            "label_set": "20260918",
+            "label_volume_id": "20260319124803",
+            "label_pixel_size_um": 2.403,
+            "arrays": [
+              "inklabels",
+              "supervision",
+              "validation"
+            ],
+            "registration": "transferred",
+            "labelled_px": 6164683,
+            "supervised_px": 24334267
+          },
+          "published_predictions": {
+            "argus_v3": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220213127-w00/ink-detection/PHerc0841-20260220213127-9.366um-1.2m-113keV-volume-20250821151531-20261117205746-argus-v3-tile384-stride192.tif",
+            "ink_9um": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220213127-w00/ink-detection/PHerc0841-20260220213127-9.366um-1.2m-113keV-volume-20250821151531-20260814010243-ink9um-hybrid3d2d-s43-20k-tile128-stride64.tif",
+            "reader_v3": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220213127-w00/ink-detection/PHerc0841-20260220213127-9.366um-1.2m-113keV-volume-20250821151531-20261019111505-reader-v3-tile384-stride192.tif"
+          }
+        },
+        {
+          "sample_id": "PHerc0841",
+          "segment_id": "20260220214732",
+          "long_id": "20260220214732-auto_grown_20260220144552896",
+          "volume_id": "20250821151531",
+          "pixel_size_um": 9.366,
+          "energy_kev": 113.0,
+          "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220214732-auto_grown_20260220144552896/surface-volumes/9.366um-1.2m-113keV-volume-20250821151531.zarr/",
+          "surface_volume_shape_zyx": [
+            28,
+            4640,
+            4720
+          ],
+          "labels": {
+            "uri": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220214732-auto_grown_20260220144552896/ink-labels/2.403um-volume-20260319124803/20260918/",
+            "label_set": "20260918",
+            "label_volume_id": "20260319124803",
+            "label_pixel_size_um": 2.403,
+            "arrays": [
+              "inklabels",
+              "supervision",
+              "validation"
+            ],
+            "registration": "transferred",
+            "labelled_px": 4841555,
+            "supervised_px": 14940957
+          },
+          "published_predictions": {
+            "argus_v3": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220214732-auto_grown_20260220144552896/ink-detection/PHerc0841-20260220214732-9.366um-1.2m-113keV-volume-20250821151531-20261117205746-argus-v3-tile384-stride192.tif",
+            "ink_9um": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220214732-auto_grown_20260220144552896/ink-detection/PHerc0841-20260220214732-9.366um-1.2m-113keV-volume-20250821151531-20260814010243-ink9um-hybrid3d2d-s43-20k-tile128-stride64.tif",
+            "reader_v3": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220214732-auto_grown_20260220144552896/ink-detection/PHerc0841-20260220214732-9.366um-1.2m-113keV-volume-20250821151531-20261019111505-reader-v3-tile384-stride192.tif"
+          }
+        },
+        {
+          "sample_id": "PHerc0841",
+          "segment_id": "20260221022814",
+          "long_id": "20260221022814-auto_grown_20260220174252405",
+          "volume_id": "20250821151531",
+          "pixel_size_um": 9.366,
+          "energy_kev": 113.0,
+          "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260221022814-auto_grown_20260220174252405/surface-volumes/9.366um-1.2m-113keV-volume-20250821151531.zarr/",
+          "surface_volume_shape_zyx": [
+            28,
+            3760,
+            4900
+          ],
+          "labels": {
+            "uri": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260221022814-auto_grown_20260220174252405/ink-labels/2.403um-volume-20260319124803/20260918/",
+            "label_set": "20260918",
+            "label_volume_id": "20260319124803",
+            "label_pixel_size_um": 2.403,
+            "arrays": [
+              "inklabels",
+              "supervision",
+              "validation"
+            ],
+            "registration": "transferred",
+            "labelled_px": 4464854,
+            "supervised_px": 19440069
+          },
+          "published_predictions": {
+            "argus_v3": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260221022814-auto_grown_20260220174252405/ink-detection/PHerc0841-20260221022814-9.366um-1.2m-113keV-volume-20250821151531-20261117205746-argus-v3-tile384-stride192.tif",
+            "ink_9um": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260221022814-auto_grown_20260220174252405/ink-detection/PHerc0841-20260221022814-9.366um-1.2m-113keV-volume-20250821151531-20260814010243-ink9um-hybrid3d2d-s43-20k-tile128-stride64.tif",
+            "reader_v3": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260221022814-auto_grown_20260220174252405/ink-detection/PHerc0841-20260221022814-9.366um-1.2m-113keV-volume-20250821151531-20261019111505-reader-v3-tile384-stride192.tif"
+          }
+        }
+      ]
+    },
+    "qualitative_first_letters": {
+      "purpose": "blind reproduction of claimed First Letters regions; no labels, no scores, visual review only",
+      "requires_labels": false,
+      "segments": [
+        {
+          "sample_id": "PHerc0343",
+          "segment_id": "20261007213123",
+          "long_id": "20261007213123-concat_w047-w048_R5B2_z9500-11000",
+          "volume_id": "20250521140437",
+          "pixel_size_um": 8.64,
+          "energy_kev": 116.0,
+          "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0343/segments/20261007213123-concat_w047-w048_R5B2_z9500-11000/surface-volumes/8.64um-1.2m-116keV-volume-20250521140437.zarr/",
+          "surface_volume_shape_zyx": [
+            31,
+            2660,
+            6780
+          ],
+          "published_predictions": {
+            "argus_v3": "s3://vesuvius-challenge-open-data/PHerc0343/segments/20261007213123-concat_w047-w048_R5B2_z9500-11000/ink-detection/PHerc0343-20261007213123-8.64um-1.2m-116keV-volume-20250521140437-20261117205746-argus-v3-tile384-stride192.tif",
+            "ink_9um": "s3://vesuvius-challenge-open-data/PHerc0343/segments/20261007213123-concat_w047-w048_R5B2_z9500-11000/ink-detection/PHerc0343-20261007213123-8.64um-1.2m-116keV-volume-20250521140437-20260814010243-ink9um-hybrid3d2d-s43-20k-tile128-stride64.tif",
+            "reader_v3": "s3://vesuvius-challenge-open-data/PHerc0343/segments/20261007213123-concat_w047-w048_R5B2_z9500-11000/ink-detection/PHerc0343-20261007213123-8.64um-1.2m-116keV-volume-20250521140437-20261019111505-reader-v3-tile384-stride192.tif"
+          }
+        },
+        {
+          "sample_id": "PHerc0211",
+          "segment_id": "20261028201525",
+          "long_id": "20261028201525-crop1711-lines123-v9",
+          "volume_id": "20250821151803",
+          "pixel_size_um": 9.362,
+          "energy_kev": 113.0,
+          "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0211/segments/20261028201525-crop1711-lines123-v9/surface-volumes/9.362um-1.2m-113keV-volume-20250821151803.zarr/",
+          "surface_volume_shape_zyx": [
+            28,
+            1720,
+            6000
+          ],
+          "published_predictions": {
+            "argus_v3": "s3://vesuvius-challenge-open-data/PHerc0211/segments/20261028201525-crop1711-lines123-v9/ink-detection/PHerc0211-20261028201525-9.362um-1.2m-113keV-volume-20250821151803-20261117205746-argus-v3-tile384-stride192.tif",
+            "ink_9um": "s3://vesuvius-challenge-open-data/PHerc0211/segments/20261028201525-crop1711-lines123-v9/ink-detection/PHerc0211-20261028201525-9.362um-1.2m-113keV-volume-20250821151803-20260814010243-ink9um-hybrid3d2d-s43-20k-tile128-stride64.tif",
+            "reader_v3": "s3://vesuvius-challenge-open-data/PHerc0211/segments/20261028201525-crop1711-lines123-v9/ink-detection/PHerc0211-20261028201525-9.362um-1.2m-113keV-volume-20250821151803-20261019111505-reader-v3-tile384-stride192.tif"
+          }
+        },
+        {
+          "sample_id": "PHerc0306B",
+          "segment_id": "20261028110559",
+          "long_id": "20261028110559-w074own_touchup_V5Rc",
+          "volume_id": "20250521133212",
+          "pixel_size_um": 8.64,
+          "energy_kev": 116.0,
+          "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0306B/segments/20261028110559-w074own_touchup_V5Rc/surface-volumes/8.64um-1.2m-116keV-volume-20250521133212.zarr/",
+          "surface_volume_shape_zyx": [
+            31,
+            4540,
+            7360
+          ],
+          "published_predictions": {
+            "argus_v3": "s3://vesuvius-challenge-open-data/PHerc0306B/segments/20261028110559-w074own_touchup_V5Rc/ink-detection/PHerc0306B-20261028110559-8.64um-1.2m-116keV-volume-20250521133212-20261117205746-argus-v3-tile384-stride192.tif",
+            "ink_9um": "s3://vesuvius-challenge-open-data/PHerc0306B/segments/20261028110559-w074own_touchup_V5Rc/ink-detection/PHerc0306B-20261028110559-8.64um-1.2m-116keV-volume-20250521133212-20260814010243-ink9um-hybrid3d2d-s43-20k-tile128-stride64.tif",
+            "reader_v3": "s3://vesuvius-challenge-open-data/PHerc0306B/segments/20261028110559-w074own_touchup_V5Rc/ink-detection/PHerc0306B-20261028110559-8.64um-1.2m-116keV-volume-20250521133212-20261019111505-reader-v3-tile384-stride192.tif"
+          }
+        }
+      ]
+    }
+  },
+  "checkpoints": {
+    "ink_9um": {
+      "hf_repo": "scrollprize/ink_9um",
+      "filename": "hybrid_3d2d-seed43/step-020000.pth",
+      "revision": "7109667e2607db1b90c37c8b09cb876ea7fe7bb1",
+      "sha256": "b89b2ebcf49d71712c6c38631eec2306966c1602e80aa6f32a1d6123b0bdf1c9",
+      "size_bytes": 138360231,
+      "sha256_source": "Hugging Face API (LFS metadata), retrieved 2026-11-21",
+      "license": "MIT",
+      "training_scrolls": "PHerc0139, PHerc1667, PHercParis4, PHerc0814 (villa aligned21_hybrid_3d2d.json)"
+    },
+    "reader_v3": {
+      "hf_repo": "domenicor046/reader-v3",
+      "filename": "reader-v3.pth",
+      "revision": "aee1d64bced4eb35546348f3d276b9e2a0b99c46",
+      "sha256": "ea405417450abd8ace1b8ff79ebce3adb646c5e48ab95da46844d77efe984d8a",
+      "size_bytes": 138379659,
+      "sha256_source": "Hugging Face API (LFS metadata), retrieved 2026-11-21",
+      "license": "MIT",
+      "training_scrolls": "PHerc0139, PHerc1667, PHercParis4, PHerc0814, PHerc0009B, PHerc0343P, PHerc0500P2, PHerc0172 (reader-v3 train_config.json)"
+    },
+    "argus_v3": {
+      "hf_repo": "ruiconte/argus-v3",
+      "filename": "argus-v3.pth",
+      "revision": "dc8eaad65adda3722a8c57d93fb5cb98811e845b",
+      "sha256": "2d887d2bffaadcefae1507bea269e04e1e79c47a6320cce6071d701b4089bbe3",
+      "size_bytes": 272902857,
+      "sha256_source": "Hugging Face API (LFS metadata), retrieved 2026-11-21; also published in the ink-swarm README",
+      "license": "MIT",
+      "training_scrolls": "weight average of 4 reader-v3 fine-tunes on reader-v2-labels native segments (PHerc0139, PHerc0814, PHerc0500P2, PHerc0009B, PHerc0343P, PHerc0172) plus pooled 2.4 um renders; model card states PHerc0841 and PHerc1447 were never used"
+    },
+    "argus_v3_ik_clean": {
+      "hf_repo": "l1t-w1n/argus-v3-ik-clean",
+      "filename": "argus-v3-surface-ft_ik_clean_step12000.pth",
+      "revision": "0fd2167bf2bf4aa7d0ed9951eb474df00f90988c",
+      "sha256": "6d1d0ebe25a4aabad7f434adb5cdc732fd1b1673c763e07a6969229e83617c60",
+      "size_bytes": 272869249,
+      "sha256_source": "Hugging Face API (LFS metadata), retrieved 2026-11-21",
+      "license": "MIT",
+      "training_scrolls": "NOT VERIFIED by this repo: read the model card before trusting its PHerc0841 numbers"
+    }
+  },
+  "leakage_notes": [
+    "PHerc0841 is held out by every checkpoint whose training data we could read (ink_9um, reader_v3, argus_v3). The training data of argus_v3_ik_clean has not been verified.",
+    "reader_v3 and argus_v3 trained on catalog sample PHerc0343P. Its physical relationship to PHerc0343 (qualitative tier) is unconfirmed, so PHerc0343 is not a clean never-seen test for those models.",
+    "The qualitative-tier segments are the ones published with the First Letters claims and may have been found with these same model families. Reproducing them shows the pipeline works; it is not evidence of generalization.",
+    "PHerc0841 labels were annotated on the 2.403 um volume (registration: transferred) and are resampled to the native 9.366 um grid of the same mesh by nearest neighbour."
+  ]
+}

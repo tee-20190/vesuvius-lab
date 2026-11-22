@@ -24,6 +24,16 @@ uv run vesuvius-lab inspect PHerc0125
 # 4. Stream a real downsampled cross-section slice (no full-volume download!)
 uv run vesuvius-lab preview PHerc0125 --level 3
 
-# 5. Run unit tests
-uv run pytest
+# 5. Check that a scroll volume is the one a prize actually accepts
+uv run vesuvius-lab prize-check PHerc1203 20250820131727 --track grand_prize
+
+# 6. Verify the sealed cross-scroll benchmark against its SHA-256 FREEZE.json
+uv run vesuvius-lab freeze-verify configs/benchmarks/cross_scroll_v1 --check-catalog
+
+# 7. Run unit tests (no PyTorch needed)
+uv run --extra dev pytest
 ```
+
+## Baseline runner (Colab only)
+
+`scripts/colab_blackwell_baseline.py` runs the public `ink_9um` / `reader-v3` / `argus-v3` checkpoints over the sealed benchmark on a Colab GPU, streaming surface volumes from S3. It refuses to score unless `FREEZE.json` verifies and is committed, and it renders a reversed-depth and a shifted-Z negative control for every segment. Setup and usage are in the script's docstring; `--dry-run` prints the plan locally without PyTorch.

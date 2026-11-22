@@ -1,6 +1,20 @@
 from __future__ import annotations
 
-from vesuvius_lab.catalog import parse_catalog
+import json
+from pathlib import Path
+
+import pytest
+
+from vesuvius_lab.catalog import (
+    CLAIMED_RECENT_FIRST_LETTERS,
+    FIRST_LETTERS_ELIGIBLE_VOLUMES,
+    GRAND_PRIZE_ELIGIBLE_VOLUMES,
+    HIGHER_RES_NON_PRIZE_VOLUMES,
+    load_or_fetch_catalog,
+    parse_catalog,
+    validate_prize_volume,
+)
+from vesuvius_lab.storage import StorageConfig
 
 
 def test_parse_catalog_identifies_first_letters_and_aws_origins() -> None:
@@ -80,6 +94,7 @@ def test_parse_catalog_identifies_first_letters_and_aws_origins() -> None:
     p125 = parsed[0]
     assert p125.sample_id == "PHerc0125"
     assert p125.first_letters_candidate is True
+    assert p125.grand_prize_candidate is True
     assert p125.has_aws_open_data is True
     assert p125.has_surface_prediction is True
     assert p125.num_segments == 0
@@ -90,5 +105,108 @@ def test_parse_catalog_identifies_first_letters_and_aws_origins() -> None:
     p1667 = parsed[1]
     assert p1667.sample_id == "PHerc1667"
     assert p1667.first_letters_candidate is False
+    assert p1667.grand_prize_candidate is False
     assert p1667.has_aws_open_data is False
     assert p1667.num_segments == 2
+
+
+def test_prize_lists_match_live_page_counts_and_relationships() -> None:
+    assert len(FIRST_LETTERS_ELIGIBLE_VOLUMES) == 19
+    assert len(GRAND_PRIZE_ELIGIBLE_VOLUMES) == 13
+    grand_only = set(GRAND_PRIZE_ELIGIBLE_VOLUMES) - set(FIRST_LETTERS_ELIGIBLE_VOLUMES)
+    assert grand_only == {"PHerc0211", "PHerc1447"}
+    shared = set(GRAND_PRIZE_ELIGIBLE_VOLUMES) & set(FIRST_LETTERS_ELIGIBLE_VOLUMES)
+    assert len(shared) == 11
+    # A scroll on both lists is eligible through the same volume.
+    for sample_id in shared:
+        assert FIRST_LETTERS_ELIGIBLE_VOLUMES[sample_id] == GRAND_PRIZE_ELIGIBLE_VOLUMES[sample_id]
+    assert FIRST_LETTERS_ELIGIBLE_VOLUMES["PHerc1203"] == "20250820131727"
+    assert FIRST_LETTERS_ELIGIBLE_VOLUMES["PHerc0483B"] == "20251124083638"
+    assert GRAND_PRIZE_ELIGIBLE_VOLUMES["PHerc0211"] == "20250821151803"
+    assert GRAND_PRIZE_ELIGIBLE_VOLUMES["PHerc1447"] == "20250521151220"
+    assert CLAIMED_RECENT_FIRST_LETTERS == {"PHerc0211", "PHerc0306B", "PHerc0343"}
+    assert not CLAIMED_RECENT_FIRST_LETTERS & set(FIRST_LETTERS_ELIGIBLE_VOLUMES)
+    for volume_id in (*FIRST_LETTERS_ELIGIBLE_VOLUMES.values(), *GRAND_PRIZE_ELIGIBLE_VOLUMES.values()):
+        assert len(volume_id) == 14 and volume_id.isdigit()
+    # No higher-resolution rescan may ever be listed as a prize volume.
+    for sample_id, volume_id in HIGHER_RES_NON_PRIZE_VOLUMES:
+        assert FIRST_LETTERS_ELIGIBLE_VOLUMES.get(sample_id) != volume_id
+        assert GRAND_PRIZE_ELIGIBLE_VOLUMES.get(sample_id) != volume_id
+
+
+def test_validate_prize_volume_accepts_every_listed_pair() -> None:
+    for sample_id, volume_id in FIRST_LETTERS_ELIGIBLE_VOLUMES.items():
+        validate_prize_volume(sample_id, volume_id, "first_letters")
+    for sample_id, volume_id in GRAND_PRIZE_ELIGIBLE_VOLUMES.items():
+        validate_prize_volume(sample_id, volume_id, "grand_prize")
+
+
+@pytest.mark.parametrize(
+    ("sample_id", "volume_id", "track", "message"),
+    [
+        # 2.403 um rescans are never prize volumes, on either track.
+        ("PHerc1203", "20260319130212", "grand_prize", r"2\.403 um higher-resolution rescan"),
+        ("PHerc1203", "20260319130212", "first_letters", r"use volume 20250820131727"),
+        ("PHerc0846A", "20260319102732", "first_letters", r"use volume 20250728152254"),
+        ("PHerc0846A", "20260319102732", "grand_prize", r"PHerc0846A has no grand prize volume"),
+        # PHerc1447 and PHerc0211 are Grand Prize only.
+        ("PHerc1447", "20250521151220", "first_letters", "Grand Prize only"),
+        ("PHerc0211", "20250821151803", "first_letters", "already been found"),
+        ("PHerc0343", "20250521140437", "first_letters", "already been found"),
+        ("PHerc0306B", "20250521133212", "first_letters", "already been found"),
+        # First Letters only scrolls are not Grand Prize targets.
+        ("PHerc0175A", "20250521115057", "grand_prize", "First Letters only"),
+        # Right scroll, wrong volume.
+        ("PHerc0125", "20250821151635", "first_letters", "only eligible volume is 20250821151825"),
+        # Not a prize scroll at all.
+        ("PHerc0841", "20250821151531", "first_letters", "not on the eligible list"),
+        ("PHerc1667", "20231107190228", "grand_prize", "not on the eligible list"),
+    ],
+)
+def test_validate_prize_volume_rejects_ineligible(
+    sample_id: str, volume_id: str, track: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        validate_prize_volume(sample_id, volume_id, track)  # type: ignore[arg-type]
+
+
+def test_validate_prize_volume_rejects_unknown_track() -> None:
+    with pytest.raises(ValueError, match="Unknown prize track"):
+        validate_prize_volume("PHerc0125", "20250821151825", "monthly")  # type: ignore[arg-type]
+
+
+def test_cached_catalog_prize_flags_are_recomputed(tmp_path: Path) -> None:
+    """A cache written under an older prize list must not keep reporting stale eligibility."""
+    cfg = StorageConfig(
+        data_root=tmp_path,
+        min_c_drive_free_gb=0.0,
+        min_data_drive_free_gb=0.0,
+        aws_open_data_bucket="vesuvius-challenge-open-data",
+        aws_open_data_http_base="https://vesuvius-challenge-open-data.s3.amazonaws.com",
+        aws_region="us-east-1",
+        metadata_url="https://example.invalid/metadata.min.json",
+    )
+
+    def cached(sample_id: str, stale_first_letters: bool) -> dict:
+        return {
+            "sample_id": sample_id,
+            "sample_type": "scroll",
+            "num_scans": 1,
+            "num_volumes": 0,
+            "num_segments": 0,
+            "first_letters_candidate": stale_first_letters,
+            "has_aws_open_data": True,
+            "has_surface_prediction": False,
+            "primary_pixel_size_um": None,
+            "volumes": [],
+        }  # written before grand_prize_candidate existed
+
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / "catalog" / "aws_catalog.json").write_text(
+        json.dumps([cached("PHerc1447", True), cached("PHerc0175A", False)]), encoding="utf-8"
+    )
+    by_id = {s.sample_id: s for s in load_or_fetch_catalog(cfg)}
+    assert by_id["PHerc1447"].first_letters_candidate is False
+    assert by_id["PHerc1447"].grand_prize_candidate is True
+    assert by_id["PHerc0175A"].first_letters_candidate is True
+    assert by_id["PHerc0175A"].grand_prize_candidate is False

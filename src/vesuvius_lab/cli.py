@@ -6,8 +6,24 @@ import argparse
 import json
 import sys
 from dataclasses import asdict
+from pathlib import Path
 
-from .catalog import fetch_live_metadata, load_or_fetch_catalog, parse_catalog, save_catalog
+from .benchmark import (
+    FreezeError,
+    check_manifest_against_metadata,
+    git_freeze_state,
+    load_frozen_manifest,
+    write_freeze,
+)
+from .catalog import (
+    PRIZE_LISTS_SOURCE,
+    PRIZE_LISTS_VERIFIED,
+    fetch_live_metadata,
+    load_or_fetch_catalog,
+    parse_catalog,
+    save_catalog,
+    validate_prize_volume,
+)
 from .storage import check_disk_guards, ensure_data_dirs, load_storage_config
 from .stream import render_scroll_preview
 
@@ -38,10 +54,15 @@ def _cmd_catalog(args: argparse.Namespace) -> int:
     filtered = summaries
     if args.first_letters_only:
         filtered = [s for s in filtered if s.first_letters_candidate]
+    if args.grand_prize_only:
+        filtered = [s for s in filtered if s.grand_prize_candidate]
     if args.aws_only:
         filtered = [s for s in filtered if s.has_aws_open_data]
 
-    header = f"{'Sample ID':<16} {'Type':<10} {'Vols':>4} {'Segs':>4} {'Min um':>8} {'AWS':>4} {'SurfPred':>8} {'FirstLet':>8}"
+    header = (
+        f"{'Sample ID':<16} {'Type':<10} {'Vols':>4} {'Segs':>4} {'Min um':>8} {'AWS':>4} "
+        f"{'SurfPred':>8} {'FirstLet':>8} {'GrandPrz':>8}"
+    )
     print(header)
     print("-" * len(header))
     for s in filtered:
@@ -50,9 +71,15 @@ def _cmd_catalog(args: argparse.Namespace) -> int:
             f"{s.sample_id:<16} {s.sample_type:<10} {s.num_volumes:>4} {s.num_segments:>4} "
             f"{um_str:>8} {('YES' if s.has_aws_open_data else 'no'):>4} "
             f"{('YES' if s.has_surface_prediction else 'no'):>8} "
-            f"{('TARGET' if s.first_letters_candidate else '-'):>8}"
+            f"{('TARGET' if s.first_letters_candidate else '-'):>8} "
+            f"{('TARGET' if s.grand_prize_candidate else '-'):>8}"
         )
     print(f"\nShowing {len(filtered)} of {len(summaries)} total samples.")
+    print(
+        f"Prize eligibility per {PRIZE_LISTS_SOURCE}, verified {PRIZE_LISTS_VERIFIED}. "
+        "'Min um' may be a higher-resolution rescan that is NOT the prize volume: "
+        "use `prize-check`."
+    )
     return 0
 
 
@@ -86,6 +113,64 @@ def _cmd_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prize_check(args: argparse.Namespace) -> int:
+    try:
+        validate_prize_volume(args.sample_id, args.volume_id, args.track)
+    except ValueError as exc:
+        print(f"NOT ELIGIBLE: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"ELIGIBLE: {args.sample_id} volume {args.volume_id} for {args.track} "
+        f"(per {PRIZE_LISTS_SOURCE}, verified {PRIZE_LISTS_VERIFIED})."
+    )
+    return 0
+
+
+def _cmd_freeze_write(args: argparse.Namespace) -> int:
+    try:
+        out_path = write_freeze(args.benchmark_dir, force=args.force)
+    except FreezeError as exc:
+        print(f"FREEZE NOT WRITTEN: {exc}", file=sys.stderr)
+        return 2
+    print(f"Wrote {out_path}. Commit it before scoring any held-out segment.")
+    return 0
+
+
+def _cmd_freeze_verify(args: argparse.Namespace) -> int:
+    try:
+        manifest, freeze = load_frozen_manifest(args.benchmark_dir)
+    except FreezeError as exc:
+        print(f"FREEZE VERIFICATION FAILED: {exc}", file=sys.stderr)
+        return 2
+    report = {
+        "benchmark_id": freeze["benchmark_id"],
+        "freeze_digest": freeze["freeze_digest"],
+        "files": freeze["files"],
+        "sealed": freeze["sealed"],
+        "git": git_freeze_state(args.benchmark_dir),
+        "verified": True,
+    }
+    exit_code = 0
+    if args.check_catalog:
+        raw_path = load_storage_config().data_root / "catalog" / "metadata_raw.json"
+        if not raw_path.is_file():
+            print(f"--check-catalog: {raw_path} not found (run `catalog --save`).", file=sys.stderr)
+            return 2
+        problems = check_manifest_against_metadata(
+            manifest, json.loads(raw_path.read_text(encoding="utf-8"))
+        )
+        report["catalog_check"] = {"metadata": str(raw_path), "problems": problems}
+        exit_code = 2 if problems else 0
+    print(json.dumps(report, indent=2))
+    if report["git"]["state"] != "committed":
+        print(
+            f"WARNING: sealed files are not committed in git ({report['git']['state']}). "
+            "The hashes match, but only a committed freeze shows it predates scoring.",
+            file=sys.stderr,
+        )
+    return exit_code
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vesuvius-lab",
@@ -100,6 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat.add_argument("--save", action="store_true", help="Fetch fresh live metadata and save to D:.")
     p_cat.add_argument("--refresh", action="store_true", help="Force live metadata refresh.")
     p_cat.add_argument("--first-letters-only", action="store_true", help="Filter to First Letters targets.")
+    p_cat.add_argument("--grand-prize-only", action="store_true", help="Filter to Grand Prize targets.")
     p_cat.add_argument("--aws-only", action="store_true", help="Filter to anonymous AWS Open Data scrolls.")
     p_cat.set_defaults(func=_cmd_catalog)
 
@@ -116,6 +202,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument("--slice-index", type=int, default=None, help="Index along axis (default: middle).")
     p_prev.add_argument("--refresh", action="store_true")
     p_prev.set_defaults(func=_cmd_preview)
+
+    p_prize = sub.add_parser(
+        "prize-check", help="Check that a scroll volume is the eligible one for a prize track."
+    )
+    p_prize.add_argument("sample_id", help="Scroll ID, e.g. PHerc1203.")
+    p_prize.add_argument("volume_id", help="Volume ID, e.g. 20250820131727.")
+    p_prize.add_argument("--track", required=True, choices=("first_letters", "grand_prize"))
+    p_prize.set_defaults(func=_cmd_prize_check)
+
+    p_fw = sub.add_parser("freeze-write", help="Seal a benchmark directory with FREEZE.json.")
+    p_fw.add_argument("benchmark_dir", type=Path, help="e.g. configs/benchmarks/cross_scroll_v1")
+    p_fw.add_argument("--force", action="store_true", help="Replace an existing FREEZE.json.")
+    p_fw.set_defaults(func=_cmd_freeze_write)
+
+    p_fv = sub.add_parser("freeze-verify", help="Strictly verify a benchmark against FREEZE.json.")
+    p_fv.add_argument("benchmark_dir", type=Path, help="e.g. configs/benchmarks/cross_scroll_v1")
+    p_fv.add_argument(
+        "--check-catalog",
+        action="store_true",
+        help="Also check every manifest URI against the cached AWS catalog metadata.",
+    )
+    p_fv.set_defaults(func=_cmd_freeze_verify)
 
     return parser
 

@@ -1,4 +1,4 @@
-"""Live AWS Open Data catalog fetcher and parser for Vesuvius Challenge scrolls."""
+"""Live AWS Open Data catalog fetcher, parser, and prize-eligibility guard."""
 
 from __future__ import annotations
 
@@ -6,31 +6,117 @@ import gzip
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
 
 import httpx
 
 from .storage import StorageConfig, ensure_data_dirs, write_receipt
 
-# Unclaimed reference First Letters candidate PHerc IDs (verify live on scrollprize.org before locking!)
-# Note: PHerc0343 (Oct 2026) and PHerc0211 (Nov 2026) were recently claimed — great cross-scroll validation anchors!
-CLAIMED_RECENT_FIRST_LETTERS: frozenset[str] = frozenset({"PHerc0211", "PHerc0343"})
-FIRST_LETTERS_CANDIDATE_IDS: frozenset[str] = frozenset(
-    {
-        "PHerc0125",
-        "PHerc0191",
-        "PHerc0257",
-        "PHerc0268",
-        "PHerc0358",
-        "PHerc0800",
-        "PHerc0813",
-        "PHerc0826",
-        "PHerc1203",
-        "PHerc1218",
-        "PHerc1447",
-        "PHerc1545",
-    }
-)
+# ---------------------------------------------------------------------------------------------
+# Prize eligibility, transcribed from https://scrollprize.org/prizes on PRIZE_LISTS_VERIFIED.
+# Each prize names ONE eligible scan volume per scroll: sample_id -> volume_id.
+# Re-verify against the live page before locking any submission; update the date when you do.
+# ---------------------------------------------------------------------------------------------
+PRIZE_LISTS_VERIFIED = "2026-11-21"
+PRIZE_LISTS_SOURCE = "https://scrollprize.org/prizes"
+
+PrizeTrack = Literal["first_letters", "grand_prize"]
+
+# "Eligible scroll volumes (19)": First Letters ($50,000 per scroll, 10 letters within 4 cm^2).
+FIRST_LETTERS_ELIGIBLE_VOLUMES: dict[str, str] = {
+    "PHerc0125": "20250821151825",
+    "PHerc0175A": "20250521115057",
+    "PHerc0175B": "20250521125822",
+    "PHerc0191": "20250821151635",
+    "PHerc0257": "20250821151750",
+    "PHerc0268": "20251110183117",
+    "PHerc0358": "20250821151737",
+    "PHerc0483A": "20250521140913",
+    "PHerc0483B": "20251124083638",
+    "PHerc0490A": "20250521151210",
+    "PHerc0490B": "20250521151215",
+    "PHerc0800": "20250521135224",
+    "PHerc0813": "20250821151723",
+    "PHerc0826": "20250821151701",
+    "PHerc0846A": "20250728152254",
+    "PHerc0846B": "20250804142305",
+    "PHerc1203": "20250820131727",
+    "PHerc1218": "20250521120456",
+    "PHerc1545": "20250821151648",
+}
+
+# "Eligible scroll volumes (13)": 2027 Grand Prize. PHerc0211 and PHerc1447 are Grand Prize only.
+GRAND_PRIZE_ELIGIBLE_VOLUMES: dict[str, str] = {
+    "PHerc0125": "20250821151825",
+    "PHerc0191": "20250821151635",
+    "PHerc0211": "20250821151803",
+    "PHerc0257": "20250821151750",
+    "PHerc0268": "20251110183117",
+    "PHerc0358": "20250821151737",
+    "PHerc0800": "20250521135224",
+    "PHerc0813": "20250821151723",
+    "PHerc0826": "20250821151701",
+    "PHerc1203": "20250820131727",
+    "PHerc1218": "20250521120456",
+    "PHerc1447": "20250521151220",
+    "PHerc1545": "20250821151648",
+}
+
+# First Letters already found on these scrolls: no longer First Letters targets, but useful
+# blind-reproduction anchors for cross-scroll validation (configs/benchmarks/cross_scroll_v1).
+CLAIMED_RECENT_FIRST_LETTERS: frozenset[str] = frozenset({"PHerc0211", "PHerc0306B", "PHerc0343"})
+
+# Higher-resolution rescans of prize scrolls that are on AWS Open Data but are NOT prize volumes:
+# (sample_id, volume_id) -> pixel size in micrometres. Grand Prize rule, quoted from the prizes
+# page: "Data derived from higher resolution scans of the submitted scroll volume cannot be used."
+HIGHER_RES_NON_PRIZE_VOLUMES: dict[tuple[str, str], float] = {
+    ("PHerc1203", "20260319130212"): 2.403,
+    ("PHerc0846A", "20260319102732"): 2.403,
+}
+
+_ELIGIBLE_BY_TRACK: dict[str, dict[str, str]] = {
+    "first_letters": FIRST_LETTERS_ELIGIBLE_VOLUMES,
+    "grand_prize": GRAND_PRIZE_ELIGIBLE_VOLUMES,
+}
+
+
+def validate_prize_volume(sample_id: str, volume_id: str, track: PrizeTrack) -> None:
+    """Raise ``ValueError`` unless ``(sample_id, volume_id)`` is the eligible volume for ``track``.
+
+    Call this before spending compute on, or reporting results for, a prize attempt. It checks
+    volume eligibility only (as of ``PRIZE_LISTS_VERIFIED``), not the rest of the prize rules.
+    """
+    if track not in _ELIGIBLE_BY_TRACK:
+        raise ValueError(f"Unknown prize track {track!r}; expected one of {get_args(PrizeTrack)}.")
+    sample_id, volume_id = str(sample_id), str(volume_id)
+    eligible = _ELIGIBLE_BY_TRACK[track]
+    label = track.replace("_", " ")
+    as_of = f"(per {PRIZE_LISTS_SOURCE}, verified {PRIZE_LISTS_VERIFIED})"
+
+    higher_res_um = HIGHER_RES_NON_PRIZE_VOLUMES.get((sample_id, volume_id))
+    if higher_res_um is not None:
+        allowed = eligible.get(sample_id)
+        hint = f"use volume {allowed}" if allowed else f"{sample_id} has no {label} volume"
+        raise ValueError(
+            f"{sample_id} volume {volume_id} is a {higher_res_um} um higher-resolution rescan, "
+            f"not a prize volume: {hint}. Grand Prize rules forbid data derived from "
+            f"higher-resolution scans of the submitted scroll volume {as_of}."
+        )
+    if sample_id not in eligible:
+        if track == "first_letters" and sample_id in CLAIMED_RECENT_FIRST_LETTERS:
+            reason = "its First Letters have already been found (claimed)"
+        elif track == "first_letters" and sample_id in GRAND_PRIZE_ELIGIBLE_VOLUMES:
+            reason = "it is eligible for the Grand Prize only"
+        elif track == "grand_prize" and sample_id in FIRST_LETTERS_ELIGIBLE_VOLUMES:
+            reason = "it is eligible for First Letters only"
+        else:
+            reason = "it is not on the eligible list"
+        raise ValueError(f"{sample_id} is not eligible for the {label} prize: {reason} {as_of}.")
+    if eligible[sample_id] != volume_id:
+        raise ValueError(
+            f"{sample_id} volume {volume_id} is not the {label} volume; "
+            f"the only eligible volume is {eligible[sample_id]} {as_of}."
+        )
 
 
 @dataclass(frozen=True)
@@ -58,6 +144,7 @@ class ScrollSummary:
     has_surface_prediction: bool
     primary_pixel_size_um: float | None
     volumes: list[VolumeEntry]
+    grand_prize_candidate: bool = False
 
 
 def _extract_origin(data_items: list[dict[str, Any]], target_type: str) -> tuple[str | None, str | None]:
@@ -130,11 +217,12 @@ def parse_catalog(raw_metadata: dict[str, Any]) -> list[ScrollSummary]:
                 num_scans=len(scans),
                 num_volumes=len(volumes),
                 num_segments=len(segments),
-                first_letters_candidate=sample_id in FIRST_LETTERS_CANDIDATE_IDS,
+                first_letters_candidate=sample_id in FIRST_LETTERS_ELIGIBLE_VOLUMES,
                 has_aws_open_data=has_aws,
                 has_surface_prediction=has_surf,
                 primary_pixel_size_um=min(pixel_sizes) if pixel_sizes else None,
                 volumes=volumes,
+                grand_prize_candidate=sample_id in GRAND_PRIZE_ELIGIBLE_VOLUMES,
             )
         )
 
@@ -172,6 +260,8 @@ def save_catalog(
             "num_samples": len(summaries),
             "num_aws_open_data": sum(1 for s in summaries if s.has_aws_open_data),
             "num_first_letters_candidates": sum(1 for s in summaries if s.first_letters_candidate),
+            "num_grand_prize_candidates": sum(1 for s in summaries if s.grand_prize_candidate),
+            "prize_lists_verified": PRIZE_LISTS_VERIFIED,
             "catalog_path": str(out_path),
         },
     )
@@ -182,11 +272,15 @@ def load_or_fetch_catalog(config: StorageConfig, refresh: bool = False) -> list[
     cached = config.data_root / "catalog" / "aws_catalog.json"
     if cached.exists() and not refresh:
         raw_list = json.loads(cached.read_text(encoding="utf-8"))
+        # Prize flags are recomputed from the current lists: a cache written before a prize-list
+        # update must not keep reporting stale eligibility.
         return [
             ScrollSummary(
                 **{
                     **item,
                     "volumes": [VolumeEntry(**v) for v in item["volumes"]],
+                    "first_letters_candidate": item["sample_id"] in FIRST_LETTERS_ELIGIBLE_VOLUMES,
+                    "grand_prize_candidate": item["sample_id"] in GRAND_PRIZE_ELIGIBLE_VOLUMES,
                 }
             )
             for item in raw_list

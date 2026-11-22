@@ -18,11 +18,34 @@ This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DIS
 
 1. **Track 1 — First Letters Prizes (`$50,000` per scroll; `$350,000` remaining across up to 7 scrolls):**
    - **Target:** First team to programmatically uncover **>= 10 legible letters within a single 4 cm^2 area** of an eligible unread scroll, open-sourcing code, data, weights, and results.
-   - **Priority Eligible Unclaimed Targets (verified live in AWS Open Data `metadata.min.json` on `2026-11-21` — confirm live status on `scrollprize.org` before locking):**
-     - **Standout Ultra-High-Res Zero-Segment Target:** `PHerc1203` (`2.403 um`, `2` volumes, `0` segments, precomputed `surface-prediction-zarr` on AWS!).
-     - **Zero-Segment Unread Candidates (`8.640–9.362 um`, all with precomputed `surface-prediction-zarr`):** `PHerc0125`, `PHerc0191`, `PHerc0257`, `PHerc0268`, `PHerc0358`, `PHerc0813`, `PHerc0826`, `PHerc1218`, `PHerc1545`.
-     - **Partially Segmented Candidates:** `PHerc0800` (`6` segments, `8.640 um`), `PHerc1447` (`18` segments, `8.640 um`).
-     - **Recently Claimed Cross-Scroll Validation Anchors:** `PHerc0343` (claimed Oct 2026, Erwin Nieuwlaar) and `PHerc0211` (claimed Nov 2026, Priyank Aranke) — ideal held-out ground-truth targets for testing generalist cross-scroll ink detection!
+   - **Eligible scroll volumes (19) — exact `(sample_id, volume_id)` list from `scrollprize.org/prizes`, verified `2026-11-21`. Each scroll is eligible through this one volume only. Source of truth in code: `FIRST_LETTERS_ELIGIBLE_VOLUMES` in `src/vesuvius_lab/catalog.py`; check any pair with `uv run vesuvius-lab prize-check <sample> <volume> --track first_letters`.**
+
+     | Scroll | Volume | Pixel size / energy | Also Grand Prize |
+     |---|---|---|---|
+     | `PHerc0125` | `20250821151825` | `9.362 um` / `113 keV` | yes |
+     | `PHerc0175A` | `20250521115057` | `8.640 um` / `116 keV` | no |
+     | `PHerc0175B` | `20250521125822` | `8.640 um` / `116 keV` | no |
+     | `PHerc0191` | `20250821151635` | `9.362 um` / `113 keV` | yes |
+     | `PHerc0257` | `20250821151750` | `9.362 um` / `113 keV` | yes |
+     | `PHerc0268` | `20251110183117` | `8.640 um` / `116 keV` | yes |
+     | `PHerc0358` | `20250821151737` | `9.362 um` / `113 keV` | yes |
+     | `PHerc0483A` | `20250521140913` | `8.640 um` / `116 keV` | no |
+     | `PHerc0483B` | `20251124083638` | `8.640 um` / `116 keV` | no |
+     | `PHerc0490A` | `20250521151210` | `8.640 um` / `116 keV` | no |
+     | `PHerc0490B` | `20250521151215` | `8.640 um` / `116 keV` | no |
+     | `PHerc0800` | `20250521135224` | `8.640 um` / `116 keV` | yes |
+     | `PHerc0813` | `20250821151723` | `9.362 um` / `113 keV` | yes |
+     | `PHerc0826` | `20250821151701` | `9.362 um` / `113 keV` | yes |
+     | `PHerc0846A` | `20250728152254` | `9.362 um` / `113 keV` | no |
+     | `PHerc0846B` | `20250804142305` | `9.362 um` / `113 keV` | no |
+     | `PHerc1203` | `20250820131727` | `9.362 um` / `113 keV` | yes |
+     | `PHerc1218` | `20250521120456` | `8.640 um` / `116 keV` | yes |
+     | `PHerc1545` | `20250821151648` | `9.362 um` / `113 keV` | yes |
+
+     Only `PHerc0800` has public segments (`6`); the other 18 have none yet. All 19 have a precomputed `surface-prediction-zarr`.
+   - **`PHerc1203` target volume is `20250820131727` (`9.362 um`), not the 2.4 um rescan.** `PHerc1203` `20260319130212` and `PHerc0846A` `20260319102732` (both `2.403 um`, `77 keV`) are on AWS Open Data but are **not prize volumes**; `validate_prize_volume` rejects them. Grand Prize rule: "Data derived from higher resolution scans of the submitted scroll volume cannot be used."
+   - **Not First Letters targets:** `PHerc1447` and `PHerc0211` are Grand Prize only. First Letters have already been found on `PHerc0211`, `PHerc0306B` and `PHerc0343`; they serve as blind-reproduction anchors in `configs/benchmarks/cross_scroll_v1` (`CLAIMED_RECENT_FIRST_LETTERS`).
+   - **Submission rule to design for:** "Ink model outputs of this region should not overlap with any training data used."
    - **Why This Matches Our Exact Superpower:** Ink on carbonized papyrus has near-zero X-ray density contrast and appears primarily via **micro-topography surface relief ("crackle")**. Models trained on Scroll 4 (`PHerc1667`) struggle to generalize to new scrolls — the exact cross-domain micro-relief generalization problem we already solved in LiDAR, elevated to 3D.
 
 2. **Track 2 — Monthly Open-Source Progress Prizes (`$20,000` guaranteed every month):**
@@ -31,6 +54,8 @@ This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DIS
 
 3. **Track 3 — 2027 Grand Prize (`$1,000,000` total: `$800k / $100k / $50k / $50k`; Deadline `2027-06-25`):**
    - **Target:** Fully digitally unroll and read a complete eligible scroll with **`<= 8 hours` of human input**, **`>= 70%` letter-by-letter legibility** per counted column, 100% programmatic from CT data, permissive open-source release.
+   - **Eligible scroll volumes (13), verified `2026-11-21` (`GRAND_PRIZE_ELIGIBLE_VOLUMES`):** the 11 scrolls marked "yes" above through the same volumes, plus `PHerc0211` `20250821151803` (`9.362 um` / `113 keV`) and `PHerc1447` `20250521151220` (`8.640 um` / `116 keV`).
+   - **No higher-resolution data:** nothing derived from a higher-resolution scan of the submitted scroll may be used, so the `2.403 um` `PHerc1203` volume is off-limits for a `PHerc1203` Grand Prize entry.
 
 ---
 
@@ -43,8 +68,12 @@ This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DIS
 - [ ] Review official `ScrollPrize/villa` codebase (`vesuvius/ink_detection` + `VC3D` + Hugging Face `scrollprize` canonical checkpoints) and verify exact unclaimed First Letters scroll statuses on `scrollprize.org` & Vesuvius Discord.
 
 ### Phase 1 — Baseline Reproduction & Cross-Scroll Holdout Benchmark (Days 3–14)
-- [ ] Run canonical baseline (`vesuvius` / `reader-v3` / official Hugging Face weights) on Google Colab Pro+ Blackwell (95 GB VRAM) streaming directly from AWS S3 (`us-east-1`).
-- [ ] Freeze a strict **leave-one-scroll-out cross-scroll generalization benchmark (`FREEZE.json`)** across already-read scrolls/fragments (`PHercParis4`, `PHerc1667`, `PHerc0332`, `PHerc0343`, fragments) so zero scroll-memorization or leakage can sneak in.
+- [x] Freeze the sealed cross-scroll holdout **`cross_scroll_v1`** (`configs/benchmarks/cross_scroll_v1/manifest.json` + SHA-256 `FREEZE.json`, checked by `uv run vesuvius-lab freeze-verify configs/benchmarks/cross_scroll_v1`):
+  - **Quantitative never-seen tier:** `PHerc0841` native `9.366 um` / `113 keV`, 3 segments, scored against the team ink labels (pixel AUC, bAcc@0.5, best Dice, background at 80% recall, reversed-depth AUC).
+  - **Qualitative blind-reproduction tier:** the claimed First Letters segments of `PHerc0343`, `PHerc0211` and `PHerc0306B` (no labels, visual review only).
+  - **Pinned checkpoints:** `scrollprize/ink_9um`, `domenicor046/reader-v3`, `ruiconte/argus-v3`, `l1t-w1n/argus-v3-ik-clean` (Hugging Face revision + SHA-256 each).
+- [ ] Run the baselines on Google Colab Pro+ Blackwell with `scripts/colab_blackwell_baseline.py` (pure PyTorch, streams from AWS S3 `us-east-1`; reversed-depth and shifted-Z controls on every segment). Runner written and unit-tested; **not yet run on GPU**.
+- [ ] Build a true off-sheet negative control. The public surface volumes are only 28–31 layers deep, so a shifted 17-layer window still contains the surface; INVARIANTS rule 5(b) needs a surface volume re-rendered away from the sheet.
 - [ ] Inspect existing precomputed `surface-prediction-zarr` layers (`surface-m7-L0-th0.2.zarr`) on eligible unread scrolls (`PHerc0125`, `PHerc0191`, `PHerc0257`, etc.) to rank scroll scan quality, wrap separation, and crush severity.
 
 ### Phase 2 — First Monthly Prize / First Letters Push (Days 15–60)
