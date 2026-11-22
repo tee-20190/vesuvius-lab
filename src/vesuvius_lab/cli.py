@@ -24,7 +24,7 @@ from .catalog import (
     save_catalog,
     validate_prize_volume,
 )
-from .storage import check_disk_guards, ensure_data_dirs, load_storage_config
+from .storage import check_disk_guards, ensure_data_dirs, load_storage_config, write_receipt
 from .stream import render_scroll_preview
 
 
@@ -204,6 +204,111 @@ def _cmd_freeze_verify(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _disk_guard_allows_writing(what: str) -> bool:
+    """INVARIANTS.md rule 2: no command writes while a disk safety guard is tripped."""
+    status = check_disk_guards(load_storage_config())
+    if not status["ok"]:
+        print(
+            f"{what} NOT WRITTEN: disk safety guard tripped "
+            f"(C: free={status['c_drive_free_gb']} GB, data drive free={status['data_drive_free_gb']} GB).",
+            file=sys.stderr,
+        )
+    return bool(status["ok"])
+
+
+def _cmd_stage1_freeze(args: argparse.Namespace) -> int:
+    from . import stage1
+
+    if not _disk_guard_allows_writing("FREEZE"):
+        return 2
+    try:
+        out_path = stage1.write_freeze(args.stage_dir, force=args.force)
+    except (stage1.Stage1Error, FreezeError) as exc:
+        print(f"FREEZE NOT WRITTEN: {exc}", file=sys.stderr)
+        return 2
+    print(f"Wrote {out_path}. Commit it before any candidate output is produced.")
+    return 0
+
+
+def _cmd_stage1_verify(args: argparse.Namespace) -> int:
+    from . import stage1
+
+    try:
+        manifest, freeze = stage1.load_sealed(args.stage_dir)
+    except (stage1.Stage1Error, FreezeError) as exc:
+        print(f"STAGE 1 SEAL VERIFICATION FAILED: {exc}", file=sys.stderr)
+        return 2
+    git_state = git_freeze_state(args.stage_dir)
+    problems: list[str] = []
+    if args.expected_digest and freeze["freeze_digest"] != args.expected_digest:
+        problems.append(f"freeze_digest {freeze['freeze_digest']} != expected {args.expected_digest}")
+    if args.expected_commit and git_state.get("head") != args.expected_commit:
+        problems.append(f"git HEAD {git_state.get('head')} != expected {args.expected_commit}")
+    git_ok = git_state["state"] == "committed" or args.allow_uncommitted
+    report = {
+        "stage_id": manifest["stage_id"],
+        "freeze_digest": freeze["freeze_digest"],
+        "sealed": freeze["sealed"],
+        "git": git_state,
+        "pin_problems": problems,
+        "verified": not problems and git_ok,
+    }
+    print(json.dumps(report, indent=2, allow_nan=False))
+    for message in problems:
+        print(f"ERROR: {message}", file=sys.stderr)
+    if git_state["state"] != "committed":
+        print(
+            f"{'WARNING' if args.allow_uncommitted else 'ERROR'}: git seal state is {git_state['state']!r}; "
+            "commit the seal and the code before running the stage.",
+            file=sys.stderr,
+        )
+    return 0 if report["verified"] else 2
+
+
+def _cmd_verdict_validate(args: argparse.Namespace) -> int:
+    from . import blind_review
+
+    try:
+        receipt = blind_review.validate_verdict(args.bundle, args.verdict)
+    except blind_review.VerdictError as exc:
+        print(f"VERDICT REJECTED ({len(exc.problems)} problem(s)); the key stays sealed:", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 2
+    print(json.dumps(receipt, indent=2, allow_nan=False))
+    if args.receipt:
+        if not _disk_guard_allows_writing("VALIDATION RECEIPT"):
+            return 2
+        write_receipt(args.receipt, receipt)
+    return 0
+
+
+def _cmd_verdict_score(args: argparse.Namespace) -> int:
+    from . import blind_review, stage1
+
+    try:
+        manifest, freeze = stage1.load_sealed(args.stage_dir)
+        result = blind_review.unseal_and_score(
+            args.bundle, args.verdict, args.key, args.commitment, manifest["blind_review"]["reader_criteria"]
+        )
+    except blind_review.VerdictError as exc:
+        print("NOT SCORED; the key was not used:", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 2
+    except (stage1.Stage1Error, FreezeError) as exc:
+        print(f"NOT SCORED: {exc}", file=sys.stderr)
+        return 2
+    result["stage_id"] = manifest["stage_id"]
+    result["freeze_digest"] = freeze["freeze_digest"]
+    print(json.dumps(result["result"]["criteria"], indent=2, allow_nan=False))
+    if args.out:
+        if not _disk_guard_allows_writing("SCORED RESULT"):
+            return 2
+        write_receipt(args.out, result)
+    return 0 if result["result"]["all_gating_criteria_passed"] else 3
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vesuvius-lab",
@@ -278,6 +383,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow dirty/unknown git state (for pre-commit local hash inspection only).",
     )
     p_fv.set_defaults(func=_cmd_freeze_verify)
+
+    p_sf = sub.add_parser("stage1-freeze", help="Seal a Stage 1 directory (manifest.json) with FREEZE.json.")
+    p_sf.add_argument("stage_dir", type=Path, help="e.g. configs/stage1/herculex_pherc0139_w040_v1")
+    p_sf.add_argument("--force", action="store_true", help="Replace an existing FREEZE.json.")
+    p_sf.set_defaults(func=_cmd_stage1_freeze)
+
+    p_sv = sub.add_parser("stage1-verify", help="Strictly verify a Stage 1 directory against FREEZE.json.")
+    p_sv.add_argument("stage_dir", type=Path)
+    p_sv.add_argument("--expected-digest", default=None, help="Fail unless freeze_digest matches this SHA-256.")
+    p_sv.add_argument("--expected-commit", default=None, help="Fail unless git HEAD matches this commit.")
+    p_sv.add_argument("--allow-uncommitted", action="store_true", help="Allow a dirty tree (inspection only).")
+    p_sv.set_defaults(func=_cmd_stage1_verify)
+
+    p_vv = sub.add_parser(
+        "verdict-validate",
+        help="Validate a blind reader's verdict 1-to-1 against a blinded bundle. Never reads the key.",
+    )
+    p_vv.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
+    p_vv.add_argument("verdict", type=Path, help="the reader's verdict JSON")
+    p_vv.add_argument("--receipt", type=Path, default=None, help="write the validation receipt here")
+    p_vv.set_defaults(func=_cmd_verdict_validate)
+
+    p_vs = sub.add_parser(
+        "verdict-score",
+        help="Validate a verdict, then open the committed key and apply the pre-declared reader criteria.",
+    )
+    p_vs.add_argument("bundle", type=Path)
+    p_vs.add_argument("verdict", type=Path)
+    p_vs.add_argument("--key", type=Path, required=True, help="blinded_key.json from the run directory")
+    p_vs.add_argument("--commitment", type=Path, required=True, help="<run_id>_blinded_commitment.json")
+    p_vs.add_argument("--stage-dir", type=Path, required=True, help="the sealed Stage 1 directory")
+    p_vs.add_argument("--out", type=Path, default=None, help="write the scored result here")
+    p_vs.set_defaults(func=_cmd_verdict_score)
 
     return parser
 

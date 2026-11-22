@@ -38,3 +38,30 @@ uv run --extra dev pytest
 
 1. `scripts/colab_villa_parity_check.py` loads all pinned checkpoints on Colab GPU and verifies FP32 + deployment FP16 activation parity (depth-fusion and logits) against pinned `ScrollPrize/villa@c8f3ba45`, plus exact deterministic replay on fixed synthetic inputs, before touching held-out data.
 2. `scripts/colab_blackwell_baseline.py` runs the public `ink_9um` / `reader-v3` / `argus-v3` / `argus-v3-ik-clean` checkpoints over `configs/benchmarks/cross_scroll_v2` on Colab GPU, streaming surface volumes from S3 after verifying frozen S3 content inventories, clean git state, and `--parity-receipt`. It refuses to run on Windows; `--dry-run` verifies the freeze and prints the plan locally without PyTorch.
+
+## Sprint 3B Stage 1 runner (Colab only)
+
+`scripts/colab_stage1_herculex.py` validates the HerculeX-to-inference path on known writing (`PHerc0139` w040). Inputs, the one HerculeX work unit, sampling settings and every acceptance tolerance are sealed in `configs/stage1/herculex_pherc0139_w040_v1` before any candidate output exists.
+
+```powershell
+# Verify the Stage 1 seal and clean git state
+uv run vesuvius-lab stage1-verify configs/stage1/herculex_pherc0139_w040_v1
+
+# Print the plan locally (no PyTorch, no S3, no HerculeX)
+uv run python scripts/colab_stage1_herculex.py --stage-dir configs/stage1/herculex_pherc0139_w040_v1 --dry-run
+
+# Re-measure the reference-only quantities the declaration was fixed on (CPU; published mesh, raw CT
+# and published stack only; no fitted mesh, no ink model; caches about 1.5 GB of CT under D:\vesuvius_data)
+uv run --with "zarr>=3" python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v1 --labels
+
+# A blind reader's verdict is checked 1-to-1 against the bundle; the key is never read
+uv run vesuvius-lab verdict-validate <run_id>_blinded_review.zip verdict.json --receipt validation.json
+
+# Only a valid verdict opens the committed key and applies the sealed reader criteria
+uv run vesuvius-lab verdict-score <run_id>_blinded_review.zip verdict.json --key blinded_key.json `
+    --commitment <run_id>_blinded_commitment.json --stage-dir configs/stage1/herculex_pherc0139_w040_v1
+```
+
+HerculeX runs from its own pinned checkout and locked interpreter in a fresh single-volume root (`src/vesuvius_lab/herculex_guard.py`, `herculex_driver.py`); meshes are rendered only after being written, hashed and reloaded (`tifxyz.py`). Everything that does not need the fit (seal, GPU match, HerculeX kernel preflight, reference pre-check, checkpoints, reference render gate) runs before it. The Colab setup and the resume rules are in the runner's docstring.
+
+`tests/test_stage1_runner.py` executes the runner's `main()` end to end on stand-ins (synthetic CT, a stand-in HerculeX session and network), so its glue is exercised on the workstation; the real HerculeX fit and the real checkpoints run only on Colab.

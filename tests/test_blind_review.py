@@ -1,0 +1,354 @@
+"""Blinded bundle isolation and strict 1-to-1 verdict validation before key unseal."""
+
+from __future__ import annotations
+
+import copy
+import json
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from vesuvius_lab import blind_review as br
+from vesuvius_lab import cli
+
+STAGE_DIR = Path(__file__).resolve().parents[1] / "configs" / "stage1" / "herculex_pherc0139_w040_v1"
+
+CRITERIA = {
+    "text_score_min": 2,
+    "positive_min_share_text": 0.5,
+    "air_gap_max_share_text": 0.0,
+    "blank_max_share_text": 0.0,
+    "candidate_min_share_text": 0.5,
+    "candidate_min_median_ink_recall": 0.5,
+}
+TYPES = ["candidate", "candidate", "known_text_positive", "blank_papyrus", "air_gap", "air_gap"]
+
+
+def grid_with_ink_top_left():
+    ink = np.zeros((64, 64), dtype=bool)
+    ink[4:20, 4:28] = True
+    blank = np.zeros((64, 64), dtype=bool)
+    blank[40:60, 40:60] = True
+    return br.label_grid(ink, blank, 8)
+
+
+@pytest.fixture
+def bundle(tmp_path):
+    rng = np.random.default_rng(0)
+    ids = [f"{i:016x}" for i in (11, 7, 300, 42, 5, 9001)]
+    panels = [(pid, rng.integers(0, 255, size=(64, 64), dtype=np.uint8)) for pid in ids]
+    path = tmp_path / "run_blinded_review.zip"
+    written = br.write_bundle(path, panels, bundle_id="run", pixel_size_um=9.362)
+    entries = [
+        {
+            "panel_id": pid,
+            "panel_type": kind,
+            "model": "argus_v3",
+            "label_grid": grid_with_ink_top_left() if kind in ("candidate", "known_text_positive") else None,
+        }
+        for pid, kind in zip(ids, TYPES)
+    ]
+    key_path, commitment_path = tmp_path / "blinded_key.json", tmp_path / "run_blinded_commitment.json"
+    br.write_key(key_path, commitment_path, bundle=written, entries=entries)
+    return {
+        "path": path, "ids": ids, "sha256": written["sha256"], "panels": panels,
+        "key": key_path, "commitment": commitment_path, "dir": tmp_path,
+    }
+
+
+def good_verdict(bundle):
+    scores = dict(zip(bundle["ids"], [3, 2, 3, 0, 0, 0]))
+    return {
+        "bundle_sha256": bundle["sha256"],
+        "reviewer": "reader-b",
+        "panels": [
+            {
+                "panel_id": pid,
+                "score": score,
+                "stroke_regions_norm_xyxy": [[0.05, 0.05, 0.45, 0.32]] if score else [],
+                "notes": "",
+            }
+            for pid, score in scores.items()
+        ],
+    }
+
+
+def write(bundle, verdict, name="verdict.json"):
+    path = bundle["dir"] / name
+    path.write_text(json.dumps(verdict), encoding="utf-8")
+    return path
+
+
+def problems_of(bundle, verdict):
+    with pytest.raises(br.VerdictError) as caught:
+        br.validate_verdict(bundle["path"], write(bundle, verdict))
+    return caught.value.problems
+
+
+def test_render_panel_uses_one_fixed_mapping_and_background():
+    probability = np.array([[0.0, 0.5, 1.0], [2.0, -1.0, np.nan]])
+    shown = np.array([[True, True, True], [True, True, False]])
+    image = br.render_panel(probability, shown, low=0.0, high=1.0, background=127)
+    assert image.tolist() == [[0, 128, 255], [255, 0, 127]]
+    with pytest.raises(ValueError, match="non-finite"):
+        br.render_panel(probability, np.ones((2, 3), dtype=bool), low=0.0, high=1.0, background=127)
+    with pytest.raises(ValueError, match="high > low"):
+        br.render_panel(probability, shown, low=1.0, high=1.0, background=127)
+
+
+def test_bundle_holds_only_panels_manifest_and_instructions(bundle):
+    with zipfile.ZipFile(bundle["path"]) as archive:
+        names = sorted(archive.namelist())
+        manifest = json.loads(archive.read("manifest.json"))
+        everything = b"".join(archive.read(name) for name in names)
+    assert names == sorted(["README.txt", "manifest.json", *(f"panels/{pid}.png" for pid in bundle["ids"])])
+    assert [p["panel_id"] for p in manifest["panels"]] == sorted(bundle["ids"])
+    assert manifest["panel_size_px"] == [64, 64] and manifest["panel_count"] == 6
+    # nothing that identifies a panel's kind, model or source is inside the reader's zip
+    for leak in (b"candidate", b"air_gap", b"blank_papyrus", b"known_text", b"argus", b"reader_v3", b"w040"):
+        assert leak not in everything
+    assert set(manifest) == {
+        "format", "version", "bundle_id", "panel_size_px", "pixel_size_um", "panel_count", "panels",
+        "verdict_panel_keys", "scores",
+    }
+
+
+def test_bundle_is_a_function_of_its_panels(bundle, tmp_path):
+    again = br.write_bundle(tmp_path / "again.zip", list(reversed(bundle["panels"])), bundle_id="run", pixel_size_um=9.362)
+    assert again["sha256"] == bundle["sha256"]
+
+
+def test_write_bundle_rejects_mixed_sizes_and_repeated_ids(tmp_path):
+    a, b = np.zeros((8, 8), dtype=np.uint8), np.zeros((8, 9), dtype=np.uint8)
+    with pytest.raises(ValueError, match="share one shape"):
+        br.write_bundle(tmp_path / "x.zip", [("a", a), ("b", b)], bundle_id="r", pixel_size_um=1.0)
+    with pytest.raises(ValueError, match="unique"):
+        br.write_bundle(tmp_path / "x.zip", [("a", a), ("a", a)], bundle_id="r", pixel_size_um=1.0)
+    with pytest.raises(ValueError, match="at least one"):
+        br.write_bundle(tmp_path / "x.zip", [], bundle_id="r", pixel_size_um=1.0)
+
+
+def test_key_must_cover_exactly_the_bundle_and_is_committed(bundle):
+    commitment = json.loads(bundle["commitment"].read_text())
+    assert commitment["bundle_sha256"] == bundle["sha256"] and commitment["panel_count"] == 6
+    assert commitment["key_sha256"] == br.sha256_file(bundle["key"])
+    written = br.read_bundle(bundle["path"])
+    entries = [{"panel_id": pid, "panel_type": "candidate"} for pid in bundle["ids"]]
+    with pytest.raises(ValueError, match="exactly the bundle"):
+        br.write_key(bundle["dir"] / "k.json", bundle["dir"] / "c.json", bundle=written, entries=entries[:-1])
+    entries[0]["panel_type"] = "mystery"
+    with pytest.raises(ValueError, match="unknown panel_type"):
+        br.write_key(bundle["dir"] / "k.json", bundle["dir"] / "c.json", bundle=written, entries=entries)
+
+
+def test_a_complete_verdict_validates_and_yields_a_receipt(bundle):
+    path = write(bundle, good_verdict(bundle))
+    receipt = br.validate_verdict(bundle["path"], path)
+    assert receipt["validated"] is True and receipt["panel_count"] == 6
+    assert receipt["bundle_sha256"] == bundle["sha256"] and receipt["reviewer"] == "reader-b"
+    assert receipt["verdict_sha256"] == br.sha256_file(path)
+
+
+def test_every_panel_must_be_scored_exactly_once(bundle):
+    missing = good_verdict(bundle)
+    dropped = missing["panels"].pop()
+    assert any("1 panel(s) have no verdict" in p and dropped["panel_id"] in p for p in problems_of(bundle, missing))
+
+    twice = good_verdict(bundle)
+    twice["panels"].append(copy.deepcopy(twice["panels"][0]))
+    assert any("scored 2 times" in p for p in problems_of(bundle, twice))
+
+    extra = good_verdict(bundle)
+    extra["panels"].append({"panel_id": "ffffffffffffffff", "score": 0, "stroke_regions_norm_xyxy": [], "notes": ""})
+    assert any("not a panel of this bundle" in p for p in problems_of(bundle, extra))
+
+    # the single-character id slip from the Sprint 3A verdict: one wrong id is both extra and missing
+    typo = good_verdict(bundle)
+    typo["panels"][0]["panel_id"] = typo["panels"][0]["panel_id"][:-1] + "x"
+    found = problems_of(bundle, typo)
+    assert any("not a panel of this bundle" in p for p in found) and any("have no verdict" in p for p in found)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"score": 4}, "score must be an integer"),
+        ({"score": True}, "score must be an integer"),
+        ({"score": 2.0}, "score must be an integer"),
+        ({"score": "3"}, "score must be an integer"),
+        ({"score": 0}, "a score of 0 must list no stroke regions"),
+        ({"stroke_regions_norm_xyxy": []}, "must list at least one stroke region"),
+        ({"stroke_regions_norm_xyxy": [[0.1, 0.2, 0.3]]}, "four finite numbers"),
+        ({"stroke_regions_norm_xyxy": [[0.5, 0.2, 0.3, 0.4]]}, "0 <= x0 < x1 <= 1"),
+        ({"stroke_regions_norm_xyxy": [[0.1, 0.2, 1.3, 0.4]]}, "0 <= x0 < x1 <= 1"),
+        ({"stroke_regions_norm_xyxy": [[0.1, 0.2, True, 0.4]]}, "four finite numbers"),
+        ({"stroke_regions_norm_xyxy": "0.1,0.2,0.3,0.4"}, "must be a list"),
+        ({"notes": None}, "notes must be a string"),
+        ({"model": "argus"}, "keys must be exactly"),
+    ],
+)
+def test_per_panel_schema_is_enforced(bundle, change, message):
+    verdict = good_verdict(bundle)
+    verdict["panels"][0].update(change)  # panel 0 is scored 3 with one region
+    assert any(message in p for p in problems_of(bundle, verdict))
+
+
+def test_missing_panel_key_and_top_level_shape_are_enforced(bundle):
+    verdict = good_verdict(bundle)
+    del verdict["panels"][1]["notes"]
+    assert any("keys must be exactly" in p for p in problems_of(bundle, verdict))
+    assert any("bundle_sha256" in p for p in problems_of(bundle, {**good_verdict(bundle), "bundle_sha256": "0" * 64}))
+    assert any("reviewer" in p for p in problems_of(bundle, {**good_verdict(bundle), "reviewer": " "}))
+    assert any("verdict keys" in p for p in problems_of(bundle, {**good_verdict(bundle), "key": {}}))
+    assert problems_of(bundle, [1, 2]) == ["verdict must be a JSON object"]
+    assert any("panels must be a list" in p for p in problems_of(bundle, {**good_verdict(bundle), "panels": {}}))
+
+
+def test_all_problems_are_reported_together(bundle):
+    verdict = good_verdict(bundle)
+    verdict["panels"][0]["score"] = 9
+    verdict["panels"][2]["notes"] = 5
+    verdict["panels"].pop()
+    assert len(problems_of(bundle, verdict)) == 3
+
+
+def test_duplicate_json_keys_in_a_verdict_are_refused(bundle):
+    path = bundle["dir"] / "dup.json"
+    path.write_text('{"bundle_sha256": "a", "bundle_sha256": "b", "reviewer": "r", "panels": []}', encoding="utf-8")
+    with pytest.raises(br.VerdictError, match="duplicate JSON key"):
+        br.validate_verdict(bundle["path"], path)
+
+
+def test_a_tampered_bundle_is_refused(bundle, tmp_path):
+    def rebuilt(mutate):
+        target = tmp_path / "tampered.zip"
+        with zipfile.ZipFile(bundle["path"]) as source, zipfile.ZipFile(target, "w") as out:
+            files = {name: source.read(name) for name in source.namelist()}
+            mutate(files)
+            for name, data in files.items():
+                out.writestr(name, data)
+        return target
+
+    with pytest.raises(br.VerdictError, match="unlisted file: blinded_key.json"):
+        br.read_bundle(rebuilt(lambda files: files.update({"blinded_key.json": b"{}"})))
+    victim = f"panels/{bundle['ids'][0]}.png"
+    with pytest.raises(br.VerdictError, match="does not match its manifest hash"):
+        br.read_bundle(rebuilt(lambda files: files.update({victim: files[victim] + b"x"})))
+    with pytest.raises(br.VerdictError, match="file missing from bundle"):
+        br.read_bundle(rebuilt(lambda files: files.pop(victim)))
+    with pytest.raises(br.VerdictError, match="not a readable zip"):
+        br.read_bundle(bundle["key"])
+
+
+def test_the_key_is_not_opened_for_an_invalid_verdict(bundle):
+    verdict = good_verdict(bundle)
+    verdict["panels"].pop()
+    missing_key = bundle["dir"] / "no_such_key.json"
+    with pytest.raises(br.VerdictError, match="have no verdict"):
+        br.unseal_and_score(bundle["path"], write(bundle, verdict), missing_key, missing_key, CRITERIA)
+
+
+def test_unseal_requires_the_committed_key(bundle):
+    path = write(bundle, good_verdict(bundle))
+    result = br.unseal_and_score(bundle["path"], path, bundle["key"], bundle["commitment"], CRITERIA)
+    assert result["validation"]["validated"] is True
+
+    swapped = bundle["dir"] / "swapped_key.json"
+    key = json.loads(bundle["key"].read_text())
+    key["panels"][0]["panel_type"] = "air_gap"  # a key edited after the fact
+    swapped.write_text(json.dumps(key), encoding="utf-8")
+    with pytest.raises(br.VerdictError, match="does not match the SHA-256 committed"):
+        br.unseal_and_score(bundle["path"], path, swapped, bundle["commitment"], CRITERIA)
+
+    other = json.loads(bundle["commitment"].read_text())
+    other["bundle_sha256"] = "1" * 64
+    other_path = bundle["dir"] / "other_commitment.json"
+    other_path.write_text(json.dumps(other), encoding="utf-8")
+    with pytest.raises(br.VerdictError, match="different bundle"):
+        br.unseal_and_score(bundle["path"], path, bundle["key"], other_path, CRITERIA)
+
+
+def test_localization_scores_boxes_against_labelled_cells():
+    grid = grid_with_ink_top_left()
+    assert np.sum(grid["ink_px"]) == 16 * 24 and np.sum(grid["blank_px"]) == 400
+    on_ink = br.localization([[0.0, 0.0, 0.5, 0.375]], grid)
+    assert on_ink["ink_recall"] == 1.0 and on_ink["blank_marked_share"] == 0.0
+    assert br.localization([[0.6, 0.6, 1.0, 1.0]], grid)["blank_marked_share"] == 1.0
+    # cells are marked by their centre: a box from 0.7 marks cells 6 and 7 (pixels 48..63) only
+    on_blank = br.localization([[0.7, 0.7, 1.0, 1.0]], grid)
+    assert on_blank["ink_recall"] == 0.0 and on_blank["blank_marked_share"] == pytest.approx(144 / 400)
+    assert br.localization([], grid)["ink_recall"] == 0.0
+    empty = br.label_grid(np.zeros((8, 8), dtype=bool), np.zeros((8, 8), dtype=bool), 4)
+    assert br.localization([[0, 0, 1, 1]], empty)["ink_recall"] is None
+
+
+def test_scoring_applies_the_predeclared_reader_criteria(bundle):
+    path = write(bundle, good_verdict(bundle))
+    result = br.unseal_and_score(bundle["path"], path, bundle["key"], bundle["commitment"], CRITERIA)["result"]
+    by_type = result["by_type"]
+    assert by_type["candidate"]["share_scored_text"] == 1.0 and by_type["air_gap"]["share_scored_text"] == 0.0
+    assert by_type["candidate"]["median_ink_recall_of_text_panels"] == 1.0
+    assert result["all_gating_criteria_passed"] is True and result["unevaluable_gating_criteria"] == []
+    gating = {c["criterion"]: c["gating"] for c in result["criteria"]}
+    assert gating["blank_papyrus_false_positive"] is False and gating["air_gap_false_positive"] is True
+
+    # A reader who sees text in an air gap fails the gate; one who boxes the wrong place fails localization.
+    seen = good_verdict(bundle)
+    seen["panels"][4].update({"score": 2, "stroke_regions_norm_xyxy": [[0.1, 0.1, 0.2, 0.2]]})
+    result = br.unseal_and_score(bundle["path"], write(bundle, seen), bundle["key"], bundle["commitment"], CRITERIA)["result"]
+    failed = [c["criterion"] for c in result["criteria"] if c["passed"] is False]
+    assert failed == ["air_gap_false_positive"] and result["all_gating_criteria_passed"] is False
+
+    elsewhere = good_verdict(bundle)
+    for panel in elsewhere["panels"][:2]:
+        panel["stroke_regions_norm_xyxy"] = [[0.7, 0.7, 0.9, 0.9]]
+    result = br.unseal_and_score(bundle["path"], write(bundle, elsewhere), bundle["key"], bundle["commitment"], CRITERIA)["result"]
+    assert [c["criterion"] for c in result["criteria"] if c["passed"] is False] == [
+        "reader_locates_labelled_strokes_on_fitted_mesh"
+    ]
+
+
+def test_panel_ids_are_random_and_opaque():
+    ids = {br.new_panel_id() for _ in range(200)}
+    assert len(ids) == 200 and all(len(i) == 16 and int(i, 16) >= 0 for i in ids)
+
+
+def test_cli_validates_a_verdict_without_the_key(bundle, capsys):
+    receipt_path = bundle["dir"] / "validation.json"
+    good = write(bundle, good_verdict(bundle))
+    assert cli.main(["verdict-validate", str(bundle["path"]), str(good), "--receipt", str(receipt_path)]) == 0
+    assert json.loads(receipt_path.read_text())["validated"] is True
+    capsys.readouterr()
+    bad = good_verdict(bundle)
+    bad["panels"].pop()
+    assert cli.main(["verdict-validate", str(bundle["path"]), str(write(bundle, bad, "bad.json"))]) == 2
+    assert "the key stays sealed" in capsys.readouterr().err
+
+
+def test_cli_scores_only_valid_verdicts_against_the_sealed_reader_criteria(bundle, capsys):
+    common = ["--key", str(bundle["key"]), "--commitment", str(bundle["commitment"]), "--stage-dir", str(STAGE_DIR)]
+    out = bundle["dir"] / "scored.json"
+    good = write(bundle, good_verdict(bundle))
+    assert cli.main(["verdict-score", str(bundle["path"]), str(good), *common, "--out", str(out)]) == 0
+    scored = json.loads(out.read_text())
+    assert scored["result"]["all_gating_criteria_passed"] is True and scored["stage_id"] == "stage1_herculex_pherc0139_w040_v1"
+
+    seen_in_air = good_verdict(bundle)
+    seen_in_air["panels"][5].update({"score": 3, "stroke_regions_norm_xyxy": [[0.2, 0.2, 0.6, 0.4]]})
+    assert cli.main(["verdict-score", str(bundle["path"]), str(write(bundle, seen_in_air, "air.json")), *common]) == 3
+
+    incomplete = good_verdict(bundle)
+    incomplete["panels"].pop()
+    capsys.readouterr()
+    missing_key = ["--key", str(bundle["dir"] / "absent.json"), *common[2:]]
+    assert cli.main(["verdict-score", str(bundle["path"]), str(write(bundle, incomplete, "inc.json")), *missing_key]) == 2
+    assert "the key was not used" in capsys.readouterr().err
+
+
+def test_cli_verifies_the_stage_seal(capsys):
+    assert cli.main(["stage1-verify", str(STAGE_DIR), "--allow-uncommitted"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["sealed"]["work_unit"] == "rows-0011-0023" and report["verified"] is True
+    assert cli.main(["stage1-verify", str(STAGE_DIR), "--allow-uncommitted", "--expected-digest", "0" * 64]) == 2

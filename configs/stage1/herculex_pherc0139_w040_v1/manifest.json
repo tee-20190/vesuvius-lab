@@ -1,0 +1,334 @@
+{
+  "stage_id": "stage1_herculex_pherc0139_w040_v1",
+  "manifest_format": 1,
+  "created": "2026-11-22",
+  "title": "Sprint 3B Stage 1 (Path A): HerculeX known-writing end-to-end validation on PHerc0139 w040",
+  "status": "Declared before any fitted mesh, candidate render or ink prediction of this stage existed. Every number under 'acceptance' was written without seeing a candidate output. PHerc0139 was used in ink-model development, so this stage measures recovery of known writing through the fitted-mesh path. It is not a held-out benchmark, not a generalisation result and not a prize volume.",
+  "handoff": "D:/vesuvius_data/outputs/neon4_review_20261122/STAGE1_HANDOFF.md (2026-11-22)",
+  "data_license": "AWS Open Data volumes and segments: CC BY-NC 4.0",
+  "out_of_scope": [
+    "PHerc1203 and PHerc1447 are not read, fitted or scored by this stage.",
+    "The Sprint 3A branch sprint3/pherc1203-unwrap@bf8cdc6 is left as it is."
+  ],
+
+  "herculex": {
+    "repository": "https://github.com/adambetka2/HerculeX",
+    "commit": "9f59e9669a2273e3bed6bbc39b519604f2a675b3",
+    "uv_lock_sha256": "15c12604341a6d4196bd32f6e3d37d6b320a263683143866b8661d0ddde70075",
+    "uv_lock_sha256_note": "SHA-256 of uv.lock as committed (LF line endings).",
+    "environment_setup": "UV_PROJECT_ENVIRONMENT=runtime/python uv sync --locked --extra cuda (Python 3.11, torch 2.15.0, nvidia-cuda-nvrtc 13.2.86 per the lock); ink weights are not fetched",
+    "environment": {
+      "HERCULEX_LANE": "cuda",
+      "HERCULEX_UNIT_ROWS": "12",
+      "HERCULEX_LIST_CT_BRICKS": "1",
+      "HERCULEX_FETCH_CONNECTIONS": "32"
+    },
+    "environment_note": "HERCULEX_DATA is set by the runner to a fresh root. Every other HERCULEX_* variable is removed from the child, including HERCULEX_LIBRARY, HERCULEX_OUTPUTS, HERCULEX_CHUNKS, HERCULEX_BRICKS and the legacy HERCULEX_DISC_PCIE / HERCULEX_DISC_PCLE3 that storage/data_roots.py also honours.",
+    "expected_constants": {
+      "unit_rows": 12,
+      "cell": 8,
+      "detect_floor_gib": 30,
+      "sampling_floor_bytes": 23622320128,
+      "sampling_room_bytes": 26843545600,
+      "mesh_smoothing_cells": 1.5,
+      "bridge_cells": 8,
+      "sampling": "mesh-bridged-8-smoothed-1.5",
+      "sheet_level": 1
+    },
+    "work_unit": {
+      "name": "rows-0011-0023",
+      "rows": [11, 23],
+      "level": 1,
+      "level_shape_zyx": [10487, 3311, 3311],
+      "cell_planes": [184, 360],
+      "fetched_native_z": [2816, 5888],
+      "owned_native_z": [2944, 5760],
+      "selection": "detect_nodes.jobs(['PHerc0139'], band=False, volume='20250728140407') narrowed to this one name before fetch_chunk / detect_chunk; then run_levels.run(['PHerc0139'], band=False, volume='20250728140407')"
+    },
+    "forbidden": {
+      "default_band": "The clean-cache --band unit is band-0035-0047, native z [8960, 12032): beyond all five natively labelled meshes.",
+      "default_scan_selector": "scan_choice.chosen_scans prefers a 2.0-2.6 um scan; PHerc0139 has six, so it would not select this volume.",
+      "per_unit_subprocess": "run_levels.one_unit / runner.machine_cuda.unwrap pass only scroll and unit name and take the first match across the scroll's scans."
+    },
+    "sampling_mesh": {"cells": 1.5, "reach": 8},
+    "sampling_mesh_note": "The mesh rendered is HerculeX's own sampling mesh, readable_mesh(xyz, stride): gaps bridged up to 8 cells, then smoothed over 1.5 cells. It is computed by the pinned code, written to disk as its own tifxyz with quality (LOCKED = cell the fit locked; INTERPOLATED = filled by the fit or bridged for sampling), hashed, reloaded, and only then rendered. HerculeX's two-cell margin extension is not applied.",
+    "min_free_gib": {"before_fetch": 30, "before_fit_and_export": 22}
+  },
+
+  "ct": {
+    "sample_id": "PHerc0139",
+    "volume_id": "20250728140407",
+    "pixel_size_um": 9.362,
+    "energy_kev": 113.0,
+    "uri": "s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr",
+    "http_source_level_1": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr/1",
+    "level_0": {"shape_zyx": [20974, 6621, 6621], "chunks": [128, 128, 128], "zarray_sha256": "562679cffc09a94b7342a38c37e49f433a4dfa6e3c93b7599dbeaec791186a35"},
+    "level_1": {"shape_zyx": [10487, 3311, 3311], "chunks": [128, 128, 128], "zarray_sha256": "12f2a8ad1b1b2f685df8f8211fb5413df235a70e13d8c3161040c85ee12445ca"},
+    "layout": "Zarr v2, uint8, uncompressed, C order, '/' chunk keys; a missing chunk is masked-out and reads as zero",
+    "content_identity": "Level 0 has about a million chunks, so it is not inventoried in advance. The run records the SHA-256 of every chunk it reads (level 0, by the sampler) and a brick-order-independent digest of the level-1 bricks HerculeX fetched.",
+    "other_volumes_of_this_scroll": [
+      "20250820105138", "20250822062710", "20251107132835", "20251107135911", "20260102150214",
+      "20260319133050", "20260319133554", "20260413113053", "20260930100252"
+    ],
+    "other_volumes_note": "None of these may appear in the HerculeX data root, a unit record or a piece."
+  },
+
+  "reference": {
+    "role": "Scoring and reference verification only. Nothing under this key is ever passed to the HerculeX fit; the fit process receives the CT selection above and nothing else. The export step that follows the fit receives one coordinate box.",
+    "segment": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102",
+    "mesh": {
+      "uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/mesh/20250831000000-on-20250728140407-9.362um.tifxyz",
+      "grid_shape": [320, 399],
+      "stride": 20,
+      "sha256": {
+        "x.tif": "4cc50b835663e35f00accd7e12b2e2eea2f1ac8c60c140601974752105128573",
+        "y.tif": "45ed92a905f13752fc027fe857b2cd8ce0505bf64a0f9ebd3d7ea7ab27f802a5",
+        "z.tif": "aafc0207e6713280e1dd50863976998225ab911a3c4a528ff3add21b10f9a755",
+        "meta.json": "477f6a6f120fd5c612a103d76d1a9b09a18d2121242f7324474eadd592bfcc56"
+      },
+      "forbidden": "The -t2 mesh has a different grid and would need explicit XYZ reprojection onto this canvas."
+    },
+    "surface_stack": {
+      "uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr/0",
+      "shape_zyx": [28, 6400, 7980],
+      "chunks": [28, 128, 128],
+      "inventory": {"retrieved": "2026-11-22", "object_count": 2770, "total_bytes": 1270284492, "sha256": "99b774532540fb721bb463e50e1053f0a29e8c755cd4195cbcafd28dbac71a69"}
+    },
+    "labels": {
+      "uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/ink-labels/9.362um-volume-20250728140407/20260918",
+      "level": "0",
+      "shape": [6400, 7980],
+      "positive": "inklabels > 0",
+      "eval_region": "supervision > 0",
+      "inklabels": {
+        "inventory": {"retrieved": "2026-11-22", "object_count": 2, "total_bytes": 24044, "sha256": "daf7d5cbfe9daa5b8be27fb47e7c30d6299c4baa5d11b4aa602bd7779078b62d"},
+        "decoded_uint8_sha256": "1d45d3254dcc1bc05b14e4e6349880b47e7a089a0e0c794d8a2edf28f3cab295",
+        "nonzero_px": 745657
+      },
+      "supervision": {
+        "inventory": {"retrieved": "2026-11-22", "object_count": 2, "total_bytes": 18643, "sha256": "c875cc0a1ddebd255896487d4f0867bbc03bb94fe29ae74ea20a6eff4c198a70"},
+        "decoded_uint8_sha256": "16515a8a2eccb91da70ea909b12b884012925480e3ba34b77f7b2a584155d846",
+        "nonzero_px": 1629734
+      },
+      "note": "28,932 labelled-ink pixels of the segment lie outside the supervision mask and are never scored."
+    },
+    "crop": {
+      "rows": [768, 2816],
+      "cols": [1280, 3328],
+      "supervised_px": 450144,
+      "supervised_ink_px": 220227,
+      "mesh_xyz_bounds": [[3426, 2283, 3069], [4444, 4031, 5218]]
+    },
+    "conventions": {
+      "pixel": "center",
+      "normal": "row_cross_col",
+      "normal_sign": 1,
+      "layer_offset_vox": "published layer k sits at (k - 13.5) voxels along the normal",
+      "model_window_layers": [6, 22],
+      "model_window_center_vox": 0.5,
+      "layers_increase_toward_scroll_centre": true
+    }
+  },
+
+  "measured_on_reference": {
+    "note": "Measured on 2026-11-22 from the published reference mesh, raw CT and published surface stack only (workstation, CPU, this repository's tifxyz and ct_sampling modules). No fitted mesh and no ink model was involved. These measurements fix the conventions above and the numbers marked 'measured' below; the run repeats them and stops if they do not reproduce.",
+    "pixel_convention": "Our sampling against all 28 published layers at 150 vertices in six 5x5 patches: r = 0.9999, mean absolute difference 0.51 gray levels with pixel centres at (pixel + 0.5) / 20; r = 0.9884, 4.24 gray levels with pixels on the nodes. Shifting half a voxel along the normal drops r to 0.95. The run's own check (nine patches, every fourth pixel, so mostly between vertices) measured r = 0.9986, 1.11 gray levels, -0.05 reversed.",
+    "layer_order": "Same vertices, CT at -0.5 / +0.5 voxel against published layers 13 / 14 with pixels on the nodes (the handoff's check): r = 0.986 in the matching order and 0.739 reversed (handoff: 0.991 and 0.764 on its own 75 vertices). Over all 28 layers: 0.988 forward, 0.043 reversed.",
+    "layer_direction": "The matching normal is dP/drow x dP/dcol. Over the crop it points towards the volume's XY centre at 99.8% of sampled pixels (mean cosine 0.92), so published layers run towards the scroll centre: the direction HerculeX turns its normals.",
+    "sheet_profile": "Mean CT along the normal over the crop (256 columns on a 128-px lattice, offsets -15..+15): density ridge at offset -2 to -1, steepest fall between +1 and +2, refined face position +1.38 (81 vertices on a coarser lattice: +1.375). The sheet is about 6 voxels thick and the published mesh sits about 1.4 voxels inside its centre-facing face, so the published model window centre (+0.5) is 0.88 voxels before the face. The whole-layer face rule gives +1 in 160 of 200 half-sample bootstraps and 0 in 31, and where the published mesh sits relative to the face varies by about a voxel from place to place.",
+    "air": "Same 81 vertices, 64 voxels either side: CT values are bimodal, air about 30-60 and papyrus about 80-160 with few voxels between 60 and 80; no masked zeros. On a 384-px window (2,304 columns, 72 voxels either side) the largest value inside a 19-voxel window is 52-64 where the window lies in air and above 84 where it touches papyrus, with almost nothing between (about 0.2% of windows per 4 gray levels from 64 to 84); inside air windows the 99th percentile sample is 65. Gaps beside the sheet are typically 19-23 voxels wide, centred 12-50 voxels from it, on either side.",
+    "blank_labels": "Supervision is sparse patches around text. Fully blank supervised squares exist up to 128 px; no 1024-px window without labelled ink is more than 5% supervised in any of the five natively labelled PHerc0139 segments."
+  },
+
+  "inference": {
+    "registry": "configs/benchmarks/cross_scroll_v2",
+    "registry_freeze_digest": "6d2b3e18d635c9fc62ff9a7899988e250acc98bee41041a9d6b8fc61ca2e16e4",
+    "models": ["argus_v3_ik_clean", "argus_v3", "reader_v3"],
+    "primary_model": "argus_v3_ik_clean",
+    "primary_model_note": "Named in advance so that no model is picked after seeing results. Chosen as the highest mean forward AUC of Sprint 2 (0.8748, 0.0020 above argus_v3). The other two are reported against the same thresholds and do not gate.",
+    "checkpoint_sha256": {
+      "argus_v3_ik_clean": "6d1d0ebe25a4aabad7f434adb5cdc732fd1b1673c763e07a6969229e83617c60",
+      "argus_v3": "2d887d2bffaadcefae1507bea269e04e1e79c47a6320cce6071d701b4089bbe3",
+      "reader_v3": "ea405417450abd8ace1b8ff79ebce3adb646c5e48ab95da46844d77efe984d8a"
+    },
+    "settings": "Network, weights, patch size, overlap 0.5, Hann blend, robust_mad (1, 99) normalisation and FP16 are those of the sealed registry and of scripts/colab_blackwell_baseline.py, unchanged; tta = 1.",
+    "tta": 1,
+    "parity_receipt": "Required: scripts/colab_villa_parity_check.py passed on the same GPU model, bound to the registry freeze digest and to the same seven scoring files, which this branch does not modify."
+  },
+
+  "sampling": {
+    "interpolation": "trilinear between voxel centres at integer coordinates; uint8, round to nearest; zero outside the scan and in masked-out chunks",
+    "model_depth": 17,
+    "depth_shifts_vox": [0.0],
+    "depth_shifts_note": "One window, as in Sprint 2's frozen primary setting; the same window, layer order and settings are used for the reference render, every fitted piece, every known-text and blank window and every air-gap control, in forward and in reversed layer order. Averaging three windows two voxels apart was considered and rejected on reference-only evidence: it needs 23 clear voxels for an off-sheet control instead of 19, which at three probed places of this crop leaves 22%, 30% and 91% of the surface with a verified-clear window against 43%, 50% and 96%.",
+    "reference": {
+      "pixel_convention": "center",
+      "normal_convention": "row_cross_col",
+      "normal_sign": 1,
+      "window_center_vox": 0.5
+    },
+    "candidate": {
+      "pixel_convention": "node",
+      "normal_convention": "row_cross_col",
+      "orientation_rule": "The piece's normal is turned so that, summed over its valid pixels, it points towards the scan's XY centre (HerculeX's rule, with the volume centre as axis because this scan has no published umbilicus). Layer index then increases along that normal. The reference mesh is never consulted for this.",
+      "depth_alignment": {
+        "rule": "steepest_fall_subvoxel",
+        "survey_offsets_vox": [-15, 15],
+        "profile_lattice_px": 8,
+        "window_center_minus_face_vox": -0.88,
+        "note": "HerculeX fits the density ridge of a sheet; the published stacks the models were trained on are centred near its written face. Per piece, the face is where the mean CT profile along the normal (over every profile_lattice_px-th pixel of the rendered region, HerculeX's own spacing) falls most steeply within offsets -2..+7 (the search of ink/model/input_stack.py::face_layer_of), refined to a fraction of a voxel by a parabola through that drop and its neighbours, and the 17-layer window is centred 0.88 voxels before it: the relation measured on the published reference, whose face position is 1.38 and whose model window is centred at +0.5. The whole-layer form of the rule was rejected on reference-only evidence: it flips by a full voxel between equivalent samplings of the same surface."
+      }
+    },
+    "render_tile_px": 256,
+    "render_margin_px": 192
+  },
+
+  "registration": {
+    "method": "Each reference node near a fitted piece is projected onto that piece's sampling mesh (closest point on the bilinear grid surface). Its offset is (landing point - node) along the reference normal, positive towards the scroll centre. Canvas pixels take the bilinear value of their four nodes when all four land on the same piece without a tear between them.",
+    "piece_box_margin_vox": 64.0,
+    "search_distance_vox": 40.0,
+    "min_abs_normal_cosine": 0.9,
+    "max_cell_spread_fitted_steps": 3.0,
+    "same_winding_max_abs_offset_vox": 6.0,
+    "same_winding_note": "Six voxels is the measured sheet thickness. The measured gaps to neighbouring sheets are about 27 voxels, so a surface within six voxels is on this sheet; the expected offset of a ridge-following mesh is about -1.5.",
+    "winding_consistency_tolerance_vox": 4.0,
+    "min_matched_px_per_piece": 20000
+  },
+
+  "geometry_audit": {
+    "max_edge_deviation_vox": 6.0,
+    "min_edge_ratio": 0.5,
+    "max_edge_ratio": 1.5,
+    "duplicate_radius_vox": 8.0,
+    "note": "Area and distortion are measured in 3D over faces with four valid nodes, excluding faces that span a seam jump (an edge more than one sheet thickness off the median of its neighbours, or outside 0.5-1.5 strides), faces a block does not own, and faces a different source piece already covers within half a stride. Seams are detected on the mesh as fitted and applied to its sampling mesh."
+  },
+
+  "controls": {
+    "panel_px": 1024,
+    "window_selection": {
+      "lattice_px": 64,
+      "min_separation_px": 256,
+      "note": "Known-text and blank windows are panel_px squares with their corners on this lattice of the reference canvas, taken greedily by score (ties to the smaller row, then column). A window may not come within min_separation_px of the scoring crop or of a window chosen before it.",
+      "masked_windows": "The count windows of each kind are chosen first (known text, then blank) and shown whole. Then masked_count more of each kind are chosen by the same rule, clear of everything chosen before them, and shown through the verified-clear mask of an air-gap panel of the same bundle (the k-th masked window, known-text first, takes the k-th air-gap panel by cleared fraction, cycling). Air-gap panels are always blotchy; with these, a blotchy panel can equally hold known text or blank papyrus. The label grid of a masked window counts only what is shown. If the bundle has no air-gap panel they are shown whole."
+    },
+    "known_text_positive": {
+      "surface": "reference mesh, this repository's own CT sampling and the same inference",
+      "count": 2,
+      "masked_count": 1,
+      "rule": "The windows with the most supervised ink; the reference mesh must be valid throughout."
+    },
+    "blank_papyrus": {
+      "surface": "reference mesh, as above",
+      "count": 2,
+      "masked_count": 1,
+      "rule": "The windows containing no labelled ink at all (supervised or not) with the most supervised blank pixels; also separated from the known-text windows.",
+      "limitation": "The labels hold no reader-sized area that is supervised blank throughout (see measured_on_reference.blank_labels). These windows carry no labelled ink but are mostly unlabelled papyrus. The label-grounded blank control is therefore the pixel-level one under acceptance.false_positive; reader scores on these panels are advisory."
+    },
+    "air_gap": {
+      "surface": "Each fitted panel's own surface moved along its normals into the neighbouring air gap. If no fitted panel qualifies, the four 1024-px tiles of the reference crop are used instead and the receipt says so.",
+      "count": 4,
+      "air_max_u8": 72,
+      "air_max_note": "Measured: the middle of the empty band between air windows (largest sample 52-64) and papyrus-touching windows (above 84). At 64 one true-air window in five would be refused for a single noisy sample.",
+      "profile_reach_vox": 72,
+      "lattice_px": 8,
+      "guard_vox": 1,
+      "min_abs_offset_vox": 12.0,
+      "max_cell_spread_vox": 8.0,
+      "erosion_px": 2,
+      "min_cleared_fraction_for_panel": 0.2,
+      "rule": "On an 8-px lattice the CT is profiled 72 voxels either side along the normal. A window centre is feasible where every sample within the whole sampling window plus one guard voxel either side (19 voxels) is at or below air_max. On each side a lattice node takes its feasible centre nearest the sheet, at least 12 voxels away, moved one voxel further into the gap when that centre is feasible too. A lattice cell carries the control on a side when all four of its nodes have such a centre within 8 voxels of each other; a cell that could use both sides takes the nearer one. The stack is then sampled at full resolution with the same layer order as on the sheet, and a pixel counts as cleared only if every sampled layer and both guard layers are at or below air_max. Uncleared pixels are masked from metrics and from the panel, and metrics also drop a 2-px border around them. A control is built from every fitted panel; all of them count towards the pooled pixel metric, and the four with the largest cleared fraction, if at least 0.2, go into the blinded bundle. Blocks of one HerculeX piece overlap by 16 cells a side, so two fitted panels can show the same strip of sheet: in the pooled metric a pixel is counted only in the panel of the block the registration assigns it to, so no place in the air is counted twice."
+    },
+    "reverse_depth": "Every on-sheet surface is also read with its layers reversed (same windows, same averaging). Pixel metrics only; not in the blinded bundle."
+  },
+
+  "blind_review": {
+    "panel_px": 1024,
+    "pixel_size_um": 9.362,
+    "display": {"low": 0.0, "high": 1.0, "background_gray": 64},
+    "display_note": "One linear mapping of probability 0..1 to gray 0..255 for every panel of every kind. Pixels that were not rendered, or that a control masked, are filled with gray 64: the models' blank training target (0.25), so that a mask looks like blank output rather than like an outline. Mask shape is kept from naming a panel's kind as far as it can be: fitted panels are whole tiles inside the rendered region with at least min_shown_fraction_per_candidate_panel rendered, and one known-text and one blank window per model carry an air-gap panel's mask (controls.window_selection.masked_windows), so a blotchy panel may be air, known text or blank papyrus. What remains: a fitted panel can still show the outline of a hole in its piece. The pixel-level criteria under acceptance do not depend on the reader.",
+    "layer_order": "forward, depth-averaged as under sampling",
+    "models_in_bundle": ["argus_v3_ik_clean", "argus_v3", "reader_v3"],
+    "max_candidate_panels": 6,
+    "min_supervised_px_per_candidate_panel": 20000,
+    "min_shown_fraction_per_candidate_panel": 0.5,
+    "candidate_panels": "Whole panel_px tiles on a grid centred in each fitted piece's rendered region, so that none overhangs the region and none overlaps another tile of it (a region shorter than a panel gives one padded tile). A tile qualifies with at least min_supervised_px_per_candidate_panel registered supervised pixels and at least min_shown_fraction_per_candidate_panel of it rendered; the max_candidate_panels with the most registered supervised pixels are taken. Panels are in the piece's own pixel grid, not resampled to the reference canvas: they are what this path would produce where no reference mesh exists. Two panels of neighbouring blocks can show the same strip; label grids count a pixel only under the block the registration assigns it to.",
+    "candidate_orientation": "A fitted panel is turned to the nearest of the eight axis-aligned orientations of the reference canvas, from the registration, so that it is not mirrored relative to the known-text control. Display only.",
+    "label_grid_cells": 16,
+    "bundle": "<run_id>_blinded_review.zip holds panels, manifest.json and README.txt and nothing else. blinded_key.json stays in the run directory; <run_id>_blinded_commitment.json records the SHA-256 of both.",
+    "min_independent_readers": 2,
+    "reader_criteria": {
+      "text_score_min": 2,
+      "positive_min_share_text": 0.5,
+      "air_gap_max_share_text": 0.0,
+      "blank_max_share_text": 0.25,
+      "candidate_min_share_text": 0.5,
+      "candidate_min_median_ink_recall": 0.5
+    },
+    "reader_criteria_note": "A reader who does not find text on at least half of the known-text panels has a void verdict; the masked known-text panels count among them, and the whole ones alone are enough to reach one half. No air-gap panel may be scored 2 or 3. Blank-papyrus panels are advisory (see controls.blank_papyrus.limitation). On fitted panels at least half must be scored 2 or 3, and the reader's boxes on those must hold at least half of the labelled ink (median over panels, 16x16 cells). A reader can meet that recall with one box around a whole panel, so it shows only that the text the reader reports lies where the labels are; the reader's restraint is tested by the air-gap panels."
+  },
+
+  "acceptance": {
+    "declared_before_any_candidate_output": true,
+    "gating_model": "argus_v3_ik_clean",
+    "reference_parity": {
+      "patches": 9,
+      "patch_vertices": 5,
+      "handoff_vertex_check": {
+        "layers": [13, 14],
+        "offsets_vox": [-0.5, 0.5],
+        "min_matching_r": 0.97,
+        "min_margin_over_reversed": 0.15,
+        "expected": "0.991 matching, 0.764 reversed (handoff, 75 vertices); 0.983 and 0.748 with this check's 225 vertices (measured 2026-11-22)"
+      },
+      "exact_convention_check": {
+        "min_forward_r": 0.995,
+        "max_reversed_r": 0.5,
+        "max_mean_abs_diff_gray": 2.0,
+        "expected": "0.9986 forward, -0.05 reversed, 1.11 gray levels (this check, measured 2026-11-22); pixels on the nodes instead give 0.988"
+      },
+      "face_lattice_px": 128,
+      "face_position_vox": {"expected": 1.38, "tolerance": 0.5},
+      "orientation_rule_min_share_inward": 0.95,
+      "note": "Run before any fitted mesh is rendered. A failure here is a coordinate, normal-sign or layer-order error in this repository and stops the run."
+    },
+    "reference_render": {
+      "min_auc": 0.85,
+      "min_auc_margin_over_reversed_depth": 0.10,
+      "note": "The published mesh rendered by our own sampling must recover the known writing; otherwise the path downstream of the mesh is at fault and the fitted result is uninterpretable. PHerc0139 is training data for these models, so this is a low bar. Sprint 2's never-seen scroll gave 0.83-0.92 forward and 0.52-0.58 reversed. These criteria and blank_reference_max_fraction need no fitted mesh, so they are evaluated before the fit: if the gating model fails one, the run stops there."
+    },
+    "same_winding": {
+      "min_consistency_of_contributing_pieces": 0.95,
+      "max_abs_median_offset_vox": 5.0,
+      "note": "Over every fitted piece that contributes registered pixels, weighted by nodes: the share of reference nodes landing on the piece within 4 voxels of that piece's own median offset. A piece that changes sheet inside the reference footprint fails this. The median offset of each contributing piece must be within 5 voxels of the reference."
+    },
+    "coverage": {
+      "supervised_px": 450144,
+      "min_supervised_coverage": 0.5,
+      "note": "Registered supervised pixels over all 450,144. Missing coverage is reported as its own number next to every covered score, so that a small well-fitted patch cannot stand for the crop."
+    },
+    "ink": {
+      "min_auc_on_covered": 0.80,
+      "max_auc_drop_vs_reference_on_same_pixels": 0.10,
+      "min_ink_recall_whole_crop_at_0.5": 0.25,
+      "note": "AUC of the fitted render over registered supervised pixels; its gap to the reference render on those same pixels; and the share of all 220,227 supervised ink pixels that are both registered and at or above 0.5 (unregistered ink counts as missed).",
+      "locked_cells_only": "Reported next to these, not gating: the same fitted scores over only those pixels whose fitted cell has all four nodes LOCKED in quality.npy, that is, with nothing interpolated by the fit or bridged for sampling. It shows how much of the result rests on positions the fit did not lock."
+    },
+    "false_positive": {
+      "threshold": 0.5,
+      "threshold_note": "The models' BCE targets are 0.25 for blank and 0.75 for ink; 0.5 is their midpoint.",
+      "air_gap_max_fraction": 0.02,
+      "air_gap_min_cleared_px": 200000,
+      "air_gap_note": "Only pixels whose own full sampling window is verified clear are counted. Neighbouring pixels that still hold papyrus stay in the model's input, so this fraction is, if anything, an overestimate of what the model does in air.",
+      "blank_reference_max_fraction": 0.10,
+      "blank_candidate_max_fraction": 0.20,
+      "note": "Share of pixels at or above 0.5: over verified-clear air-gap pixels (all air-gap panels pooled, after erosion; fewer than 200,000 such pixels makes the control unevaluable, which fails the stage); over supervised blank pixels of the reference render; and over registered supervised blank pixels of the fitted render (looser, because a few pixels of misregistration put stroke edges on blank labels)."
+    },
+    "advance_rule": "Stage 1 passes when every gating criterion above passes for the gating model and at least min_independent_readers validated blind verdicts pass every gating reader criterion. Anything unevaluable counts as not passed."
+  },
+
+  "outputs": {
+    "root": "Colab scratch, synced to D:/vesuvius_data/outputs/<run_id>/. Nothing is written inside the repository.",
+    "archive_part_max_bytes": 2000000000,
+    "archive_note": "D: is FAT32: no file may exceed 4 GiB, so archives are written in parts."
+  }
+}
