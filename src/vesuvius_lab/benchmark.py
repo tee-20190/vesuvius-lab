@@ -290,6 +290,23 @@ def _item_s3_paths(item: dict[str, Any]) -> set[str]:
     return paths
 
 
+_PUBLISHED_MODEL_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "ink_9um": ("20260814010243", ("ink9um", "ink_9um")),
+    "reader_v3": ("20261019111505", ("reader-v3", "reader_v3")),
+    "argus_v3": ("20261117205746", ("argus-v3", "argus_v3")),
+}
+
+REQUIRED_CODE_FILES: tuple[str, ...] = (
+    "src/vesuvius_lab/benchmark.py",
+    "src/vesuvius_lab/catalog.py",
+    "src/vesuvius_lab/flat_inference.py",
+    "src/vesuvius_lab/metrics.py",
+    "src/vesuvius_lab/storage.py",
+    "scripts/colab_blackwell_baseline.py",
+    "scripts/colab_villa_parity_check.py",
+)
+
+
 def _match_segment_asset(
     seg_data: list[dict[str, Any]],
     uri: str,
@@ -297,6 +314,7 @@ def _match_segment_asset(
     expected_type: str,
     expected_target_volume: str | None = None,
     expected_label_set: str | None = None,
+    expected_model_name: str | None = None,
 ) -> str | None:
     """Return an error string unless ``uri`` belongs to this segment with matching asset metadata."""
     rel = uri.removeprefix(S3_BUCKET_PREFIX).strip("/")
@@ -323,6 +341,21 @@ def _match_segment_asset(
                 f"URI {uri} has catalog label_set={params['label_set']!r}, "
                 f"expected {expected_label_set!r}"
             )
+        if expected_model_name is not None:
+            model_spec = _PUBLISHED_MODEL_SPECS.get(expected_model_name)
+            if model_spec is not None:
+                expected_model_id, expected_tokens = model_spec
+                if "model_id" in params and str(params["model_id"]) != expected_model_id:
+                    return (
+                        f"URI {uri} has catalog model_id={params['model_id']!r}, "
+                        f"expected {expected_model_id!r} for {expected_model_name!r}"
+                    )
+                filename = rel.rsplit("/", 1)[-1].lower()
+                if not any(tok in filename for tok in expected_tokens):
+                    return (
+                        f"URI {uri} filename does not match model {expected_model_name!r} "
+                        f"(expected one of {expected_tokens})"
+                    )
         return None
     # Distinguish a wrong asset type on the same segment from a URI absent on this segment.
     for item in seg_data:
@@ -396,6 +429,7 @@ def check_manifest_against_metadata(
                 pub_uri,
                 expected_type="ink-detection",
                 expected_target_volume=seg["volume_id"],
+                expected_model_name=model_name,
             )
             if err:
                 problems.append(f"{ident} ({model_name}): {err}")
@@ -420,24 +454,46 @@ def inventory_digest(entries: Sequence[tuple[str, int, str]]) -> dict[str, Any]:
 
 
 def code_file_digests(repo_root: str | Path) -> dict[str, str]:
-    """LF-normalized SHA-256 digests of the benchmark scoring and inference code."""
+    """LF-normalized SHA-256 digests of every required scoring/inference file (fails if missing)."""
     root = Path(repo_root).resolve()
-    rel_paths = (
-        "src/vesuvius_lab/benchmark.py",
-        "src/vesuvius_lab/catalog.py",
-        "src/vesuvius_lab/flat_inference.py",
-        "src/vesuvius_lab/metrics.py",
-        "src/vesuvius_lab/storage.py",
-        "scripts/colab_blackwell_baseline.py",
-        "scripts/colab_villa_parity_check.py",
-    )
     digests: dict[str, str] = {}
-    for rel in rel_paths:
+    missing: list[str] = []
+    for rel in REQUIRED_CODE_FILES:
         path = root / rel
-        if path.is_file():
-            normalized = path.read_bytes().replace(b"\r\n", b"\n")
-            digests[rel] = hashlib.sha256(normalized).hexdigest()
+        if not path.is_file():
+            missing.append(rel)
+            continue
+        normalized = path.read_bytes().replace(b"\r\n", b"\n")
+        digests[rel] = hashlib.sha256(normalized).hexdigest()
+    if missing:
+        raise FreezeError(f"missing required scoring/inference files under {root}: {missing}")
     return digests
+
+
+def verify_single_checkout(
+    benchmark_dir: str | Path,
+    *,
+    runner_path: str | Path,
+    module_paths: Sequence[str | Path],
+) -> Path:
+    """Confirm the manifest, runner script, and all imported scoring modules live in one checkout."""
+    git_state = git_freeze_state(benchmark_dir)
+    top_level_str = git_state.get("top_level")
+    if not top_level_str:
+        raise FreezeError(f"cannot determine git checkout root for {benchmark_dir}")
+    top_level = Path(top_level_str).resolve()
+    resolved_bench = resolve_benchmark_dir(benchmark_dir).resolve()
+    checks = [("benchmark_dir", resolved_bench), ("runner", Path(runner_path).resolve())]
+    checks.extend((f"module:{Path(p).name}", Path(p).resolve()) for p in module_paths)
+    outside = [
+        f"{label}={path}" for label, path in checks if not path.is_relative_to(top_level)
+    ]
+    if outside:
+        raise FreezeError(
+            f"executing code does not match the manifest's git checkout ({top_level}): "
+            + ", ".join(outside)
+        )
+    return top_level
 
 
 def git_freeze_state(benchmark_dir: str | Path) -> dict[str, Any]:
@@ -468,10 +524,12 @@ def git_freeze_state(benchmark_dir: str | Path) -> dict[str, Any]:
         return {
             "state": "unknown",
             "head": None,
+            "top_level": None,
             "benchmark_clean": False,
             "repo_clean": False,
             "detail": "not a git checkout (or git missing)",
         }
+    resolved_top = str(Path(top_level).resolve())
     bench_status = git(benchmark_dir, "status", "--porcelain", "--", ".")
     tracked = git(benchmark_dir, "ls-files", "--", FREEZE_FILENAME, MANIFEST_FILENAME)
     repo_status = git(Path(top_level), "status", "--porcelain")
@@ -479,6 +537,7 @@ def git_freeze_state(benchmark_dir: str | Path) -> dict[str, Any]:
         return {
             "state": "unknown",
             "head": head,
+            "top_level": resolved_top,
             "benchmark_clean": False,
             "repo_clean": False,
             "detail": "git status failed",
@@ -499,6 +558,7 @@ def git_freeze_state(benchmark_dir: str | Path) -> dict[str, Any]:
         return {
             "state": "dirty",
             "head": head,
+            "top_level": resolved_top,
             "benchmark_clean": benchmark_clean,
             "repo_clean": repo_clean,
             "detail": "\n".join(details),
@@ -506,6 +566,7 @@ def git_freeze_state(benchmark_dir: str | Path) -> dict[str, Any]:
     return {
         "state": "committed",
         "head": head,
+        "top_level": resolved_top,
         "benchmark_clean": True,
         "repo_clean": True,
         "detail": "",

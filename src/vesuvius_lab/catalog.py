@@ -126,16 +126,30 @@ def eligible_volume_id(sample_id: str, track: PrizeTrack) -> str | None:
     return _ELIGIBLE_BY_TRACK[track].get(str(sample_id))
 
 
-def validate_prize_uri(sample_id: str, volume_id: str, source_url: str, track: PrizeTrack) -> None:
-    """Validate both ``(sample_id, volume_id)`` eligibility and the resolved S3 source URI."""
+def validate_prize_uri(
+    sample_id: str,
+    volume_id: str,
+    source_url: str,
+    track: PrizeTrack,
+    *,
+    expected_ome_zarr_url: str | None = None,
+) -> None:
+    """Validate ``(sample_id, volume_id)`` eligibility and that ``source_url`` is the CT OME-Zarr."""
     validate_prize_volume(sample_id, volume_id, track)
-    url = str(source_url or "")
-    if not url.startswith("s3://vesuvius-challenge-open-data/"):
+    url = str(source_url or "").strip()
+    prefix = f"s3://vesuvius-challenge-open-data/{sample_id}/volumes/"
+    if not url.startswith(prefix):
         raise ValueError(
-            f"{sample_id}/{volume_id}: prize source URI {url!r} must be under "
-            "s3://vesuvius-challenge-open-data/"
+            f"{sample_id}/{volume_id}: prize CT source URI {url!r} must be an official "
+            f"CT OME-Zarr under {prefix!r} (not a prediction, surface, or segment asset)"
         )
-    if volume_id not in url:
+    rel = url.removeprefix(prefix)
+    forbidden_parts = ("/representations/", "/predictions/", "/surfaces/", "/segments/")
+    if any(part in url for part in forbidden_parts) or not rel.rstrip("/").endswith(".zarr"):
+        raise ValueError(
+            f"{sample_id}/{volume_id}: resolved URI {url!r} is not a CT OME-Zarr volume"
+        )
+    if volume_id not in rel:
         raise ValueError(
             f"{sample_id}/{volume_id}: resolved URI {url!r} does not reference volume {volume_id}"
         )
@@ -145,6 +159,13 @@ def validate_prize_uri(sample_id: str, volume_id: str, source_url: str, track: P
                 f"{sample_id}: resolved URI {url!r} references higher-resolution non-prize "
                 f"volume {bad_vol}"
             )
+    if expected_ome_zarr_url is not None and url.rstrip("/") != str(expected_ome_zarr_url).rstrip(
+        "/"
+    ):
+        raise ValueError(
+            f"{sample_id}/{volume_id}: resolved URI {url!r} does not match catalog CT "
+            f"OME-Zarr {expected_ome_zarr_url!r}"
+        )
 
 
 @dataclass(frozen=True)

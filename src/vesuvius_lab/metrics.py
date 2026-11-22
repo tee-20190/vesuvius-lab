@@ -7,6 +7,7 @@ misleading 0 or 1.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -20,10 +21,24 @@ def _require_finite(values: np.ndarray, name: str = "scores") -> np.ndarray:
     return arr
 
 
+def _require_finite_scalar(value: float, name: str) -> float:
+    scalar = float(value)
+    if not math.isfinite(scalar):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return scalar
+
+
+def _require_bool_mask(values: np.ndarray, name: str) -> np.ndarray:
+    arr = np.asarray(values)
+    if arr.dtype != np.bool_ and arr.size and not np.isfinite(arr).all():
+        raise ValueError(f"{name} mask contains non-finite values (NaN or Inf)")
+    return arr.astype(bool, copy=False)
+
+
 def roc_auc(scores: np.ndarray, positive: np.ndarray) -> float | None:
     """Exact ROC AUC (Mann-Whitney U with average ranks for ties) over all given pixels."""
     scores = _require_finite(scores, "scores").ravel()
-    positive = np.asarray(positive, dtype=bool).ravel()
+    positive = _require_bool_mask(positive, "positive").ravel()
     n_pos = int(positive.sum())
     n_neg = positive.size - n_pos
     if n_pos == 0 or n_neg == 0:
@@ -41,8 +56,8 @@ def roc_auc(scores: np.ndarray, positive: np.ndarray) -> float | None:
 
 def confusion(predicted: np.ndarray, positive: np.ndarray) -> tuple[int, int, int, int]:
     """``(tp, fp, fn, tn)`` for boolean arrays."""
-    predicted = np.asarray(predicted, dtype=bool)
-    positive = np.asarray(positive, dtype=bool)
+    predicted = _require_bool_mask(predicted, "predicted")
+    positive = _require_bool_mask(positive, "positive")
     tp = int((predicted & positive).sum())
     fp = int((predicted & ~positive).sum())
     fn = int((~predicted & positive).sum())
@@ -52,6 +67,8 @@ def confusion(predicted: np.ndarray, positive: np.ndarray) -> tuple[int, int, in
 
 def balanced_accuracy(scores: np.ndarray, positive: np.ndarray, threshold: float) -> float | None:
     scores = _require_finite(scores, "scores")
+    positive = _require_bool_mask(positive, "positive")
+    threshold = _require_finite_scalar(threshold, "threshold")
     tp, fp, fn, tn = confusion(scores >= threshold, positive)
     if tp + fn == 0 or tn + fp == 0:
         return None
@@ -60,6 +77,8 @@ def balanced_accuracy(scores: np.ndarray, positive: np.ndarray, threshold: float
 
 def dice(scores: np.ndarray, positive: np.ndarray, threshold: float) -> float | None:
     scores = _require_finite(scores, "scores")
+    positive = _require_bool_mask(positive, "positive")
+    threshold = _require_finite_scalar(threshold, "threshold")
     tp, fp, fn, _ = confusion(scores >= threshold, positive)
     if tp + fn == 0:
         return None
@@ -71,11 +90,13 @@ def best_dice(
 ) -> tuple[float | None, float | None]:
     """Highest Dice over ``thresholds`` and the threshold that achieved it (first on ties)."""
     scores = _require_finite(scores, "scores")
+    positive = _require_bool_mask(positive, "positive")
+    validated = [_require_finite_scalar(t, "threshold") for t in thresholds]
     best: tuple[float | None, float | None] = (None, None)
-    for threshold in thresholds:
+    for threshold in validated:
         value = dice(scores, positive, threshold)
         if value is not None and (best[0] is None or value > best[0]):
-            best = (value, float(threshold))
+            best = (value, threshold)
     return best
 
 
@@ -88,7 +109,10 @@ def background_at_recall(
     papyrus that would be painted as ink at a fixed ink recall.
     """
     scores = _require_finite(scores, "scores").ravel()
-    positive = np.asarray(positive, dtype=bool).ravel()
+    positive = _require_bool_mask(positive, "positive").ravel()
+    recall = _require_finite_scalar(recall, "recall")
+    if not 0.0 <= recall <= 1.0:
+        raise ValueError(f"recall must be in [0, 1], got {recall}")
     if not positive.any() or positive.all():
         return None, None
     threshold = float(np.quantile(scores[positive], 1.0 - recall))
@@ -105,15 +129,21 @@ def score_segment(
     bg_recall: float = 0.8,
 ) -> dict[str, Any]:
     """AUC, balanced accuracy, best Dice and background-at-recall inside ``region``."""
-    region = np.asarray(region, dtype=bool)
-    if probability.shape != ink.shape or probability.shape != region.shape:
+    bacc_threshold = _require_finite_scalar(bacc_threshold, "bacc_threshold")
+    validated_dice = [_require_finite_scalar(t, "dice_threshold") for t in dice_thresholds]
+    bg_recall = _require_finite_scalar(bg_recall, "bg_recall")
+    if not 0.0 <= bg_recall <= 1.0:
+        raise ValueError(f"bg_recall must be in [0, 1], got {bg_recall}")
+    region_mask = _require_bool_mask(region, "region")
+    ink_mask = _require_bool_mask(ink, "ink")
+    if probability.shape != ink_mask.shape or probability.shape != region_mask.shape:
         raise ValueError(
-            f"shape mismatch: probability {probability.shape}, ink {ink.shape}, "
-            f"region {region.shape}"
+            f"shape mismatch: probability {probability.shape}, ink {ink_mask.shape}, "
+            f"region {region_mask.shape}"
         )
-    scores = _require_finite(np.asarray(probability)[region], "probability")
-    positive = np.asarray(ink, dtype=bool)[region]
-    dice_value, dice_threshold = best_dice(scores, positive, dice_thresholds)
+    scores = _require_finite(np.asarray(probability)[region_mask], "probability")
+    positive = ink_mask[region_mask]
+    dice_value, dice_threshold = best_dice(scores, positive, validated_dice)
     background, recall_threshold = background_at_recall(scores, positive, bg_recall)
     recall_pct = round(bg_recall * 100)
     return {
@@ -130,7 +160,8 @@ def score_segment(
 
 def label_free_stats(probability: np.ndarray, region: np.ndarray) -> dict[str, Any]:
     """Summary of a probability map where there are no labels (qualitative tier, controls)."""
-    values = _require_finite(np.asarray(probability)[np.asarray(region, dtype=bool)], "probability")
+    mask = _require_bool_mask(region, "region")
+    values = _require_finite(np.asarray(probability)[mask], "probability")
     if values.size == 0:
         return {"n_pixels": 0, "mean": None, "p99": None, "fraction_at_or_above_0.5": None}
     return {
@@ -143,7 +174,7 @@ def label_free_stats(probability: np.ndarray, region: np.ndarray) -> dict[str, A
 
 def pearson(a: np.ndarray, b: np.ndarray, region: np.ndarray) -> float | None:
     """Pearson correlation of two maps inside ``region`` (``None`` if either is constant)."""
-    mask = np.asarray(region, dtype=bool)
+    mask = _require_bool_mask(region, "region")
     x = _require_finite(np.asarray(a)[mask], "a").astype(np.float64)
     y = _require_finite(np.asarray(b)[mask], "b").astype(np.float64)
     if x.size < 2 or x.std() == 0 or y.std() == 0:

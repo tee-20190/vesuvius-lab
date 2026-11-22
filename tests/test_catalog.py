@@ -270,3 +270,12 @@ def test_preview_volume_selection_enforces_prize_track_and_avoids_rescan() -> No
             "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20260319130212-2.403um.zarr/",
             "grand_prize",
         )
+    # Surface-prediction Zarr is rejected as a prize CT OME-Zarr source even with matching volume ID.
+    with pytest.raises(ValueError, match="official CT OME-Zarr"):
+        validate_prize_uri(
+            "PHerc1203",
+            "20250820131727",
+            "s3://vesuvius-challenge-open-data/PHerc1203/representations/predictions/surfaces/"
+            "20250820131727-surface-m7-L0-th0.2.zarr/",
+            "first_letters",
+        )

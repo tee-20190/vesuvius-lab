@@ -92,6 +92,8 @@ def test_argument_parsing(runner: ModuleType) -> None:
         ["--patch-size", "0"],
         ["--workers", "0"],
         ["--min-free-gb", "10"],
+        ["--min-free-gb", "nan"],
+        ["--min-free-gb", "inf"],
         ["--run-id", "../escape"],
         ["--run-id", "a/b"],
         ["--expected-freeze-digest", "nothex"],
@@ -367,7 +369,7 @@ def test_audit_hardening_guards(runner: ModuleType, tmp_path: Path, capsys) -> N
     )
     assert "AUC NA" in line and "n=0/100" in line
 
-    # 6. Blinded panels omit condition/model/scroll text in filenames and preserve image dimensions.
+    # 6. Blinded panels omit condition/model/scroll text and use unpredictable random IDs.
     ct = np.full((64, 64), 120, dtype=np.uint8)
     maps = {
         "forward": np.full((64, 64), 0.7, dtype=np.float32),
@@ -380,58 +382,174 @@ def test_audit_hardening_guards(runner: ModuleType, tmp_path: Path, capsys) -> N
         sample_id="PHerc0841",
         segment_id="seg1",
         model_name="argus_v3",
-        seed=0,
+    )
+    blinded_second = runner.save_blinded_panels(
+        tmp_path / "blinded2",
+        ct,
+        maps,
+        sample_id="PHerc0841",
+        segment_id="seg1",
+        model_name="argus_v3",
     )
     assert len(blinded) == 2
+    assert {b["opaque_id"] for b in blinded} != {b["opaque_id"] for b in blinded_second}
     for item in blinded:
         assert "forward" not in item["file"] and "reverse" not in item["file"]
         assert "argus" not in item["file"] and "PHerc" not in item["file"]
         assert Image.open(tmp_path / item["file"]).size == (64, 64)
 
-    # 7. Parity receipt verification validates all required models, freeze digest, and villa commit.
+    # 7. Strict parity receipt verification rejects contradictory, missing-evidence, CPU, or
+    #    tolerance-exceeding receipts (Codex BLOCKER 2).
     manifest = json.loads((CROSS_SCROLL_V2 / "manifest.json").read_text(encoding="utf-8"))
     freeze = json.loads((CROSS_SCROLL_V2 / "FREEZE.json").read_text(encoding="utf-8"))
+    code_hashes = {"scripts/colab_blackwell_baseline.py": "a" * 64}
+
+    def good_receipt() -> dict:
+        return {
+            "all_passed": True,
+            "villa_commit": runner.VILLA_PINNED_COMMIT,
+            "freeze_digest": freeze["freeze_digest"],
+            "code_sha256": dict(code_hashes),
+            "environment": {
+                "device": "cuda",
+                "gpu": "NVIDIA RTX PRO 6000 Blackwell",
+                "cudnn_deterministic": True,
+                "cudnn_benchmark": False,
+                "cuda_matmul_allow_tf32": False,
+                "cudnn_allow_tf32": False,
+            },
+            "models": {
+                "ink_9um": {
+                    "passed": True,
+                    "effective_amp": "fp16",
+                    "replay_match": True,
+                    "replay_run1_sha256": "1" * 64,
+                    "replay_run2_sha256": "1" * 64,
+                    "checkpoint_sha256": manifest["checkpoints"]["ink_9um"]["sha256"],
+                    "fp32": {
+                        "passed": True,
+                        "diffs": {
+                            "depth_fusion_max_abs": 1e-7,
+                            "logits_max_abs": 1e-6,
+                            "probs_max_abs": 1e-7,
+                        },
+                    },
+                    "deployment_amp": {
+                        "passed": True,
+                        "diffs": {
+                            "depth_fusion_max_abs": 1e-4,
+                            "logits_max_abs": 5e-4,
+                            "probs_max_abs": 1e-4,
+                        },
+                    },
+                }
+            },
+        }
+
     receipt_path = tmp_path / "parity_receipt.json"
-    receipt_payload = {
-        "all_passed": True,
-        "villa_commit": runner.VILLA_PINNED_COMMIT,
-        "freeze_digest": freeze["freeze_digest"],
-        "code_sha256": {"scripts/colab_blackwell_baseline.py": "a" * 64},
-        "models": {
-            "ink_9um": {
-                "passed": True,
-                "replay_match": True,
-                "checkpoint_sha256": manifest["checkpoints"]["ink_9um"]["sha256"],
-            }
-        },
-    }
-    receipt_path.write_text(json.dumps(receipt_payload), encoding="utf-8")
+    receipt_path.write_text(json.dumps(good_receipt()), encoding="utf-8")
     link = runner.verify_parity_receipt(
         receipt_path,
         expected_freeze_digest=freeze["freeze_digest"],
         required_models=["ink_9um"],
         expected_checkpoints=manifest["checkpoints"],
-        expected_code_sha256={"scripts/colab_blackwell_baseline.py": "a" * 64},
+        expected_code_sha256=code_hashes,
     )
     assert link["models_verified"] == ["ink_9um"]
-    with pytest.raises(ValueError, match="code_sha256"):
-        runner.verify_parity_receipt(
-            receipt_path,
-            expected_freeze_digest=freeze["freeze_digest"],
-            required_models=["ink_9um"],
-            expected_checkpoints=manifest["checkpoints"],
-            expected_code_sha256={"scripts/colab_blackwell_baseline.py": "b" * 64},
-        )
-    with pytest.raises(ValueError, match="did not pass"):
-        runner.verify_parity_receipt(
-            receipt_path,
-            expected_freeze_digest=freeze["freeze_digest"],
-            required_models=["ink_9um", "argus_v3"],
-            expected_checkpoints=manifest["checkpoints"],
-        )
+    assert link["verified_effective_amp"] == {"ink_9um": "fp16"}
+
+    def assert_receipt_rejected(mutator, match: str) -> None:
+        bad = good_receipt()
+        mutator(bad)
+        receipt_path.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            runner.verify_parity_receipt(
+                receipt_path,
+                expected_freeze_digest=freeze["freeze_digest"],
+                required_models=["ink_9um"],
+                expected_checkpoints=manifest["checkpoints"],
+                expected_code_sha256=code_hashes,
+            )
+
+    assert_receipt_rejected(
+        lambda r: r["models"]["ink_9um"]["fp32"].update(passed=False), "fp32 comparison"
+    )
+    assert_receipt_rejected(
+        lambda r: r["models"]["ink_9um"]["deployment_amp"]["diffs"].update(logits_max_abs=0.1),
+        "exceeds tolerance",
+    )
+    assert_receipt_rejected(
+        lambda r: r["models"]["ink_9um"].update(replay_run2_sha256="2" * 64), "unequal"
+    )
+    assert_receipt_rejected(
+        lambda r: r["models"]["ink_9um"].pop("fp32"), "fp32 comparison"
+    )
+    assert_receipt_rejected(
+        lambda r: r["environment"].update(device="cpu"), "CUDA GPU"
+    )
+    assert_receipt_rejected(
+        lambda r: r["models"]["ink_9um"].update(effective_amp="fp32"), "expected 'fp16'"
+    )
+    assert_receipt_rejected(
+        lambda r: r["code_sha256"].update({"scripts/colab_blackwell_baseline.py": "b" * 64}),
+        "code_sha256",
+    )
 
 
-def test_published_parity_slices_roi_for_comparison(
+def test_admission_gate_blocks_missing_pins_before_s3(
+    runner: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Even on Linux with clean git, omitting --parity-receipt / pins MUST abort before S3 preflight.
+    monkeypatch.setattr(runner, "check_workstation_guard", lambda **_kw: None)
+    monkeypatch.setattr(
+        runner.benchmark,
+        "git_freeze_state",
+        lambda _p: {
+            "state": "committed",
+            "head": "a" * 40,
+            "top_level": str(REPO_ROOT),
+            "benchmark_clean": True,
+            "repo_clean": True,
+            "detail": "",
+        },
+    )
+    preflight_called = False
+
+    def boom(*_args, **_kwargs):
+        nonlocal preflight_called
+        preflight_called = True
+        raise AssertionError("S3 preflight should never be reached")
+
+    monkeypatch.setattr(runner, "preflight_runtime_and_s3", boom)
+    freeze = json.loads((CROSS_SCROLL_V2 / "FREEZE.json").read_text(encoding="utf-8"))
+    with pytest.raises(SystemExit, match="mandatory pre-holdout admission gates"):
+        runner.main(
+            [
+                "--manifest",
+                str(CROSS_SCROLL_V2 / "manifest.json"),
+                "--expected-freeze-digest",
+                freeze["freeze_digest"],
+                "--expected-commit",
+                "a" * 40,
+            ]
+        )
+    assert not preflight_called
+
+
+def test_load_labels_rejects_unverified_pyramid_level(
+    runner: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = json.loads((CROSS_SCROLL_V2 / "manifest.json").read_text(encoding="utf-8"))
+    seg = manifest["tiers"]["quantitative_never_seen"]["segments"][0]
+    # Live pyramid where level "1" is closest to native (4220, 4760), while manifest pins level "2".
+    monkeypatch.setattr(
+        runner, "label_levels", lambda _uri: {"0": (8440, 9520), "1": (4220, 4760), "2": (2110, 2380)}
+    )
+    with pytest.raises(RuntimeError, match="does not match frozen inventory level"):
+        runner.load_labels(seg)
+
+
+def test_published_parity_slices_roi_and_checks_full_shape(
     runner: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import numpy as np
@@ -445,15 +563,30 @@ def test_published_parity_slices_roi_for_comparison(
         "s3://vesuvius-challenge-open-data/fake.tif",
         {"forward": sub, "reverse": np.zeros_like(sub)},
         roi=roi,
+        expected_native_hw=(100, 120),
     )
     assert out["available"] is True and out["roi"] == roi
     assert out["forward"]["comparable"] is True
     assert out["forward"]["mean_abs_diff_levels"] == 0.0
     assert out["closest_direction"] == "forward"
 
+    # Full published TIFF shape mismatch vs parent grid must NOT be declared comparable on ROI.
+    mismatch = runner.published_parity(
+        "s3://vesuvius-challenge-open-data/fake.tif",
+        {"forward": sub, "reverse": np.zeros_like(sub)},
+        roi=roi,
+        expected_native_hw=(200, 240),
+    )
+    assert mismatch["forward"]["comparable"] is False
 
-def test_parity_script_imports_and_validates_synthetic_batch(parity_mod: ModuleType) -> None:
+
+def test_parity_script_rejects_nan_min_free_and_builds_synthetic_batch(
+    parity_mod: ModuleType,
+) -> None:
+    with pytest.raises(SystemExit):
+        parity_mod.parse_args(
+            ["--manifest", "m.json", "--villa-src", "v", "--min-free-gb", "nan"]
+        )
     batch = parity_mod.make_synthetic_input_batch(17, 64, seed=0, batch_size=2)
     assert batch.shape == (2, 1, 17, 64, 64)
-    assert batch.dtype == batch.dtype.type(0).dtype
     assert "torch" not in sys.modules

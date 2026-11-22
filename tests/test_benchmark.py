@@ -311,8 +311,37 @@ def test_catalog_check_rejects_swapped_segment_uris_and_wrong_volume() -> None:
     problems = check_manifest_against_metadata(manifest, meta)
     assert any("target_volume='999', expected '10'" in p for p in problems)
 
+    # Swapping Reader and Argus published TIFFs within the SAME segment is caught via model_id.
+    meta = mini_metadata()
+    reader_path = "PHercX/segments/1-a/ink-detection/PHercX-1-20261019111505-reader-v3-tile384.tif"
+    argus_path = "PHercX/segments/1-a/ink-detection/PHercX-1-20261117205746-argus-v3-tile384.tif"
+    meta["samples"]["PHercX"]["segments"]["1"]["data"].extend(
+        [
+            {
+                "type": "ink-detection",
+                "parameters": {"target_volume": "10", "model_id": "20261019111505"},
+                "origins": [{"path": reader_path, "access_roots": root}],
+            },
+            {
+                "type": "ink-detection",
+                "parameters": {"target_volume": "10", "model_id": "20261117205746"},
+                "origins": [{"path": argus_path, "access_roots": root}],
+            },
+        ]
+    )
+    manifest = mini_manifest()
+    manifest["tiers"]["quantitative"]["segments"][0]["published_predictions"] = {
+        "reader_v3": S3_BUCKET_PREFIX + argus_path,
+        "argus_v3": S3_BUCKET_PREFIX + reader_path,
+    }
+    problems = check_manifest_against_metadata(manifest, meta)
+    assert any("model_id='20261117205746', expected '20261019111505'" in p for p in problems)
+    assert any("model_id='20261019111505', expected '20261117205746'" in p for p in problems)
 
-def test_inventory_digest_and_code_digests() -> None:
+
+def test_inventory_digest_code_digests_and_single_checkout(tmp_path: Path) -> None:
+    from vesuvius_lab.benchmark import verify_single_checkout
+
     d1 = inventory_digest([("b", 10, '"etag2"'), ("a", 5, '"etag1"')])
     d2 = inventory_digest([("/a", 5, "etag1"), ("b", 10, "etag2")])
     assert d1 == d2
@@ -323,6 +352,18 @@ def test_inventory_digest_and_code_digests() -> None:
     assert "src/vesuvius_lab/metrics.py" in digests
     assert "scripts/colab_blackwell_baseline.py" in digests
     assert all(len(v) == 64 for v in digests.values())
+
+    # Missing required code files must fail instead of returning a partial/empty dict.
+    with pytest.raises(FreezeError, match="missing required scoring/inference files"):
+        code_file_digests(tmp_path)
+
+    # Split-checkout (runner or module outside manifest git root) must fail.
+    with pytest.raises(FreezeError, match="executing code does not match"):
+        verify_single_checkout(
+            CROSS_SCROLL_V2,
+            runner_path=tmp_path / "foreign_runner.py",
+            module_paths=[REPO_ROOT / "src" / "vesuvius_lab" / "metrics.py"],
+        )
 
 
 def test_git_freeze_state_detects_modified_code_outside_benchmark_dir(tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import tomllib
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "storage.toml"
+REPO_ROOT = Path(__file__).resolve().parents[2].resolve()
 SUBDIRS = ("cache", "catalog", "checkpoints", "outputs", "slices")
 
 
@@ -27,6 +29,23 @@ class StorageConfig:
     metadata_url: str
 
 
+def validate_workstation_data_root(data_root: Path, *, os_name: str | None = None) -> Path:
+    """Refuse Windows workstation data roots on ``C:`` or inside the git repository."""
+    resolved = Path(data_root).resolve()
+    is_windows = (os_name if os_name is not None else os.name) == "nt"
+    if resolved == REPO_ROOT or resolved.is_relative_to(REPO_ROOT):
+        raise ValueError(
+            f"data_root {resolved} lies inside the git repository {REPO_ROOT}; "
+            "all data and outputs must live outside the repo (INVARIANTS.md rule 1)."
+        )
+    if is_windows and resolved.drive.upper() == "C:":
+        raise ValueError(
+            f"data_root {resolved} points to C:; on Windows all data must live on D: "
+            "(AGENTS.md / INVARIANTS.md)."
+        )
+    return resolved
+
+
 def load_storage_config(config_path: Path | None = None) -> StorageConfig:
     path = config_path or DEFAULT_CONFIG_PATH
     with path.open("rb") as fh:
@@ -34,11 +53,17 @@ def load_storage_config(config_path: Path | None = None) -> StorageConfig:
     storage = raw["storage"]
     remote = raw["remote"]
     env_override = os.environ.get("VESUVIUS_DATA_DIR")
-    data_root = Path(env_override) if env_override else Path(storage["data_root"])
+    data_root = validate_workstation_data_root(
+        Path(env_override) if env_override else Path(storage["data_root"])
+    )
+    min_c = float(storage["min_c_drive_free_gb"])
+    min_d = float(storage["min_data_drive_free_gb"])
+    if not (math.isfinite(min_c) and min_c >= 0.0 and math.isfinite(min_d) and min_d >= 0.0):
+        raise ValueError(f"storage free-space minimums must be finite and >= 0, got {(min_c, min_d)}")
     return StorageConfig(
         data_root=data_root,
-        min_c_drive_free_gb=float(storage["min_c_drive_free_gb"]),
-        min_data_drive_free_gb=float(storage["min_data_drive_free_gb"]),
+        min_c_drive_free_gb=min_c,
+        min_data_drive_free_gb=min_d,
         aws_open_data_bucket=str(remote["aws_open_data_bucket"]),
         aws_open_data_http_base=str(remote["aws_open_data_http_base"]).rstrip("/"),
         aws_region=str(remote["aws_region"]),
@@ -55,6 +80,16 @@ def free_space_gb(path: Path) -> float:
 
 
 def check_disk_guards(config: StorageConfig) -> dict[str, Any]:
+    if not (
+        math.isfinite(config.min_c_drive_free_gb)
+        and config.min_c_drive_free_gb >= 0.0
+        and math.isfinite(config.min_data_drive_free_gb)
+        and config.min_data_drive_free_gb >= 0.0
+    ):
+        raise ValueError(
+            "disk guard thresholds must be finite and >= 0, got "
+            f"({config.min_c_drive_free_gb}, {config.min_data_drive_free_gb})"
+        )
     c_path = Path("C:/") if os.name == "nt" else Path("/")
     c_free = free_space_gb(c_path)
     data_free = free_space_gb(config.data_root)

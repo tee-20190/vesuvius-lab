@@ -89,3 +89,30 @@ def test_doctor_and_freeze_write_obey_disk_guards(
     (bench / "manifest.json").write_text("{}", encoding="utf-8")
     assert cli.main(["freeze-write", str(bench)]) == 2
     assert not (bench / "FREEZE.json").exists()
+
+
+def test_storage_rejects_c_drive_repo_root_and_nan_thresholds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vesuvius_lab.storage import REPO_ROOT, validate_workstation_data_root
+
+    with pytest.raises(ValueError, match="inside the git repository"):
+        validate_workstation_data_root(REPO_ROOT / "data", os_name="posix")
+    with pytest.raises(ValueError, match="points to C:"):
+        validate_workstation_data_root(Path("C:/some_data_dir"), os_name="nt")
+
+    monkeypatch.setenv("VESUVIUS_DATA_DIR", str(REPO_ROOT / "bad_data"))
+    with pytest.raises(ValueError, match="inside the git repository"):
+        load_storage_config()
+
+    bad_cfg = StorageConfig(
+        data_root=Path("D:/vesuvius_data"),
+        min_c_drive_free_gb=float("nan"),
+        min_data_drive_free_gb=50.0,
+        aws_open_data_bucket="vesuvius-challenge-open-data",
+        aws_open_data_http_base="https://vesuvius-challenge-open-data.s3.amazonaws.com",
+        aws_region="us-east-1",
+        metadata_url="https://example.invalid/metadata.min.json",
+    )
+    with pytest.raises(ValueError, match="finite"):
+        check_disk_guards(bad_cfg)

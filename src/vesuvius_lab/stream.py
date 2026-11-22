@@ -91,7 +91,13 @@ def _pick_aws_volume(
         )
         chosen = next((v for v in pool if v.volume_id == preferred_id), pool[0])
     if prize_track is not None:
-        validate_prize_uri(scroll.sample_id, chosen.volume_id, chosen.ome_zarr_url or "", prize_track)
+        validate_prize_uri(
+            scroll.sample_id,
+            chosen.volume_id,
+            chosen.ome_zarr_url or "",
+            prize_track,
+            expected_ome_zarr_url=chosen.ome_zarr_url,
+        )
     return chosen
 
 

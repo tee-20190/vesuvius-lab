@@ -149,3 +149,21 @@ def test_nonfinite_scores_are_rejected_everywhere(bad: float) -> None:
         metrics.label_free_stats(scores, region)
     with pytest.raises(ValueError, match="non-finite"):
         metrics.pearson(scores, np.array([0.1, 0.2]), region)
+
+
+def test_nonfinite_thresholds_and_numeric_masks_are_rejected() -> None:
+    scores = np.array([0.2, 0.8], dtype=np.float32)
+    truth = np.array([False, True], dtype=bool)
+    region = np.array([True, True], dtype=bool)
+    with pytest.raises(ValueError, match="must be finite"):
+        metrics.balanced_accuracy(scores, truth, float("nan"))
+    with pytest.raises(ValueError, match="must be finite"):
+        metrics.dice(scores, truth, float("inf"))
+    with pytest.raises(ValueError, match="must be finite"):
+        metrics.score_segment(scores, truth, region, bacc_threshold=float("nan"))
+    with pytest.raises(ValueError, match="must be finite"):
+        metrics.score_segment(scores, truth, region, dice_thresholds=(0.5, float("nan")))
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.score_segment(scores, np.array([0.0, np.nan]), region)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.roc_auc(scores, np.array([0.0, np.nan]))

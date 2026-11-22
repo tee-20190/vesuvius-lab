@@ -21,6 +21,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import platform
 import random
 import subprocess
@@ -35,7 +36,7 @@ from typing import Any
 import numpy as np
 
 try:
-    from vesuvius_lab import benchmark
+    from vesuvius_lab import benchmark, catalog, metrics, storage
     from vesuvius_lab import flat_inference as fi
 except ImportError as exc:  # pragma: no cover - environment guard
     raise SystemExit(
@@ -45,18 +46,6 @@ except ImportError as exc:  # pragma: no cover - environment guard
     ) from exc
 
 VILLA_PINNED_COMMIT = "c8f3ba45304f0a317a49a155929e30d294f201eb"
-
-# Pre-declared tolerances (set before any GPU run; failing any check aborts with exit code 2).
-FP32_TOLERANCES: dict[str, float] = {
-    "depth_fusion_max_abs": 1e-5,
-    "logits_max_abs": 1e-4,
-    "probs_max_abs": 1e-5,
-}
-FP16_TOLERANCES: dict[str, float] = {
-    "depth_fusion_max_abs": 1e-3,
-    "logits_max_abs": 5e-3,
-    "probs_max_abs": 2e-3,
-}
 
 
 def load_baseline_module() -> ModuleType:
@@ -214,14 +203,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     args.models = [m for m in args.models.split(",") if m]
-    if args.min_free_gb < 15.0:
-        parser.error("--min-free-gb must be >= 15.0")
+    if not math.isfinite(args.min_free_gb) or args.min_free_gb < 15.0:
+        parser.error("--min-free-gb must be finite and >= 15.0")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     runner = load_baseline_module()
+    fp32_tol = runner.PARITY_FP32_TOLERANCES
+    fp16_tol = runner.PARITY_FP16_TOLERANCES
 
     manifest, freeze = benchmark.load_frozen_manifest(args.manifest)
     villa_commit = verify_villa_commit(args.villa_src)
@@ -230,6 +221,18 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"unknown models {unknown}; registry has {sorted(manifest['checkpoints'])}")
     model_names = args.models or list(manifest["checkpoints"])
 
+    imported_module_paths = [
+        Path(mod.__file__)
+        for mod in (benchmark, catalog, fi, metrics, storage)
+        if getattr(mod, "__file__", None)
+    ]
+    checkout_root = benchmark.verify_single_checkout(
+        args.manifest,
+        runner_path=Path(__file__),
+        module_paths=imported_module_paths,
+    )
+    code_digests = benchmark.code_file_digests(checkout_root)
+
     if args.dry_run:
         print(
             json.dumps(
@@ -237,9 +240,10 @@ def main(argv: list[str] | None = None) -> int:
                     "benchmark_id": manifest["benchmark_id"],
                     "freeze_digest": freeze["freeze_digest"],
                     "villa_commit": villa_commit,
+                    "code_sha256": code_digests,
                     "models": model_names,
-                    "fp32_tolerances": FP32_TOLERANCES,
-                    "fp16_tolerances": FP16_TOLERANCES,
+                    "fp32_tolerances": fp32_tol,
+                    "fp16_tolerances": fp16_tol,
                 },
                 indent=2,
                 allow_nan=False,
@@ -322,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
             amp_dtype=None,
             use_autocast=False,
-            tolerances=FP32_TOLERANCES,
+            tolerances=fp32_tol,
         )
         fp16_report = _compare_mode(
             entry["model"],
@@ -331,7 +335,7 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
             amp_dtype=entry["amp_dtype"],
             use_autocast=bool(entry["info"]["autocast_enabled"]),
-            tolerances=FP16_TOLERANCES,
+            tolerances=fp16_tol,
         )
 
         # Deterministic replay on the target runtime: two fresh-seeded calls must hash identically.
@@ -375,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
         "benchmark_id": manifest["benchmark_id"],
         "freeze_digest": freeze["freeze_digest"],
         "villa_commit": villa_commit,
-        "code_sha256": benchmark.code_file_digests(runner.repo_root()),
+        "code_sha256": code_digests,
         "seed": args.seed,
         "all_passed": all_passed,
         "started_utc": started_utc,
