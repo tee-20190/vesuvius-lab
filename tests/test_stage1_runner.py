@@ -26,7 +26,7 @@ from vesuvius_lab import benchmark, stage1, tifxyz
 from vesuvius_lab import ct_sampling as cs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v4"
+STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v5"
 SAMPLE, VOLUME = "PHerc0139", "20250728140407"
 
 
@@ -86,14 +86,39 @@ def test_dry_run_verifies_the_seal_and_lists_what_is_missing(runner, capsys):
     assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert (
-        report["stage_id"] == "stage1_herculex_pherc0139_w040_v4"
+        report["stage_id"] == "stage1_herculex_pherc0139_w040_v5"
         and len(report["freeze_digest"]) == 64
     )
     assert report["single_checkout_verified"] is True and len(report["code_sha256"]) == 18
     assert report["admissible"] is False
     for flag in ("--expected-freeze-digest", "--expected-commit", "--parity-receipt"):
         assert f"{flag} not supplied" in report["not_admissible_because"]
+    assert report["parity_receipt"]["verified"] is False
+    assert any("live GPU" in item for item in report["not_checked_by_dry_run"])
     assert "torch" not in sys.modules
+
+
+def test_dry_run_verifies_a_supplied_parity_receipt_strictly(runner, capsys, monkeypatch, tmp_path):
+    receipt = tmp_path / "parity_receipt.json"
+    receipt.write_text("{}", encoding="utf-8")
+    argv = ["--stage-dir", str(STAGE_DIR), "--dry-run", "--parity-receipt", str(receipt)]
+    assert runner.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["parity_receipt"]["verified"] is False and report["admissible"] is False
+    assert any(item.startswith("invalid --parity-receipt") for item in report["not_admissible_because"])
+    seen = {}
+
+    def strict(path, **pins):
+        seen.update(pins, path=path)
+        return {"gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "verified_effective_amp": {}}
+
+    monkeypatch.setattr(runner.baseline, "verify_parity_receipt", strict)
+    assert runner.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["parity_receipt"]["verified"] is True and "Blackwell" in report["parity_receipt"]["gpu"]
+    assert seen["path"] == receipt and set(seen) >= {"expected_freeze_digest", "required_models", "expected_checkpoints",
+                                                     "expected_code_sha256"}
+    assert not any("parity" in item for item in report["not_admissible_because"])
 
 
 def test_a_wrong_expected_digest_or_commit_stops_before_anything_runs(runner):
@@ -136,23 +161,34 @@ def test_a_run_id_never_issues_a_second_blinded_bundle(runner, tmp_path):
     # Any one of the three is enough: the zip and the commitment are what gets moved out to readers,
     # and the key they leave behind must not be overwritten either.
     paths["key"].parent.mkdir()
-    # The decision signer counts too: it is created exclusively, so a resumed run under the same id
-    # would otherwise fail only at its very last step.
-    for name in ("bundle", "commitment", "key", "signer"):
-        paths[name].write_bytes(b"issued")
+    assert "signer" not in paths  # the signer is created in custody only
+    # A signer left beside the outputs by an earlier protocol counts as an issue too.
+    legacy = tmp_path / "stage1-20261122T000000Z_decision_signer.key"
+    for target in (paths["bundle"], paths["commitment"], paths["key"], legacy):
+        target.write_bytes(b"issued")
         with pytest.raises(SystemExit, match="already issued a blinded bundle"):
             runner.refuse_reissue(tmp_path, "stage1-20261122T000000Z")
         runner.refuse_reissue(tmp_path, "stage1-20261123T000000Z")  # another run id is unaffected
-        paths[name].unlink()
+        target.unlink()
 
 
-def make_custody_originals(runner, tmp_path):
-    issued = runner.bundle_paths(tmp_path / "outputs", "run")
+def make_custody_originals(runner, tmp_path, root=None):
+    """Issue a tiny real bundle, key and commitment, and the custody folder, as step 13 does."""
+    out = tmp_path / "outputs"
+    issued = runner.bundle_paths(out, "run")
     issued["key"].parent.mkdir(parents=True)
-    for name in ("key", "commitment", "bundle"):
-        issued[name].write_bytes(name.encode())
-    stage1.create_run_signer(issued["signer"])
-    return issued
+    custody = runner.create_custody(root or tmp_path / "custody", "run")
+    binding = {"stage_id": "s", "freeze_digest": "f" * 64}
+    bundle = runner.blind_review.write_bundle(
+        issued["bundle"], [("a" * 16, np.zeros((8, 8), np.uint8))], bundle_id="b", pixel_size_um=1.0,
+        binding=binding, public_key=custody["public"],
+    )
+    runner.blind_review.write_key(
+        issued["key"], issued["commitment"], bundle=bundle,
+        entries=[{"panel_id": "a" * 16, "panel_type": "air_gap"}], extra={**binding, "run_id": "run"},
+    )
+    statement = runner.issue_custody(issued, custody, "run", bundle)
+    return issued, custody, statement
 
 
 def test_private_custody_modes_at_creation(runner, monkeypatch, tmp_path):
@@ -176,25 +212,34 @@ def test_private_custody_modes_at_creation(runner, monkeypatch, tmp_path):
     paths = runner.custody_paths(root, "run")
     previous = os.umask(0o022)
     try:
-        issued = make_custody_originals(runner, tmp_path)
-        runner.write_custody(issued, root, "run")
+        _, _, statement = make_custody_originals(runner, tmp_path, root)
+        runner.write_custody_zip(root, "run")
     finally:
         os.umask(previous)
     for path in (root, paths["folder"]):
         assert made[path] == 0o700
         if os.name == "posix":
             assert stat.S_IMODE(path.stat().st_mode) == 0o700
-    for path in (issued["signer"], paths["signer"], paths["zip"]):
+    for path in (paths["signer"], paths["statement"], paths["key"], paths["commitment"], paths["zip"]):
         assert opened[path] == 0o600
         if os.name == "posix":
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    # exactly one private signer exists, in custody; the ZIP and the outputs hold none
+    signer_bytes = paths["signer"].read_bytes()
+    everywhere = [p for p in tmp_path.rglob("*") if p.is_file() and p.read_bytes() == signer_bytes]
+    assert everywhere == [paths["signer"]]
+    with zipfile.ZipFile(paths["zip"]) as archive:
+        assert sorted(Path(n).name for n in archive.namelist()) == sorted(
+            [paths["statement"].name, paths["commitment"].name, paths["key"].name])
+        assert all(archive.read(n) != signer_bytes for n in archive.namelist())
+    assert statement["statement_sha256"] == runner.storage.sha256_file(paths["statement"])
 
 
 @pytest.mark.parametrize(("custody_failure", "archive_failure"), [(True, False), (False, True), (True, True)])
 def test_incomplete_export_returns_failure_and_names_closed_parts_and_originals(
     runner, monkeypatch, tmp_path, capsys, custody_failure, archive_failure
 ):
-    issued = make_custody_originals(runner, tmp_path)
+    issued, custody, statement = make_custody_originals(runner, tmp_path)
     root = tmp_path / "custody"
     run = issued["key"].parent
     fitted = tmp_path / "fitted"
@@ -212,11 +257,13 @@ def test_incomplete_export_returns_failure_and_names_closed_parts_and_originals(
         return write(archive, path, *args, **kwargs)
 
     monkeypatch.setattr(zipfile.ZipFile, "write", fail_during_write)
-    assert runner.export_run(run, fitted, issued, root, 1100) != 0
+    assert runner.export_run(run, fitted, issued, root, 1100, statement_sha256=statement["statement_sha256"]) != 0
     report = capsys.readouterr()
     block = report.out.split("STAGE 1 CUSTODY", 1)[1]
-    for original in issued.values():
+    for original in (*issued.values(), custody["paths"]["signer"]):
         assert original.is_file() and str(original) in block
+    assert str(custody["paths"]["folder"]) in block and statement["statement_sha256"] in block
+    assert "contain the sealed key blinded_key.json" in block
     for part in run.parent.glob("*.part*.zip"):
         with zipfile.ZipFile(part) as archive:
             assert archive.testzip() is None
@@ -231,10 +278,11 @@ def test_incomplete_export_returns_failure_and_names_closed_parts_and_originals(
 
 
 def test_historical_seals_and_other_reader_instructions_are_not_admissible(runner, capsys, monkeypatch):
-    for old in ("herculex_pherc0139_w040_v1", "herculex_pherc0139_w040_v2", "herculex_pherc0139_w040_v3"):
+    for old in ("herculex_pherc0139_w040_v1", "herculex_pherc0139_w040_v2", "herculex_pherc0139_w040_v3",
+                "herculex_pherc0139_w040_v4"):
         assert runner.main(["--stage-dir", str(REPO_ROOT / "configs" / "stage1" / old), "--dry-run"]) == 0
         report = json.loads(capsys.readouterr().out)
-        assert "execution requires the v4 review protocol" in report["not_admissible_because"]
+        assert "execution requires the v5 review protocol" in report["not_admissible_because"]
     monkeypatch.setattr(runner.blind_review, "INSTRUCTIONS", runner.blind_review.INSTRUCTIONS + "\nBox everything.\n")
     assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -658,6 +706,11 @@ def test_candidate_pixels_retain_colliding_labels_and_match_display_orientation(
                 ink_map, blank_map = runner.blind_review.decode_label_pixels(encoded)
                 np.testing.assert_array_equal(ink_map, turn.apply(original_ink))
                 np.testing.assert_array_equal(blank_map, turn.apply(original_blank))
+                # presumptive negatives are counted at their nearest pixel and turned the same way
+                with_negative = runner.panel_label_pixels(ink, ~ink, y, x, 64, turn, negative=(y[~ink], x[~ink]))
+                *same, negative_map = runner.blind_review.decode_label_pixels(with_negative)
+                np.testing.assert_array_equal(same[0], ink_map)
+                np.testing.assert_array_equal(negative_map, turn.apply(original_blank))
 
 
 def test_panels_get_one_fixed_display_and_a_sealed_key_entry(runner):
@@ -1017,8 +1070,8 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
         assert all(entry["shown_fraction"] == 1.0 for entry in whole)
         for entry in masked:
             assert 0.7 < entry["shown_fraction"] <= 0.75 and entry["masked_like_air_gap"] in air_numbers
-            ink_map, blank_map = runner.blind_review.decode_label_pixels(entry["label_pixels"])
-            labelled = ink_map | blank_map
+            ink_map, blank_map, negative_map = runner.blind_review.decode_label_pixels(entry["label_pixels"])
+            labelled = ink_map | blank_map | negative_map  # nothing is labelled under the donor's mask
             edge = labelled.shape[1] // 4
             assert not labelled[:, :edge].any() and labelled[:, edge:].any()
             if kind == "known_text_positive":  # the donor kept the window's labels evaluable
@@ -1051,43 +1104,56 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
         ],
     }
     (tmp_path / "verdict.json").write_text(json.dumps(verdict), encoding="utf-8")
+    custody = runner.custody_paths(tmp_path / "custody", RUN_ID)
     votes = []
-    runner.blind_review.declare_roster(paths["bundle"], ["oracle-a", "oracle-b"], pixel_path=run_dir / "run_receipt.json")
+    review = runner.blind_review
+    review.declare_roster(paths["bundle"], ["oracle-a", "oracle-b"], custody=custody["folder"])
     for reader in ("oracle-a", "oracle-b"):
         path = tmp_path / f"{reader}.json"
         path.write_text(json.dumps({**verdict, "reviewer": reader}))
-        runner.blind_review.commit_verdict(paths["bundle"], path, pixel_path=run_dir / "run_receipt.json")
+        review.commit_verdict(paths["bundle"], path, custody=custody["folder"])
         votes.append(path)
-    scored = runner.blind_review.unseal_and_score(
-        paths["bundle"],
-        votes,
-        run_dir / "blinded_key.json",
-        paths["commitment"],
-        small,
-        synthetic_freeze(small),
-        run_dir / "run_receipt.json",
+    sealed = review.seal_votes(paths["bundle"], custody=custody["folder"])
+    scored = review.unseal_and_score(
+        paths["bundle"], votes, small, synthetic_freeze(small), run_dir / "run_receipt.json",
+        custody=custody["folder"], anchor="stand-in anchor",
     )
     assert scored["advance"] is False and scored["passing_readers"] == 0
+    assert scored["pre_unseal_statement_sha256"] == sealed["pre_unseal_statement_sha256"]
     for score in scored["readers"].values():
         primary = score["by_model"][small["inference"]["primary_model"]]
         assert primary["by_type"]["candidate"]["median_ink_recall_of_text_panels"] == 1.0
         assert all(not row["localized"] for row in primary["panels"] if row["panel_type"] in text)
+        # every labelled panel carries the presumptive-negative map, and frame boxes are never specific
+        for row in primary["panels"]:
+            if row["panel_type"] in text:
+                assert row["localization"]["presumptive_negative_px"] > 0 and row["localization"]["displacement_p"] == 1.0
 
-    # Custody: copies of the commitment, the sealed key and the private signer, outside the outputs,
-    # byte for byte, in one bundle; and the run's last words list every path to save.
-    custody = runner.custody_paths(tmp_path / "custody", RUN_ID)
-    index = read_json(custody["index"])
-    for name in ("commitment", "key", "signer"):
+    # Custody: one folder outside the outputs with the only signer, the key and commitment copies and
+    # the signed issuance statement; the ZIP carries everything but the signer.
+    statement = read_json(custody["statement"])
+    runner.stage1.verify_signature(statement, bundle["manifest"]["decision_public_key"])
+    assert statement["run_id"] == RUN_ID and statement["bundle_sha256"] == bundle["sha256"]
+    assert receipt["blinded_bundle"]["custody_statement_sha256"] == runner.storage.sha256_file(custody["statement"])
+    for name in ("commitment", "key"):
         assert custody[name].read_bytes() == paths[name].read_bytes()
-        assert index["files"][name]["sha256"] == runner.storage.sha256_file(paths[name])
+    signer_bytes = custody["signer"].read_bytes()
+    copies = [p for p in tmp_path.rglob("*") if p.is_file() and p.stat().st_size == 32 and p.read_bytes() == signer_bytes]
+    assert copies == [custody["signer"]]  # never duplicated on issuance, in the archives or in the custody ZIP
     with zipfile.ZipFile(custody["zip"]) as archive:
         assert sorted(Path(name).name for name in archive.namelist()) == sorted(
-            [custody[name].name for name in ("commitment", "key", "signer")] + ["CUSTODY.json"]
+            [custody[name].name for name in ("statement", "commitment", "key")]
         )
+    for part in out.glob("*.part*.zip"):
+        with zipfile.ZipFile(part) as archive:
+            assert all(archive.read(n) != signer_bytes for n in archive.namelist())
     block = printed[printed.index("STAGE 1 CUSTODY"):]
-    for path in (paths["bundle"], paths["commitment"], paths["key"], paths["signer"], custody["zip"], out / f"{RUN_ID}.part01.zip"):
+    for path in (paths["bundle"], paths["commitment"], paths["key"], custody["folder"], custody["signer"], custody["zip"],
+                 out / f"{RUN_ID}.part01.zip"):
         assert str(path) in block
-    assert not any("_CUSTODY" in name for name in os.listdir(out))  # never inside the outputs
+    assert receipt["blinded_bundle"]["custody_statement_sha256"] in block
+    assert "contain the sealed key blinded_key.json" in block
+    assert not any("_CUSTODY" in name or name.endswith(".key") for name in os.listdir(out))  # never inside the outputs
 
     # archives in parts, and the run id never issues a second bundle
     assert (out / f"{RUN_ID}.part01.zip").is_file() and (out / f"{RUN_ID}_fitted_unit.part01.zip").is_file()

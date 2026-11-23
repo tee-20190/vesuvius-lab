@@ -1,4 +1,4 @@
-"""Blinded bundle isolation and strict 1-to-1 verdict validation before key unseal."""
+"""Blinded bundle isolation, strict 1-to-1 verdict validation, the v5 reader rule and run custody."""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ import pytest
 from vesuvius_lab import blind_review as br
 from vesuvius_lab import cli, stage1
 
-STAGE_DIR = (
-    Path(__file__).resolve().parents[1] / "configs" / "stage1" / "herculex_pherc0139_w040_v4"
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v5"
+V4_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v4"
 
 CRITERIA = {
     "text_score_min": 2,
@@ -28,14 +28,19 @@ CRITERIA = {
     "candidate_min_median_ink_recall": 0.5,
 }
 TYPES = ["candidate", "candidate", "known_text_positive", "blank_papyrus", "air_gap", "air_gap"]
+ANCHOR = "operator chat: first pre-unseal record for run (message ref)"
 
 
-def pixels_with_ink_top_left():
+def label_maps():
     ink = np.zeros((64, 64), dtype=bool)
     ink[4:20, 4:28] = True
     blank = np.zeros((64, 64), dtype=bool)
     blank[40:60, 40:60] = True
-    return br.encode_label_pixels(ink, blank)
+    return ink, blank, ~ink
+
+
+def pixels_with_ink_top_left():
+    return br.encode_label_pixels(*label_maps())
 
 
 MANIFEST, FREEZE = stage1.load_sealed(STAGE_DIR)
@@ -43,7 +48,7 @@ BINDING = {k: FREEZE[k] for k in ("stage_id", "freeze_digest")}
 PRIMARY = MANIFEST["inference"]["primary_model"]
 
 
-def pixel_evidence(folder, written, commitment, signer):
+def pixel_evidence(folder, written, commitment, signer, statement_sha256):
     score = {
         "reference": {"auc": 0.96, "blank_fraction_at_or_above_threshold": 0.0},
         "reference_reverse_auc": 0.5,
@@ -57,11 +62,7 @@ def pixel_evidence(folder, written, commitment, signer):
     }
     ref = {
         "handoff_vertex_check": {"matching_r": 0.99, "reversed_r": 0.73},
-        "exact_convention_check": {
-            "forward_r": 0.998,
-            "reversed_r": 0.0,
-            "mean_abs_diff_gray": 1.0,
-        },
+        "exact_convention_check": {"forward_r": 0.998, "reversed_r": 0.0, "mean_abs_diff_gray": 1.0},
         "face_fall": {"face_position_vox": 1.38},
         "orientation_rule_on_reference": {"share_inward": 1.0, "sign": 1},
     }
@@ -69,23 +70,17 @@ def pixel_evidence(folder, written, commitment, signer):
         "contributes": True,
         "calibration": {"evaluable": True},
         "winding": {
-            "nodes": 10,
-            "share_within_tolerance": 1.0,
-            "median_offset_vox": 0.0,
-            "tested_fitted_nodes": 10,
-            "consistent_fitted_nodes": 10,
+            "nodes": 10, "share_within_tolerance": 1.0, "median_offset_vox": 0.0,
+            "tested_fitted_nodes": 10, "consistent_fitted_nodes": 10,
         },
     }
     models = MANIFEST["inference"]["models"]
     air = {"cleared_px": 220000, "fraction_at_or_above_threshold": 0.01}
     metrics = {
-        **BINDING,
-        "run_id": "run",
-        "reference_precheck": ref,
-        "pieces": [wind],
-        "scores": dict.fromkeys(models, score),
-        "air_gap": {"pooled": dict.fromkeys(models, air)},
+        **BINDING, "run_id": "run", "reference_precheck": ref, "pieces": [wind],
+        "scores": dict.fromkeys(models, score), "air_gap": {"pooled": dict.fromkeys(models, air)},
     }
+    folder.mkdir(parents=True, exist_ok=True)
     path = stage1.write_json(folder / "metrics.json", metrics)
     payload = {
         **BINDING,
@@ -98,14 +93,31 @@ def pixel_evidence(folder, written, commitment, signer):
         "blinded_bundle": {
             "bundle_sha256": written["sha256"],
             "key_sha256": commitment["key_sha256"],
+            "custody_statement_sha256": statement_sha256,
         },
-        "acceptance": {
-            "all_gating_criteria_passed": True,
-            "failed_gating_criteria": [],
-            "unevaluable_gating_criteria": [],
-        },
+        "acceptance": {"all_gating_criteria_passed": True, "failed_gating_criteria": [], "unevaluable_gating_criteria": []},
     }
     return stage1.write_json(folder / "run_receipt.json", stage1.sign_artifact(payload, signer))
+
+
+def issue(tmp_path, panels, entries, *, bundle_name="run_blinded_review.zip"):
+    """What the runner issues: bundle, key, commitment, the custody folder and a signed receipt."""
+    layout = br.custody_layout(tmp_path / "custody" / "run_CUSTODY", "run")
+    layout["folder"].mkdir(parents=True, mode=0o700)
+    public = stage1.create_run_signer(layout["signer"])
+    path = tmp_path / bundle_name
+    written = br.write_bundle(path, panels, bundle_id="run", pixel_size_um=9.362, binding=BINDING, public_key=public)
+    key_path, commitment_path = tmp_path / "run" / "blinded_key.json", tmp_path / "run_blinded_commitment.json"
+    commitment = br.write_key(key_path, commitment_path, bundle=written, entries=entries, extra={**BINDING, "run_id": "run"})
+    shutil.copyfile(key_path, layout["key"])
+    shutil.copyfile(commitment_path, layout["commitment"])
+    statement = br.write_custody_statement(layout, run_id="run", bundle=written, signer=layout["signer"])
+    pixel = pixel_evidence(key_path.parent, written, commitment, layout["signer"], statement["statement_sha256"])
+    return {
+        "pixel": pixel, "signer": layout["signer"], "public": public, "path": path, "sha256": written["sha256"],
+        "key": layout["key"], "commitment": layout["commitment"], "run_key": key_path, "dir": tmp_path,
+        "custody": layout["folder"], "layout": layout, "statement_sha256": statement["statement_sha256"],
+    }
 
 
 @pytest.fixture
@@ -113,44 +125,17 @@ def bundle(tmp_path):
     rng = np.random.default_rng(0)
     ids = [f"{i:016x}" for i in (11, 7, 300, 42, 5, 9001)]
     panels = [(pid, rng.integers(0, 255, size=(64, 64), dtype=np.uint8)) for pid in ids]
-    path = tmp_path / "run_blinded_review.zip"
-    signer = tmp_path / "run_decision_signer.key"
-    public = stage1.create_run_signer(signer)
-    written = br.write_bundle(
-        path, panels, bundle_id="run", pixel_size_um=9.362, binding=BINDING, public_key=public
-    )
     entries = [
         {
-            "panel_id": pid,
-            "panel_type": kind,
-            "model": PRIMARY,
-            "label_pixels": pixels_with_ink_top_left()
-            if kind in ("candidate", "known_text_positive")
-            else None,
+            "panel_id": pid, "panel_type": kind, "model": PRIMARY,
+            "label_pixels": pixels_with_ink_top_left() if kind in ("candidate", "known_text_positive") else None,
         }
         for pid, kind in zip(ids, TYPES)
     ]
-    key_path, commitment_path = tmp_path / "run" / "blinded_key.json", tmp_path / "run_blinded_commitment.json"
-    commit = br.write_key(
-        key_path,
-        commitment_path,
-        bundle=written,
-        entries=entries,
-        extra={**BINDING, "run_id": "run"},
-    )
-    pixel = pixel_evidence(key_path.parent, written, commit, signer)
-    return {
-        "pixel": pixel,
-        "signer": signer,
-        "public": public,
-        "path": path,
-        "ids": ids,
-        "sha256": written["sha256"],
-        "panels": panels,
-        "key": key_path,
-        "commitment": commitment_path,
-        "dir": tmp_path,
-    }
+    return {**issue(tmp_path, panels, entries), "ids": ids, "panels": panels}
+
+
+TIGHT = [[4 / 64, 4 / 64, 28 / 64, 20 / 64]]  # exactly around the ink of label_maps
 
 
 def good_verdict(bundle):
@@ -161,12 +146,7 @@ def good_verdict(bundle):
         "stage_binding_sha256": br.canonical_sha256(BINDING),
         "reviewer": "reader-b",
         "panels": [
-            {
-                "panel_id": pid,
-                "score": score,
-                "stroke_regions_norm_xyxy": [[0.05, 0.05, 0.45, 0.32]] if score else [],
-                "notes": "",
-            }
+            {"panel_id": pid, "score": score, "stroke_regions_norm_xyxy": TIGHT if score else [], "notes": ""}
             for pid, score in scores.items()
         ],
     }
@@ -182,6 +162,33 @@ def problems_of(bundle, verdict):
     with pytest.raises(br.VerdictError) as caught:
         br.validate_verdict(bundle["path"], write(bundle, verdict))
     return caught.value.problems
+
+
+def commit_readers(bundle, verdict=None, readers=("reader-a", "reader-b"), *, seal=True):
+    br.declare_roster(bundle["path"], list(readers), custody=bundle["custody"])
+    paths = []
+    for reader in readers:
+        raw = {**(verdict or good_verdict(bundle)), "reviewer": reader}
+        path = write(bundle, raw, reader + ".json")
+        br.commit_verdict(bundle["path"], path, custody=bundle["custody"])
+        paths.append(path)
+    if seal:
+        br.seal_votes(bundle["path"], custody=bundle["custody"])
+    return paths
+
+
+def decide(bundle, paths, *, freeze=None, anchor=ANCHOR, pixel=None):
+    return br.unseal_and_score(
+        bundle["path"], paths, MANIFEST, freeze or FREEZE, pixel or bundle["pixel"],
+        custody=bundle["custody"], anchor=anchor,
+    )
+
+
+def ledger(bundle):
+    return bundle["custody"] / br.LEDGER_NAME
+
+
+# ---------------------------------------------------------------- bundle and instructions
 
 
 def test_render_panel_uses_one_fixed_mapping_and_background():
@@ -200,38 +207,38 @@ def test_bundle_holds_only_panels_manifest_and_instructions(bundle):
         names = sorted(archive.namelist())
         manifest = json.loads(archive.read("manifest.json"))
         everything = b"".join(archive.read(name) for name in names)
+        readme = archive.read("README.txt")
     assert names == sorted(["README.txt", "manifest.json", *(f"panels/{pid}.png" for pid in bundle["ids"])])
     assert [p["panel_id"] for p in manifest["panels"]] == sorted(bundle["ids"])
     assert manifest["panel_size_px"] == [64, 64] and manifest["panel_count"] == 6
-    # nothing that identifies a panel's kind, model or source is inside the reader's zip
-    for leak in (b"candidate", b"air_gap", b"blank_papyrus", b"known_text", b"argus", b"reader_v3", b"w040"):
+    for leak in (b"candidate", b"air_gap", b"blank_papyrus", b"known_text", b"argus", b"reader_v3", b"w040", b"CUSTODY"):
         assert leak not in everything
     assert set(manifest) == {
-        "format",
-        "version",
-        "bundle_id",
-        "panel_size_px",
-        "pixel_size_um",
-        "panel_count",
-        "panels",
-        "verdict_panel_keys",
-        "scores",
-        "stage_binding_sha256",
-        "decision_public_key",
-        "instructions_sha256",
+        "format", "version", "bundle_id", "panel_size_px", "pixel_size_um", "panel_count", "panels",
+        "verdict_panel_keys", "scores", "stage_binding_sha256", "decision_public_key", "instructions_sha256",
     }
-    with zipfile.ZipFile(bundle["path"]) as archive:
-        readme = archive.read("README.txt")
     assert manifest["version"] == 3 and readme == br.INSTRUCTIONS.encode("utf-8")
     assert manifest["instructions_sha256"] == br.instructions_sha256() == MANIFEST["blind_review"]["instructions_sha256"]
 
 
-def test_reader_instructions_ask_for_tight_boxes_and_name_nothing_about_the_stage():
+def test_reader_instructions_ask_for_tight_precise_boxes_and_name_nothing_about_the_stage():
     text = br.INSTRUCTIONS
     assert "Keep the boxes tight" in text and "one loose box around most of the panel" in text
+    assert "three or four decimals" in text and "[[0.1235, 0.3418, 0.5607, 0.4871]]" in text
     assert "checked for format without committing it" in text and "declared roster" in text
-    for leak in ("w040", "PHerc", "0139", "Herculaneum", "segment", "crop", "known", "control", "air", "candidate"):
+    for leak in ("w040", "PHerc", "0139", "Herculaneum", "segment", "crop", "known", "control", "air", "candidate",
+                 "informedness", "displacement", "threshold", "recall", "calibrat"):
         assert leak.lower() not in text.lower(), leak
+    # no number in the instructions other than the example box and the score scale
+    import re
+
+    numbers = set(re.findall(r"\d+(?:\.\d+)?", text))
+    assert numbers <= {"0.1235", "0.3418", "0.5607", "0.4871", "0", "1", "2", "3", "256"}, numbers
+
+
+def test_v4_instructions_are_not_the_v5_ones():
+    v4, _ = stage1.load_sealed(V4_DIR)
+    assert v4["blind_review"]["instructions_sha256"] != br.instructions_sha256()
 
 
 def test_a_readme_other_than_the_pinned_instructions_is_refused(bundle, tmp_path, monkeypatch):
@@ -242,66 +249,40 @@ def test_a_readme_other_than_the_pinned_instructions_is_refused(bundle, tmp_path
             out.writestr(name, data + b"\nBox the whole panel." if name == "README.txt" else data)
     with pytest.raises(br.VerdictError, match="instructions hash"):
         br.read_bundle(target)
-    # A self-consistent bundle written with other instructions is refused at unsealing.
     monkeypatch.setattr(br, "INSTRUCTIONS", br.INSTRUCTIONS + "\nDraw one large box.\n")
     other = br.write_bundle(
         tmp_path / "other.zip", bundle["panels"], bundle_id="run", pixel_size_um=9.362, binding=BINDING,
         public_key=bundle["public"],
     )
-    assert br.read_bundle(tmp_path / "other.zip")["manifest"]["instructions_sha256"] != MANIFEST["blind_review"]["instructions_sha256"]
+    assert other["manifest"]["instructions_sha256"] != MANIFEST["blind_review"]["instructions_sha256"]
     bundle["path"] = tmp_path / "other.zip"
-    bundle["sha256"] = other["sha256"]
     with pytest.raises(br.VerdictError, match="instructions are not the sealed ones"):
         decide(bundle, [tmp_path / "unused-a.json", tmp_path / "unused-b.json"])
 
 
 def test_bundle_is_a_function_of_its_panels(bundle, tmp_path):
     again = br.write_bundle(
-        tmp_path / "again.zip",
-        list(reversed(bundle["panels"])),
-        bundle_id="run",
-        pixel_size_um=9.362,
-        binding=BINDING,
-        public_key=bundle["public"],
+        tmp_path / "again.zip", list(reversed(bundle["panels"])), bundle_id="run", pixel_size_um=9.362,
+        binding=BINDING, public_key=bundle["public"],
     )
     assert again["sha256"] == bundle["sha256"]
 
 
 def test_write_bundle_rejects_mixed_sizes_and_repeated_ids(tmp_path):
     a, b = np.zeros((8, 8), dtype=np.uint8), np.zeros((8, 9), dtype=np.uint8)
+    common = {"bundle_id": "r", "pixel_size_um": 1.0, "binding": BINDING, "public_key": "a" * 64}
     with pytest.raises(ValueError, match="share one shape"):
-        br.write_bundle(
-            tmp_path / "x.zip",
-            [("a", a), ("b", b)],
-            bundle_id="r",
-            pixel_size_um=1.0,
-            binding=BINDING,
-            public_key="a" * 64,
-        )
+        br.write_bundle(tmp_path / "x.zip", [("a", a), ("b", b)], **common)
     with pytest.raises(ValueError, match="unique"):
-        br.write_bundle(
-            tmp_path / "x.zip",
-            [("a", a), ("a", a)],
-            bundle_id="r",
-            pixel_size_um=1.0,
-            binding=BINDING,
-            public_key="a" * 64,
-        )
+        br.write_bundle(tmp_path / "x.zip", [("a", a), ("a", a)], **common)
     with pytest.raises(ValueError, match="at least one"):
-        br.write_bundle(
-            tmp_path / "x.zip",
-            [],
-            bundle_id="r",
-            pixel_size_um=1.0,
-            binding=BINDING,
-            public_key="a" * 64,
-        )
+        br.write_bundle(tmp_path / "x.zip", [], **common)
 
 
 def test_key_must_cover_exactly_the_bundle_and_is_committed(bundle):
     commitment = json.loads(bundle["commitment"].read_text())
     assert commitment["bundle_sha256"] == bundle["sha256"] and commitment["panel_count"] == 6
-    assert commitment["key_sha256"] == br.sha256_file(bundle["key"])
+    assert commitment["key_sha256"] == br.sha256_file(bundle["key"]) == br.sha256_file(bundle["run_key"])
     assert commitment["decision_public_key"] == bundle["public"]
     written = br.read_bundle(bundle["path"])
     entries = [{"panel_id": pid, "panel_type": "candidate"} for pid in bundle["ids"]]
@@ -310,6 +291,9 @@ def test_key_must_cover_exactly_the_bundle_and_is_committed(bundle):
     entries[0]["panel_type"] = "mystery"
     with pytest.raises(ValueError, match="unknown panel_type"):
         br.write_key(bundle["dir"] / "k.json", bundle["dir"] / "c.json", bundle=written, entries=entries)
+
+
+# ---------------------------------------------------------------- verdict validation
 
 
 def test_a_complete_verdict_validates_and_yields_a_receipt(bundle):
@@ -324,16 +308,12 @@ def test_every_panel_must_be_scored_exactly_once(bundle):
     missing = good_verdict(bundle)
     dropped = missing["panels"].pop()
     assert any("1 panel(s) have no verdict" in p and dropped["panel_id"] in p for p in problems_of(bundle, missing))
-
     twice = good_verdict(bundle)
     twice["panels"].append(copy.deepcopy(twice["panels"][0]))
     assert any("scored 2 times" in p for p in problems_of(bundle, twice))
-
     extra = good_verdict(bundle)
     extra["panels"].append({"panel_id": "ffffffffffffffff", "score": 0, "stroke_regions_norm_xyxy": [], "notes": ""})
     assert any("not a panel of this bundle" in p for p in problems_of(bundle, extra))
-
-    # the single-character id slip from the Sprint 3A verdict: one wrong id is both extra and missing
     typo = good_verdict(bundle)
     typo["panels"][0]["panel_id"] = typo["panels"][0]["panel_id"][:-1] + "x"
     found = problems_of(bundle, typo)
@@ -352,6 +332,7 @@ def test_every_panel_must_be_scored_exactly_once(bundle):
         ({"stroke_regions_norm_xyxy": [[0.1, 0.2, 0.3]]}, "four finite numbers"),
         ({"stroke_regions_norm_xyxy": [[0.5, 0.2, 0.3, 0.4]]}, "0 <= x0 < x1 <= 1"),
         ({"stroke_regions_norm_xyxy": [[0.1, 0.2, 1.3, 0.4]]}, "0 <= x0 < x1 <= 1"),
+        ({"stroke_regions_norm_xyxy": [[-0.2, 0.1, 0.3, 0.4]]}, "0 <= x0 < x1 <= 1"),
         ({"stroke_regions_norm_xyxy": [[0.1, 0.2, True, 0.4]]}, "four finite numbers"),
         ({"stroke_regions_norm_xyxy": "0.1,0.2,0.3,0.4"}, "must be a list"),
         ({"notes": None}, "notes must be a string"),
@@ -360,7 +341,7 @@ def test_every_panel_must_be_scored_exactly_once(bundle):
 )
 def test_per_panel_schema_is_enforced(bundle, change, message):
     verdict = good_verdict(bundle)
-    verdict["panels"][0].update(change)  # panel 0 is scored 3 with one region
+    verdict["panels"][0].update(change)
     assert any(message in p for p in problems_of(bundle, verdict))
 
 
@@ -411,139 +392,143 @@ def test_a_tampered_bundle_is_refused(bundle, tmp_path):
         br.read_bundle(bundle["key"])
 
 
-def commit_readers(bundle, verdict=None, readers=("reader-a", "reader-b")):
-    br.declare_roster(bundle["path"], list(readers), pixel_path=bundle["pixel"])
-    paths = []
-    for reader in readers:
-        raw = {**(verdict or good_verdict(bundle)), "reviewer": reader}
-        path = write(bundle, raw, reader + ".json")
-        br.commit_verdict(bundle["path"], path, pixel_path=bundle["pixel"])
-        paths.append(path)
-    return paths
+def test_panel_ids_are_random_and_opaque():
+    ids = {br.new_panel_id() for _ in range(200)}
+    assert len(ids) == 200 and all(len(i) == 16 and int(i, 16) >= 0 for i in ids)
 
 
-def decide(bundle, paths, *, key=None, commitment=None, freeze=None):
-    return br.unseal_and_score(
-        bundle["path"],
-        paths,
-        key or bundle["key"],
-        commitment or bundle["commitment"],
-        MANIFEST,
-        freeze or FREEZE,
-        bundle["pixel"],
-    )
+# ---------------------------------------------------------------- the v5 reader rule
 
 
-def test_the_key_is_not_opened_for_an_invalid_verdict(bundle):
-    paths = commit_readers(bundle)
-    verdict = good_verdict(bundle)
-    verdict["panels"].pop()
-    with pytest.raises(br.VerdictError, match="have no verdict"):
-        decide(bundle, [paths[0], write(bundle, verdict)], key=bundle["dir"] / "no-such-key")
-
-
-def test_unseal_requires_the_committed_key(bundle):
-    paths = commit_readers(bundle)
-    assert decide(bundle, paths)["advance"] is True
-    swapped = bundle["dir"] / "swapped_key.json"
-    key = json.loads(bundle["key"].read_text())
-    key["panels"][0]["panel_type"] = "air_gap"
-    swapped.write_text(json.dumps(key))
-    with pytest.raises(br.VerdictError, match="does not match the SHA-256 committed"):
-        decide(bundle, paths, key=swapped)
-    other = json.loads(bundle["commitment"].read_text())
-    other["bundle_sha256"] = "1" * 64
-    path = write(bundle, other, "other_commitment.json")
-    with pytest.raises(br.VerdictError, match="different bundle"):
-        decide(bundle, paths, commitment=path)
-
-
-def test_localization_scores_the_same_display_pixels_for_ink_blank_and_area():
-    grid = pixels_with_ink_top_left()
-    ink, blank = br.decode_label_pixels(grid)
-    assert ink.sum() == 16 * 24 and blank.sum() == 400
-    on_ink = br.localization([[0.0, 0.0, 0.5, 0.375]], grid)
-    assert on_ink["ink_recall"] == 1.0 and on_ink["blank_marked_share"] == 0.0
-    assert br.localization([[0.6, 0.6, 1.0, 1.0]], grid)["blank_marked_share"] == 1.0
-    # Starting at 0.7 includes centres of pixels 45..63, of which 45..59 have blank support.
-    on_blank = br.localization([[0.7, 0.7, 1.0, 1.0]], grid)
-    assert on_blank["ink_recall"] == 0.0 and on_blank["blank_marked_share"] == pytest.approx(225 / 400)
-    assert br.localization([], grid)["ink_recall"] == 0.0
-    empty = br.encode_label_pixels(np.zeros((8, 8), dtype=bool), np.zeros((8, 8), dtype=bool))
-    assert br.localization([[0, 0, 1, 1]], empty)["ink_recall"] is None
-
-
-V4_CRITERIA = {
+V5_CRITERIA = {
     **CRITERIA,
     "localization": MANIFEST["blind_review"]["reader_criteria"]["localization"],
     "localization_aggregation": MANIFEST["blind_review"]["reader_criteria"]["localization_aggregation"],
 }
-TIGHT = [[0.05, 0.05, 0.45, 0.32]]  # around the ink of pixels_with_ink_top_left
-MISS = [[0.65, 0.65, 0.9, 0.9]]  # a small box on blank support
+BOUNDS = V5_CRITERIA["localization"]
+MISS = [[0.65, 0.65, 0.9, 0.9]]  # a box on blank support
 FRAME = [[0.0, 0.0, 1.0, 1.0]]
-HALF = [[0.0, 0.0, 1.0, 0.5]]  # holds all the ink, at the area cap
+HALF = [[0.0, 0.0, 1.0, 0.5]]  # holds all the ink, at the area cap of v4
 
 
-def localization_check(kind, boxes_per_panel):
+def test_label_maps_round_trip_with_and_without_negatives():
+    ink, blank, negative = label_maps()
+    assert [m.tolist() for m in br.decode_label_pixels(br.encode_label_pixels(ink, blank, negative))] == [
+        ink.tolist(), blank.tolist(), negative.tolist()]
+    assert len(br.decode_label_pixels(br.encode_label_pixels(ink, blank))) == 2  # a v4 key
+    with pytest.raises(ValueError, match="share one 2D shape"):
+        br.encode_label_pixels(ink, blank, negative[:8])
+
+
+def test_localization_scores_the_same_display_pixels_for_ink_blank_negatives_and_area():
+    grid = pixels_with_ink_top_left()
+    ink, blank, negative = br.decode_label_pixels(grid)
+    assert ink.sum() == 16 * 24 and blank.sum() == 400 and negative.sum() == 64 * 64 - 384
+    on_ink = br.localization(TIGHT, grid)
+    assert on_ink["ink_recall"] == 1.0 and on_ink["blank_marked_share"] == 0.0
+    assert on_ink["negative_marked_share"] == 0.0 and on_ink["informedness"] == 1.0
+    assert br.localization([[0.6, 0.6, 1.0, 1.0]], grid)["blank_marked_share"] == 1.0
+    on_blank = br.localization([[0.7, 0.7, 1.0, 1.0]], grid)
+    assert on_blank["ink_recall"] == 0.0 and on_blank["blank_marked_share"] == pytest.approx(225 / 400)
+    assert on_blank["informedness"] == pytest.approx(-19 * 19 / (64 * 64 - 384))
+    assert br.localization([], grid)["ink_recall"] == 0.0
+    empty = br.encode_label_pixels(*(np.zeros((8, 8), dtype=bool),) * 3)
+    assert br.localization([[0, 0, 1, 1]], empty, displacement=True)["displacement_p"] is None
+
+
+def test_box_union_uses_each_display_pixel_once_and_excludes_upper_edges():
+    ink = np.zeros((4, 8), dtype=bool)
+    ink[:, 1::2] = True
+    pixels = br.encode_label_pixels(ink, ~ink, ~ink)
+    boxes = [[0.5 / 8, 0.5 / 4, 3.5 / 8, 1.5 / 4], [2 / 8, 0, 5 / 8, 1 / 4]]
+    loc = br.localization(boxes + boxes, pixels)
+    assert loc["box_union_area"] == 5 / 32 and loc["ink_recall"] == 2 / 16
+    assert loc["blank_marked_share"] == 3 / 16 and loc["precision"] == 2 / 5
+    assert loc["informedness"] == pytest.approx(2 / 16 - 3 / 16)
+    sliver = br.localization([[0, 0, 0.49 / 8, 1]], pixels)
+    assert sliver["box_union_area"] == sliver["ink_recall"] == 0 and sliver["recall_per_area"] is None
+
+
+def brute_force_rank(marked, ink, negative):
+    """Every toroidal displacement by np.roll, scored with exact fractions."""
+    from fractions import Fraction
+
+    def score(m):
+        return Fraction(int(ink[m].sum()), int(ink.sum())) - Fraction(int(negative[m].sum()), int(negative.sum()))
+
+    observed = score(marked)
+    h, w = marked.shape
+    return sum(score(np.roll(marked, (-dy, -dx), axis=(0, 1))) >= observed for dy in range(h) for dx in range(w))
+
+
+def test_the_displacement_rank_is_exact():
+    rng = np.random.default_rng(7)
+    for trial in range(12):
+        h, w = (16, 16) if trial % 2 else (12, 20)
+        ink = rng.integers(0, 3, size=(h, w)) * (rng.random((h, w)) < 0.3)
+        negative = (rng.random((h, w)) < 0.6).astype(np.int64) * (ink == 0)
+        boxes = [[x, y, x + rng.uniform(0.1, 0.4), y + rng.uniform(0.1, 0.4)]
+                 for x, y in rng.uniform(0, 0.6, size=(int(rng.integers(1, 4)), 2))]
+        marked = br.box_union(boxes, (h, w))
+        rank = br.displacement_rank(marked, ink, negative)
+        assert rank["at_least_as_informed"] == brute_force_rank(marked, ink, negative)
+        assert rank["displacement_p"] == rank["at_least_as_informed"] / (h * w)
+
+
+def test_blind_boxes_pass_the_displacement_rank_at_most_alpha_of_the_time_whatever_the_layout():
+    """Over every placement of a layout on the panel torus, a fixed box set reaches p <= a at most a of the time."""
+    rng = np.random.default_rng(11)
+    h = w = 24
+    layouts = {
+        "periodic_lines": np.tile((np.arange(h) % 6 < 2)[:, None], (1, w)),
+        "dense": rng.random((h, w)) < 0.45,
+        "sparse": rng.random((h, w)) < 0.04,
+        "one_corner": np.pad(np.ones((8, 8), bool), ((0, 16), (0, 16))),
+    }
+    blind = {"stripes": [[0, y / h, 1, (y + 2) / h] for y in range(0, h, 6)], "quadrant": [[0, 0, 0.5, 0.5]],
+             "central": [[0.25, 0.25, 0.75, 0.75]], "random": [[0.1, 0.2, 0.4, 0.5], [0.6, 0.1, 0.8, 0.9]]}
+    for alpha in (0.05, BOUNDS["max_displacement_p"]):
+        for name, ink in layouts.items():
+            for boxes in blind.values():
+                marked = br.box_union(boxes, (h, w))
+                passes = 0
+                for dy in range(h):
+                    for dx in range(w):
+                        moved = np.roll(ink, (dy, dx), axis=(0, 1)).astype(np.int64)
+                        p = br.displacement_rank(marked, moved, 1 - moved)["displacement_p"]
+                        passes += p is not None and p <= alpha
+                assert passes <= alpha * h * w, (name, boxes, alpha, passes)
+
+
+def test_informedness_does_not_penalize_dense_periodic_text():
+    """Line boxes on four identical, perfectly periodic lines covering 49% of the panel.
+
+    v4's recall per area cannot exceed 2.1 here. Informedness stays high, and the displacement rank
+    counts only the four exact realignments (the panel holds exactly four periods), so it stays tiny.
+    """
+    ink = np.zeros((256, 256), dtype=bool)
+    rows = [(y, y + 34) for y in range(8, 256, 64)]
+    for top, bottom in rows:
+        for x in range(8, 236, 20):
+            ink[top:bottom, x : x + 14] = True
+    blank = ~ink & (np.arange(256)[:, None] % 64 < 46)  # supervision: a band around each line
+    grid = br.encode_label_pixels(ink, blank, ~ink)
+    lines = [[8 / 256, t / 256, 242 / 256, b / 256] for t, b in rows]
+    loc = br.localization(lines, grid, displacement=True)
+    assert 0.48 < loc["box_union_area"] < 0.5 and loc["recall_per_area"] < 2.1
+    assert loc["ink_recall"] == 1.0 and loc["informedness"] > 0.75
+    assert loc["at_least_as_informed"] == 4 and loc["displacement_p"] == 4 / 256**2
+
+
+def localization_check(kind, boxes_per_panel, criteria=V5_CRITERIA):
     grid = pixels_with_ink_top_left()
     key_panels, votes = [], []
     for n, boxes in enumerate(boxes_per_panel):
         pid = f"{n:016x}"
         key_panels.append({"panel_id": pid, "panel_type": kind, "model": PRIMARY, "label_pixels": grid})
         votes.append({"panel_id": pid, "score": 3 if boxes else 0, "stroke_regions_norm_xyxy": boxes or [], "notes": ""})
-    result = br.score_verdict({"panels": key_panels}, {"reviewer": "r", "panels": votes}, V4_CRITERIA)
-    return next(c for c in result["criteria"] if c["criterion"] == kind + "_spatial_localization")
-
-
-def test_v4_localization_is_area_normalized():
-    grid = pixels_with_ink_top_left()
-    tight, half = br.localization(TIGHT, grid), br.localization(HALF, grid)
-    assert tight["recall_per_area"] == pytest.approx(64 ** 2 / (26 * 17))
-    # The half frame holds every labelled stroke with perfect precision, but its recall per area is
-    # at most one over the area cap: the sealed threshold sits above that, so no box set at the cap passes.
-    assert half["ink_recall"] == 1.0 and half["precision"] == 1.0 and half["recall_per_area"] == 2.0
-    bounds = V4_CRITERIA["localization"]
-    assert bounds["recall_per_area_gt"] > 1 / bounds["max_box_union_area"] and "min_enrichment" not in bounds
-    assert br.localization([], grid)["recall_per_area"] is None
-
-
-def test_box_union_uses_each_display_pixel_once_and_excludes_upper_edges():
-    ink = np.zeros((4, 8), dtype=bool)
-    ink[:, 1::2] = True
-    pixels = br.encode_label_pixels(ink, ~ink)
-    # The first box marks row 0, columns 0..2. The second adds only columns 3 and 4.
-    boxes = [[0.5 / 8, 0.5 / 4, 3.5 / 8, 1.5 / 4], [2 / 8, 0, 5 / 8, 1 / 4]]
-    loc = br.localization(boxes + boxes, pixels)
-    assert loc["box_union_area"] == 5 / 32 and loc["ink_recall"] == 2 / 16
-    assert loc["blank_marked_share"] == 3 / 16 and loc["precision"] == 2 / 5
-    sliver = br.localization([[0, 0, 0.49 / 8, 1]], pixels)
-    assert sliver["box_union_area"] == sliver["ink_recall"] == 0 and sliver["recall_per_area"] is None
-
-
-@pytest.mark.parametrize("kind", ["candidate", "known_text_positive"])
-@pytest.mark.parametrize("absent", ["ink", "blank"])
-def test_65536_single_class_labels_never_localize_and_over_area_still_fails(kind, absent):
-    patch = np.zeros((1024, 1024), dtype=bool)
-    patch[:256, :256] = True
-    empty = np.zeros_like(patch)
-    pixels = br.encode_label_pixels(empty, patch) if absent == "ink" else br.encode_label_pixels(patch, empty)
-    tight = [[0, 0, 0.25, 0.25]]
-    good = pixels_with_ink_top_left()
-    key = {"panels": [{"panel_id": str(i), "panel_type": kind, "label_pixels": p}
-                      for i, p in enumerate((good, good, pixels))]}
-    for boxes, over_cap in ((tight, 0), (FRAME, 1)):
-        vote = {"reviewer": "A", "panels": [{"panel_id": str(i), "score": 3, "stroke_regions_norm_xyxy": b}
-                                           for i, b in enumerate((TIGHT, TIGHT, boxes))]}
-        result = br.score_verdict(key, vote, V4_CRITERIA)
-        row = result["panels"][2]
-        loc = row["localization"]
-        assert loc["labelled_ink_px"] + loc["labelled_blank_px"] == 65536
-        assert loc["labelled_" + absent + "_px"] == 0 and row["localized"] is False
-        if absent == "blank":
-            assert loc["precision"] == loc["iou"] == 1.0
-        check = next(c for c in result["criteria"] if c["criterion"] == kind + "_spatial_localization")
-        assert check["value"] == {"called": 3, "localized": 2, "required": 2, "over_area_cap": over_cap}
-        assert check["passed"] is (over_cap == 0)
+    result = br.score_verdict({"panels": key_panels}, {"reviewer": "r", "panels": votes}, criteria)
+    return next(c for c in result["criteria"] if c["criterion"] == kind + "_spatial_localization"), result
 
 
 @pytest.mark.parametrize("kind", ["candidate", "known_text_positive"])
@@ -555,19 +540,82 @@ def test_65536_single_class_labels_never_localize_and_over_area_still_fails(kind
         ([TIGHT, MISS, MISS], False, 1),  # but not two out of three
         ([MISS], False, 0),  # a lone panel called text must localize itself
         ([TIGHT, TIGHT, FRAME], False, 2),  # a frame-wide box fails the kind outright
-        ([HALF, HALF, HALF], False, 0),  # half-frame gaming never localizes
+        ([HALF, HALF, HALF], False, 0),  # the half frame holds every stroke but is not specific
         ([TIGHT] * 4 + [MISS] * 2, True, 4),  # four of six
         ([TIGHT] * 3 + [MISS] * 3, False, 3),  # three of six is not enough
         ([None, None], None, 0),  # nothing called text: unevaluable, which fails
     ],
 )
-def test_v4_localization_aggregation(kind, boxes, passed, localized):
-    check = localization_check(kind, boxes)
+def test_v5_localization_aggregation(kind, boxes, passed, localized):
+    check, _ = localization_check(kind, boxes)
     assert check["passed"] is passed and check["value"]["localized"] == localized
     if passed is not None:
         assert check["value"]["required"] == br.localized_required(
-            check["value"]["called"], V4_CRITERIA["localization_aggregation"]
+            check["value"]["called"], V5_CRITERIA["localization_aggregation"]
         )
+
+
+def test_each_v5_condition_is_necessary():
+    _, result = localization_check("candidate", [TIGHT])
+    loc = result["panels"][0]["localization"]
+    assert result["panels"][0]["localized"] is True
+    assert loc["ink_recall"] == 1.0 and loc["informedness"] == 1.0 and loc["displacement_p"] == 1 / 4096
+    for change in ({"min_ink_recall": 1.01}, {"min_informedness": 1.01}, {"max_displacement_p": 0.5 / 4096},
+                   {"max_box_union_area": 0.05}):
+        stricter = {**V5_CRITERIA, "localization": {**BOUNDS, **change}}
+        assert localization_check("candidate", [TIGHT], stricter)[1]["panels"][0]["localized"] is False, change
+    # a third of the ink, tightly: informed and specific, but below the recall floor
+    third = [[4 / 64, 4 / 64, 12 / 64, 20 / 64]]
+    _, result = localization_check("candidate", [third])
+    assert result["panels"][0]["localization"]["ink_recall"] == pytest.approx(1 / 3)
+    assert BOUNDS["min_ink_recall"] > 1 / 3 and result["panels"][0]["localized"] is False
+
+
+@pytest.mark.parametrize("kind", ["candidate", "known_text_positive"])
+@pytest.mark.parametrize("absent", ["ink", "blank", "negative"])
+def test_single_class_labels_never_localize_and_over_area_still_fails(kind, absent):
+    patch = np.zeros((128, 128), dtype=bool)
+    patch[:32, :32] = True
+    empty = np.zeros_like(patch)
+    maps = {"ink": patch, "blank": ~patch, "negative": ~patch}
+    maps[absent] = empty
+    pixels = br.encode_label_pixels(maps["ink"], maps["blank"], maps["negative"])
+    good = pixels_with_ink_top_left()
+    key = {"panels": [{"panel_id": str(i), "panel_type": kind, "label_pixels": p}
+                      for i, p in enumerate((good, good, pixels))]}
+    for boxes, over_cap in (([[0, 0, 0.25, 0.25]], 0), (FRAME, 1)):
+        vote = {"reviewer": "A", "panels": [{"panel_id": str(i), "score": 3, "stroke_regions_norm_xyxy": b}
+                                           for i, b in enumerate((TIGHT, TIGHT, boxes))]}
+        result = br.score_verdict(key, vote, V5_CRITERIA)
+        assert result["panels"][2]["localized"] is False
+        check = next(c for c in result["criteria"] if c["criterion"] == kind + "_spatial_localization")
+        assert check["value"] == {"called": 3, "localized": 2, "required": 2, "over_area_cap": over_cap}
+        assert check["passed"] is (over_cap == 0)
+
+
+def test_the_displacement_rank_is_computed_only_for_called_localized_kinds(monkeypatch):
+    calls = []
+    real = br.displacement_rank
+    monkeypatch.setattr(br, "displacement_rank", lambda *a: calls.append(1) or real(*a))
+    grid = pixels_with_ink_top_left()
+    key = {"panels": [{"panel_id": str(i), "panel_type": kind, "label_pixels": grid}
+                      for i, kind in enumerate(("candidate", "known_text_positive", "blank_papyrus", "candidate"))]}
+    vote = {"reviewer": "A", "panels": [{"panel_id": str(i), "score": s, "stroke_regions_norm_xyxy": TIGHT if s else []}
+                                       for i, s in enumerate((3, 2, 3, 1))]}
+    br.score_verdict(key, vote, V5_CRITERIA)
+    assert len(calls) == 2
+
+
+def test_v4_criteria_still_score_v4_keys_unchanged():
+    v4, _ = stage1.load_sealed(V4_DIR)
+    criteria = {**CRITERIA, **{k: v4["blind_review"]["reader_criteria"][k] for k in ("localization", "localization_aggregation")}}
+    ink, blank, _ = label_maps()
+    v4_grid = br.encode_label_pixels(ink, blank)
+    loc = br.localization([[0.05, 0.05, 0.45, 0.32]], v4_grid)
+    assert loc["recall_per_area"] == pytest.approx(64 ** 2 / (26 * 17)) and "informedness" not in loc
+    key = {"panels": [{"panel_id": "a", "panel_type": "candidate", "label_pixels": v4_grid}]}
+    vote = {"reviewer": "r", "panels": [{"panel_id": "a", "score": 3, "stroke_regions_norm_xyxy": [[0.05, 0.05, 0.45, 0.32]]}]}
+    assert br.score_verdict(key, vote, criteria)["panels"][0]["localized"] is True
 
 
 def test_scoring_applies_the_predeclared_reader_criteria(bundle):
@@ -579,14 +627,11 @@ def test_scoring_applies_the_predeclared_reader_criteria(bundle):
     assert result["all_gating_criteria_passed"] is True and result["unevaluable_gating_criteria"] == []
     gating = {c["criterion"]: c["gating"] for c in result["criteria"]}
     assert gating["blank_papyrus_false_positive"] is False and gating["air_gap_false_positive"] is True
-
-    # A reader who sees text in an air gap fails the gate; one who boxes the wrong place fails localization.
     seen = good_verdict(bundle)
     seen["panels"][4].update({"score": 2, "stroke_regions_norm_xyxy": [[0.1, 0.1, 0.2, 0.2]]})
     result = br.score_verdict(key, seen, CRITERIA)
     failed = [c["criterion"] for c in result["criteria"] if c["passed"] is False]
     assert failed == ["air_gap_false_positive"] and result["all_gating_criteria_passed"] is False
-
     elsewhere = good_verdict(bundle)
     for panel in elsewhere["panels"][:2]:
         panel["stroke_regions_norm_xyxy"] = [[0.7, 0.7, 0.9, 0.9]]
@@ -596,9 +641,7 @@ def test_scoring_applies_the_predeclared_reader_criteria(bundle):
     ]
 
 
-def test_panel_ids_are_random_and_opaque():
-    ids = {br.new_panel_id() for _ in range(200)}
-    assert len(ids) == 200 and all(len(i) == 16 and int(i, 16) >= 0 for i in ids)
+# ---------------------------------------------------------------- custody, roster, ballot, decision
 
 
 def listing(folder):
@@ -611,49 +654,79 @@ def test_cli_validate_is_read_only_and_commit_is_explicit(bundle, capsys):
     assert cli.main(["verdict-validate", str(bundle["path"]), str(good)]) == 0
     out = capsys.readouterr()
     assert json.loads(out.out)["committed"] is False and "Nothing was committed" in out.err
-    for _ in range(2):  # a draft can be checked as often as needed
+    for _ in range(2):
         assert cli.main(["verdict-validate", str(bundle["path"]), str(good)]) == 0
-    assert listing(bundle["dir"]) == before  # nothing written: no ledger, no receipt
+    assert listing(bundle["dir"]) == before
     bad = good_verdict(bundle)
     bad["panels"].pop()
     assert cli.main(["verdict-validate", str(bundle["path"]), str(write(bundle, bad, "bad.json"))]) == 2
     assert "the key stays sealed" in capsys.readouterr().err
-    with pytest.raises(SystemExit):  # validation has no commit side door
+    with pytest.raises(SystemExit):
         cli.main(["verdict-validate", str(bundle["path"]), str(good), "--receipt", "x.json"])
     capsys.readouterr()
-    # Committing needs a declared roster, then locks the file and can write its receipt.
-    assert cli.main(["verdict-commit", str(bundle["path"]), str(good), "--pixel-receipt", str(bundle["pixel"])]) == 2
+    custody = ["--custody", str(bundle["custody"])]
+    assert cli.main(["verdict-commit", str(bundle["path"]), str(good), *custody]) == 2
     assert "declare the reader roster first" in capsys.readouterr().err
-    assert cli.main(["verdict-roster", str(bundle["path"]), "Reader-B", "reader-a", "--pixel-receipt", str(bundle["pixel"])]) == 0
+    assert cli.main(["verdict-roster", str(bundle["path"]), "Reader-B", "reader-a", *custody]) == 0
     assert json.loads(capsys.readouterr().out)["declared_readers"] == ["reader-a", "reader-b"]
     receipt_path = bundle["dir"] / "commitment-receipt.json"
-    assert cli.main(["verdict-commit", str(bundle["path"]), str(good), "--receipt", str(receipt_path), "--pixel-receipt", str(bundle["pixel"])]) == 0
+    assert cli.main(["verdict-commit", str(bundle["path"]), str(good), "--receipt", str(receipt_path), *custody]) == 0
     assert json.loads(receipt_path.read_text())["committed"] is True
+    # every state file is in the custody ledger and nowhere else
+    assert not list(bundle["dir"].glob("run/*.verdict")) and len(list(ledger(bundle).glob("*.verdict"))) == 1
 
 
 def test_the_roster_is_declared_once_and_only_declared_readers_commit(bundle):
+    custody = bundle["custody"]
     with pytest.raises(br.VerdictError, match="at least 2"):
-        br.declare_roster(bundle["path"], ["solo"], pixel_path=bundle["pixel"])
+        br.declare_roster(bundle["path"], ["solo"], custody=custody)
     with pytest.raises(br.VerdictError, match="distinct after normalization"):
-        br.declare_roster(bundle["path"], ["Neon", " neon "], pixel_path=bundle["pixel"])
-    declared = br.declare_roster(bundle["path"], ["Neon", "reader-2"], pixel_path=bundle["pixel"])
-    assert declared["declared_readers"] == ["neon", "reader-2"]
-    br.declare_roster(bundle["path"], ["reader-2", "NEON"], pixel_path=bundle["pixel"])  # the same roster again is a no-op
+        br.declare_roster(bundle["path"], ["Reader-1", " reader-1 "], custody=custody)
+    declared = br.declare_roster(bundle["path"], ["Reader-1", "reader-2"], custody=custody)
+    assert declared["declared_readers"] == ["reader-1", "reader-2"]
+    assert br.declare_roster(bundle["path"], ["reader-2", "READER-1"], custody=custody) == declared  # no-op
     with pytest.raises(br.VerdictError, match="immutable"):
-        br.declare_roster(bundle["path"], ["neon", "reader-2", "smoke-test"], pixel_path=bundle["pixel"])
+        br.declare_roster(bundle["path"], ["reader-1", "reader-2", "smoke-test"], custody=custody)
     stray = write(bundle, {**good_verdict(bundle), "reviewer": "smoke-test"}, "stray.json")
     with pytest.raises(br.VerdictError, match="not on the declared roster"):
-        br.commit_verdict(bundle["path"], stray, pixel_path=bundle["pixel"])
-    neon = write(bundle, {**good_verdict(bundle), "reviewer": "Neon"}, "neon.json")
-    assert br.commit_verdict(bundle["path"], neon, pixel_path=bundle["pixel"])["committed"] is True
-    assert br.commit_verdict(bundle["path"], neon, pixel_path=bundle["pixel"])["committed"] is True  # same bytes: idempotent
-    changed = {**good_verdict(bundle), "reviewer": "neon"}
+        br.commit_verdict(bundle["path"], stray, custody=custody)
+    first = write(bundle, {**good_verdict(bundle), "reviewer": "Reader-1"}, "reader-1.json")
+    assert br.commit_verdict(bundle["path"], first, custody=custody)["committed"] is True
+    assert br.commit_verdict(bundle["path"], first, custody=custody)["committed"] is True  # idempotent
+    changed = {**good_verdict(bundle), "reviewer": "reader-1"}
     changed["panels"][0]["notes"] = "second look"
     with pytest.raises(br.VerdictError, match="immutable commitment differs"):
-        br.commit_verdict(bundle["path"], write(bundle, changed, "neon-2.json"), pixel_path=bundle["pixel"])
+        br.commit_verdict(bundle["path"], write(bundle, changed, "reader-1-2.json"), custody=custody)
 
 
-def test_advance_needs_exactly_the_declared_roster(bundle, capsys):
+def test_sealing_needs_every_declared_reader_and_closes_the_ballot(bundle):
+    br.declare_roster(bundle["path"], ["reader-a", "reader-b", "reader-c"], custody=bundle["custody"])
+    paths = []
+    for reader in ("reader-a", "reader-b"):
+        path = write(bundle, {**good_verdict(bundle), "reviewer": reader}, reader + ".json")
+        br.commit_verdict(bundle["path"], path, custody=bundle["custody"])
+        paths.append(path)
+    with pytest.raises(br.VerdictError, match="'reader-c' has not committed"):
+        br.seal_votes(bundle["path"], custody=bundle["custody"])
+    late = write(bundle, {**good_verdict(bundle), "reviewer": "reader-c"}, "reader-c.json")
+    br.commit_verdict(bundle["path"], late, custody=bundle["custody"])
+    sealed = br.seal_votes(bundle["path"], custody=bundle["custody"])
+    assert sealed == br.seal_votes(bundle["path"], custody=bundle["custody"])  # deterministic, idempotent
+    assert sealed["declared_readers"] == ["reader-a", "reader-b", "reader-c"]
+    statement = json.loads((ledger(bundle) / br.PRE_UNSEAL_NAME).read_bytes())
+    stage1.verify_signature(statement, bundle["public"])
+    assert statement["custody_statement_sha256"] == bundle["statement_sha256"]
+    assert statement["verdict_sha256"] == {r: br.sha256_file(p) for r, p in zip(("reader-a", "reader-b", "reader-c"), (*paths, late))}
+    # after sealing nobody can be added, and the declared set is fixed
+    with pytest.raises(br.VerdictError, match="immutable"):
+        br.declare_roster(bundle["path"], ["reader-a", "reader-b", "reader-c", "reader-d"], custody=bundle["custody"])
+    changed = {**good_verdict(bundle), "reviewer": "reader-a"}
+    changed["panels"][0]["notes"] = "after seal"
+    with pytest.raises(br.VerdictError, match="immutable commitment differs"):
+        br.commit_verdict(bundle["path"], write(bundle, changed, "a2.json"), custody=bundle["custody"])
+
+
+def test_advance_needs_exactly_the_sealed_declared_roster(bundle):
     a, b = commit_readers(bundle, readers=("reader-a", "reader-b"))
     stray = write(bundle, {**good_verdict(bundle), "reviewer": "smoke-test"}, "stray.json")
     with pytest.raises(br.VerdictError, match="not on the declared roster"):
@@ -661,115 +734,307 @@ def test_advance_needs_exactly_the_declared_roster(bundle, capsys):
     with pytest.raises(br.VerdictError, match="at least two"):
         decide(bundle, [a])
     with pytest.raises(br.VerdictError, match="not on the declared roster"):
-        decide(bundle, [a, stray])  # a stray cannot stand in for a declared reader
-    ledger = br._ledger(bundle["pixel"], br.read_bundle(bundle["path"]))
-    assert not (ledger / "roster.json").exists()  # nothing was sealed by the refused attempts
+        decide(bundle, [a, stray])
+    with pytest.raises(br.VerdictError, match="distinct declared readers"):
+        decide(bundle, [a, a])
+    assert not (ledger(bundle) / br.ANCHOR_NAME).exists() and not (ledger(bundle) / br.DECISION_NAME).exists()
     decision = decide(bundle, [b, a])
     assert decision["declared_readers"] == ["reader-a", "reader-b"] and decision["advance"] is True
+    assert decision["schema"] == "stage1-advance-v5" and decision["external_anchor"] == ANCHOR
+    assert decision["custody_statement_sha256"] == bundle["statement_sha256"]
+    assert decision["pre_unseal_statement_sha256"] == br.sha256_file(ledger(bundle) / br.PRE_UNSEAL_NAME)
+    assert (ledger(bundle) / br.DECISION_NAME).read_bytes() == br.decision_bytes(decision)
 
 
-def test_a_declared_reader_who_never_committed_blocks_the_decision(bundle):
-    br.declare_roster(bundle["path"], ["reader-a", "reader-b", "reader-c"], pixel_path=bundle["pixel"])
-    paths = []
-    for reader in ("reader-a", "reader-b"):
-        path = write(bundle, {**good_verdict(bundle), "reviewer": reader}, reader + ".json")
-        br.commit_verdict(bundle["path"], path, pixel_path=bundle["pixel"])
-        paths.append(path)
-    with pytest.raises(br.VerdictError, match="exactly one committed verdict per declared reader"):
-        decide(bundle, paths)
+def test_advance_refuses_an_unsealed_ballot_or_a_missing_anchor_before_reading_the_key(bundle, monkeypatch):
+    votes = commit_readers(bundle, seal=False)
+    read = Path.read_bytes
+
+    def guarded(path):
+        assert Path(path) != bundle["key"], "opened the panel key"
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded)
+    with pytest.raises(br.VerdictError, match="verdict-seal"):
+        decide(bundle, votes)
+    br.seal_votes(bundle["path"], custody=bundle["custody"])
+    for anchor in ("", "   ", None):
+        with pytest.raises(br.VerdictError, match="--anchor"):
+            decide(bundle, votes, anchor=anchor)
+    assert not (ledger(bundle) / br.ANCHOR_NAME).exists()
+
+
+def test_replay_returns_the_same_decision_and_rebinding_is_refused(bundle):
+    votes = commit_readers(bundle)
+    first = decide(bundle, votes)
+    assert decide(bundle, votes) == first  # a replay is a byte-identical no-op
+    with pytest.raises(br.VerdictError, match="immutable commitment differs: external_anchor.json"):
+        decide(bundle, votes, anchor="another anchor")
+    # A re-signed receipt (here: other acceptance metadata) cannot yield a second decision either.
+    receipt = json.loads(bundle["pixel"].read_bytes())
+    del receipt["signature"]
+    receipt["repo_head"] = receipt["expected_commit"] = "b" * 40
+    stage1.write_json(bundle["pixel"], stage1.sign_artifact(receipt, bundle["signer"]))
+    with pytest.raises(br.VerdictError, match="immutable commitment differs: advance_decision.json"):
+        decide(bundle, votes)
+    assert (ledger(bundle) / br.DECISION_NAME).read_bytes() == br.decision_bytes(first)
+
+
+def test_committed_readers_cannot_rewrite_or_add_verdicts_after_unseal(bundle):
+    readers = commit_readers(bundle)
+    assert decide(bundle, readers)["advance"] is True
+    changed = good_verdict(bundle)
+    changed["panels"][0]["notes"] = "second look"
+    with pytest.raises(br.VerdictError):
+        br.commit_verdict(bundle["path"], write(bundle, changed), custody=bundle["custody"])
+    changed["reviewer"] = "reader-c"
+    with pytest.raises(br.VerdictError, match="roster"):
+        br.commit_verdict(bundle["path"], write(bundle, changed), custody=bundle["custody"])
+
+
+def test_copied_public_zip_and_receipt_carry_no_state(bundle):
+    """v4 bug: a copied receipt folder opened a second ledger and a second decision."""
+    copy_dir = bundle["dir"] / "elsewhere"
+    copy_dir.mkdir()
+    zip_copy = copy_dir / "renamed.zip"
+    shutil.copyfile(bundle["path"], zip_copy)
+    for name in ("run_receipt.json", "metrics.json"):
+        shutil.copyfile(bundle["pixel"].with_name(name), copy_dir / name)
+    first = br.declare_roster(bundle["path"], ["A", "B"], custody=bundle["custody"])
+    with pytest.raises(br.VerdictError, match="immutable"):
+        br.declare_roster(zip_copy, ["C", "D"], custody=bundle["custody"])
+    votes = []
+    for name, zip_path in (("A", zip_copy), ("B", bundle["path"])):
+        vote = write(bundle, {**good_verdict(bundle), "reviewer": name}, name + ".json")
+        commit = br.commit_verdict(zip_path, vote, custody=bundle["custody"])
+        assert Path(commit["committed_file"]).parent == ledger(bundle).resolve()
+        assert commit["declared_roster_sha256"] == first["declared_roster_sha256"]
+        votes.append(vote)
+    br.seal_votes(zip_copy, custody=bundle["custody"])
+    decision = decide(bundle, votes)
+    assert decide({**bundle, "path": zip_copy}, votes, pixel=copy_dir / "run_receipt.json") == decision
+    assert sorted(p.name for p in copy_dir.iterdir()) == ["metrics.json", "renamed.zip", "run_receipt.json"]
+
+
+def test_a_signer_copy_outside_custody_has_no_authority(bundle):
+    """v4 bug: a second copy of the signer next to a copied receipt signed a second roster."""
+    commit_readers(bundle, seal=False)
+    rogue = bundle["dir"] / "rogue" / "run_CUSTODY"
+    rogue.mkdir(parents=True)
+    shutil.copyfile(bundle["signer"], rogue / bundle["signer"].name)
+    with pytest.raises(br.VerdictError, match="not a run custody folder"):
+        br.declare_roster(bundle["path"], ["C", "D"], custody=rogue)
+    # a renamed or re-labelled custody folder is refused too
+    renamed = bundle["dir"] / "custody" / "other_CUSTODY"
+    shutil.copytree(bundle["custody"], renamed)
+    with pytest.raises(br.VerdictError, match="different run"):
+        br.declare_roster(bundle["path"], ["C", "D"], custody=renamed)
+
+
+def test_a_wholesale_copy_of_custody_is_a_second_authority_only_the_anchor_exposes(bundle, tmp_path):
+    """No local check can tell two complete custody copies apart; their ballots differ in digest."""
+    clone_root = tmp_path / "clone"
+    clone_root.mkdir()
+    clone = clone_root / "run_CUSTODY"
+    shutil.copytree(bundle["custody"], clone)
+    votes = commit_readers(bundle)
+    first = decide(bundle, votes)
+    br.declare_roster(bundle["path"], ["C", "D"], custody=clone)
+    other = []
+    for reader in ("C", "D"):
+        verdict = {**good_verdict(bundle), "reviewer": reader}
+        for row in verdict["panels"]:
+            row.update(score=0, stroke_regions_norm_xyxy=[])
+        other.append(write(bundle, verdict, reader + "-clone.json"))
+        br.commit_verdict(bundle["path"], other[-1], custody=clone)
+    br.seal_votes(bundle["path"], custody=clone)
+    second = br.unseal_and_score(bundle["path"], other, MANIFEST, FREEZE, bundle["pixel"], custody=clone, anchor=ANCHOR)
+    assert first["custody_statement_sha256"] == second["custody_statement_sha256"]
+    assert first["pre_unseal_statement_sha256"] != second["pre_unseal_statement_sha256"]
+    assert first["advance"] is True and second["advance"] is False
+    # Against the first-recorded digests of the anchor log, the clone's ballot is refused offline.
+    recorded = {"issuance_sha256": first["custody_statement_sha256"],
+                "pre_unseal_sha256": first["pre_unseal_statement_sha256"]}
+    assert br.verify_anchor(bundle["path"], custody=bundle["custody"], **recorded)["decision"]["advance"] is True
+    with pytest.raises(br.VerdictError, match="not the one recorded first"):
+        br.verify_anchor(bundle["path"], custody=clone, **recorded)
+
+
+def test_a_duplicate_signer_cannot_mint_a_second_issuance_statement(bundle):
+    """Only the one deterministic CUSTODY.json per run opens a ledger, whoever holds a signer copy."""
+    rogue = bundle["dir"] / "rogue" / "run_CUSTODY"
+    rogue.mkdir(parents=True)
+    for name in ("signer", "key", "commitment"):
+        shutil.copyfile(bundle["layout"][name], rogue / bundle["layout"][name].name)
+    statement = json.loads(bundle["layout"]["statement"].read_bytes())
+    del statement["signature"]
+    for field, value in (("note", "second authority"), ("panel_count", 99), ("extra", True)):
+        forged = {**statement, field: value}
+        (rogue / br.CUSTODY_STATEMENT_NAME).write_bytes(
+            br.benchmark.canonical_json_bytes(stage1.sign_artifact(forged, bundle["signer"])))
+        with pytest.raises(br.VerdictError, match="differs from the issuance statement"):
+            br.declare_roster(bundle["path"], ["C", "D"], custody=rogue)
+        assert not (rogue / br.LEDGER_NAME).exists()
+    # Re-signing the exact payload only reproduces the original bytes: a clone, same issuance digest.
+    (rogue / br.CUSTODY_STATEMENT_NAME).unlink()
+    layout = br.custody_layout(rogue, "run")
+    again = br.write_custody_statement(layout, run_id="run", bundle=br.read_bundle(bundle["path"]), signer=bundle["signer"])
+    assert again["statement_sha256"] == bundle["statement_sha256"]
+
+
+def audit_copy(bundle, tmp_path):
+    """What the issuer hands the auditor: the custody ZIP contents plus ledger/, never the signer."""
+    target = tmp_path / "audit" / bundle["custody"].name
+    shutil.copytree(bundle["custody"], target, ignore=shutil.ignore_patterns("*.key", "*.lock"))
+    assert not list(target.rglob("*.key"))
+    return target
+
+
+def test_the_auditor_verifies_the_first_recorded_digests_offline_without_signer_or_key(bundle, tmp_path, monkeypatch):
+    votes = commit_readers(bundle)
+    sealed = br.seal_votes(bundle["path"], custody=bundle["custody"])
+    recorded = {"issuance_sha256": bundle["statement_sha256"], "pre_unseal_sha256": sealed["pre_unseal_statement_sha256"]}
+    copy_before = audit_copy(bundle, tmp_path)
+    decision = decide(bundle, votes)
+    copy_after = audit_copy(bundle, tmp_path / "later")
+    read = Path.read_bytes
+
+    def guarded(path):
+        assert Path(path).name not in (bundle["signer"].name, bundle["key"].name), f"read {path}"
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded)
+    snapshot = listing(tmp_path)
+    before = br.verify_anchor(bundle["path"], custody=copy_before, **recorded)
+    assert before["decision"] is None and before["anchor_record"] is None and before["verified_offline"] is True
+    assert before["verdict_sha256"] == {r: br.sha256_file(p) for r, p in zip(("reader-a", "reader-b"), votes)}
+    assert any("FIRST" in item for item in before["not_verifiable_offline"])
+    after = br.verify_anchor(bundle["path"], custody=copy_after, **recorded)
+    assert after["anchor_record"] == ANCHOR and after["decision"]["advance"] is decision["advance"] is True
+    assert listing(tmp_path) == snapshot  # read-only
+    monkeypatch.setattr(Path, "read_bytes", read)
+    with pytest.raises(br.VerdictError, match="issuance statement recorded first"):
+        br.verify_anchor(bundle["path"], custody=copy_after, **{**recorded, "issuance_sha256": "e" * 64})
+    with pytest.raises(br.VerdictError, match="64-hex"):
+        br.verify_anchor(bundle["path"], custody=copy_after, **{**recorded, "pre_unseal_sha256": "not-a-digest"})
+    # a re-signed decision that names another anchor no longer matches the ledger's anchor record
+    path = copy_after / br.LEDGER_NAME / br.DECISION_NAME
+    forged = json.loads(path.read_bytes())
+    del forged["signature"]
+    forged["external_anchor"] = "a later record"
+    path.write_bytes(br.decision_bytes(stage1.sign_artifact(forged, bundle["signer"])))
+    with pytest.raises(br.VerdictError, match="not made from this ballot"):
+        br.verify_anchor(bundle["path"], custody=copy_after, **recorded)
+
+
+def test_cli_anchor_verify_reports_and_refuses(bundle, tmp_path, capsys):
+    commit_readers(bundle)
+    sealed = br.seal_votes(bundle["path"], custody=bundle["custody"])
+    copy_dir = audit_copy(bundle, tmp_path)
+    common = ["stage1-anchor-verify", str(bundle["path"]), "--custody", str(copy_dir),
+              "--issuance-sha256", bundle["statement_sha256"]]
+    assert cli.main([*common, "--pre-unseal-sha256", sealed["pre_unseal_statement_sha256"]]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out)["verified_offline"] is True and "Not verifiable offline" in out.err
+    assert cli.main([*common, "--pre-unseal-sha256", "0" * 64]) == 2
+    assert "ANCHOR VERIFICATION FAILED" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("fault", ["missing", "wrong-run", "truncated", "unreadable"])
-def test_cli_advance_checks_the_signer_before_sealing_anything(bundle, fault, monkeypatch, capsys):
+def test_cli_advance_checks_the_signer_before_any_lock_or_key_read(bundle, fault, monkeypatch, capsys):
     readers = commit_readers(bundle)
-    signer = bundle["dir"] / "other.key"
-    if fault == "wrong-run":
+    signer = bundle["signer"]
+    if fault == "missing":
+        signer.unlink()
+    elif fault == "wrong-run":
+        signer.unlink()
         stage1.create_run_signer(signer)
     elif fault == "truncated":
         signer.write_bytes(b"short")
-    elif fault == "unreadable":
-        shutil.copyfile(bundle["signer"], signer)
-        if os.name == "posix":
-            signer.chmod(0)
+    elif fault == "unreadable" and os.name == "posix":
+        signer.chmod(0)
     read = Path.read_bytes
 
     def guarded_read(path):
-        assert path != bundle["key"], "opened panel key before signer verification"
-        if path == signer and fault == "unreadable" and (os.name != "posix" or os.geteuid() == 0):
+        assert Path(path) != bundle["key"], "opened panel key before signer verification"
+        if Path(path) == signer and fault == "unreadable" and (os.name != "posix" or os.geteuid() == 0):
             raise PermissionError("access denied")
         return read(path)
 
     monkeypatch.setattr(Path, "read_bytes", guarded_read)
     monkeypatch.setattr(br, "FileLock", lambda *a: pytest.fail("locked custody before verifying the signer"))
     code = cli.main([
-        "stage1-advance", str(bundle["path"]), *map(str, readers), "--key", str(bundle["key"]),
-        "--commitment", str(bundle["commitment"]), "--stage-dir", str(STAGE_DIR),
-        "--pixel-receipt", str(bundle["pixel"]), "--signer", str(signer),
+        "stage1-advance", str(bundle["path"]), *map(str, readers), "--custody", str(bundle["custody"]),
+        "--stage-dir", str(STAGE_DIR), "--pixel-receipt", str(bundle["pixel"]), "--anchor", ANCHOR,
     ])
     assert code == 2 and "decision signer" in capsys.readouterr().err
-    ledger = br._ledger(bundle["pixel"], br.read_bundle(bundle["path"]))
-    assert not (ledger / "roster.json").exists() and not (bundle["pixel"].with_name("blind_unseal_roster.json")).exists()
+    assert not (ledger(bundle) / br.ANCHOR_NAME).exists()
 
 
-def test_copied_public_zip_uses_the_original_run_declaration_and_verdicts(bundle):
-    pixel = bundle["pixel"]
-    first = br.declare_roster(bundle["path"], ["A", "B"], pixel_path=pixel)
-    copy_dir = bundle["dir"] / "reader-copy"
-    copy_dir.mkdir()
-    copied = copy_dir / "renamed.zip"
-    shutil.copyfile(bundle["path"], copied)
-    with pytest.raises(br.VerdictError, match="immutable"):
-        br.declare_roster(copied, ["C", "D"], pixel_path=pixel)
-    assert br.declare_roster(copied, ["b", "a"], pixel_path=pixel) == first
-
-    # Even a copy of the public run receipt cannot authorize a second declaration.
-    copy_receipt = copy_dir / "run_receipt.json"
-    shutil.copyfile(pixel, copy_receipt)
-    wrong_signer = copy_dir / "other.key"
-    stage1.create_run_signer(wrong_signer)
-    with pytest.raises(stage1.Stage1Error, match="decision signer"):
-        br.declare_roster(copied, ["C", "D"], pixel_path=copy_receipt, signer_path=wrong_signer)
-    with pytest.raises(br.VerdictError, match="immutable"):
-        br.declare_roster(copied, ["C", "D"], pixel_path=copy_receipt, signer_path=bundle["signer"])
-    stray = write(bundle, {**good_verdict(bundle), "reviewer": "C"})
-    with pytest.raises(br.VerdictError, match="declared roster"):
-        br.commit_verdict(copied, stray, pixel_path=pixel)
-
-    votes = []
-    for name, zip_path in (("A", copied), ("B", bundle["path"])):
-        vote = write(bundle, {**good_verdict(bundle), "reviewer": name}, name + ".json")
-        commit = br.commit_verdict(zip_path, vote, pixel_path=pixel)
-        assert Path(commit["committed_file"]).parent == Path(first["roster_file"]).parent
-        assert commit["declared_roster_sha256"] == br.sha256_file(Path(first["roster_file"]))
-        votes.append(vote)
-    decision = br.unseal_and_score(copied, votes, bundle["key"], bundle["commitment"], MANIFEST, FREEZE, pixel)
-    assert decision["advance"] and decision["declared_roster_sha256"] == commit["declared_roster_sha256"]
-    assert not list(copy_dir.rglob(br.DECLARED_ROSTER_NAME)) and not list(copy_dir.rglob("*.verdict"))
-
-
-def test_tampered_custody_declaration_rejected_at_commit_and_advance(bundle):
-    votes = commit_readers(bundle)
-    ledger = br._ledger(bundle["pixel"], br.read_bundle(bundle["path"]))
-    path = ledger / br.DECLARED_ROSTER_NAME
-    declaration = json.loads(path.read_bytes())
+def test_tampered_custody_statement_or_declaration_is_rejected(bundle):
+    votes = commit_readers(bundle, seal=False)
+    path = ledger(bundle) / br.DECLARED_ROSTER_NAME
+    original = path.read_bytes()
+    declaration = json.loads(original)
     declaration["readers"].append("extra")
     path.write_text(json.dumps(declaration))
     with pytest.raises(stage1.Stage1Error, match="signature"):
-        br.commit_verdict(bundle["path"], votes[0], pixel_path=bundle["pixel"])
+        br.commit_verdict(bundle["path"], votes[0], custody=bundle["custody"])
     with pytest.raises(stage1.Stage1Error, match="signature"):
-        decide(bundle, votes, key=bundle["dir"] / "never-opened.json")
-    assert not (ledger / "roster.json").exists()
+        br.seal_votes(bundle["path"], custody=bundle["custody"])
+    path.write_bytes(original)
+    statement = bundle["layout"]["statement"]
+    data = json.loads(statement.read_bytes())
+    data["bundle_id"] = "other"
+    statement.write_text(json.dumps(data))
+    with pytest.raises(stage1.Stage1Error, match="signature"):
+        br.seal_votes(bundle["path"], custody=bundle["custody"])
 
 
-def test_advance_signs_with_the_same_seed_verified_before_reading_the_panel_key(bundle, monkeypatch):
+def test_a_tampered_pre_unseal_statement_or_ledger_is_refused(bundle):
+    votes = commit_readers(bundle)
+    path = ledger(bundle) / br.PRE_UNSEAL_NAME
+    statement = json.loads(path.read_bytes())
+    del statement["signature"]
+    statement["verdict_sha256"]["reader-a"] = "0" * 64
+    path.write_bytes(br.benchmark.canonical_json_bytes(stage1.sign_artifact(statement, bundle["signer"])))
+    with pytest.raises(br.VerdictError, match="pre-unseal statement differs"):
+        decide(bundle, votes)
+    # an extra verdict file dropped into the ledger is refused too
+    path.unlink()
+    (ledger(bundle) / ("0" * 64 + ".verdict")).write_bytes(b"{}")
+    with pytest.raises(br.VerdictError, match="not declared"):
+        br.seal_votes(bundle["path"], custody=bundle["custody"])
+
+
+def test_a_receipt_naming_another_custody_statement_is_refused(bundle):
+    votes = commit_readers(bundle)
+    receipt = json.loads(bundle["pixel"].read_bytes())
+    del receipt["signature"]
+    receipt["blinded_bundle"]["custody_statement_sha256"] = "f" * 64
+    stage1.write_json(bundle["pixel"], stage1.sign_artifact(receipt, bundle["signer"]))
+    with pytest.raises(br.VerdictError, match="another custody statement"):
+        decide(bundle, votes)
+
+
+def test_unseal_requires_the_committed_key(bundle):
+    paths = commit_readers(bundle)
+    key = json.loads(bundle["key"].read_text())
+    key["panels"][0]["panel_type"] = "air_gap"
+    bundle["key"].write_text(json.dumps(key))
+    with pytest.raises(br.VerdictError, match="does not match the SHA-256 committed"):
+        decide(bundle, paths)
+
+
+def test_advance_signs_with_the_seed_verified_before_reading_the_panel_key(bundle, monkeypatch):
     votes = commit_readers(bundle)
     read = Path.read_bytes
     signer_reads = []
 
     def swap_after_preflight(path):
-        if path == bundle["signer"]:
+        if Path(path) == bundle["signer"]:
             signer_reads.append(path)
-        if path == bundle["key"]:
+        if Path(path) == bundle["key"]:
             assert len(signer_reads) == 1
             bundle["signer"].write_bytes(bytes(32))
         return read(path)
@@ -780,53 +1045,34 @@ def test_advance_signs_with_the_same_seed_verified_before_reading_the_panel_key(
     assert len(signer_reads) == 1 and decision["advance"]
 
 
-def test_cli_scores_only_valid_verdicts_against_the_sealed_reader_criteria(bundle, capsys):
-    common = [
-        "--key",
-        str(bundle["key"]),
-        "--commitment",
-        str(bundle["commitment"]),
-        "--stage-dir",
-        str(STAGE_DIR),
-        "--pixel-receipt",
-        str(bundle["pixel"]),
-        "--signer",
-        str(bundle["signer"]),
-    ]
-    readers = commit_readers(bundle)
-    out = bundle["dir"] / "scored.json"
+def test_cli_flow_seals_anchors_and_decides_in_the_ledger(bundle, capsys):
+    custody = ["--custody", str(bundle["custody"])]
+    readers = commit_readers(bundle, seal=False)
+    common = [*custody, "--stage-dir", str(STAGE_DIR), "--pixel-receipt", str(bundle["pixel"]), "--anchor", ANCHOR]
+    assert cli.main(["stage1-advance", str(bundle["path"]), *map(str, readers), *common]) == 2
+    assert "verdict-seal" in capsys.readouterr().err
+    assert cli.main(["verdict-seal", str(bundle["path"]), *custody]) == 0
+    out = capsys.readouterr()
+    sealed = json.loads(out.out)
+    assert sealed["pre_unseal_statement_sha256"] in out.err and "key is still closed" in out.err
+    with pytest.raises(SystemExit):  # the anchor is mandatory
+        cli.main(["stage1-advance", str(bundle["path"]), *map(str, readers), *common[:-2]])
+    capsys.readouterr()
+    copy_out = bundle["dir"] / "scored.json"
     assert cli.main(["verdict-score", str(bundle["path"]), str(readers[0]), *common]) == 2
-    assert not (bundle["pixel"].with_name("advance_decision.json")).exists()
-    assert (
-        cli.main(
-            ["stage1-advance", str(bundle["path"]), *map(str, readers), *common, "--out", str(out)]
-        )
-        == 0
-    )
-    scored = json.loads(out.read_bytes())
+    assert not (ledger(bundle) / br.DECISION_NAME).exists()
+    assert cli.main(["stage1-advance", str(bundle["path"]), *map(str, readers), *common, "--out", str(copy_out)]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    scored = json.loads(copy_out.read_bytes())
     stage1.verify_signature(scored, bundle["public"])
     assert scored["advance"] is True and scored["stage_id"] == FREEZE["stage_id"]
-    bad = {**scored, "advance": False}
+    assert printed["decision"] == str((ledger(bundle) / br.DECISION_NAME).resolve())
+    assert printed["pre_unseal_statement_sha256"] == sealed["pre_unseal_statement_sha256"]
     with pytest.raises(stage1.Stage1Error, match="signature"):
-        stage1.verify_signature(bad, bundle["public"])
-    verdict = good_verdict(bundle)
-    verdict["panels"].pop()
-    assert (
-        cli.main(
-            [
-                "verdict-score",
-                str(bundle["path"]),
-                str(readers[0]),
-                str(write(bundle, verdict)),
-                *common,
-            ]
-        )
-        == 2
-    )
+        stage1.verify_signature({**scored, "advance": False}, bundle["public"])
 
 
 def test_two_passing_readers_cannot_override_failed_signed_pixel_gates(bundle):
-    readers = commit_readers(bundle)
     metrics_path = bundle["pixel"].with_name("metrics.json")
     data = json.loads(metrics_path.read_bytes())
     data["air_gap"]["pooled"][PRIMARY] = {"cleared_px": 0, "fraction_at_or_above_threshold": None}
@@ -842,56 +1088,42 @@ def test_two_passing_readers_cannot_override_failed_signed_pixel_gates(bundle):
         },
     )
     stage1.write_json(bundle["pixel"], stage1.sign_artifact(receipt, bundle["signer"]))
-    code = cli.main(
-        [
-            "stage1-advance",
-            str(bundle["path"]),
-            *map(str, readers),
-            "--key",
-            str(bundle["key"]),
-            "--commitment",
-            str(bundle["commitment"]),
-            "--stage-dir",
-            str(STAGE_DIR),
-            "--pixel-receipt",
-            str(bundle["pixel"]),
-            "--signer",
-            str(bundle["signer"]),
-        ]
-    )
+    readers = commit_readers(bundle)
+    code = cli.main([
+        "stage1-advance", str(bundle["path"]), *map(str, readers), "--custody", str(bundle["custody"]),
+        "--stage-dir", str(STAGE_DIR), "--pixel-receipt", str(bundle["pixel"]), "--anchor", ANCHOR,
+    ])
     assert code == 3
-    signed = json.loads((bundle["pixel"].with_name("advance_decision.json")).read_bytes())
+    signed = json.loads((ledger(bundle) / br.DECISION_NAME).read_bytes())
     stage1.verify_signature(signed, bundle["public"])
     assert signed["passing_readers"] == 2 and signed["advance"] is False
 
 
-def test_committed_readers_cannot_rewrite_or_add_verdicts_after_unseal(bundle):
-    readers = commit_readers(bundle)
-    assert decide(bundle, readers)["advance"] is True
-    changed = good_verdict(bundle)
-    changed["panels"][0]["notes"] = "second look"
-    with pytest.raises(br.VerdictError):
-        br.commit_verdict(bundle["path"], write(bundle, changed), pixel_path=bundle["pixel"])
-    changed["reviewer"] = "reader-c"
-    with pytest.raises(br.VerdictError, match="roster"):
-        br.commit_verdict(bundle["path"], write(bundle, changed), pixel_path=bundle["pixel"])
-
-
 @pytest.mark.parametrize("field", ["stage_id", "freeze_digest"])
-def test_key_bound_to_another_stage_or_freeze_fails_even_with_matching_hashes(bundle, field):
-    readers = commit_readers(bundle)
-    key = json.loads(bundle["key"].read_bytes())
+def test_key_bound_to_another_stage_or_freeze_fails_even_with_matching_hashes(tmp_path, field):
+    rng = np.random.default_rng(0)
+    ids = [f"{i:016x}" for i in (11, 7, 300, 42, 5, 9001)]
+    panels = [(pid, rng.integers(0, 255, size=(64, 64), dtype=np.uint8)) for pid in ids]
+    entries = [{"panel_id": pid, "panel_type": kind, "model": PRIMARY,
+                "label_pixels": pixels_with_ink_top_left() if kind in ("candidate", "known_text_positive") else None}
+               for pid, kind in zip(ids, TYPES)]
+    issued = issue(tmp_path, panels, entries)
+    b = {**issued, "ids": ids, "panels": panels}
+    key = json.loads(b["key"].read_bytes())
     key[field] = "different-stage" if field == "stage_id" else "f" * 64
-    stage1.write_json(bundle["key"], key)
-    digest = br.sha256_file(bundle["key"])
-    commitment = json.loads(bundle["commitment"].read_bytes())
-    stage1.write_json(bundle["commitment"], {**commitment, "key_sha256": digest})
-    receipt = json.loads(bundle["pixel"].read_bytes())
-    del receipt["signature"]
-    receipt["blinded_bundle"]["key_sha256"] = digest
-    stage1.write_json(bundle["pixel"], stage1.sign_artifact(receipt, bundle["signer"]))
+    for target in (b["key"], b["run_key"]):
+        stage1.write_json(target, key)
+    digest = br.sha256_file(b["key"])
+    commitment = json.loads(b["commitment"].read_bytes())
+    for target in (b["commitment"], tmp_path / "run_blinded_commitment.json"):
+        stage1.write_json(target, {**commitment, "key_sha256": digest})
+    b["layout"]["statement"].unlink()
+    statement = br.write_custody_statement(b["layout"], run_id="run", bundle=br.read_bundle(b["path"]), signer=b["signer"])
+    pixel_evidence(b["pixel"].parent, br.read_bundle(b["path"]), {"key_sha256": digest}, b["signer"],
+                   statement["statement_sha256"])
+    readers = commit_readers(b)
     with pytest.raises(br.VerdictError, match="key stage/freeze"):
-        decide(bundle, readers)
+        decide(b, readers)
 
 
 def test_cli_verifies_the_stage_seal(capsys):
@@ -901,20 +1133,19 @@ def test_cli_verifies_the_stage_seal(capsys):
     assert cli.main(["stage1-verify", str(STAGE_DIR), "--allow-uncommitted", "--expected-digest", "0" * 64]) == 2
 
 
+def test_cli_refuses_to_unseal_under_an_older_protocol(bundle, capsys):
+    readers = commit_readers(bundle)
+    code = cli.main([
+        "stage1-advance", str(bundle["path"]), *map(str, readers), "--custody", str(bundle["custody"]),
+        "--stage-dir", str(V4_DIR), "--pixel-receipt", str(bundle["pixel"]), "--anchor", ANCHOR,
+    ])
+    assert code == 2 and "v5 review protocol" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
-    "bad",
-    [
-        "single",
-        "duplicate",
-        "uncommitted",
-        "changed",
-        "cross_freeze",
-        "cross_stage",
-        "pixel",
-        "commitment",
-    ],
+    "bad", ["single", "duplicate", "uncommitted", "changed", "cross_freeze", "cross_stage", "pixel", "commitment"],
 )
-def test_v2_admission_refuses_before_first_key_read(bundle, bad):
+def test_admission_refuses_before_first_key_read(bundle, bad, monkeypatch):
     paths = commit_readers(bundle)
     freeze = FREEZE.copy()
     if bad == "single":
@@ -935,28 +1166,29 @@ def test_v2_admission_refuses_before_first_key_read(bundle, bad):
     elif bad == "pixel":
         receipt = json.loads(bundle["pixel"].read_bytes())
         receipt["freeze_digest"] = "f" * 64
-        bundle["pixel"].write_text(
-            json.dumps(
-                stage1.sign_artifact(
-                    {k: v for k, v in receipt.items() if k != "signature"}, bundle["signer"]
-                )
-            )
-        )
+        bundle["pixel"].write_text(json.dumps(
+            stage1.sign_artifact({k: v for k, v in receipt.items() if k != "signature"}, bundle["signer"])
+        ))
     else:
         committed = json.loads(bundle["commitment"].read_bytes())
         committed["stage_id"] = "other"
         bundle["commitment"].write_text(json.dumps(committed))
+    read = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda p: pytest.fail("key read") if Path(p) == bundle["key"] else read(p))
     with pytest.raises((br.VerdictError, stage1.Stage1Error)):
-        decide(bundle, paths, key=bundle["dir"] / "never_read.json", freeze=freeze)
+        decide(bundle, paths, freeze=freeze)
 
 
-@pytest.mark.parametrize(
-    "bad", ["missed_positive", "full_frame_candidate", "primary_missed", "all_good"]
-)
-def test_primary_model_and_both_localizations_gate_independently(bundle, bad):
-    verdict = good_verdict(bundle)
-    entries = json.loads(bundle["key"].read_bytes())["panels"]
-    primary_panels = [dict(p) for p in entries]
+@pytest.mark.parametrize("bad", ["missed_positive", "full_frame_candidate", "primary_missed", "all_good"])
+def test_primary_model_and_both_localizations_gate_independently(tmp_path, bad):
+    rng = np.random.default_rng(0)
+    ids = [f"{i:016x}" for i in (11, 7, 300, 42, 5, 9001)]
+    base_panels = [(pid, rng.integers(0, 255, size=(64, 64), dtype=np.uint8)) for pid in ids]
+    entries = [{"panel_id": pid, "panel_type": kind, "model": PRIMARY,
+                "label_pixels": pixels_with_ink_top_left() if kind in ("candidate", "known_text_positive") else None}
+               for pid, kind in zip(ids, TYPES)]
+    probe = {"ids": ids, "sha256": "0" * 64}
+    verdict = good_verdict(probe)
     if bad == "missed_positive":
         verdict["panels"][2]["stroke_regions_norm_xyxy"] = [[0.65, 0.65, 0.9, 0.9]]
     elif bad == "full_frame_candidate":
@@ -964,36 +1196,19 @@ def test_primary_model_and_both_localizations_gate_independently(bundle, bad):
     elif bad == "primary_missed":
         for row in verdict["panels"][:2]:
             row.update(score=0, stroke_regions_norm_xyxy=[])
-    # Add two successful companion model sets. Their calls cannot rescue a failing primary.
-    companion_votes = good_verdict(bundle)["panels"]
-    panels = list(bundle["panels"])
+    companion_votes = good_verdict(probe)["panels"]
+    panels, all_entries = list(base_panels), [dict(e) for e in entries]
     for name in MANIFEST["blind_review"]["reader_criteria"]["companion_models"]:
         for entry in entries:
             pid = entry["panel_id"]
             target = next(v for v in companion_votes if v["panel_id"] == pid)
-            primary_panels.append({**entry, "panel_id": name + pid, "model": name})
+            all_entries.append({**entry, "panel_id": name + pid, "model": name})
             panels.append((name + pid, panels[0][1]))
             verdict["panels"].append({**target, "panel_id": name + pid})
-    path = bundle["dir"] / "populated.zip"
-    written = br.write_bundle(
-        path,
-        panels,
-        bundle_id="new",
-        pixel_size_um=9.362,
-        binding=BINDING,
-        public_key=bundle["public"],
-    )
-    key = bundle["dir"] / "populated-key.json"
-    commit = bundle["dir"] / "populated-commit.json"
-    commitment = br.write_key(
-        key, commit, bundle=written, entries=primary_panels, extra={**BINDING, "run_id": "run"}
-    )
-    pixel = pixel_evidence(bundle["pixel"].parent, written, commitment, bundle["signer"])
-    bundle.update(path=path, key=key, commitment=commit, pixel=pixel)
-    verdict["bundle_sha256"] = written["sha256"]
-    decision = decide(bundle, commit_readers(bundle, verdict))
+    issued = issue(tmp_path, panels, all_entries, bundle_name="populated.zip")
+    b = {**issued, "ids": [p for p, _ in panels]}
+    verdict["bundle_sha256"] = issued["sha256"]
+    decision = decide(b, commit_readers(b, verdict))
     assert decision["advance"] is (bad == "all_good")
     for reader in decision["readers"].values():
-        assert all(
-            reader["by_model"][k]["all_gating_criteria_passed"] for k in ("argus_v3", "reader_v3")
-        )
+        assert all(reader["by_model"][k]["all_gating_criteria_passed"] for k in ("argus_v3", "reader_v3"))

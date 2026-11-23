@@ -143,7 +143,10 @@ HISTORICAL_FREEZES = {
     "herculex_pherc0139_w040_v1": "ead9c55073df4632417f40cdc28ee34d23286d1bc449745dd1468cb0b9607caa",
     "herculex_pherc0139_w040_v2": "0506e9f0207aba645ba4fba6f47de1eb5248863c430d025fcad0fbadd52a3ef8",
     "herculex_pherc0139_w040_v3": "6e2a2a01d365a99a12e1442187e4f3c7b55dcf52fd224904b37861115977256a",
+    "herculex_pherc0139_w040_v4": "dfe5d234ba6605c122297f960684c27a346c803c0cebf6d3bfdbdfdc23607963",
 }
+V3_V4_INSTRUCTIONS_SHA256 = "bbf2937da0efa70260d9e608047f9b050d5ec201b6db4601c2064ea3567b5d7d"
+V5_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v5"
 
 
 @pytest.mark.parametrize("name", sorted(HISTORICAL_FREEZES))
@@ -173,9 +176,53 @@ def test_v4_seals_exact_footprint_and_preserves_the_v3_pixel_protocol():
     }
     assert freeze["sealed"]["reader_localization"]["footprint"] == "half_open_display_pixel_centres"
     assert freeze["sealed"]["reader_localization"]["recall_per_area_gt"] == new["localization"]["recall_per_area_gt"]
-    assert freeze["sealed"]["reader_instructions_sha256"] == blind_review.instructions_sha256()
+    # v4 pins the v3 README; v5 replaced it, so the historical seal no longer matches current code
+    assert freeze["sealed"]["reader_instructions_sha256"] == V3_V4_INSTRUCTIONS_SHA256 != blind_review.instructions_sha256()
     with pytest.raises(stage1.Stage1Error, match="exact display-pixel footprint"):
         stage1.validate_manifest(changed(v4, ("blind_review", "localization_footprint"), "cells"))
+
+
+def test_v5_changes_only_the_reader_rule_instructions_custody_and_anchor():
+    from vesuvius_lab import blind_review
+
+    v4 = benchmark.load_json_strict(REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v4" / "manifest.json")
+    v5, freeze = stage1.load_sealed(V5_DIR)
+    assert v5["manifest_format"] == 5 and v5["stage_id"] == "stage1_herculex_pherc0139_w040_v5" == freeze["stage_id"]
+    for section in ("herculex", "ct", "reference", "measured_on_reference", "inference", "sampling",
+                    "registration", "geometry_audit", "controls", "acceptance"):
+        assert v5[section] == v4[section], section
+    assert {k: v for k, v in v5["outputs"].items() if k != "custody"} == {k: v for k, v in v4["outputs"].items() if k != "custody"}
+    old, new = v4["blind_review"], v5["blind_review"]
+    reader_only = {"reader_criteria", "reader_criteria_note", "localization_derivation", "instructions_sha256",
+                   "instructions_note", "commit_protocol", "localization_null", "localization_negatives",
+                   "external_anchor"}
+    assert {k: v for k, v in old.items() if k not in reader_only} == {k: v for k, v in new.items() if k not in reader_only}
+    assert {k: v for k, v in old["reader_criteria"].items() if k != "localization"} == {
+        k: v for k, v in new["reader_criteria"].items() if k != "localization"}
+    assert set(new["reader_criteria"]["localization"]) == stage1.V5_LOCALIZATION_KEYS
+    assert new["instructions_sha256"] == blind_review.instructions_sha256() == freeze["sealed"]["reader_instructions_sha256"]
+    sealed = freeze["sealed"]["reader_localization"]
+    assert sealed["null"] == stage1.V5_NULL and sealed["negatives"] == stage1.V5_NEGATIVES
+    assert sealed["max_displacement_p"] == new["reader_criteria"]["localization"]["max_displacement_p"]
+    assert freeze["sealed"]["external_anchor_channel"] == new["external_anchor"]["channel"]
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        (("blind_review", "reader_criteria", "localization", "min_iou"), 0.5, "exactly recall, informedness"),
+        (("blind_review", "reader_criteria", "localization", "max_displacement_p"), 1.0, "invalid v5"),
+        (("blind_review", "reader_criteria", "localization", "min_informedness"), 0.0, "invalid v5"),
+        (("blind_review", "localization_null"), "random boxes", "displacement null"),
+        (("blind_review", "localization_negatives"), "supervised blank", "presumptive negatives"),
+        (("blind_review", "external_anchor"), {"channel": "x"}, "external anchor"),
+        (("blind_review", "localization_footprint"), "cells", "exact display-pixel footprint"),
+    ],
+)
+def test_v5_reader_rules_are_validated(path, value, message):
+    v5 = benchmark.load_json_strict(V5_DIR / "manifest.json")
+    with pytest.raises(stage1.Stage1Error, match=message):
+        stage1.validate_manifest(changed(v5, path, value))
 
 
 def test_v3_seal_pins_the_reader_rule_and_instructions():
@@ -186,7 +233,7 @@ def test_v3_seal_pins_the_reader_rule_and_instructions():
     sealed = freeze["sealed"]["reader_localization"]
     assert sealed["min_recall_per_area"] == 2.5 and "min_enrichment" not in sealed
     assert sealed["aggregation"]["tolerated_failures"] == 1 and sealed["aggregation"]["strict_area_cap"] is True
-    assert freeze["sealed"]["reader_instructions_sha256"] == blind_review.instructions_sha256()
+    assert freeze["sealed"]["reader_instructions_sha256"] == V3_V4_INSTRUCTIONS_SHA256 != blind_review.instructions_sha256()
     # Every pixel-level input, setting and tolerance is that of v2.
     v2 = benchmark.load_json_strict(REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v2" / "manifest.json")
     for section in ("herculex", "ct", "reference", "measured_on_reference", "inference", "sampling",

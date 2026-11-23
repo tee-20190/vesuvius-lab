@@ -100,7 +100,7 @@ def validate_manifest(manifest: Any) -> None:
     """Structural and arithmetic checks every consumer relies on. Raises :class:`Stage1Error`."""
     _require(isinstance(manifest, dict), "manifest must be a JSON object")
     _require(
-        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2, 3, 4),
+        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2, 3, 4, 5),
         "unsupported Stage 1 manifest format",
     )
     missing = [key for key in _REQUIRED if key not in manifest]
@@ -246,25 +246,44 @@ def validate_manifest(manifest: Any) -> None:
         _require(hx["sampling_mesh"]["reach"] <= 8, "bridge cap exceeds eight grid steps")
 
 
+V5_LOCALIZATION_KEYS = {"min_ink_recall", "min_informedness", "max_displacement_p", "max_box_union_area"}
+V5_NULL = "toroidal_display_pixel_displacements_of_the_same_union"
+V5_NEGATIVES = "eligible_displayed_pixels_without_any_ink_label"
+
+
 def _validate_localization_review(manifest: dict[str, Any]) -> None:
-    """Check the versioned area threshold, aggregation and donor guard."""
+    """Check the versioned per-panel rule, aggregation and donor guard."""
     review = manifest["blind_review"]
     loc = review["reader_criteria"]["localization"]
-    area_threshold = "min_recall_per_area"
-    if manifest["manifest_format"] == 4:
-        area_threshold = "recall_per_area_gt"
+    if manifest["manifest_format"] >= 4:
         _require(review.get("localization_footprint") == "half_open_display_pixel_centres",
-                 "v4 requires the exact display-pixel footprint")
-    _require(
-        set(loc) == {"min_ink_recall", "min_precision", "min_iou", area_threshold, "max_box_union_area"},
-        "localization names exactly recall, precision, IoU, recall per area and the area cap",
-    )
-    _require(
-        all(0 < loc[k] <= 1 for k in ("min_ink_recall", "min_precision", "min_iou"))
-        and 0 < loc["max_box_union_area"] < 1
-        and loc[area_threshold] > 1 / loc["max_box_union_area"] >= 1,
-        "invalid localization thresholds (recall per area must exceed one over the area cap)",
-    )
+                 "v4 and later require the exact display-pixel footprint")
+    if manifest["manifest_format"] == 5:
+        _require(set(loc) == V5_LOCALIZATION_KEYS,
+                 "v5 localization names exactly recall, informedness, displacement rank and the area cap")
+        _require(
+            0 < loc["min_ink_recall"] <= 1
+            and 0 < loc["min_informedness"] <= 1
+            and 0 < loc["max_displacement_p"] < 1
+            and 0 < loc["max_box_union_area"] < 1,
+            "invalid v5 localization thresholds",
+        )
+        _require(
+            review.get("localization_null") == V5_NULL and review.get("localization_negatives") == V5_NEGATIVES,
+            "v5 names its displacement null and its presumptive negatives",
+        )
+    else:
+        area_threshold = "recall_per_area_gt" if manifest["manifest_format"] == 4 else "min_recall_per_area"
+        _require(
+            set(loc) == {"min_ink_recall", "min_precision", "min_iou", area_threshold, "max_box_union_area"},
+            "localization names exactly recall, precision, IoU, recall per area and the area cap",
+        )
+        _require(
+            all(0 < loc[k] <= 1 for k in ("min_ink_recall", "min_precision", "min_iou"))
+            and 0 < loc["max_box_union_area"] < 1
+            and loc[area_threshold] > 1 / loc["max_box_union_area"] >= 1,
+            "invalid localization thresholds (recall per area must exceed one over the area cap)",
+        )
     agg = review["reader_criteria"]["localization_aggregation"]
     _require(
         all(type(agg.get(k)) is int for k in ("share_numerator", "share_denominator", "tolerated_failures"))
@@ -283,6 +302,14 @@ def _validate_localization_review(manifest: dict[str, Any]) -> None:
         "the masked known-text donor guard must keep supervised ink and blank shown",
     )
     _require(bool(_HEX64.fullmatch(str(review.get("instructions_sha256")))), "blind_review.instructions_sha256 must be 64 hex")
+    if manifest["manifest_format"] == 5:
+        anchor = review.get("external_anchor")
+        _require(
+            isinstance(anchor, dict)
+            and all(isinstance(anchor.get(k), str) and anchor[k].strip()
+                    for k in ("issuance", "pre_unseal", "channel", "auditor_checks", "limits")),
+            "v5 declares its external anchor procedure before the run",
+        )
 
 
 def air_gap_half_span(manifest: dict[str, Any]) -> int:
@@ -318,8 +345,12 @@ def _seal_summary(manifest: dict[str, Any]) -> dict[str, Any]:
             "aggregation": review["reader_criteria"]["localization_aggregation"],
         }
         summary["reader_instructions_sha256"] = review["instructions_sha256"]
-        if manifest["manifest_format"] == 4:
+        if manifest["manifest_format"] >= 4:
             summary["reader_localization"]["footprint"] = review["localization_footprint"]
+        if manifest["manifest_format"] >= 5:
+            summary["reader_localization"]["null"] = review["localization_null"]
+            summary["reader_localization"]["negatives"] = review["localization_negatives"]
+            summary["external_anchor_channel"] = review["external_anchor"]["channel"]
     return summary
 
 
@@ -830,7 +861,9 @@ def load_run_signer(path, public_key=None):
     try:
         key = Ed25519PrivateKey.from_private_bytes(Path(path).read_bytes())
     except (ValueError, OSError) as exc:
-        raise Stage1Error(f"cannot load decision signer {path}: {exc}. Pass --signer from run custody.") from exc
+        raise Stage1Error(
+            f"cannot load decision signer {path}: {exc}. Put the run's one signer file in its custody folder."
+        ) from exc
     if public_key is not None and key.public_key().public_bytes_raw().hex() != public_key:
         raise Stage1Error("decision signer differs from the public bundle")
     return key

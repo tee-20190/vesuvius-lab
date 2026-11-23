@@ -292,9 +292,7 @@ def _cmd_verdict_roster(args: argparse.Namespace) -> int:
     try:
         if not _disk_guard_allows_writing("READER ROSTER"):
             return 2
-        declared = blind_review.declare_roster(
-            args.bundle, args.readers, pixel_path=args.pixel_receipt, signer_path=args.signer
-        )
+        declared = blind_review.declare_roster(args.bundle, args.readers, custody=args.custody)
     except (ValueError, OSError, KeyError, stage1.Stage1Error) as exc:
         return _report_verdict_error(exc)
     print(json.dumps(declared, indent=2, allow_nan=False))
@@ -307,7 +305,7 @@ def _cmd_verdict_commit(args: argparse.Namespace) -> int:
     try:
         if not _disk_guard_allows_writing("READER COMMITMENT"):
             return 2
-        receipt = blind_review.commit_verdict(args.bundle, args.verdict, pixel_path=args.pixel_receipt)
+        receipt = blind_review.commit_verdict(args.bundle, args.verdict, custody=args.custody)
     except (ValueError, OSError, KeyError, stage1.Stage1Error) as exc:
         return _report_verdict_error(exc)
     print(json.dumps(receipt, indent=2, allow_nan=False))
@@ -323,33 +321,71 @@ def _cmd_verdict_commit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verdict_seal(args: argparse.Namespace) -> int:
+    from . import blind_review, stage1
+
+    try:
+        if not _disk_guard_allows_writing("PRE-UNSEAL STATEMENT"):
+            return 2
+        sealed = blind_review.seal_votes(args.bundle, custody=args.custody)
+    except (ValueError, OSError, KeyError, stage1.Stage1Error) as exc:
+        return _report_verdict_error(exc)
+    print(json.dumps(sealed, indent=2, allow_nan=False))
+    print(
+        "Votes sealed; the key is still closed. Before stage1-advance, record the "
+        f"pre_unseal_statement_sha256 {sealed['pre_unseal_statement_sha256']} in the stage's declared "
+        "anchor log and pass a reference to that record as --anchor.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def _cmd_anchor_verify(args: argparse.Namespace) -> int:
+    from . import blind_review, stage1
+
+    try:
+        report = blind_review.verify_anchor(
+            args.bundle, custody=args.custody, issuance_sha256=args.issuance_sha256,
+            pre_unseal_sha256=args.pre_unseal_sha256,
+        )
+    except (ValueError, OSError, KeyError, TypeError, stage1.Stage1Error) as exc:
+        print(f"ANCHOR VERIFICATION FAILED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, allow_nan=False))
+    print(
+        "Offline checks passed. Not verifiable offline: see not_verifiable_offline; confirm in your own "
+        "retained copy of the anchor log that these are the first records for this run id.",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def _cmd_verdict_score(args: argparse.Namespace) -> int:
     from . import blind_review, stage1
 
     try:
         manifest, freeze = stage1.load_sealed(args.stage_dir)
-        if manifest["manifest_format"] != 4:
-            raise stage1.Stage1Error("unsealing requires the bound v4 review protocol")
+        if manifest["manifest_format"] != 5:
+            raise stage1.Stage1Error("unsealing requires the bound v5 review protocol")
         if not _disk_guard_allows_writing("ADVANCE DECISION"):
             return 2
-        pixel = args.pixel_receipt or args.key.with_name("run_receipt.json")
         decision = blind_review.unseal_and_score(
-            args.bundle, args.verdict, args.key, args.commitment, manifest, freeze, pixel,
-            signer_path=args.signer,
+            args.bundle, args.verdict, manifest, freeze, args.pixel_receipt,
+            custody=args.custody, anchor=args.anchor,
         )
         stage1.verify_signature(decision, decision["decision_public_key"])
-        raw = json.dumps(decision, indent=2, sort_keys=True, allow_nan=False).encode()
-        out = pixel.with_name("advance_decision.json")
-        with blind_review.FileLock(str(out) + ".lock"):
-            blind_review.write_immutable(out, raw)
-            if args.out and args.out.resolve() != out.resolve():
-                blind_review.write_immutable(args.out, raw)
+        out = Path(args.custody).resolve() / blind_review.LEDGER_NAME / blind_review.DECISION_NAME
+        if args.out and args.out.resolve() != out:
+            with blind_review.FileLock(str(args.out) + ".lock"):
+                blind_review.write_immutable(args.out, blind_review.decision_bytes(decision))
         print(
             json.dumps(
                 {
                     "advance": decision["advance"],
                     "passing_readers": decision["passing_readers"],
                     "decision": str(out),
+                    "pre_unseal_statement_sha256": decision["pre_unseal_statement_sha256"],
+                    "external_anchor": decision["external_anchor"],
                 },
                 indent=2,
             )
@@ -363,6 +399,7 @@ def _cmd_verdict_score(args: argparse.Namespace) -> int:
         ValueError,
         KeyError,
         TypeError,
+        ArithmeticError,
     ) as exc:
         print(f"STAGE 1 DECISION REFUSED: {exc}", file=sys.stderr)
         return 2
@@ -467,45 +504,61 @@ def build_parser() -> argparse.ArgumentParser:
         "verdict-roster",
         help="Declare, once, the named independent readers of a bundle. Only they can ever commit.",
     )
+    custody_help = "the run's custody folder <custody-dir>/<run_id>_CUSTODY (the only signer and ledger)"
     p_vr.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
     p_vr.add_argument("readers", nargs="+", help="reader IDs exactly as the readers will write them")
-    p_vr.add_argument("--pixel-receipt", type=Path, required=True, help="run_receipt.json in the issuing run")
-    p_vr.add_argument("--signer", type=Path, help="run-private Ed25519 seed (default beside the run directory)")
+    p_vr.add_argument("--custody", type=Path, required=True, help=custody_help)
     p_vr.set_defaults(func=_cmd_verdict_roster)
 
     p_vc = sub.add_parser(
         "verdict-commit",
-        help="Lock a declared reader's FINAL verdict bytes, immutably, before the key is opened.",
+        help="Lock a declared reader's FINAL verdict bytes, immutably, before the votes are sealed.",
     )
     p_vc.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
     p_vc.add_argument("verdict", type=Path, help="the reader's final verdict JSON")
-    p_vc.add_argument("--pixel-receipt", type=Path, required=True, help="run_receipt.json in the issuing run")
+    p_vc.add_argument("--custody", type=Path, required=True, help=custody_help)
     p_vc.add_argument("--receipt", type=Path, default=None, help="also write the commitment receipt here")
     p_vc.set_defaults(func=_cmd_verdict_commit)
+
+    p_vl = sub.add_parser(
+        "verdict-seal",
+        help="Close the ballot and sign the pre-unseal statement to anchor externally. The key stays closed.",
+    )
+    p_vl.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
+    p_vl.add_argument("--custody", type=Path, required=True, help=custody_help)
+    p_vl.set_defaults(func=_cmd_verdict_seal)
 
     p_vs = sub.add_parser(
         "verdict-score",
         aliases=["stage1-advance"],
-        help="Verify the declared roster and pixel evidence, then sign the unified advance decision.",
+        help="Verify custody, pixel evidence and the sealed ballot, record the anchor, open the key, sign the decision.",
     )
     p_vs.add_argument("bundle", type=Path)
     p_vs.add_argument(
         "verdict",
         type=Path,
         nargs="+",
-        help="one committed verdict per declared reader (verdict-roster, then verdict-commit)",
+        help="one committed verdict per declared reader (verdict-roster, verdict-commit, verdict-seal)",
     )
-    p_vs.add_argument("--key", type=Path, required=True, help="blinded_key.json from the run directory")
-    p_vs.add_argument("--commitment", type=Path, required=True, help="<run_id>_blinded_commitment.json")
+    p_vs.add_argument("--custody", type=Path, required=True, help=custody_help)
+    p_vs.add_argument("--pixel-receipt", type=Path, required=True, help="the signed run_receipt.json (metrics.json beside it)")
     p_vs.add_argument("--stage-dir", type=Path, required=True, help="the sealed Stage 1 directory")
-    p_vs.add_argument("--out", type=Path, default=None, help="write the scored result here")
     p_vs.add_argument(
-        "--pixel-receipt", type=Path, help="signed run_receipt.json (default beside the key)"
+        "--anchor", required=True,
+        help="reference to the anchor-log record of the pre-unseal SHA-256 (recorded, not verified, in the decision)",
     )
-    p_vs.add_argument(
-        "--signer", type=Path, help="run-private Ed25519 seed (default beside the run directory)"
-    )
+    p_vs.add_argument("--out", type=Path, default=None, help="also write the signed decision here")
     p_vs.set_defaults(func=_cmd_verdict_score)
+
+    p_av = sub.add_parser(
+        "stage1-anchor-verify",
+        help="Auditor: check a custody copy (no signer needed) against the first-recorded anchor digests. Read-only.",
+    )
+    p_av.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
+    p_av.add_argument("--custody", type=Path, required=True, help="a copy of <run_id>_CUSTODY with its ledger/")
+    p_av.add_argument("--issuance-sha256", required=True, help="the first CUSTODY.json digest recorded for the run")
+    p_av.add_argument("--pre-unseal-sha256", required=True, help="the first pre-unseal digest recorded for the run")
+    p_av.set_defaults(func=_cmd_anchor_verify)
 
     return parser
 

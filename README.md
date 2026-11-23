@@ -41,52 +41,77 @@ uv run pytest
 
 ## Sprint 3B Stage 1 runner (Colab only)
 
-`scripts/colab_stage1_herculex.py` validates the HerculeX-to-inference path on known writing (`PHerc0139` w040). Inputs, the one HerculeX work unit, sampling settings, every acceptance tolerance and the reader rules are sealed in `configs/stage1/herculex_pherc0139_w040_v4` before any candidate output exists.
+`scripts/colab_stage1_herculex.py` validates the HerculeX-to-inference path on known writing (`PHerc0139` w040). Inputs, the one HerculeX work unit, sampling settings, every acceptance tolerance, the reader rules and the external anchor procedure are sealed in `configs/stage1/herculex_pherc0139_w040_v5` before any candidate output exists.
 
 ```powershell
 # Verify the Stage 1 seal and clean git state
-uv run vesuvius-lab stage1-verify configs/stage1/herculex_pherc0139_w040_v4
+uv run vesuvius-lab stage1-verify configs/stage1/herculex_pherc0139_w040_v5
 
-# Print the plan locally (no PyTorch, no S3, no HerculeX)
-uv run python scripts/colab_stage1_herculex.py --stage-dir configs/stage1/herculex_pherc0139_w040_v4 --dry-run
+# Print the plan locally (no PyTorch, no S3, no HerculeX). With --parity-receipt the receipt is verified
+# strictly; the report lists what only the Colab runtime can check.
+uv run python scripts/colab_stage1_herculex.py --stage-dir configs/stage1/herculex_pherc0139_w040_v5 --dry-run
 
 # Re-measure the reference-only quantities the declaration was fixed on (CPU; published mesh, raw CT
 # and published stack only; no fitted mesh, no ink model; caches about 1.5 GB of CT under D:\vesuvius_data)
-uv run --with "zarr>=3" python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v4 --labels
+uv run --with "zarr>=3" python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v5 --labels
 
-# From the project checkout, set these paths to the issued bundle, run folder and custody bundle.
-$stage = "configs/stage1/herculex_pherc0139_w040_v4"
+# From the project checkout, set these paths to the issued bundle, run folder and custody folder.
+$stage = "configs/stage1/herculex_pherc0139_w040_v5"
 $run = "D:/vesuvius_data/outputs/<run_id>"
 $bundle = "${run}_blinded_review.zip"
 $custody = "D:/vesuvius_data/custody/<run_id>_CUSTODY"
 $receipt = "$run/run_receipt.json"
-$signer = "$custody/<run_id>_decision_signer.key"
-# 1. Declare the readers in run custody before committing any verdict.
-uv run vesuvius-lab verdict-roster $bundle neon reader-2 --pixel-receipt $receipt --signer $signer
+# 0. Before any reader gets the ZIP: record the printed issuance digest (CUSTODY.json) in the anchor log.
+# 1. Declare the readers before committing any verdict.
+uv run vesuvius-lab verdict-roster $bundle reader-a reader-b --custody $custody
 # 2. Check drafts as often as needed. Read-only: nothing is written or committed.
 uv run vesuvius-lab verdict-validate $bundle reader-a-draft.json
 # 3. Lock each declared reader's FINAL file. A committed verdict can never be replaced.
-uv run vesuvius-lab verdict-commit $bundle reader-a.json --pixel-receipt $receipt
-uv run vesuvius-lab verdict-commit $bundle reader-b.json --pixel-receipt $receipt
-# 4. Decide from exactly the declared roster.
-uv run vesuvius-lab stage1-advance $bundle reader-a.json reader-b.json --key "$custody/<run_id>_blinded_key.json" `
-    --pixel-receipt $receipt --commitment "$custody/<run_id>_blinded_commitment.json" `
-    --signer $signer --stage-dir $stage
+uv run vesuvius-lab verdict-commit $bundle reader-a.json --custody $custody
+uv run vesuvius-lab verdict-commit $bundle reader-b.json --custody $custody
+# 4. Close the ballot. The key stays closed; record the printed pre-unseal digest in the anchor log.
+uv run vesuvius-lab verdict-seal $bundle --custody $custody
+# 5. Decide from exactly the sealed ballot, citing the log record of the pre-unseal digest.
+uv run vesuvius-lab stage1-advance $bundle reader-a.json reader-b.json --custody $custody `
+    --pixel-receipt $receipt --stage-dir $stage --anchor "<reference to the pre-unseal record in the log>"
 ```
 
-Give each independent reader the public ZIP and their declared reader ID. Keep the signed declaration
-beside the signer and the reader ledger beside the issuing run receipt. `verdict-commit` binds the final
-verdict bytes to that declaration. `stage1-advance` verifies the signer, the signed pixel receipt and
-metrics, and one committed verdict per declared reader before sealing the roster and opening the panel key.
-It writes the signed `advance_decision.json` beside the run receipt.
+The run creates one custody folder, `<custody-dir>/<run_id>_CUSTODY`, outside the outputs. It holds the
+only copy of the private decision signer, copies of the commitment and the sealed key, and `CUSTODY.json`,
+the signed issuance statement. All review state stays in its `ledger/`: the signed roster, the committed
+verdict bytes, the signed pre-unseal statement, the anchor record and the signed `advance_decision.json`.
+Copies of the public ZIP or of the run receipt carry no state, and a copy of the signer cannot open a
+ledger under a different issuance statement. A replayed `stage1-advance` returns the same signed bytes;
+another anchor, verdict or receipt is refused rather than producing a second decision.
 Exit code 0 means advance, 3 records a failed decision, and 2 means verification failed.
 
-The run ends with a STAGE 1 CUSTODY block. It lists the reader ZIP, the commitment, the sealed key,
-the private decision signer and the archive parts. It also writes `<custody-dir>/<run_id>_CUSTODY.zip`
-(commitment, key and signer, with digests) outside the outputs folder. Download both before the
-Colab runtime ends, and keep the custody bundle apart from the reader ZIP and the run archive. The
-v1 (`5cfa6b0`), v2 (`c36ee46`) and v3 (`ffb3256`) directories preserve the historical audit baselines.
-An incomplete export returns a nonzero status and reports the original paths and every completed archive part.
+The external anchor is one predeclared log: the existing access-controlled operator chat with the
+independent auditor and the user, each of whom keeps their own copy. The issuer records only two digests
+there, and for each run id the first of each counts: the issuance digest before any reader gets the ZIP,
+and the pre-unseal digest (which names the bundle, key, roster and every committed verdict digest) before
+the key is opened. An RFC 3161 token or a time-stamped private issue can be added as evidence; neither is
+required. The auditor checks a custody copy without the signer, read-only and offline:
+
+```powershell
+uv run vesuvius-lab stage1-anchor-verify $bundle --custody "<copy of the run's _CUSTODY folder>" `
+    --issuance-sha256 "<first issuance record>" --pre-unseal-sha256 "<first pre-unseal record>"
+```
+
+This makes a second ballot detectable, not impossible. Whoever holds the signer can still clone the
+custody folder or read the unencrypted key early. Every accepted custody folder carries the same issuance
+statement, so a clone shows up only as a second, differing pre-unseal record in the log. The offline check
+proves that the files match the digests; it cannot prove when a digest was recorded, that it was first, or
+that the log is complete. That rests on the retained copies of the log. `blind_review.external_anchor` in
+the sealed manifest gives the full procedure and its limits.
+
+The run ends with a STAGE 1 CUSTODY block. It lists the reader ZIP, the commitment, the sealed key, the
+custody folder, the signer, `<custody-dir>/<run_id>_CUSTODY.zip` (statement, commitment and key, never the
+signer), the archive parts and the issuance digest. Download the custody ZIP and the signer file before the
+Colab runtime ends, unpack the ZIP under `D:/vesuvius_data/custody/` and put the signer into that folder;
+make no other copy. The run archive parts contain the sealed key: never give them to a reader. The v1
+(`5cfa6b0`), v2 (`c36ee46`), v3 (`ffb3256`) and v4 (`8bf174e`) directories preserve the historical audit
+baselines. An incomplete export returns a nonzero status and reports the original paths and every
+completed archive part.
 
 HerculeX runs from its own pinned checkout and locked interpreter in a fresh single-volume root (`src/vesuvius_lab/herculex_guard.py`, `herculex_driver.py`); meshes are rendered only after being written, hashed and reloaded (`tifxyz.py`). Everything that does not need the fit (seal, GPU match, HerculeX kernel preflight, reference pre-check, checkpoints, reference render gate) runs before it. The Colab setup and the resume rules are in the runner's docstring.
 

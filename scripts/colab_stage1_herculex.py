@@ -32,15 +32,18 @@ Colab setup (GPU runtime; run ``uv run vesuvius-lab doctor`` on the workstation 
     # --ct-cache-dir on the runtime's LOCAL disk (not Drive): every level-0 CT chunk read is kept
     # there, so a --resume re-reads it from disk instead of streaming it from S3 again.
     !python scripts/colab_stage1_herculex.py \
-        --stage-dir configs/stage1/herculex_pherc0139_w040_v4 \
+        --stage-dir configs/stage1/herculex_pherc0139_w040_v5 \
         --expected-freeze-digest <stage freeze_digest> --expected-commit <commit> \
         --parity-receipt /content/parity/parity_receipt.json \
         --ct-cache-dir /content/ct_cache --custody-dir /content/custody --zip
 
     # The run ends with a STAGE 1 CUSTODY block. Before the runtime ends, download the custody
-    # bundle (<custody-dir>/<run_id>_CUSTODY.zip: commitment, sealed key, PRIVATE decision signer)
-    # and the run archive parts, and keep the custody bundle apart from what readers receive.
-    # Without the commitment and the signer the run can never be unsealed or decided.
+    # ZIP (<custody-dir>/<run_id>_CUSTODY.zip: issuance statement, commitment, sealed key) and,
+    # as its own single file, the PRIVATE decision signer from <custody-dir>/<run_id>_CUSTODY/,
+    # plus the run archive parts (which contain the sealed key). Keep custody apart from what
+    # readers receive, and record the printed issuance digest in the stage's anchor log before
+    # any reader gets the ZIP.
+    # Without the custody folder and its signer the run can never be unsealed or decided.
 
 Order of a run: seal and admission gates; GPU match against the parity receipt; HerculeX's
 kernel preflight (before any CT is read); reference inputs and the coordinate pre-check; the
@@ -50,9 +53,11 @@ If the session dies after the fit, rerun with ``--resume`` and the same ``--herc
 from, and CT already read comes from the local cache. A run id that has issued a blinded bundle
 (or created its decision signer) never issues another; resume under a new ``--run-id``.
 
-After the run, on the custodian's side (README.md): ``verdict-roster`` names the readers once,
-``verdict-validate`` checks a draft without committing it, ``verdict-commit`` locks each declared
-reader's final file, and ``stage1-advance`` decides from exactly the declared roster.
+After the run, on the custodian's side (README.md), every command takes the run's custody folder:
+``verdict-roster`` names the readers once, ``verdict-validate`` checks a draft without committing
+it, ``verdict-commit`` locks each declared reader's final file, ``verdict-seal`` closes the ballot
+and prints the pre-unseal digest to anchor externally, and ``stage1-advance --anchor`` decides from
+exactly that ballot.
 
 Never run this on the Windows workstation. Locally, ``--dry-run`` verifies the seal and prints
 the plan without importing torch, touching S3 or starting HerculeX.
@@ -196,84 +201,94 @@ def admission_problems(args: argparse.Namespace, git_state: dict[str, Any], chec
 
 
 def bundle_paths(out_root: Path, run_id: str) -> dict[str, Path]:
-    """The reader's zip, the commitment and the signer beside the run directory; the key inside it."""
+    """The reader's zip and the commitment beside the run directory; the sealed key inside it.
+
+    The run's private signer is not among them: it is created once, in the custody folder only.
+    """
     return {
         "bundle": out_root / f"{run_id}_blinded_review.zip",
         "commitment": out_root / f"{run_id}_blinded_commitment.json",
         "key": out_root / run_id / "blinded_key.json",
-        "signer": out_root / f"{run_id}_decision_signer.key",
     }
 
 
 def custody_paths(custody_root: Path, run_id: str) -> dict[str, Path]:
-    """Where the custody bundle goes: copies of everything needed to unseal, outside the outputs."""
-    folder = custody_root / f"{run_id}_CUSTODY"
+    """The run's single custody folder, outside the outputs, and the ZIP that carries it home.
+
+    The folder holds the only copy of the private signer, copies of the commitment and the sealed
+    key, the signed issuance statement CUSTODY.json and, later, the review ledger. The ZIP holds
+    everything but the signer, which is downloaded as its own single file.
+    """
     return {
-        "folder": folder,
+        **blind_review.custody_layout(custody_root / f"{run_id}_CUSTODY", run_id),
         "zip": custody_root / f"{run_id}_CUSTODY.zip",
-        "commitment": folder / f"{run_id}_blinded_commitment.json",
-        "key": folder / f"{run_id}_blinded_key.json",
-        "signer": folder / f"{run_id}_decision_signer.key",
-        "index": folder / "CUSTODY.json",
     }
 
 
-def write_custody(issued: dict[str, Path], custody_root: Path, run_id: str) -> dict[str, Any]:
-    """Copy the commitment, the sealed key and the PRIVATE signer into one custody bundle.
-
-    The originals stay where verdict-score looks for them; the bundle is what the operator
-    downloads before the runtime ends. It never goes to a reader and never joins the run archive.
-    """
+def create_custody(custody_root: Path, run_id: str) -> dict[str, Any]:
+    """Create the 0700 custody folder and, inside it only, the run's private signer (0600)."""
     paths = custody_paths(custody_root, run_id)
     custody_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     paths["folder"].mkdir(mode=0o700)
-    copied = {}
-    for name in ("commitment", "key", "signer"):
+    public = stage1.create_run_signer(paths["signer"])
+    return {"paths": paths, "public": public, "signer": stage1.load_run_signer(paths["signer"], public)}
+
+
+def issue_custody(issued: dict[str, Path], custody: dict[str, Any], run_id: str, bundle: dict[str, Any]) -> dict[str, Any]:
+    """Copy the commitment and the sealed key into custody (0600) and sign the issuance statement."""
+    paths = custody["paths"]
+    for name in ("commitment", "key"):
         with issued[name].open("rb") as source, stage1.private_output(paths[name]) as target:
             shutil.copyfileobj(source, target)
-        copied[name] = {"file": paths[name].name, "sha256": storage.sha256_file(paths[name])}
-        if copied[name]["sha256"] != storage.sha256_file(issued[name]):
+        if storage.sha256_file(paths[name]) != storage.sha256_file(issued[name]):
             raise stage1.Stage1Error(f"custody copy of {issued[name]} does not match its original")
-    index = {
-        "run_id": run_id,
-        "warning": "PRIVATE. Never give these files to a reader. Keep them apart from the reader ZIP and the run archive.",
-        "needed_for": "stage1-advance: --commitment, --key and --signer",
-        "files": copied,
-        "originals": {name: str(issued[name]) for name in ("bundle", "commitment", "key", "signer")},
-    }
-    paths["index"].write_text(json.dumps(index, indent=2, sort_keys=True), encoding="utf-8")
+    return blind_review.write_custody_statement(paths, run_id=run_id, bundle=bundle, signer=custody["signer"])
+
+
+def write_custody_zip(custody_root: Path, run_id: str) -> dict[str, Any]:
+    """ZIP the custody statement, commitment and key (never the signer) for download."""
+    paths = custody_paths(custody_root, run_id)
     with stage1.private_output(paths["zip"]) as stream, zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
-        for path in sorted(paths["folder"].iterdir()):
-            archive.write(path, f"{paths['folder'].name}/{path.name}")
-    return {"folder": str(paths["folder"]), "zip": str(paths["zip"]), "zip_sha256": storage.sha256_file(paths["zip"]), **index}
+        for name in ("statement", "commitment", "key"):
+            archive.write(paths[name], f"{paths['folder'].name}/{paths[name].name}")
+    return {"zip": str(paths["zip"]), "zip_sha256": storage.sha256_file(paths["zip"])}
 
 
-def custody_summary(issued: dict[str, Path], custody: dict[str, Any] | None, archives: list[Path]) -> str:
+def custody_summary(issued: dict[str, Path], custody: dict[str, Path], statement_sha256: str | None,
+                    custody_zip: dict[str, Any] | None, archives: list[Path]) -> str:
     """The run's last words: every path the operator must save before the runtime ends."""
     rule = "=" * 96
     lines = [rule, "STAGE 1 CUSTODY - download and persist these BEFORE this runtime ends (/content is erased)", rule]
     lines += [
         f"  Reader ZIP (readers get this and nothing else) : {issued['bundle']}",
-        f"  Blinded commitment (needed to unseal)          : {issued['commitment']}",
+        f"  Blinded commitment (public)                    : {issued['commitment']}",
         f"  Sealed key (keep sealed until stage1-advance)  : {issued['key']}",
-        f"  Decision signer (PRIVATE, never to a reader)   : {issued['signer']}",
+        f"  Custody folder (the run's single authority)    : {custody['folder']}",
+        f"  Decision signer (PRIVATE, the ONLY copy)       : {custody['signer']}",
     ]
-    if custody:
-        lines.append(f"  Custody bundle (the three above + digests)     : {custody['zip']}")
+    if custody_zip:
+        lines.append(f"  Custody ZIP (statement, commitment, key; no signer): {custody_zip['zip']}")
     lines += [f"  Run archive part                               : {part}" for part in archives]
-    lines += [rule]
+    if archives:
+        lines.append(f"  WARNING: the run archive parts contain the sealed key {issued['key'].name}. Never give them to a reader.")
+    if statement_sha256:
+        lines.append(f"  Issuance statement SHA-256 (anchor before any reader gets the ZIP): {statement_sha256}")
+    lines += [
+        "  Download the signer as its own file into the custody folder. Do not copy it anywhere else.",
+        rule,
+    ]
     return "\n".join(lines)
 
 
-def export_run(run_dir, fitted_unit, issued, custody_root, archive_limit) -> int:
+def export_run(run_dir, fitted_unit, issued, custody_root, archive_limit, statement_sha256=None) -> int:
     """Report recoverable originals and each completed part, even after a later export fails."""
     archives, errors = [], []
-    custody = None
+    custody_zip = None
     if issued:
         try:
-            custody = write_custody(issued, custody_root, run_dir.name)
+            custody_zip = write_custody_zip(custody_root, run_dir.name)
         except (OSError, ValueError, stage1.Stage1Error, zipfile.LargeZipFile) as exc:
-            errors.append(f"Custody export failed ({exc}). Save the original reader ZIP, commitment, key and signer.")
+            errors.append(f"Custody export failed ({exc}). Save the custody folder and the original reader ZIP, commitment and key.")
     if archive_limit is not None:
         for folder, prefix in ((run_dir, run_dir), (fitted_unit, run_dir.with_name(run_dir.name + "_fitted_unit"))):
             try:
@@ -281,7 +296,8 @@ def export_run(run_dir, fitted_unit, issued, custody_root, archive_limit) -> int
             except (OSError, ValueError, stage1.Stage1Error, zipfile.LargeZipFile) as exc:
                 errors.append(f"Archive export failed for {folder} ({exc}). Save the original directory.")
     if issued:
-        print(custody_summary(issued, custody, archives), flush=True)
+        custody = custody_paths(custody_root, run_dir.name)
+        print(custody_summary(issued, custody, statement_sha256, custody_zip, archives), flush=True)
     else:
         for part in archives:
             print(f"[out] {part}", flush=True)
@@ -299,6 +315,9 @@ def refuse_reissue(out_root: Path, run_id: str) -> None:
     moved out to readers, and the key they left behind must not be overwritten.
     """
     existing = [str(path) for path in bundle_paths(out_root, run_id).values() if path.exists()]
+    # A signer left beside the outputs by a v4 run of the same id would be a second authority.
+    legacy_signer = out_root / f"{run_id}_decision_signer.key"
+    existing += [str(legacy_signer)] if legacy_signer.exists() else []
     if existing:
         raise SystemExit(
             f"Run id {run_id!r} already issued a blinded bundle ({', '.join(existing)}). It is never rewritten: "
@@ -935,18 +954,30 @@ def masked_donor(donors, turn, valid, ink, blank, guard):
 # ------------------------------------------------------------------------------------------
 
 
-def panel_label_pixels(ink, blank, y, x, panel, turn) -> str:
-    """Count each registered label at its nearest pixel in the selected tile, then orient for display."""
+def _nearest_index(y, x, panel):
     inside = (y >= 0) & (y < panel) & (x >= 0) & (x < panel)
     rows = np.minimum((y[inside] + 0.5).astype(np.intp), panel - 1)
     cols = np.minimum((x[inside] + 0.5).astype(np.intp), panel - 1)
-    index = rows * panel + cols
+    return inside, rows * panel + cols
 
-    def counts(labels):
-        raster = np.bincount(index[labels[inside]], minlength=panel * panel)
-        return turn.apply(raster.reshape(panel, panel).astype(np.uint32))
 
-    return blind_review.encode_label_pixels(counts(ink), counts(blank))
+def panel_label_pixels(ink, blank, y, x, panel, turn, *, negative=None) -> str:
+    """Count each registered label at its nearest pixel in the selected tile, then orient for display.
+
+    ``negative`` gives the tile coordinates of registered, rendered crop pixels without any ink
+    label; they are counted the same way into the presumptive-negative map.
+    """
+    inside, index = _nearest_index(y, x, panel)
+
+    def raster(chosen):
+        counts = np.bincount(chosen, minlength=panel * panel)
+        return turn.apply(counts.reshape(panel, panel).astype(np.uint32))
+
+    maps = [raster(index[ink[inside]]), raster(index[blank[inside]])]
+    if negative is not None:
+        _, negative_index = _nearest_index(*negative, panel)
+        maps.append(raster(negative_index))
+    return blind_review.encode_label_pixels(*maps)
 
 
 def add_panels(panels, key, maps_by_model, shown, *, panel_type, display, models, **info) -> None:
@@ -1044,13 +1075,29 @@ def main(argv: list[str] | None = None) -> int:
             if registry["checkpoints"][name]["sha256"] != inference["checkpoint_sha256"][name]:
                 raise SystemExit(f"{name}: registry checkpoint SHA-256 differs from the one this stage pinned")
     problems = admission_problems(args, git_state, checkout_error)
-    if manifest["manifest_format"] != 4:
-        problems.append("execution requires the v4 review protocol")
+    if manifest["manifest_format"] != 5:
+        problems.append("execution requires the v5 review protocol")
     elif manifest["blind_review"]["instructions_sha256"] != blind_review.instructions_sha256():
         problems.append("the reader instructions in blind_review.py are not the ones this stage sealed")
     plan = stage_plan(manifest)
 
     if args.dry_run:
+        # The parity receipt gets the same strict verification as a real run; what needs the
+        # Colab runtime itself is listed, not claimed.
+        parity = {"verified": False, "error": "--parity-receipt not supplied"}
+        if args.parity_receipt and registry is not None:
+            try:
+                link = baseline.verify_parity_receipt(
+                    args.parity_receipt, expected_freeze_digest=registry_freeze["freeze_digest"],
+                    required_models=inference["models"], expected_checkpoints=registry["checkpoints"],
+                    expected_code_sha256=benchmark.code_file_digests(checkout_root),
+                )
+                parity = {"verified": True, "gpu": link["gpu"], "effective_amp": link.get("verified_effective_amp")}
+            except (benchmark.FreezeError, TypeError, ValueError, OSError, KeyError) as exc:
+                parity = {"verified": False, "error": str(exc)}
+                problems.append(f"invalid --parity-receipt: {exc}")
+        elif args.parity_receipt:
+            parity = {"verified": False, "error": "the checkpoint registry could not be loaded from this checkout"}
         print(json.dumps({
             "stage_id": manifest["stage_id"],
             "freeze_digest": freeze["freeze_digest"],
@@ -1058,8 +1105,16 @@ def main(argv: list[str] | None = None) -> int:
             "single_checkout_verified": checkout_error is None,
             "code_sha256": code_digests,
             "plan": plan,
+            "parity_receipt": parity,
             "admissible": not problems,
             "not_admissible_because": problems,
+            "not_checked_by_dry_run": [
+                "the live GPU against the parity receipt's GPU",
+                "the HerculeX checkout, its locked interpreter and its kernel preflight",
+                "disk space at the output, checkpoint and HerculeX targets and the data-root guard",
+                "the pinned S3 inputs, checkpoints and CT inventory",
+                "--custody-dir placement and any earlier issue under the same --run-id",
+            ],
         }, indent=2, allow_nan=False))
         return 0
 
@@ -1145,6 +1200,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     crop_window = (slice(*crop["rows"]), slice(*crop["cols"]))
     supervised, ink = ref["supervised"][crop_window], ref["ink"][crop_window] & ref["supervised"][crop_window]
+    labelled_any = ref["ink"][crop_window]  # any ink label, supervised or not: never a presumptive negative
     blank = supervised & ~ink
     tick = lap("reference_precheck", tick)
 
@@ -1312,8 +1368,13 @@ def main(argv: list[str] | None = None) -> int:
         rendered = cand["rendered"]
         y = mapping.row[mine] * cand["stride"] - rendered["origin"][0]
         x = mapping.col[mine] * cand["stride"] - rendered["origin"][1]
+        # Presumptive negatives: registered, rendered crop pixels of this piece with no ink label.
+        eligible = (mapping.owner == cand["slot"]) & covered & ~labelled_any
+        ny = mapping.row[eligible] * cand["stride"] - rendered["origin"][0]
+        nx = mapping.col[eligible] * cand["stride"] - rendered["origin"][1]
         for ty, tx in stage1.tiles_inside(rendered["valid"].shape, panel):
             inside = (y >= ty) & (y < ty + panel) & (x >= tx) & (x < tx + panel)
+            n_inside = (ny >= ty) & (ny < ty + panel) & (nx >= tx) & (nx < tx + panel)
             tiles.append(
                 {
                     "cand": cand,
@@ -1326,6 +1387,8 @@ def main(argv: list[str] | None = None) -> int:
                     "x": x[inside] - tx,
                     "ink": ink[mine][inside],
                     "blank": blank[mine][inside],
+                    "negative_y": ny[n_inside] - ty,
+                    "negative_x": nx[n_inside] - tx,
                 }
             )
     tiles = sorted(
@@ -1367,7 +1430,8 @@ def main(argv: list[str] | None = None) -> int:
             registered_supervised_px=tile["supervised_px"],
             owned_fraction_of_shown=float((shown & owned).sum() / max(int(shown.sum()), 1)),
             label_pixels=panel_label_pixels(
-                tile["ink"], tile["blank"], tile["y"], tile["x"], panel, turn
+                tile["ink"], tile["blank"], tile["y"], tile["x"], panel, turn,
+                negative=(tile["negative_y"], tile["negative_x"]),
             ),
             area_cm2=area * (manifest["ct"]["pixel_size_um"] * 1e-4) ** 2,
         )
@@ -1494,7 +1558,9 @@ def main(argv: list[str] | None = None) -> int:
             panels, key, entry["maps"], shown, panel_type=entry["kind"], display=review["display"], models=review["models_in_bundle"],
             surface="reference mesh", canvas_window=list(roi), selection_score_px=window["score_px"], masked_like_air_gap=like,
             masked_donor_guard=guarded,
-            label_pixels=blind_review.encode_label_pixels(whole_ink[box] & shown, whole_blank[box] & shown),
+            label_pixels=blind_review.encode_label_pixels(
+                whole_ink[box] & shown, whole_blank[box] & shown, shown & ~ref["ink"][box]
+            ),
             supervised_blank_fraction=float(whole_blank[box].mean()),
             area_cm2=mesh_audit.window_area_cm2(entry["points"], shown, manifest["ct"]["pixel_size_um"]),
         )
@@ -1529,12 +1595,13 @@ def main(argv: list[str] | None = None) -> int:
     acceptance = stage1.summarize(criteria)
     acceptance["note"] = "Pixel-level criteria only. Stage 1 also needs validated blind verdicts (verdict-score)."
 
-    # 13. Blinded bundle (reader's zip beside the run directory; key inside it; commitment beside both).
-    bundle_report = None
+    # 13. Blinded bundle (reader's zip beside the run directory; key inside it; commitment beside both)
+    # and the run's single custody folder, which alone holds the private signer.
+    bundle_report, issuance = None, None
     issued = bundle_paths(out_root, run_id)
     if panels:
-        signer = issued["signer"]
-        public = stage1.create_run_signer(signer)
+        custody = create_custody(custody_root, run_id)
+        signer, public = custody["signer"], custody["public"]
         bundle = blind_review.write_bundle(
             issued["bundle"],
             panels,
@@ -1549,7 +1616,11 @@ def main(argv: list[str] | None = None) -> int:
                    "display": review["display"]},
         )
         counts = {kind: sum(1 for entry in key if entry["panel_type"] == kind) for kind in blind_review.PANEL_TYPES}
-        bundle_report = {"bundle_sha256": bundle["sha256"], "key_sha256": commitment["key_sha256"], "panels_by_type": counts}
+        issuance = issue_custody(issued, custody, run_id, bundle)
+        bundle_report = {
+            "bundle_sha256": bundle["sha256"], "key_sha256": commitment["key_sha256"], "panels_by_type": counts,
+            "custody_statement_sha256": issuance["statement_sha256"],
+        }
 
     # 14. Reports (all written with allow_nan=False).
     inventory_path = stage1.write_json(run_dir / "ct_read_inventory.json", ref["ct"].inventory())
@@ -1648,6 +1719,7 @@ def main(argv: list[str] | None = None) -> int:
     return export_run(
         run_dir, Path(fit["pieces"]["unit_folder"]), issued if bundle_report else None, custody_root,
         manifest["outputs"]["archive_part_max_bytes"] if args.zip else None,
+        statement_sha256=issuance["statement_sha256"] if issuance else None,
     )
 
 
