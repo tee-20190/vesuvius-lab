@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import numpy as np
 import pytest
 from synthetic import array_volume, cylinder_mesh, radial_volume
@@ -227,3 +232,288 @@ def test_measured_support_requires_every_positive_weight_corner():
         vol, x, np.array([0.0, 0.0, 0.0, 0.0, 3.0]), np.zeros(5), with_support=True
     )
     assert supported.tolist() == [True, False, True, False, True]
+
+
+def test_sample_layers_prefetch_workers_bit_identical_and_disk_cached(tmp_path):
+    rng = np.random.default_rng(42)
+    array = rng.integers(1, 255, size=(128, 256, 256), dtype=np.uint8)
+    absent = {(0, 1, 2), (2, 3, 1), (1, 0, 3), (3, 2, 2)}
+    mesh = cylinder_mesh(90.0, 16, 6, 8, centre=(128.0, 128.0), z0=16.0)
+    patch = tifxyz.pixel_surface(
+        mesh, (0, 64), (0, 96), normal_convention="row_cross_col", pixel_convention="node"
+    )
+    offsets = np.arange(-6, 7, dtype=np.float64)
+
+    vol1 = array_volume(array, chunks=(32, 32, 32), absent=absent, workers=1)
+    vol8 = array_volume(array, chunks=(32, 32, 32), absent=absent, workers=8)
+    vol16 = array_volume(array, chunks=(32, 32, 32), absent=absent, workers=16)
+
+    s1, m1 = cs.sample_layers(
+        vol1, patch.points, patch.normals, patch.valid, offsets, tile=19, with_support=True, prefetch_workers=1
+    )
+    s8, m8 = cs.sample_layers(
+        vol8, patch.points, patch.normals, patch.valid, offsets, tile=19, with_support=True, prefetch_workers=8
+    )
+    s16, m16 = cs.sample_layers(
+        vol16, patch.points, patch.normals, patch.valid, offsets, tile=19, with_support=True, prefetch_workers=16
+    )
+
+    assert s1.max() > 0 and m1.any()
+    assert np.array_equal(s1, s8) and np.array_equal(s1, s16)
+    assert np.array_equal(m1, m8) and np.array_equal(m1, m16)
+    assert vol1.inventory_digest() == vol8.inventory_digest() == vol16.inventory_digest()
+
+    req = cs.required_chunks_for_surface(vol1.spec, patch.points, patch.normals, patch.valid, offsets, tile=19)
+    inv_keys = {tuple(int(p) for p in row[0].split("/")) for row in vol1.inventory()}
+    assert len(req) >= 8 and set(req) == inv_keys and len(req) == len(inv_keys)
+
+    # Repeat sampling on warm RAM cache achieves 100% cache hit rate with 0 remote fetches
+    before = vol16.stats()
+    s16_again, m16_again = cs.sample_layers(
+        vol16, patch.points, patch.normals, patch.valid, offsets, tile=19, with_support=True, prefetch_workers=16
+    )
+    delta_ram = vol16.stats_delta(before)
+    assert np.array_equal(s16_again, s1) and np.array_equal(m16_again, m1)
+    assert delta_ram["remote_fetches"] == 0 and delta_ram["cache_hit_rate"] == 1.0
+    assert delta_ram["prefetch_ram_hits"] == len(req)
+
+    # Cold RAM + warm disk cache serves 100% from disk with bit-identical output
+    base_cold = array_volume(array, chunks=(32, 32, 32), absent=absent)
+    cached_fetch_1 = cs.disk_cached(
+        base_cold._fetch, tmp_path / "cache", array_uri="s3://bucket/scroll/0", zarray_sha256="b" * 64
+    )
+    vol_disk_fill = cs.ChunkedVolume(base_cold.spec, cached_fetch_1, workers=8)
+    sd1, md1 = cs.sample_layers(
+        vol_disk_fill, patch.points, patch.normals, patch.valid, offsets, tile=19, with_support=True, prefetch_workers=8
+    )
+    assert np.array_equal(sd1, s1) and np.array_equal(md1, m1)
+    assert vol_disk_fill.stats()["remote_fetches"] == len(req)
+    assert vol_disk_fill.stats()["disk_hits"] == 0
+
+    def fail_remote(_index):
+        raise AssertionError("warm disk cache must not call upstream fetcher")
+
+    cached_fetch_2 = cs.disk_cached(
+        fail_remote, tmp_path / "cache", array_uri="s3://bucket/scroll/0", zarray_sha256="b" * 64
+    )
+    vol_disk_hit = cs.ChunkedVolume(base_cold.spec, cached_fetch_2, workers=8)
+    sd2, md2 = cs.sample_layers(
+        vol_disk_hit, patch.points, patch.normals, patch.valid, offsets, tile=19, with_support=True, prefetch_workers=8
+    )
+    assert np.array_equal(sd2, s1) and np.array_equal(md2, m1)
+    assert vol_disk_hit.inventory_digest() == vol1.inventory_digest()
+    disk_stats = vol_disk_hit.stats()
+    assert disk_stats["remote_fetches"] == 0 and disk_stats["disk_hits"] == len(req)
+    assert disk_stats["cache_hit_rate"] == 1.0
+
+
+def test_sample_layers_wave_prefetch_under_tight_ram_capacity_is_bit_identical():
+    rng = np.random.default_rng(7)
+    array = rng.integers(0, 255, size=(64, 160, 160), dtype=np.uint8)
+    yy, xx = np.meshgrid(np.arange(16, 144, dtype=np.float32), np.arange(16, 144, dtype=np.float32), indexing="ij")
+    points = np.stack([xx, yy, np.full_like(xx, 32.0)], axis=0)
+    normals = np.zeros_like(points)
+    normals[2] = 1.0
+    valid = np.ones(xx.shape, dtype=bool)
+    offsets = np.array([-4.0, 0.0, 4.0])
+
+    # Surface touches 2*4*4 = 32 chunks total, while RAM cache holds only 10 chunks at a time.
+    vol1 = array_volume(array, chunks=(32, 32, 32), max_cached_chunks=10, workers=1)
+    vol8 = array_volume(array, chunks=(32, 32, 32), max_cached_chunks=10, workers=8)
+    s1 = cs.sample_layers(vol1, points, normals, valid, offsets, tile=16, prefetch_workers=1)
+    s8 = cs.sample_layers(vol8, points, normals, valid, offsets, tile=16, prefetch_workers=8)
+    assert np.array_equal(s1, s8)
+    assert vol1.inventory_digest() == vol8.inventory_digest()
+    assert len(vol8._cache) <= 10
+    assert vol8.stats()["prefetch_batches"] > 1
+
+
+def test_prefetch_chunks_warms_disk_cache_when_exceeding_ram_capacity(tmp_path):
+    array = np.random.default_rng(11).integers(1, 255, size=(32, 32, 192), dtype=np.uint8)
+    base = array_volume(array, chunks=(32, 32, 32))
+    cached_fetch = cs.disk_cached(
+        base._fetch, tmp_path / "overflow_cache", array_uri="s3://bucket/x/0", zarray_sha256="c" * 64
+    )
+    vol = cs.ChunkedVolume(base.spec, cached_fetch, max_cached_chunks=2, workers=4)
+    all_six = [(0, 0, cx) for cx in range(6)]
+    res = vol.prefetch_chunks(all_six, workers=4)
+    assert res["requested"] == 6 and res["loaded"] == 2 and res["disk_warmed"] == 4
+    assert len(vol._cache) <= 2
+    assert len(base.calls) == 6  # all 6 fetched concurrently, 4 warmed directly to disk
+
+    # Subsequent reads hit RAM or disk cache with ZERO additional upstream calls
+    for cx in range(6):
+        box = vol.read_box((0, 0, cx * 32), (32, 32, (cx + 1) * 32))
+        assert np.array_equal(box, array[:, :, cx * 32 : (cx + 1) * 32])
+    assert len(base.calls) == 6
+
+
+def test_disk_cached_concurrent_atomic_writes_and_single_flight(tmp_path):
+    calls: list[cs.ChunkIndex] = []
+    calls_lock = threading.Lock()
+    payloads = {
+        (0, 0, i): (None if i % 3 == 0 else bytes([i + 1]) * 64)
+        for i in range(8)
+    }
+
+    def slow_fetch(index: cs.ChunkIndex) -> bytes | None:
+        time.sleep(0.01)
+        with calls_lock:
+            calls.append(index)
+        return payloads[index]
+
+    cached = cs.disk_cached(
+        slow_fetch, tmp_path / "atomic", array_uri="s3://bucket/z/0", zarray_sha256="d" * 64
+    )
+    work = [(0, 0, i % 8) for i in range(128)]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(cached, work))
+
+    for index, got in zip(work, results):
+        assert got == payloads[index]
+    # Single-flight per-key lock coalesces all 16 colliding requests per key into 1 upstream fetch
+    assert sorted(calls) == sorted(payloads.keys())
+    # No leftover temporary files remain anywhere inside cache_dir
+    leftovers = [p for p in (tmp_path / "atomic").rglob("*.tmp.*")]
+    assert leftovers == []
+
+
+def test_http_s3_chunk_fetcher_retries_maps_404_rejects_403_and_handles_concurrency():
+    assert (
+        cs._s3_uri_to_https_base(
+            "s3://vesuvius-challenge-open-data/PHerc0846A/volumes/v.zarr/0",
+            {"anon": True, "client_kwargs": {"region_name": "us-east-1"}},
+        )
+        == "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0846A/volumes/v.zarr/0"
+    )
+    assert (
+        cs._s3_uri_to_https_base(
+            "s3://bucket.with.dots/prefix/0",
+            {"anon": True, "client_kwargs": {"region_name": "us-east-1"}},
+        )
+        == "https://s3.us-east-1.amazonaws.com/bucket.with.dots/prefix/0"
+    )
+    assert cs._s3_uri_to_https_base("s3://bucket/prefix/0", {"anon": False}) is None
+    assert (
+        cs._s3_uri_to_https_base(
+            "s3://bucket/prefix/0",
+            {"anon": True, "client_kwargs": {"endpoint_url": "http://localhost:9000"}},
+        )
+        is None
+    )
+
+    attempts: dict[str, int] = {}
+    attempts_lock = threading.Lock()
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = "/".join(request.url.path.split("/")[-3:])
+        with attempts_lock:
+            n = attempts.get(key, 0) + 1
+            attempts[key] = n
+        if key == "0/1/2":
+            if n == 1:
+                return httpx.Response(503, headers={"Retry-After": "0.5"})
+            if n == 2:
+                return httpx.Response(500)
+            return httpx.Response(200, content=b"ok-after-503")
+        if key == "0/1/3":
+            if n == 1:
+                raise httpx.ReadTimeout("simulated timeout", request=request)
+            return httpx.Response(200, content=b"ok-after-timeout")
+        if key == "9/9/9":
+            return httpx.Response(404)
+        if key == "0/0/0":
+            return httpx.Response(403)
+        if key == "1/1/1":
+            return httpx.Response(503)
+        return httpx.Response(200, content=f"chunk:{key}".encode("ascii"))
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        fetcher = cs.http_s3_chunk_fetcher(
+            "s3://vesuvius-challenge-open-data/test/0",
+            {"anon": True, "client_kwargs": {"region_name": "us-east-1"}},
+            max_retries=3,
+            backoff_base=0.1,
+            client=client,
+            sleep=sleeps.append,
+        )
+        assert fetcher((0, 1, 2)) == b"ok-after-503"
+        assert sleeps[0] == pytest.approx(0.5) and len(sleeps) == 2
+
+        assert fetcher((0, 1, 3)) == b"ok-after-timeout"
+        assert fetcher((9, 9, 9)) is None
+        assert attempts["9/9/9"] == 1
+
+        with pytest.raises(cs.VolumeError, match="HTTP 403"):
+            fetcher((0, 0, 0))
+        assert attempts["0/0/0"] == 1
+
+        with pytest.raises(cs.VolumeError, match="HTTP 503.*after 4 attempts"):
+            fetcher((1, 1, 1))
+        assert attempts["1/1/1"] == 4
+
+        # Concurrent multi-threaded reads over pooled client return exact bytes with zero deadlocks
+        indices = [(2, i // 8, i % 8) for i in range(32)]
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            out = list(pool.map(fetcher, indices))
+        for idx, data in zip(indices, out):
+            assert data == f"chunk:{idx[0]}/{idx[1]}/{idx[2]}".encode("ascii")
+    finally:
+        client.close()
+
+
+def test_open_s3_volume_http_wires_prefetch_workers_and_validates_zarray(monkeypatch, tmp_path):
+    zarray_bytes = json.dumps(
+        {
+            **GOOD_ZARRAY,
+            "shape": [16, 16, 16],
+            "chunks": [8, 8, 8],
+        }
+    ).encode("utf-8")
+    zarray_sha = hashlib.sha256(zarray_bytes).hexdigest()
+    chunk_payload = bytes([99]) * (8**3)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.zarray"):
+            return httpx.Response(200, content=zarray_bytes)
+        if request.url.path.endswith("/0/0/0"):
+            return httpx.Response(200, content=chunk_payload)
+        return httpx.Response(404)
+
+    real_client_cls = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: real_client_cls(transport=httpx.MockTransport(handler)),
+    )
+
+    with cs.open_s3_volume(
+        "s3://vesuvius-challenge-open-data/demo/0",
+        {"anon": True, "client_kwargs": {"region_name": "us-east-1"}},
+        expected=cs.ArraySpec((16, 16, 16), (8, 8, 8)),
+        expected_zarray_sha256=zarray_sha,
+        cache_dir=tmp_path / "s3_cache",
+        prefetch_workers=12,
+    ) as vol:
+        assert vol._workers == 12
+        box = vol.read_box((0, 0, 0), (8, 8, 16))
+        assert (box[:, :, :8] == 99).all() and not box[:, :, 8:].any()
+        st = vol.stats()
+        assert st["remote_fetches"] == 2 and st["remote_absent"] == 1 and st["remote_bytes"] == 8**3
+        assert st["remote_chunks_per_sec"] > 0 and st["remote_mb_per_sec"] > 0
+
+    with pytest.raises(ValueError, match="prefetch_workers"):
+        cs.open_s3_volume(
+            "s3://vesuvius-challenge-open-data/demo/0",
+            {"anon": True, "client_kwargs": {"region_name": "us-east-1"}},
+            prefetch_workers=0,
+        )
+    with pytest.raises(ValueError, match="Conflicting"):
+        cs.open_s3_volume(
+            "s3://vesuvius-challenge-open-data/demo/0",
+            {"anon": True, "client_kwargs": {"region_name": "us-east-1"}},
+            workers=4,
+            prefetch_workers=8,
+        )

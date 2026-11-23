@@ -153,6 +153,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--benchmark-manifest", type=Path, default=Path("configs/benchmarks/cross_scroll_v2/manifest.json"))
     p.add_argument("--checkpoint-dir", type=Path, default=Path("/content/checkpoints"))
     p.add_argument("--ct-cache-dir", type=Path, default=Path("/content/ct_cache"))
+    p.add_argument(
+        "--prefetch-workers",
+        type=int,
+        default=cs.DEFAULT_PREFETCH_WORKERS,
+        help=f"Concurrent S3 chunk prefetch worker threads (default: {cs.DEFAULT_PREFETCH_WORKERS})",
+    )
     p.add_argument("--out-dir", type=Path, default=Path("/content/outputs"))
     p.add_argument("--run-id", default=None)
     p.add_argument("--min-free-gb", type=float, default=15.0)
@@ -193,6 +199,8 @@ def _make_unet_predict_tta(entry: dict[str, Any], device: Any, tta: int):
 
 def build_verification_plan(args: argparse.Namespace) -> dict[str, Any]:
     """Validate all inputs and build the deterministic Step 3B plan (zero PyTorch, zero network)."""
+    if int(args.prefetch_workers) < 1:
+        raise ValueError("--prefetch-workers must be >= 1")
     target = deep_verify.resolve_prize_scroll_target(args.scroll, track=args.track)
     div_reg = diverse_models.load_diverse_registry(args.diverse_registry)
     bench_manifest, freeze = benchmark.load_frozen_manifest(args.benchmark_manifest)
@@ -261,6 +269,7 @@ def build_verification_plan(args: argparse.Namespace) -> dict[str, Any]:
         "models": models,
         "families": families,
         "tta": int(args.tta),
+        "prefetch_workers": int(args.prefetch_workers),
         "depth_plan": {
             "window_depth": depth_plan["window_depth"],
             "on_sheet_shifts": depth_plan["on_sheet_shifts"],
@@ -347,8 +356,13 @@ def main(argv: list[str] | None = None) -> int:
         S3_OPTIONS,
         cache_dir=ct_cache,
         max_cached_chunks=1024,
+        prefetch_workers=args.prefetch_workers,
     )
-    print(f"[deep-verify] Opened prize CT {ct.spec.shape} ({um} um)", flush=True)
+    print(
+        f"[deep-verify] Opened prize CT {ct.spec.shape} ({um} um, "
+        f"prefetch_workers={args.prefetch_workers})",
+        flush=True,
+    )
 
     # 2. Load all selected SHA-256-verified models
     div_reg = diverse_models.load_diverse_registry(args.diverse_registry)
@@ -415,8 +429,24 @@ def main(argv: list[str] | None = None) -> int:
             normal_sign=normal_sign,
         )
         offsets_17 = tuple(i - 8.0 for i in range(17))
+        io_before_auto = ct.stats()
+        t_auto = time.perf_counter()
         full_stack, full_meas = cs.sample_layers(
-            ct, full_patch.points, full_patch.normals, full_patch.valid, offsets_17, tile=512, with_support=True
+            ct,
+            full_patch.points,
+            full_patch.normals,
+            full_patch.valid,
+            offsets_17,
+            tile=256,
+            with_support=True,
+            prefetch_workers=args.prefetch_workers,
+        )
+        io_auto = ct.stats_delta(io_before_auto)
+        print(
+            f"[deep-verify] Auto-ROI CT sampled in {time.perf_counter() - t_auto:.1f}s "
+            f"(hit={io_auto['cache_hit_rate']*100:.1f}%, s3={io_auto['remote_fetches']}ch @ "
+            f"{io_auto['remote_chunks_per_sec']:.1f} ch/s, {io_auto['remote_mb_per_sec']:.1f} MB/s)",
+            flush=True,
         )
         full_valid = full_patch.valid & full_meas.all(axis=0)
         full_stack[:, ~full_valid] = 0
@@ -477,6 +507,8 @@ def main(argv: list[str] | None = None) -> int:
             f"({band['num_layers']} layers, offsets [{band['min_offset_vox']:+.1f}..{band['max_offset_vox']:+.1f}])...",
             flush=True,
         )
+        io_before_band = ct.stats()
+        t_band = time.perf_counter()
         st, ms = cs.sample_layers(
             ct,
             roi_patch.points,
@@ -485,6 +517,14 @@ def main(argv: list[str] | None = None) -> int:
             band["offsets_vox"],
             tile=256,
             with_support=True,
+            prefetch_workers=args.prefetch_workers,
+        )
+        io_band = ct.stats_delta(io_before_band)
+        print(
+            f"[deep-verify] Band {band['band_index']} CT sampled in {time.perf_counter() - t_band:.1f}s "
+            f"(hit={io_band['cache_hit_rate']*100:.1f}%, s3={io_band['remote_fetches']}ch @ "
+            f"{io_band['remote_chunks_per_sec']:.1f} ch/s, {io_band['remote_mb_per_sec']:.1f} MB/s)",
+            flush=True,
         )
         st[:, ~roi_patch.valid] = 0
         band_stacks.append(st)
@@ -865,12 +905,16 @@ def main(argv: list[str] | None = None) -> int:
     assert blind_check["ok"]
 
     # 9. Write final summary.json (keeping blind_key strictly separate!)
+    ct_io_summary = ct.stats()
+    ct.close()
     summary = {
         "run_id": run_id,
         "mode": "step3b_deep_verify",
         "gpu": live_gpu,
         "wall_seconds": round(time.perf_counter() - t_wall, 1),
         "finished_utc": datetime.now(UTC).isoformat(),
+        "prefetch_workers": int(args.prefetch_workers),
+        "ct_io_stats": ct_io_summary,
         "target": target,
         "mesh": {
             "piece": piece_slug,

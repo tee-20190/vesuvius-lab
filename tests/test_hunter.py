@@ -150,3 +150,46 @@ def test_rank_piece_candidates_puts_true_directional_letters_far_above_artifacts
         panel_px=128,
     )
     assert strip_path.is_file() and strip_path.stat().st_size > 1000
+
+
+def test_rank_piece_candidates_strong_letters_outscore_weak_haze_without_saturation():
+    """Regression (#32): weak 0.35 haze must never saturate to 100 alongside crisp 0.90 letters."""
+    h, w = 420, 420
+    papyrus = np.ones((h, w), dtype=bool)
+    letters = _draw_synthetic_letters((h, w))
+    # Dilate strokes slightly so ink_frac >= 0.08 (worst-case saturation regime for density_factor)
+    ink = letters.copy()
+    ink[:, 1:] |= letters[:, :-1]
+    ink[1:, :] |= letters[:-1, :]
+
+    def _score_stage(val_fwd: float, val_opp: float, families: tuple[str, ...]) -> float:
+        fwd = {k: np.where(ink, val_fwd, 0.05).astype(np.float32) for k in families}
+        opp = {k: np.full((h, w), val_opp, dtype=np.float32) for k in families}
+        hits = hunter.rank_piece_candidates(
+            "piece-sat",
+            "+n",
+            fwd,
+            opp,
+            papyrus,
+            pixel_size_um=9.362,
+            target_area_cm2=0.15,
+            max_candidates=1,
+        )
+        assert len(hits) == 1
+        return hits[0].score
+
+    # Stage A (single-family unet)
+    haze_a = _score_stage(0.35, 0.05, ("unet",))
+    mid_a = _score_stage(0.55, 0.05, ("unet",))
+    crisp_a = _score_stage(0.90, 0.05, ("unet",))
+    assert haze_a < 25.0
+    assert crisp_a > 75.0
+    assert crisp_a >= 2.5 * haze_a
+    assert haze_a < mid_a < crisp_a
+
+    # Stage B (multi-family consensus)
+    haze_b = _score_stage(0.35, 0.05, ("unet", "hecate", "studio"))
+    crisp_b = _score_stage(0.90, 0.05, ("unet", "hecate", "studio"))
+    assert haze_b < 25.0
+    assert crisp_b > 75.0
+    assert crisp_b >= 2.5 * haze_b

@@ -301,7 +301,10 @@ def rank_piece_candidates(
             # Component richness factor: reward multiple letter-sized strokes (saturating at 10)
             comp_factor = min(n_comp / 10.0, 1.0)
             corr_factor = max(0.0, corr)
-            pol_factor = float(np.clip(ink_margin / 0.30, 0.0, 1.0))
+            # Non-saturating polarity & stroke-strength factors so crisp letters outrank weak haze
+            pol_factor = float(np.clip(ink_margin / 0.60, 0.0, 1.0))
+            ink_strength = float(sub_dir[ink_bin].mean()) if ink_bin.any() else 0.0
+            strength_factor = float(np.clip((ink_strength - 0.25) / 0.55, 0.15, 1.0))
             dir_mean = float(dir_vals.mean())
 
             score = float(
@@ -310,6 +313,7 @@ def rank_piece_candidates(
                 * (0.25 + 0.75 * coherence)
                 * (0.35 + 0.65 * comp_factor)
                 * (0.20 + 0.80 * pol_factor)
+                * strength_factor
                 * density_factor
                 * np.sqrt(cov)
             )

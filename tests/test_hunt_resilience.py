@@ -204,6 +204,8 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
         "opposite_mean",
     ]
     assert plan["resume"] is True
+    assert plan["prefetch_workers"] == 16
+    assert plan["max_screen_pieces"] == 80
     assert "studio_softloss_20261023" not in plan["stage_b_deep_models"]
 
     # Optional --include-studio enables 4th family in Stage B & candidate strip order
@@ -216,12 +218,17 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
             "--z-center",
             "7168",
             "--include-studio",
+            "--prefetch-workers",
+            "8",
+            "--max-screen-pieces",
+            "32",
             "--dry-run",
         ]
     )
     assert code_st == 0
     assert "torch" not in sys.modules
     plan_st = json.loads(capsys.readouterr().out)
+    assert plan_st["prefetch_workers"] == 8 and plan_st["max_screen_pieces"] == 32
     assert "studio_softloss_20261023" in plan_st["stage_b_deep_models"]
     assert plan_st["candidate_strip_panel_order"] == [
         "ct_mid",
@@ -231,6 +238,10 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
         "directional_consensus",
         "opposite_mean",
     ]
+
+    # Invalid --prefetch-workers is rejected
+    with pytest.raises(ValueError, match="--prefetch-workers"):
+        hunt_runner.main(["--scroll", "PHerc0846A", "--prefetch-workers", "0", "--dry-run"])
 
     # Supplying both --z-center and --z-centers is rejected
     with pytest.raises(ValueError, match="not both"):

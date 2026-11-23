@@ -404,6 +404,7 @@ def test_colab_deep_verify_dry_run_without_torch(
     assert plan["depth_plan"]["on_sheet_shifts"] == list(dv.DEFAULT_ON_SHEET_SHIFTS)
     assert plan["depth_plan"]["off_sheet_shifts"] == list(dv.DEFAULT_OFF_SHEET_SHIFTS)
     assert plan["depth_plan"]["total_layers_sampled"] == 64
+    assert plan["prefetch_workers"] == 16
     assert len(plan["models"]) == 6 and len(plan["families"]) == 4
 
     # --no-studio drops studio_softloss_20261023 cleanly to the core 5 MIT models
@@ -418,15 +419,33 @@ def test_colab_deep_verify_dry_run_without_torch(
             "--no-studio",
             "--tta",
             "8",
+            "--prefetch-workers",
+            "12",
             "--dry-run",
         ]
     )
     assert code2 == 0
     plan2 = json.loads(capsys.readouterr().out)
     assert plan2["models"] == list(dv.CORE_FIVE_MODELS)
+    assert plan2["prefetch_workers"] == 12
     assert plan2["target_box"]["side_px"] == 2315
     assert plan2["tifxyz"]["exists"] is False
     assert "torch" not in sys.modules
+
+    with pytest.raises(ValueError, match="--prefetch-workers"):
+        verify_runner.main(
+            [
+                "--scroll",
+                "PHerc0846A",
+                "--tifxyz-dir",
+                str(mesh_dir),
+                "--face",
+                "+n",
+                "--prefetch-workers",
+                "0",
+                "--dry-run",
+            ]
+        )
 
     # Non-prize / claimed First Letters scroll is hard-blocked
     with pytest.raises(ValueError):

@@ -101,6 +101,8 @@ def test_step3a_hunt_dashboard_relative_and_inline(tmp_path: Path):
     _assert_zero_external_urls(html_text)
     assert "candidates/rank01_score72.5_c1.png" in html_text
     assert "</script><img onerror=1>" not in html_text  # JSON script breakout escaped
+    assert "innerHTML" not in html_text  # Safe DOM textContent construction only
+    assert "td.textContent" in html_text
     for token in ("leftLayer", "rightLayer", "zoomRange", "brightRange", "contrastRange", "scaleLeft", "roiLeft", "4 cm²"):
         assert token in html_text
 

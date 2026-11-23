@@ -668,15 +668,28 @@ def _render_step3a_html(
   function renderTable() {{
     const rows = filteredCandidates();
     const tbody = document.getElementById("candBody");
-    tbody.innerHTML = "";
+    tbody.replaceChildren();
     rows.forEach(c => {{
       const tr = document.createElement("tr");
       tr.className = "cand-row" + (c.rank === state.selectedRank ? " selected" : "");
-      tr.innerHTML =
-        `<td>${{c.rank}}</td><td>${{c.score.toFixed(1)}}</td><td>${{c.unit}}</td><td>${{c.piece}}</td>` +
-        `<td>${{c.face}}</td><td>${{c.actual_area_cm2.toFixed(2)}}${{c.clamped_to_piece ? "*" : ""}}</td>` +
-        `<td>${{c.cross_arch_corr.toFixed(2)}}</td><td>${{c.polarity_margin_on_ink >= 0 ? "+" : ""}}${{c.polarity_margin_on_ink.toFixed(2)}}</td>` +
-        `<td>${{c.stroke_components}}</td><td>${{(c.ink_area_frac * 100).toFixed(1)}}%</td><td>${{c.merged_variants}}</td>`;
+      const cells = [
+        String(c.rank),
+        c.score.toFixed(1),
+        String(c.unit),
+        String(c.piece),
+        String(c.face),
+        c.actual_area_cm2.toFixed(2) + (c.clamped_to_piece ? "*" : ""),
+        c.cross_arch_corr.toFixed(2),
+        (c.polarity_margin_on_ink >= 0 ? "+" : "") + c.polarity_margin_on_ink.toFixed(2),
+        String(c.stroke_components),
+        (c.ink_area_frac * 100).toFixed(1) + "%",
+        String(c.merged_variants),
+      ];
+      cells.forEach(val => {{
+        const td = document.createElement("td");
+        td.textContent = val;
+        tr.appendChild(td);
+      }});
       tr.addEventListener("click", () => {{ state.selectedRank = c.rank; renderTable(); renderView(); }});
       tbody.appendChild(tr);
     }});

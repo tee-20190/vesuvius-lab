@@ -34,6 +34,7 @@ import random
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -278,7 +279,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ct-cache-dir", type=Path, default=Path("/content/ct_cache"))
     p.add_argument("--run-id", default=None)
     p.add_argument("--min-piece-area-cm2", type=float, default=1.0)
-    p.add_argument("--max-screen-pieces", type=int, default=40)
+    p.add_argument(
+        "--max-screen-pieces",
+        type=int,
+        default=80,
+        help="Maximum eligible pieces per HerculeX unit screened in Stage A (default: 80)",
+    )
+    p.add_argument(
+        "--prefetch-workers",
+        type=int,
+        default=cs.DEFAULT_PREFETCH_WORKERS,
+        help=f"Concurrent S3 chunk prefetch worker threads (default: {cs.DEFAULT_PREFETCH_WORKERS})",
+    )
     p.add_argument("--top-k-deep", type=int, default=8, help="Top pieces from Stage A sent to full multi-family verification")
     p.add_argument("--depth-shifts", default="0", help="Comma-separated center-depth voxel shifts for Stage B (e.g. '-2,0,2' or '0')")
     p.add_argument("--include-v8in", action="store_true", help="Also run v8-in ResNet3D-50 as a 3rd opinion in Stage B")
@@ -423,6 +435,10 @@ def _run_herculex_unit(
 
 def build_hunt_plan(args: argparse.Namespace) -> dict[str, Any]:
     """Validate target/arguments and construct the deterministic hunt plan (no torch, no S3)."""
+    if int(args.prefetch_workers) < 1:
+        raise ValueError("--prefetch-workers must be >= 1")
+    if int(args.max_screen_pieces) < 1:
+        raise ValueError("--max-screen-pieces must be >= 1")
     target = resolve_scroll_target(args.scroll, track=args.track)
     div_reg = diverse_models.load_diverse_registry(args.diverse_registry)
     shifts = deep_verify.parse_int_list(args.depth_shifts)
@@ -465,10 +481,26 @@ def build_hunt_plan(args: argparse.Namespace) -> dict[str, Any]:
         "faces": ["+n", "-n"],
         "depth_shifts_vox": shifts,
         "min_piece_area_cm2": float(args.min_piece_area_cm2),
+        "max_screen_pieces": int(args.max_screen_pieces),
+        "prefetch_workers": int(args.prefetch_workers),
         "top_k_deep": int(args.top_k_deep),
         "top_n_export": int(args.top_n_export),
         "resume": bool(args.resume),
     }
+
+
+def _format_io_telemetry(io_delta: dict[str, Any]) -> str:
+    hit_pct = float(io_delta.get("cache_hit_rate", 0.0)) * 100.0
+    sample_s = float(io_delta.get("sample_seconds", 0.0))
+    remote_n = int(io_delta.get("remote_fetches", 0))
+    disk_n = int(io_delta.get("disk_hits", 0))
+    ram_n = int(io_delta.get("prefetch_ram_hits", 0))
+    ch_s = float(io_delta.get("remote_chunks_per_sec", 0.0))
+    mb_s = float(io_delta.get("remote_mb_per_sec", 0.0))
+    return (
+        f"ct={sample_s:.1f}s hit={hit_pct:.1f}% "
+        f"s3={remote_n}ch ({ch_s:.1f} ch/s, {mb_s:.1f} MB/s) disk={disk_n} ram={ram_n}"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -495,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     live_gpu = torch.cuda.get_device_name(0)
     print(
         f"[hunt] Target: {target['sample_id']} ({target['volume_id']}, {target['pixel_size_um']} um) | "
-        f"z_centers={z_targets} | resume={args.resume} | GPU: {live_gpu}",
+        f"z_centers={z_targets} | prefetch={args.prefetch_workers} | resume={args.resume} | GPU: {live_gpu}",
         flush=True,
     )
 
@@ -521,8 +553,13 @@ def main(argv: list[str] | None = None) -> int:
         S3_OPTIONS,
         cache_dir=args.ct_cache_dir.resolve() / target["sample_id"],
         max_cached_chunks=1024,
+        prefetch_workers=args.prefetch_workers,
     )
-    print(f"[hunt] Opened prize CT {ct.spec.shape} ({target['pixel_size_um']} um)", flush=True)
+    print(
+        f"[hunt] Opened prize CT {ct.spec.shape} ({target['pixel_size_um']} um, "
+        f"prefetch_workers={args.prefetch_workers})",
+        flush=True,
+    )
 
     # 2. Load Family A (screen) + Family C (& optional B) checkpoints ONCE across all z-bands
     div_reg = diverse_models.load_diverse_registry(args.diverse_registry)
@@ -593,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
     stage_a_fp = hunt_state.compute_stage_fingerprint(
         {
             "stage": "A",
+            "scorer_version": 2,
             "scroll": target["sample_id"],
             "volume": target["volume_id"],
             "normal_convention": args.normal_convention,
@@ -603,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
     stage_b_fp = hunt_state.compute_stage_fingerprint(
         {
             "stage": "B",
+            "scorer_version": 2,
             "scroll": target["sample_id"],
             "volume": target["volume_id"],
             "normal_convention": args.normal_convention,
@@ -616,7 +655,9 @@ def main(argv: list[str] | None = None) -> int:
         }
     )
 
-    def _sample_piece_stack(entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray] | None:
+    def _sample_piece_stack(
+        entry: dict[str, Any],
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]] | None:
         mesh = tifxyz.read_tifxyz(Path(entry["folder"]))
         h_px, w_px = mesh.pixel_shape
         patch = tifxyz.pixel_surface(
@@ -629,12 +670,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         if float(patch.valid.mean()) < 0.15:
             return None
+        io_before = ct.stats()
+        t_io = time.perf_counter()
         stack, measured = cs.sample_layers(
-            ct, patch.points, patch.normals, patch.valid, offsets_all, tile=512, with_support=True
+            ct,
+            patch.points,
+            patch.normals,
+            patch.valid,
+            offsets_all,
+            tile=256,
+            with_support=True,
+            prefetch_workers=args.prefetch_workers,
         )
+        sample_s = time.perf_counter() - t_io
+        io_delta = ct.stats_delta(io_before)
+        io_delta["sample_seconds"] = round(sample_s, 3)
         valid = patch.valid & measured.all(axis=0)
         stack[:, ~valid] = 0
-        return stack, valid
+        return stack, valid, io_delta
 
     multi_band = len(z_targets) > 1
     seen_units: set[str] = set()
@@ -645,7 +698,11 @@ def main(argv: list[str] | None = None) -> int:
     for band_idx, z_target in enumerate(z_targets):
         band_tag = f"z{z_target}" if z_target is not None else "zmid"
         unit_dir = (run_dir / "units" / band_tag) if multi_band else run_dir
-        hx_sub_data = args.herculex_data.resolve() / f"{target['sample_id']}_{target['volume_id']}_{band_tag}"
+        hx_sub_data = (
+            args.herculex_data.resolve() / f"{target['sample_id']}_{target['volume_id']}_{band_tag}"
+            if multi_band
+            else args.herculex_data.resolve()
+        )
         store = hunt_state.StageCheckpointStore(
             unit_dir, stage_a_fingerprint=stage_a_fp, stage_b_fingerprint=stage_b_fp
         )
@@ -699,11 +756,21 @@ def main(argv: list[str] | None = None) -> int:
             if sampled is None:
                 store.save_stage_a(pname, mesh_sha, {"skipped": True, "reason": "low_valid_frac"})
                 continue
-            stack, valid = sampled
+            stack, valid, io_delta = sampled
             center_24 = stack[max_shift : max_shift + 24]
             papyrus = hunter.papyrus_continuity_mask(center_24[9:15], valid)
             if float(papyrus.mean()) < 0.10:
-                store.save_stage_a(pname, mesh_sha, {"skipped": True, "reason": "low_papyrus_frac"})
+                store.save_stage_a(
+                    pname,
+                    mesh_sha,
+                    {"skipped": True, "reason": "low_papyrus_frac", "ct_io": io_delta},
+                )
+                print(
+                    f"  [Stage A {idx+1}/{len(eligible_pieces)}] {pname:18s} | "
+                    f"area={entry['approx_area_cm2']:5.2f} cm^2 | SKIP(low_papyrus) | "
+                    f"{_format_io_telemetry(io_delta)}",
+                    flush=True,
+                )
                 continue
 
             u_pos, u_neg = _run_unet_pair(center_24)
@@ -724,12 +791,14 @@ def main(argv: list[str] | None = None) -> int:
                     "area_cm2": entry["approx_area_cm2"],
                     "papyrus_frac": round(float(papyrus.mean()), 4),
                     "stage_a_score": float(best_a),
+                    "ct_io": io_delta,
                 },
             )
             screen_scores.append({"piece": pname, "area_cm2": entry["approx_area_cm2"], "stage_a_score": best_a})
             print(
                 f"  [Stage A {idx+1}/{len(eligible_pieces)}] {pname:18s} | "
-                f"area={entry['approx_area_cm2']:5.2f} cm^2 | screen_score={best_a:5.1f}",
+                f"area={entry['approx_area_cm2']:5.2f} cm^2 | screen_score={best_a:5.1f} | "
+                f"{_format_io_telemetry(io_delta)}",
                 flush=True,
             )
             cached_renders[pname] = {
@@ -766,7 +835,12 @@ def main(argv: list[str] | None = None) -> int:
                 if sampled is None:
                     store.save_stage_b(pname, mesh_sha, [])
                     continue
-                stack, valid = sampled
+                stack, valid, io_delta_b = sampled
+                print(
+                    f"[hunt] [Stage B resample] {unit_name}/{pname} | "
+                    f"{_format_io_telemetry(io_delta_b)}",
+                    flush=True,
+                )
                 u_pos_0, u_neg_0 = None, None
                 score_a = next((r["stage_a_score"] for r in screen_scores if r["piece"] == pname), 0.0)
             else:
@@ -891,6 +965,8 @@ def main(argv: list[str] | None = None) -> int:
         c["strip_png"] = fname
         exported_cands.append(c)
 
+    ct_io_summary = ct.stats()
+    ct.close()
     summary = {
         "run_id": run_id,
         "gpu": live_gpu,
@@ -898,6 +974,9 @@ def main(argv: list[str] | None = None) -> int:
         "target": target,
         "normal_convention": args.normal_convention,
         "pixel_convention": "node",
+        "prefetch_workers": int(args.prefetch_workers),
+        "max_screen_pieces": int(args.max_screen_pieces),
+        "ct_io_stats": ct_io_summary,
         "candidate_strip_panel_order": plan["candidate_strip_panel_order"],
         "herculex_unit": unit_reports[0]["unit"] if len(unit_reports) == 1 else None,
         "herculex_units": [u["unit"] for u in unit_reports],
