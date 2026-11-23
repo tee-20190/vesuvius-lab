@@ -137,10 +137,12 @@ def rule(loc, bounds, threshold):
     )
 
 
-def gate(criteria, kind, panels):
+def gate(criteria, kind, panels, *, scorer=None):
     """One reader's aggregated localization check over ``panels`` = [(grid, boxes)], via the real scorer."""
     key = {"panels": [{"panel_id": f"{n:016x}", "panel_type": kind, "model": PRIMARY, "label_pixels": grid}
                       for n, (grid, _) in enumerate(panels)]}
+    if scorer is not None:
+        key["localization_scorer"] = scorer
     verdict = {"reviewer": "r", "panels": [
         {"panel_id": f"{n:016x}", "score": 3, "stroke_regions_norm_xyxy": boxes, "notes": ""}
         for n, (_, boxes) in enumerate(panels)
@@ -344,3 +346,60 @@ def test_k_of_n_tolerates_one_noisy_panel_but_not_a_pattern():
     assert required == [1, 1, 2, 3, 4, 4]
     assert all(n - r <= max(1, math.floor(n / 3)) for n, r in zip(range(1, 7), required))
     assert copy.deepcopy(aggregation)["strict_area_cap"] is True
+
+
+@pytest.mark.parametrize("family", ["lines", "regions"])
+def test_v6_known_text_gate_survives_reader_placement_and_stroke_width(scene, family):
+    stage = STAGE_DIR.with_name("herculex_pherc0139_w040_v6")
+    manifest, _ = stage1.load_sealed(stage)
+    review = manifest["blind_review"]
+    grids, boxes, thicker = [], [], []
+    for window in scene["known"]:
+        box = window["box"]
+        ink, supervised, shown = (scene[k][box] for k in ("ink", "supervised", "valid"))
+        grids.append(blind_review.encode_label_pixels(ink & supervised & shown, ~ink & supervised & shown, ~ink & shown))
+        boxes.append(np.asarray(window["honest"][family]))
+        wide = ndimage.maximum_filter(ink & shown, size=9, mode="constant") & shown
+        thicker.append(honest_boxes(wide)[family])
+
+    def passes(draw):
+        passed, rows = gate(review["reader_criteria"], "known_text_positive", list(zip(grids, draw, strict=True)),
+                            scorer=review["localization_scorer"])
+        assert all("robust_displacement_p" in row["localization"] for row in rows)
+        return passed
+
+    pad = np.array([-4, -4, 4, 4]) / review["panel_px"]
+    assert passes([np.clip(b + pad, 0, 1).tolist() for b in boxes])
+    assert passes([b.round(2).tolist() for b in boxes])
+    assert passes(thicker)
+    rng = np.random.default_rng(812690)
+    for sigma in (0.005, 0.01):
+        outcomes = []
+        for _ in range(10):
+            draw = []
+            for b in boxes:
+                moved = np.clip(b + rng.normal(0, sigma, b.shape), 0, 1)
+                draw.append(moved[(moved[:, 0] < moved[:, 2]) & (moved[:, 1] < moved[:, 3])].tolist())
+            outcomes.append(passes(draw))
+        assert sum(outcomes) >= 9
+
+
+def test_v6_fixed_stripes_stay_below_the_native_per_panel_limit(scene):
+    manifest, _ = stage1.load_sealed(STAGE_DIR.with_name("herculex_pherc0139_w040_v6"))
+    review = manifest["blind_review"]
+    panel = review["panel_px"]
+    stripes = scene["known"][0]["gaming"]["stripes"][0]
+    crop = manifest["reference"]["crop"]
+    in_crop = np.zeros_like(scene["valid"])
+    in_crop[slice(*crop["rows"]), slice(*crop["cols"])] = True
+    windows = [(r["box"], False) for r in scene["known"]]
+    windows += [(np.s_[y:y+panel, x:x+panel], True) for y, x in scene["tiles"]]
+    hits = 0
+    for box, candidate in windows:
+        ink, sup, valid = (scene[k][box] for k in ("ink", "supervised", "valid"))
+        eligible = valid & in_crop[box] if candidate else valid
+        grid = blind_review.encode_label_pixels(ink & sup & eligible, ~ink & sup & eligible, ~ink & eligible)
+        kind = "candidate" if candidate else "known_text_positive"
+        _, rows = gate(review["reader_criteria"], kind, [(grid, stripes)], scorer=review["localization_scorer"])
+        hits += int(rows[0]["localized"])
+    assert hits / len(windows) <= 0.05
