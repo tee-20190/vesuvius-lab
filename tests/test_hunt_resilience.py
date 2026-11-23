@@ -164,7 +164,11 @@ def test_nvrtc_compat_discovery_and_missing_venv(tmp_path: Path):
         "libnvrtc-builtins.so.13.0",
     ]
 
-    # On POSIX (or Windows with Developer Mode symlinks), verify backup + symlink in BOTH cu13 & cuda_nvrtc
+    assert hunt_state._canonical_nvrtc_soname("libnvrtc.so.13.0.48") == "libnvrtc.so.13"
+    assert hunt_state._canonical_nvrtc_soname("libnvrtc-builtins.so.13.0.48") == "libnvrtc-builtins.so.13.0"
+
+    # On POSIX (or Windows with Developer Mode symlinks), verify backups go OUTSIDE lib_dir
+    # (zero *.wheel.bak left inside nvidia/cu13/lib!) and ONLY canonical sonames remain (#83)
     if os.name == "posix":
         hx = tmp_path / "HerculeX"
         for sub in ("nvidia/cu13/lib", "nvidia/cuda_nvrtc/lib"):
@@ -172,12 +176,24 @@ def test_nvrtc_compat_discovery_and_missing_venv(tmp_path: Path):
             wlib.mkdir(parents=True)
             (wlib / "libnvrtc.so.13").write_bytes(b"wheel-13.2")
             (wlib / "libnvrtc-builtins.so.13.2").write_bytes(b"wheel-builtins")
+            (wlib / "libnvrtc.so.13.wheel.bak").write_bytes(b"stale-bak")
         out = hunt_state.align_herculex_nvrtc_to_system(hx, system_search_dirs=[sys_cuda])
         assert out["applied"] is True and len(out["lib_dirs"]) == 2
         cu13_dir = hx / "runtime" / "python" / "lib" / "python3.11" / "site-packages" / "nvidia" / "cu13" / "lib"
+        remaining = sorted(p.name for p in cu13_dir.iterdir())
+        assert remaining == ["libnvrtc-builtins.so.13.0", "libnvrtc.so.13"]
         assert (cu13_dir / "libnvrtc.so.13").is_symlink()
         assert (cu13_dir / "libnvrtc-builtins.so.13.0").is_symlink()
-        assert (cu13_dir / "libnvrtc.so.13.wheel.bak").is_file()
+        assert (cu13_dir.parent / ".nvrtc_wheel_backup" / "libnvrtc.so.13").is_file()
+
+
+def test_collect_run_provenance_captures_git_sha_and_checkpoints():
+    prov = hunt_state.collect_run_provenance(
+        REPO_ROOT, checkpoint_sha256s={"argus_v3": "ABCD" * 16}
+    )
+    assert len(prov["git_commit_sha"]) == 40
+    assert isinstance(prov["git_dirty"], bool)
+    assert prov["checkpoint_sha256s"] == {"argus_v3": "abcd" * 16}
 
 
 def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(

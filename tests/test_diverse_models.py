@@ -159,3 +159,22 @@ def test_studio_softloss_registry_guard_and_tiling_helpers(tmp_path: Path):
     (tmp_path / "studio-test.safetensors").write_bytes(payload)
     got = dm.fetch_verified_checkpoint(fake_spec, tmp_path)
     assert got == tmp_path / "studio-test.safetensors"
+
+
+def test_v8in_coverage_mask_has_zero_border_erosion_and_matches_opencv_ellipse():
+    # OpenCV MORPH_ELLIPSE (7,7) has 33 active cells (rows of width 1, 5, 7, 7, 7, 5, 1)
+    fp = dm._elliptical_footprint(7)
+    assert fp.shape == (7, 7) and int(fp.sum()) == 33
+    assert fp.sum(axis=1).tolist() == [1, 5, 7, 7, 7, 5, 1]
+
+    # All-valid 300x300 crop MUST remain 100% True (zero 3-px border erosion!)
+    valid = np.ones((300, 300), dtype=bool)
+    stack = np.full((24, 300, 300), 100, dtype=np.uint8)
+    cov = dm.v8in_coverage_mask(stack, valid)
+    assert bool(cov.all())
+    assert len(dm.v8in_tile_positions(cov, tile_size=64, stride=21)) == len(
+        dm.v8in_tile_positions(valid, tile_size=64, stride=21)
+    )
+    assert len(dm.v8in_tile_positions(cov, tile_size=64, stride=32)) == len(
+        dm.v8in_tile_positions(valid, tile_size=64, stride=32)
+    )

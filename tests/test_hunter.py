@@ -193,3 +193,125 @@ def test_rank_piece_candidates_strong_letters_outscore_weak_haze_without_saturat
     assert haze_b < 25.0
     assert crisp_b > 75.0
     assert crisp_b >= 2.5 * haze_b
+
+
+def test_ranker_null_symmetric_random_blobs_and_delamination_clouds_score_below_15():
+    """Reproduce Claude ranker_null.py + #88/#96 delamination & single-sided fiber clouds."""
+    from scipy import ndimage
+
+    um = 9.362
+    h = w = 1200  # >1 cm^2 at 9.362 um (1068 px square)
+    mask = np.ones((h, w), dtype=bool)
+
+    def _blob_field(rng: np.random.Generator, sy: float, sx: float, frac: float, peak: float):
+        z = ndimage.gaussian_filter(rng.standard_normal((h, w)).astype(np.float32), (sy, sx))
+        z = (z - z.mean()) / max(float(z.std()), 1e-6)
+        t = float(np.quantile(z, 1.0 - frac))
+        return (peak / (1.0 + np.exp(-(z - t) / 0.25))).astype(np.float32)
+
+    # 1. All 5 independent two-face random-blob null patterns from ranker_null.py -> < 15 / 100
+    cases = [
+        ((12, 12), 0.08, 0.95),
+        ((12, 12), 0.08, 0.70),
+        ((20, 20), 0.05, 0.95),
+        ((5, 40), 0.08, 0.95),
+        ((5, 40), 0.12, 0.80),
+    ]
+    for idx, ((sy, sx), frac, peak) in enumerate(cases):
+        rng = np.random.default_rng(idx)
+        fwd = _blob_field(rng, sy, sx, frac, peak)
+        opp = _blob_field(rng, sy, sx, frac, peak)
+        pos = hunter.rank_piece_candidates(
+            "null", "+n", {"unet": fwd}, {"unet": opp}, mask,
+            pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+        )
+        neg = hunter.rank_piece_candidates(
+            "null", "-n", {"unet": opp}, {"unet": fwd}, mask,
+            pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+        )
+        best_score = max([c.score for c in (*pos, *neg)], default=0.0)
+        assert best_score < 15.0, f"Null case {idx} scored {best_score:.1f} >= 15"
+
+    # 2. Complementary +n/-n delamination cloud mosaic (#88 piece-9000019) -> < 10 / 100
+    delam_fwd = np.full((h, w), 0.05, dtype=np.float32)
+    delam_opp = np.full((h, w), 0.05, dtype=np.float32)
+    delam_fwd[100:400, 100:450] = 0.88
+    delam_opp[500:820, 480:850] = 0.88
+    hits_delam = hunter.rank_piece_candidates(
+        "delam", "+n", {"unet": delam_fwd}, {"unet": delam_opp}, mask,
+        pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+    )
+    assert max([c.score for c in hits_delam], default=0.0) < 10.0
+
+    # 3. Single-sided 120-300 px recto-fiber clouds (#96 piece-9000026: 10x face dominance,
+    #    ~32% ink_frac, giant solid amorphous clouds, zero thin letter strokes) -> < 15 / 100!
+    cloud_fwd = np.full((h, w), 0.04, dtype=np.float32)
+    cloud_opp = np.full((h, w), 0.03, dtype=np.float32)
+    # Place 6 large solid amorphous clouds (140-260 px wide) covering ~32% of the 1 cm^2 window
+    for (ry0, ry1, rx0, rx1) in (
+        (60, 320, 80, 340),
+        (80, 300, 450, 700),
+        (120, 360, 800, 1020),
+        (450, 710, 120, 390),
+        (480, 740, 500, 760),
+        (800, 1020, 200, 500),
+    ):
+        cloud_fwd[ry0:ry1, rx0:rx1] = 0.86
+    hits_cloud = hunter.rank_piece_candidates(
+        "recto-cloud", "-n", {"unet": cloud_fwd}, {"unet": cloud_opp}, mask,
+        pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+    )
+    assert hits_cloud, "Expected candidate record for diagnostic audit"
+    assert hits_cloud[0].thin_stroke_frac < 0.20
+    assert hits_cloud[0].score < 15.0
+
+    # 4. Real synthetic Greek letter strokes (14-24 px wide, 25 letters on +n, blank -n) -> > 70!
+    greek = np.zeros((h, w), dtype=bool)
+    for row in range(5):
+        for col in range(5):
+            y0 = 120 + row * 190
+            x0 = 120 + col * 190
+            # Greek Pi / Epsilon / Sigma-like 18 px strokes (~0.17 mm wide, ~1.2 mm tall)
+            greek[y0 : y0 + 110, x0 : x0 + 18] = True
+            greek[y0 : y0 + 18, x0 : x0 + 85] = True
+            greek[y0 + 46 : y0 + 64, x0 : x0 + 68] = True
+            greek[y0 + 92 : y0 + 110, x0 : x0 + 85] = True
+    text_fwd = np.where(greek, 0.90, 0.05).astype(np.float32)
+    text_opp = np.full((h, w), 0.05, dtype=np.float32)
+    hits_text = hunter.rank_piece_candidates(
+        "greek-text", "+n", {"unet": text_fwd}, {"unet": text_opp}, mask,
+        pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+    )
+    assert len(hits_text) >= 1
+    assert hits_text[0].thin_stroke_frac > 0.95
+    assert hits_text[0].window_face_ratio > 10.0
+    assert hits_text[0].score > 70.0
+
+    # 5. Regression (#103): smooth single-sided Gaussian clouds (sigma=35px & 50px) score < 5,
+    #    while realistic [0.25, 0.75] BCE-smoothed U-Net Greek text scores >= 30 vs REV < 5!
+    for sig in (35, 50):
+        rng_s = np.random.default_rng(7)
+        s_fwd = _blob_field(rng_s, sig, sig, 0.15, 0.90)
+        s_opp = np.full((h, w), 0.10, dtype=np.float32)
+        s_hits = hunter.rank_piece_candidates(
+            f"smooth-{sig}", "+n", {"unet": s_fwd}, {"unet": s_opp}, mask,
+            pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+        )
+        assert max([c.score for c in s_hits], default=0.0) < 5.0
+
+    # BCE-smoothed [0.25, 0.75] U-Net Greek text with soft halos (median bg ~0.18, peaks ~0.82)
+    halo = ndimage.gaussian_filter(greek.astype(np.float32), sigma=6.0)
+    bce_fwd = np.clip(0.18 + 0.68 * np.clip(halo / max(float(halo.max()), 1e-6), 0.0, 1.0), 0.0, 1.0).astype(
+        np.float32
+    )
+    bce_opp = np.full((h, w), 0.18, dtype=np.float32)
+    bce_hits = hunter.rank_piece_candidates(
+        "bce-greek", "+n", {"unet": bce_fwd}, {"unet": bce_opp}, mask,
+        pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+    )
+    bce_rev = hunter.rank_piece_candidates(
+        "bce-greek", "-n", {"unet": bce_opp}, {"unet": bce_fwd}, mask,
+        pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+    )
+    assert bce_hits and bce_hits[0].score >= 30.0
+    assert max([c.score for c in bce_rev], default=0.0) < 5.0

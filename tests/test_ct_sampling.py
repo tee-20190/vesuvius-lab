@@ -710,3 +710,143 @@ def test_optional_cuda_trilinear_path_matches_float64_reference_and_validates_de
         assert float((sc == sg).mean()) > 0.999
         assert np.array_equal(mc, mg)
         assert vc.inventory_digest() == vg.inventory_digest()
+
+
+def test_sample_layers_matches_independent_rint_oracle_and_rejects_truncation(monkeypatch):
+    """Independent reference oracle catches truncate-instead-of-round (m3) on BOTH CPU & CUDA."""
+    # 1. Exact non-tie fractional test: linear Z ramp (val = 10 + 4*z) at z=20.7 -> 92.8 -> rint=93 (floor=92!)
+    ramp = np.broadcast_to((10 + 4 * np.arange(64, dtype=np.uint8))[:, None, None], (64, 64, 64)).copy()
+    yy, xx = np.meshgrid(np.arange(16, 48, dtype=np.float64), np.arange(16, 48, dtype=np.float64), indexing="ij")
+    pts_ramp = np.stack([xx, yy, np.full_like(xx, 20.7)], axis=0)
+    nrm = np.zeros_like(pts_ramp)
+    nrm[2] = 1.0
+    valid = np.ones((32, 32), dtype=bool)
+    offs_ramp = np.array([-2.0, 0.0, 2.0], dtype=np.float64)
+    # Exact expected values: z=18.7 -> 84.8->85, z=20.7 -> 92.8->93, z=22.7 -> 100.8->101 (floor gives 84,92,100!)
+    expected_ramp = np.stack([np.full((32, 32), v, dtype=np.uint8) for v in (85, 93, 101)], axis=0)
+    assert np.array_equal(
+        cs.sample_layers(array_volume(ramp, chunks=(32, 32, 32)), pts_ramp, nrm, valid, offs_ramp, tile=16, device="cpu"),
+        expected_ramp,
+    )
+
+    # 2. Random 3D volume against independent pure-NumPy 8-corner float64 + rint oracle
+    rng = np.random.default_rng(1234)
+    array = rng.integers(0, 256, size=(64, 64, 64), dtype=np.uint8)
+    yy2, xx2 = np.meshgrid(
+        np.linspace(12.2, 48.8, 32, dtype=np.float64),
+        np.linspace(12.3, 48.7, 32, dtype=np.float64),
+        indexing="ij",
+    )
+    pts = np.stack([xx2, yy2, np.full_like(xx2, 30.65)], axis=0)
+    offsets = np.array([-3.7, -1.6, 0.0, 1.8, 3.9], dtype=np.float64)
+
+    oracle = np.zeros((len(offsets), 32, 32), dtype=np.uint8)
+    for li, off in enumerate(offsets):
+        px = pts[0] + off * nrm[0]
+        py = pts[1] + off * nrm[1]
+        pz = pts[2] + off * nrm[2]
+        iz, iy, ix = np.floor(pz).astype(int), np.floor(py).astype(int), np.floor(px).astype(int)
+        fz, fy, fx = pz - iz, py - iy, px - ix
+        acc = np.zeros((32, 32), dtype=np.float64)
+        for dz in (0, 1):
+            for dy in (0, 1):
+                for dx in (0, 1):
+                    w = (fz if dz else 1.0 - fz) * (fy if dy else 1.0 - fy) * (fx if dx else 1.0 - fx)
+                    acc += w * array[iz + dz, iy + dy, ix + dx].astype(np.float64)
+        oracle[li] = np.clip(np.rint(acc), 0, 255).astype(np.uint8)
+
+    got_cpu = cs.sample_layers(array_volume(array, chunks=(32, 32, 32)), pts, nrm, valid, offsets, tile=16, device="cpu")
+    assert int(np.abs(got_cpu.astype(np.int16) - oracle.astype(np.int16)).max()) <= 1
+    assert float((got_cpu == oracle).mean()) > 0.999
+    assert abs(float(np.mean(got_cpu.astype(np.float64) - oracle.astype(np.float64)))) < 0.01
+
+    monkeypatch.setitem(sys.modules, "torch", _make_fake_torch_module(cuda_available=True))
+    assert np.array_equal(
+        cs.sample_layers(array_volume(ramp, chunks=(32, 32, 32)), pts_ramp, nrm, valid, offs_ramp, tile=16, device="cuda"),
+        expected_ramp,
+    )
+    got_gpu = cs.sample_layers(array_volume(array, chunks=(32, 32, 32)), pts, nrm, valid, offsets, tile=16, device="cuda")
+    assert int(np.abs(got_gpu.astype(np.int16) - oracle.astype(np.int16)).max()) <= 1
+    assert float((got_gpu == oracle).mean()) > 0.999
+    assert abs(float(np.mean(got_gpu.astype(np.float64) - oracle.astype(np.float64)))) < 0.01
+
+
+def test_disk_cache_integrity_absent_ttl_fill_value_and_transport_error(tmp_path):
+    import httpx
+
+    # 1. parse_zarray rejects non-zero fill_value
+    bad_meta = {
+        "zarr_format": 2,
+        "shape": [64, 64, 64],
+        "chunks": [32, 32, 32],
+        "dtype": "|u1",
+        "fill_value": 255,
+        "order": "C",
+        "filters": None,
+        "dimension_separator": "/",
+        "compressor": None,
+    }
+    with pytest.raises(cs.VolumeError, match="fill_value"):
+        cs.parse_zarray(json.dumps(bad_meta))
+
+    # 2. Wrong-size HTTP 200 payload is NEVER written to disk cache and recovers on healthy retry
+    spec = cs.ArraySpec((32, 32, 64), (32, 32, 32))
+    nbytes = 32**3
+    good = bytes([7]) * nbytes
+    calls = {"n": 0}
+
+    def flaky_upstream(_index):
+        calls["n"] += 1
+        return b"<html>captive portal</html>" if calls["n"] == 1 else good
+
+    cache_a = tmp_path / "cache_a"
+    v1 = cs.ChunkedVolume(
+        spec,
+        cs.disk_cached(flaky_upstream, cache_a, array_uri="s3://b/a/0", zarray_sha256="a" * 64),
+    )
+    with pytest.raises(cs.VolumeError, match="refusing to cache"):
+        v1.read_box((0, 0, 0), (4, 4, 4))
+    v2 = cs.ChunkedVolume(
+        spec,
+        cs.disk_cached(flaky_upstream, cache_a, array_uri="s3://b/a/0", zarray_sha256="a" * 64),
+    )
+    assert int(v2.read_box((0, 0, 0), (4, 4, 4)).max()) == 7 and calls["n"] == 2
+
+    # 3. Same-size silent bit-rot/zeroing of a cached chunk is caught by .sha256 and re-fetched
+    victim = next(p for p in cache_a.rglob("*") if p.is_file() and p.name == "0")
+    victim.write_bytes(bytes(nbytes))  # corrupted to all zeros, exact same byte length!
+    v3 = cs.ChunkedVolume(
+        spec,
+        cs.disk_cached(flaky_upstream, cache_a, array_uri="s3://b/a/0", zarray_sha256="a" * 64),
+    )
+    assert int(v3.read_box((0, 0, 0), (4, 4, 4)).max()) == 7 and calls["n"] == 3
+
+    # 4. Configurable absent_ttl_seconds=0.0 rechecks .absent instead of permanently caching 404
+    uploaded = {"ok": False}
+
+    def toggle_404(_index):
+        return good if uploaded["ok"] else None
+
+    cache_b = tmp_path / "cache_b"
+    f_recheck = cs.disk_cached(
+        toggle_404,
+        cache_b,
+        array_uri="s3://b/b/0",
+        zarray_sha256="b" * 64,
+        absent_ttl_seconds=0.0,
+    )
+    assert f_recheck((0, 0, 0)) is None
+    uploaded["ok"] = True
+    assert f_recheck((0, 0, 0)) == good
+
+    # 5. Transport failure after retries MUST raise VolumeError (never silently return None/absent!)
+    def fail_transport(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("simulated timeout", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(fail_transport))
+    http_f = cs.http_s3_chunk_fetcher(
+        "s3://bucket/a/0", {"anon": True}, client=client, max_retries=1, sleep=lambda _s: None
+    )
+    with pytest.raises(cs.VolumeError, match="S3 transport error"):
+        http_f((0, 0, 0))
+    client.close()

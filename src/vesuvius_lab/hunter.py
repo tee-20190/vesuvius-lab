@@ -174,6 +174,62 @@ def _stroke_coherence_score(binary_ink: np.ndarray, pixel_size_um: float) -> tup
     return float(good_px / total), good_components
 
 
+def _thin_stroke_fraction(
+    binary_ink: np.ndarray,
+    pixel_size_um: float,
+    *,
+    max_stroke_radius_mm: float = 0.45,
+) -> float:
+    """Fraction of ink pixels belonging to letter-scale thin strokes (rejecting solid clouds).
+
+    Uses an exact Euclidean morphological opening of radius ``max_stroke_radius_mm`` (default
+    ``0.45 mm``, i.e. ``0.90 mm`` / ``~96 px`` diameter at ``9.36 um``) via two distance
+    transforms: real Herculaneum Greek strokes (``~0.15–0.70 mm`` wide) have zero opening core
+    and score ``1.0``, whereas ``120–400 px`` (``1.1–4.0 mm``) single- or dual-sided clouds
+    collapse toward ``0.0``.
+    """
+    mask = np.asarray(binary_ink, dtype=bool)
+    total = int(mask.sum())
+    if total == 0:
+        return 0.0
+    px_mm = float(pixel_size_um) * 1e-3
+    r_cloud_px = max(6.0, float(max_stroke_radius_mm) / max(px_mm, 1e-6))
+    dt = ndimage.distance_transform_edt(mask)
+    cloud_core = dt > r_cloud_px
+    if not cloud_core.any():
+        return 1.0
+    cloud_mask = mask & (ndimage.distance_transform_edt(~cloud_core) <= r_cloud_px)
+    return float(1.0 - int(cloud_mask.sum()) / total)
+
+
+def _component_circularity(binary_ink: np.ndarray, pixel_size_um: float) -> float:
+    """Area-weighted isoperimetric circularity (``4 * pi * A / P^2``) of stroke-scale components.
+
+    Branched, curved, and looped Herculaneum Greek pen strokes (``PHerc0841``, ``PHerc0306B``,
+    ``PHerc0211``, synthetic letters) have low compactness (``0.18–0.38``), whereas isotropic
+    smooth Gaussian noise blobs (``sigma = 25–120 px``) and rectangular recto-fiber clouds
+    (``#96``) are isoperimetrically compact (``0.58–0.80``).
+    """
+    mask = np.asarray(binary_ink, dtype=bool)
+    if not mask.any():
+        return 1.0
+    px_mm2 = (float(pixel_size_um) * 1e-3) ** 2
+    min_px = max(16, round(0.04 / px_mm2))
+    labeled, count = ndimage.label(mask)
+    if count == 0:
+        return 1.0
+    perim_mask = mask & ~ndimage.binary_erosion(mask)
+    areas = np.bincount(labeled.ravel())[1:]
+    perims = np.bincount(labeled[perim_mask].ravel(), minlength=count + 1)[1:]
+    good = areas >= min_px
+    if not good.any():
+        return 1.0
+    a = areas[good].astype(np.float64)
+    p = np.maximum(perims[good].astype(np.float64), 1.0)
+    circ = np.minimum(1.0, (4.0 * np.pi * a) / (p * p))
+    return float(np.sum(a * circ) / np.sum(a))
+
+
 def _mean_pairwise_corr(maps: list[np.ndarray], mask: np.ndarray) -> float:
     """Mean pairwise Pearson correlation across independent model families inside ``mask``."""
     if len(maps) < 2:
@@ -220,6 +276,10 @@ class CandidateWindow:
     family_means: dict[str, float]
     actual_area_cm2: float = 0.0
     clamped_to_piece: bool = False
+    window_face_ratio: float = 1.0
+    window_face_asymmetry: float = 0.0
+    thin_stroke_frac: float = 1.0
+    component_circularity: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -249,7 +309,15 @@ def rank_piece_candidates(
     """Scan one piece/face with a physical-area window and return top non-overlapping candidates."""
     cons = cross_architecture_consensus(family_maps, opposite_maps, valid=papyrus_mask)
     directional = cons["directional"]
+    geom_fwd = cons["geom_consensus"]
     margin = cons["polarity_margin"]
+    if opposite_maps is not None:
+        cons_opp = cross_architecture_consensus(opposite_maps, family_maps, valid=papyrus_mask)
+        directional_opp = cons_opp["directional"]
+        geom_opp = cons_opp["geom_consensus"]
+    else:
+        directional_opp = None
+        geom_opp = None
     mask = np.asarray(papyrus_mask, dtype=bool)
     h, w = mask.shape
     ideal_win = physical_window_px(target_area_cm2, pixel_size_um)
@@ -286,33 +354,72 @@ def rank_piece_candidates(
             if ink_frac < 0.002:
                 continue
 
-            ink_margin = (
-                float(margin[y0:y1, x0:x1][ink_bin].mean())
-                if (opposite_maps is not None and ink_bin.any())
-                else 0.5
-            )
+            dir_mean = float(dir_vals.mean())
+            if directional_opp is not None and geom_opp is not None:
+                dir_opp_mean = float(directional_opp[y0:y1, x0:x1][sub_mask].mean())
+                win_face_ratio = float(dir_mean / max(dir_opp_mean, 1e-6))
+                win_face_asym = float(
+                    (dir_mean - dir_opp_mean) / max(dir_mean + dir_opp_mean, 1e-6)
+                )
+                # Window-level single-face dominance: crushes symmetric two-face noise blobs
+                # and complementary delamination mosaics while leaving true single-face writing intact.
+                face_dom_factor = float(np.clip((win_face_asym - 0.20) / 0.35, 0.0, 1.0) ** 1.5)
+                # Unbiased active-union polarity margin (averages over BOTH faces' bright pixels,
+                # eliminating the fwd > opp selection bias that inflated random noise).
+                active_union = sub_mask & (
+                    (geom_fwd[y0:y1, x0:x1] >= directional_threshold)
+                    | (geom_opp[y0:y1, x0:x1] >= directional_threshold)
+                )
+                ink_margin = (
+                    float(margin[y0:y1, x0:x1][active_union].mean()) if active_union.any() else 0.0
+                )
+            else:
+                win_face_ratio = 1.0
+                win_face_asym = 1.0
+                face_dom_factor = 1.0
+                ink_margin = 0.5
+
             corr = _mean_pairwise_corr([a[y0:y1, x0:x1] for a in fam_list], sub_mask)
             coherence, n_comp = _stroke_coherence_score(ink_bin, pixel_size_um)
+            # Evaluate anti-cloud morphology on bright stroke cores (>=0.60 when present) so U-Net
+            # halos around dense real Greek columns don't merge adjacent letters, combined with a
+            # wider 0.58 mm halo check & classical isoperimetric non-circularity (4*pi*A/P^2) that
+            # cleanly separates branched/curved Greek strokes (circ 0.19-0.37) from isotropic smooth
+            # Gaussian blobs (sigma=25-120px, circ 0.58-0.80) and #96 solid recto-fiber clouds (0.79).
+            core_bin = sub_mask & (sub_dir >= 0.60)
+            core_ok = int(core_bin.sum()) >= max(200, int(0.005 * int(sub_mask.sum())))
+            thin_core = _thin_stroke_fraction(
+                core_bin if core_ok else ink_bin, pixel_size_um, max_stroke_radius_mm=0.45
+            )
+            thin_halo = _thin_stroke_fraction(ink_bin, pixel_size_um, max_stroke_radius_mm=0.58)
+            thin_frac = float(np.sqrt(max(0.0, thin_core) * max(0.0, thin_halo)))
+            thin_factor = float(np.clip(thin_frac, 0.0, 1.0) ** 1.5)
 
-            # Saturating ink-density factor: sparse real text (~2%-8%) scores strongly; >50% blob penalized
+            comp_circ = _component_circularity(ink_bin, pixel_size_um)
+            noncirc_factor = float(np.clip((0.70 - comp_circ) / 0.30, 0.05, 1.0) ** 2.0)
+
+            # Saturating ink-density factor: real dense Greek columns on [0.25, 0.75]-smoothed
+            # U-Nets span ~5%-38% at directional>=0.28; roll off saturated fog slabs >42%.
             density_factor = float(np.sqrt(min(ink_frac / 0.08, 1.0))) * (
-                1.0 if ink_frac <= 0.45 else max(0.1, 1.0 - (ink_frac - 0.45) / 0.45)
+                1.0 if ink_frac <= 0.42 else max(0.05, 1.0 - (ink_frac - 0.42) / 0.25)
             )
             # Component richness factor: reward multiple letter-sized strokes (saturating at 10)
             comp_factor = min(n_comp / 10.0, 1.0)
             corr_factor = max(0.0, corr)
-            # Non-saturating polarity & stroke-strength factors so crisp letters outrank weak haze
-            pol_factor = float(np.clip(ink_margin / 0.60, 0.0, 1.0))
+            # Calibrated for [0.25, 0.75] BCE-smoothed U-Nets (real writing active-union margin ~0.25-0.40)
+            pol_factor = float(np.clip(ink_margin / 0.35, 0.0, 1.0) ** 1.5)
             ink_strength = float(sub_dir[ink_bin].mean()) if ink_bin.any() else 0.0
-            strength_factor = float(np.clip((ink_strength - 0.25) / 0.55, 0.15, 1.0))
-            dir_mean = float(dir_vals.mean())
+            strength_factor = float(np.clip((ink_strength - 0.25) / 0.40, 0.20, 1.0))
 
             score = float(
                 100.0
                 * (0.30 + 0.70 * corr_factor)
                 * (0.25 + 0.75 * coherence)
                 * (0.35 + 0.65 * comp_factor)
-                * (0.20 + 0.80 * pol_factor)
+                * pol_factor
+                * face_dom_factor
+                * thin_factor
+                * noncirc_factor
                 * strength_factor
                 * density_factor
                 * np.sqrt(cov)
@@ -337,6 +444,10 @@ def rank_piece_candidates(
                     family_means=fam_means,
                     actual_area_cm2=actual_area_cm2,
                     clamped_to_piece=clamped_to_piece,
+                    window_face_ratio=round(win_face_ratio, 4),
+                    window_face_asymmetry=round(win_face_asym, 4),
+                    thin_stroke_frac=round(thin_frac, 4),
+                    component_circularity=round(comp_circ, 4),
                 )
             )
 

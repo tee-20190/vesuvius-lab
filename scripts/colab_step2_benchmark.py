@@ -282,7 +282,8 @@ def main() -> int:
 
         # Family B (24-layer ResNet3D-50 v8-in; eval_mask=supervised is bit-for-bit exact on scored pixels)
         t1 = time.perf_counter()
-        fwd_maps["ink_8um_v8in"], _ = diverse_models.predict_v8in(
+        cov_maps: dict[str, np.ndarray] = {m: valid_vol.copy() for m in fwd_maps}
+        fwd_maps["ink_8um_v8in"], v8_cov_f = diverse_models.predict_v8in(
             v8in_model,
             vol,
             valid_mask=valid_vol,
@@ -291,7 +292,7 @@ def main() -> int:
             stride=args.v8in_stride,
             batch_size=args.v8in_batch_size,
         )
-        rev_maps["ink_8um_v8in"], _ = diverse_models.predict_v8in(
+        rev_maps["ink_8um_v8in"], v8_cov_r = diverse_models.predict_v8in(
             v8in_model,
             vol,
             valid_mask=valid_vol,
@@ -300,21 +301,24 @@ def main() -> int:
             stride=args.v8in_stride,
             batch_size=args.v8in_batch_size,
         )
+        cov_maps["ink_8um_v8in"] = valid_vol & np.asarray(v8_cov_f, dtype=bool) & np.asarray(v8_cov_r, dtype=bool)
         print(f"  {'ink_8um_v8in':18s} done in {time.perf_counter()-t1:.1f}s", flush=True)
 
         # Family C (16-layer ResNet-152 3D Hecate 9.6um)
         t1 = time.perf_counter()
-        fwd_maps["hecate_9_6um"], _ = diverse_models.predict_hecate(
+        fwd_maps["hecate_9_6um"], hc_cov_f = diverse_models.predict_hecate(
             hecate_model, vol, src_spacing_um=float(seg["pixel_size_um"]), valid_mask=valid_vol,
             reverse=False, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16"
         )
-        rev_maps["hecate_9_6um"], _ = diverse_models.predict_hecate(
+        rev_maps["hecate_9_6um"], hc_cov_r = diverse_models.predict_hecate(
             hecate_model, vol, src_spacing_um=float(seg["pixel_size_um"]), valid_mask=valid_vol,
             reverse=True, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16"
         )
+        cov_maps["hecate_9_6um"] = valid_vol & np.asarray(hc_cov_f, dtype=bool) & np.asarray(hc_cov_r, dtype=bool)
         print(f"  {'hecate_9_6um':18s} done in {time.perf_counter()-t1:.1f}s", flush=True)
 
-        # Build 3-family ensembles (Family A = 0.5*(argus_v3 + ik_clean), Family B = v8in, Family C = hecate)
+        # Build 3-family ensembles strictly over the intersection of all family support masks
+        ens_valid = valid_vol & cov_maps["ink_8um_v8in"] & cov_maps["hecate_9_6um"]
         fam_fwd = {
             "unet": 0.5 * (fwd_maps["argus_v3"] + fwd_maps["argus_v3_ik_clean"]),
             "v8in": fwd_maps["ink_8um_v8in"],
@@ -325,19 +329,23 @@ def main() -> int:
             "v8in": rev_maps["ink_8um_v8in"],
             "hecate": rev_maps["hecate_9_6um"],
         }
-        cons_fwd = hunter.cross_architecture_consensus(fam_fwd, opposite_maps=fam_rev, valid=valid_vol)
-        cons_rev = hunter.cross_architecture_consensus(fam_rev, opposite_maps=fam_fwd, valid=valid_vol)
+        cons_fwd = hunter.cross_architecture_consensus(fam_fwd, opposite_maps=fam_rev, valid=ens_valid)
+        cons_rev = hunter.cross_architecture_consensus(fam_rev, opposite_maps=fam_fwd, valid=ens_valid)
         fwd_maps["ensemble_3fam_mean"] = cons_fwd["mean"]
         rev_maps["ensemble_3fam_mean"] = cons_rev["mean"]
         fwd_maps["ensemble_3fam_geom"] = cons_fwd["geom_consensus"]
         rev_maps["ensemble_3fam_geom"] = cons_rev["geom_consensus"]
         fwd_maps["ensemble_3fam_dir"] = cons_fwd["directional"]
         rev_maps["ensemble_3fam_dir"] = cons_rev["directional"]
+        for ek in ("ensemble_3fam_mean", "ensemble_3fam_geom", "ensemble_3fam_dir"):
+            cov_maps[ek] = ens_valid
 
-        # Score every model and ensemble
+        # Score every model and ensemble strictly over its own evaluated support mask
         scores_out = {}
         for mname, fwd_prob in fwd_maps.items():
-            scores_out[mname] = score_segment_map(fwd_prob, rev_maps[mname], ink, supervised, dist_to_ink)
+            scores_out[mname] = score_segment_map(
+                fwd_prob, rev_maps[mname], ink, supervised, dist_to_ink, mask=cov_maps[mname]
+            )
             sc = scores_out[mname]
             print(
                 f"    {mname:20s} | AUC={sc['auc']:.4f} (rev={sc['reverse_auc']:.4f}) | "
@@ -507,6 +515,7 @@ def _eval_w040_fitted_and_airgap(
     all_names = ["argus_v3", "argus_v3_ik_clean", "reader_v3", "ink_8um_v8in", "hecate_9_6um"]
     cand_fwd = {m: np.zeros(supervised.shape, dtype=np.float32) for m in all_names}
     cand_rev = {m: np.zeros(supervised.shape, dtype=np.float32) for m in all_names}
+    cand_cov = {m: np.zeros(supervised.shape, dtype=bool) for m in all_names}
     covered = np.zeros(supervised.shape, dtype=bool)
     air_sources = []
     panel_px = int(manifest["controls"]["panel_px"])
@@ -514,8 +523,8 @@ def _eval_w040_fitted_and_airgap(
 
     def _infer_all_24(
         stack_24: np.ndarray, valid_2d: np.ndarray, eval_2d: np.ndarray | None = None
-    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-        f_out, r_out = {}, {}
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
+        f_out, r_out, c_out = {}, {}, {}
         sub17 = diverse_models.select_central_layers(stack_24, 17, reverse=False)
         for mname, entry in unet_models.items():
             maps, _ = fi.sliding_window_predict(
@@ -529,7 +538,8 @@ def _eval_w040_fitted_and_airgap(
             )
             f_out[mname] = maps["forward"]
             r_out[mname] = maps["reverse"]
-        f_out["ink_8um_v8in"], _ = diverse_models.predict_v8in(
+            c_out[mname] = np.asarray(valid_2d, dtype=bool).copy()
+        f_out["ink_8um_v8in"], v8_cov_f = diverse_models.predict_v8in(
             v8in_model,
             stack_24,
             valid_mask=valid_2d,
@@ -538,7 +548,7 @@ def _eval_w040_fitted_and_airgap(
             stride=args.v8in_stride,
             batch_size=args.v8in_batch_size,
         )
-        r_out["ink_8um_v8in"], _ = diverse_models.predict_v8in(
+        r_out["ink_8um_v8in"], v8_cov_r = diverse_models.predict_v8in(
             v8in_model,
             stack_24,
             valid_mask=valid_2d,
@@ -547,15 +557,17 @@ def _eval_w040_fitted_and_airgap(
             stride=args.v8in_stride,
             batch_size=args.v8in_batch_size,
         )
-        f_out["hecate_9_6um"], _ = diverse_models.predict_hecate(
+        c_out["ink_8um_v8in"] = valid_2d & np.asarray(v8_cov_f, dtype=bool) & np.asarray(v8_cov_r, dtype=bool)
+        f_out["hecate_9_6um"], hc_cov_f = diverse_models.predict_hecate(
             hecate_model, stack_24, src_spacing_um=um, valid_mask=valid_2d, eval_mask=eval_2d, reverse=False,
             stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16"
         )
-        r_out["hecate_9_6um"], _ = diverse_models.predict_hecate(
+        r_out["hecate_9_6um"], hc_cov_r = diverse_models.predict_hecate(
             hecate_model, stack_24, src_spacing_um=um, valid_mask=valid_2d, eval_mask=eval_2d, reverse=True,
             stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16"
         )
-        return f_out, r_out
+        c_out["hecate_9_6um"] = valid_2d & np.asarray(hc_cov_f, dtype=bool) & np.asarray(hc_cov_r, dtype=bool)
+        return f_out, r_out, c_out
 
     for slot, idx in enumerate(keep):
         piece = pieces[idx]
@@ -592,12 +604,13 @@ def _eval_w040_fitted_and_airgap(
             inb = (pr >= 0) & (pr < valid.shape[0]) & (pc >= 0) & (pc < valid.shape[1])
             eval_piece[pr[inb], pc[inb]] = True
             eval_piece = ndimage.binary_dilation(eval_piece, iterations=2)
-        f_maps, r_maps = _infer_all_24(stack_24, valid, eval_2d=eval_piece)
+        f_maps, r_maps, c_maps = _infer_all_24(stack_24, valid, eval_2d=eval_piece)
         for mname in all_names:
-            mine, vals, _ok = s1.to_canvas(f_maps[mname], valid, origin, mapping, slot, stride)
+            mine, vals, ok_m = s1.to_canvas(f_maps[mname], c_maps[mname], origin, mapping, slot, stride)
             cand_fwd[mname][mine] = vals
-            mine_r, vals_r, _ = s1.to_canvas(r_maps[mname], valid, origin, mapping, slot, stride)
+            mine_r, vals_r, ok_r = s1.to_canvas(r_maps[mname], c_maps[mname], origin, mapping, slot, stride)
             cand_rev[mname][mine_r] = vals_r
+            cand_cov[mname][mine] = ok_m & ok_r & piece["face_support"].at(mapping.row[mine], mapping.col[mine])
         mine_c, _, ok_c = s1.to_canvas(valid.astype(np.float32), valid, origin, mapping, slot, stride)
         ok_c &= piece["face_support"].at(mapping.row[mine_c], mapping.col[mine_c])
         covered[mine_c] = ok_c
@@ -617,7 +630,7 @@ def _eval_w040_fitted_and_airgap(
                 "valid": tv, "owned": stage1.extract_tile(owned, ty, tx, panel_px, False),
             })
 
-    # Air-gap controls with 24-layer stacks across ALL 3 families + consensus
+    # Air-gap controls with 24-layer stacks across ALL 3 families + consensus (strict support masks!)
     air_keys = [*all_names, "ensemble_3fam_mean", "ensemble_3fam_geom", "ensemble_3fam_dir"]
     air_acc = {k: {"n": 0, "ge50": 0, "ge30": 0, "sum": 0.0} for k in air_keys}
     claimed = (set(), set())
@@ -637,36 +650,42 @@ def _eval_w040_fitted_and_airgap(
         air_valid = ctrl["cleared"] & air_meas.all(axis=0)
         air_stack_24[:, ~air_valid] = 0
         air_eval = ctrl["scored"] & air_valid & src["owned"]
-        f_air, r_air = _infer_all_24(air_stack_24, air_valid, eval_2d=air_eval)
+        f_air, r_air, c_air_maps = _infer_all_24(air_stack_24, air_valid, eval_2d=air_eval)
+        air_ens_valid = air_valid & c_air_maps["ink_8um_v8in"] & c_air_maps["hecate_9_6um"]
         fam_af = {"unet": 0.5 * (f_air["argus_v3"] + f_air["argus_v3_ik_clean"]), "v8in": f_air["ink_8um_v8in"], "hecate": f_air["hecate_9_6um"]}
         fam_ar = {"unet": 0.5 * (r_air["argus_v3"] + r_air["argus_v3_ik_clean"]), "v8in": r_air["ink_8um_v8in"], "hecate": r_air["hecate_9_6um"]}
-        c_air = hunter.cross_architecture_consensus(fam_af, opposite_maps=fam_ar, valid=air_valid)
+        c_air = hunter.cross_architecture_consensus(fam_af, opposite_maps=fam_ar, valid=air_ens_valid)
         f_air["ensemble_3fam_mean"] = c_air["mean"]
         f_air["ensemble_3fam_geom"] = c_air["geom_consensus"]
         f_air["ensemble_3fam_dir"] = c_air["directional"]
+        for ek in ("ensemble_3fam_mean", "ensemble_3fam_geom", "ensemble_3fam_dir"):
+            c_air_maps[ek] = air_ens_valid
         unique = stage1.claim_air_pixels(
             src["points"], ctrl["centres"], ctrl["scored"] & air_valid & src["owned"], claimed,
             grid_pixels=src["grid_pixels"], claimed_grid=source_grids.setdefault(src["source_id"], set()),
         )
         for k in air_keys:
-            vals = f_air[k][unique]
+            vals = f_air[k][unique & c_air_maps[k]]
             air_acc[k]["n"] += int(vals.size)
             air_acc[k]["ge50"] += int((vals >= 0.50).sum())
             air_acc[k]["ge30"] += int((vals >= 0.30).sum())
             air_acc[k]["sum"] += float(vals.sum())
 
-    # Ensembles on w040 fitted crop
+    # Ensembles on w040 fitted crop strictly over common model support
+    ens_covered = covered & cand_cov["ink_8um_v8in"] & cand_cov["hecate_9_6um"]
     fam_wf = {"unet": 0.5 * (cand_fwd["argus_v3"] + cand_fwd["argus_v3_ik_clean"]), "v8in": cand_fwd["ink_8um_v8in"], "hecate": cand_fwd["hecate_9_6um"]}
     fam_wr = {"unet": 0.5 * (cand_rev["argus_v3"] + cand_rev["argus_v3_ik_clean"]), "v8in": cand_rev["ink_8um_v8in"], "hecate": cand_rev["hecate_9_6um"]}
-    c_wf = hunter.cross_architecture_consensus(fam_wf, opposite_maps=fam_wr, valid=covered)
-    c_wr = hunter.cross_architecture_consensus(fam_wr, opposite_maps=fam_wf, valid=covered)
+    c_wf = hunter.cross_architecture_consensus(fam_wf, opposite_maps=fam_wr, valid=ens_covered)
+    c_wr = hunter.cross_architecture_consensus(fam_wr, opposite_maps=fam_wf, valid=ens_covered)
     cand_fwd["ensemble_3fam_mean"], cand_rev["ensemble_3fam_mean"] = c_wf["mean"], c_wr["mean"]
     cand_fwd["ensemble_3fam_geom"], cand_rev["ensemble_3fam_geom"] = c_wf["geom_consensus"], c_wr["geom_consensus"]
     cand_fwd["ensemble_3fam_dir"], cand_rev["ensemble_3fam_dir"] = c_wf["directional"], c_wr["directional"]
+    for ek in ("ensemble_3fam_mean", "ensemble_3fam_geom", "ensemble_3fam_dir"):
+        cand_cov[ek] = ens_covered
 
     fitted_scores = {}
     for k in air_keys:
-        sc = score_segment_map(cand_fwd[k], cand_rev[k], ink, supervised, dist_to_ink, mask=covered)
+        sc = score_segment_map(cand_fwd[k], cand_rev[k], ink, supervised, dist_to_ink, mask=cand_cov[k])
         a = air_acc[k]
         sc["air_gap_px"] = a["n"]
         sc["air_gap_fpr@0.50"] = a["ge50"] / max(a["n"], 1)

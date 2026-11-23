@@ -125,20 +125,32 @@ def v8in_gaussian_kernel(size: int = 64, nsig: float = 1.0) -> np.ndarray:
 
 
 def _elliptical_footprint(diameter: int = 7) -> np.ndarray:
-    """7x7 elliptical structuring element equivalent to ``cv2.MORPH_ELLIPSE``."""
+    """Elliptical structuring element matching ``cv2.getStructuringElement(MORPH_ELLIPSE)``."""
     r = diameter // 2
-    yy, xx = np.ogrid[-r : r + 1, -r : r + 1]
-    return (xx * xx + yy * yy) <= (r * r + r * 0.25)
+    inv_r2 = 1.0 / (r * r) if r else 0.0
+    elem = np.zeros((diameter, diameter), dtype=bool)
+    for i in range(diameter):
+        dy = i - r
+        if abs(dy) <= r:
+            dx = round(r * math.sqrt((r * r - dy * dy) * inv_r2))
+            elem[i, max(r - dx, 0) : min(r + dx + 1, diameter)] = True
+    return elem
 
 
 def v8in_coverage_mask(
     stack_zyx: np.ndarray, valid_mask: np.ndarray | None = None
 ) -> np.ndarray:
-    """Boolean coverage mask: ``(max_z(stack) > 0)`` closed with a 7x7 ellipse."""
+    """Boolean coverage mask: ``(max_z(stack) > 0)`` closed with a 7x7 OpenCV-style ellipse.
+
+    Uses ``border_value=0`` for dilation and ``border_value=1`` for erosion (matching OpenCV's
+    ``morphologyDefaultBorderValue()``) so fully valid crops never suffer a 3-px border erosion.
+    """
     raw = np.asarray(stack_zyx).max(axis=0) > 0
     if valid_mask is not None:
         raw = raw & np.asarray(valid_mask, dtype=bool)
-    return ndimage.binary_closing(raw, structure=_elliptical_footprint(7))
+    kernel = _elliptical_footprint(7)
+    dilated = ndimage.binary_dilation(raw, structure=kernel, border_value=0)
+    return ndimage.binary_erosion(dilated, structure=kernel, border_value=1)
 
 
 def v8in_tile_positions(

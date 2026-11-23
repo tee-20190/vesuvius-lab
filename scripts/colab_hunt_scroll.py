@@ -588,44 +588,40 @@ def main(argv: list[str] | None = None) -> int:
     unet_base_batch = 16 if vram_gb >= 20.0 else 8
     unet_workers = max(4, min(8, os.cpu_count() or 4))
     unet_models: dict[str, dict[str, Any]] = {}
+    checkpoint_sha256s: dict[str, str] = {}
     for name in ("argus_v3", "argus_v3_ik_clean"):
-        ck = baseline.fetch_checkpoint(name, bench_manifest["checkpoints"][name], ckpt_dir)
+        ck_spec = bench_manifest["checkpoints"][name]
+        ck = baseline.fetch_checkpoint(name, ck_spec, ckpt_dir)
+        checkpoint_sha256s[name] = str(ck_spec.get("sha256") or "")
         entry = baseline.load_model(name, ck, bench_manifest, model_args, device)
         entry["batch_size"] = max(1, min(32, (unet_base_batch * 384 * 384) // entry["patch_size"] ** 2))
         entry["predict"] = baseline.make_predict(entry, device, tta=1)
         unet_models[name] = entry
 
-    v8in_model = (
-        diverse_models.load_v8in(
-            diverse_models.fetch_verified_checkpoint(
-                diverse_models.get_model_spec(div_reg, "ink_8um_v8in"), ckpt_dir / "v8in"
-            ),
-            device=device,
+    v8in_model = None
+    if args.include_v8in:
+        v8_spec = diverse_models.get_model_spec(div_reg, "ink_8um_v8in")
+        checkpoint_sha256s["ink_8um_v8in"] = str(v8_spec["sha256"])
+        v8in_model = diverse_models.load_v8in(
+            diverse_models.fetch_verified_checkpoint(v8_spec, ckpt_dir / "v8in"), device=device
         )
-        if args.include_v8in
-        else None
-    )
+    hc_spec = diverse_models.get_model_spec(div_reg, "hecate_9_6um")
+    checkpoint_sha256s["hecate_9_6um"] = str(hc_spec["sha256"])
     hecate_model = diverse_models.load_hecate(
-        diverse_models.fetch_verified_checkpoint(
-            diverse_models.get_model_spec(div_reg, "hecate_9_6um"), ckpt_dir / "hecate"
-        ),
-        device=device,
+        diverse_models.fetch_verified_checkpoint(hc_spec, ckpt_dir / "hecate"), device=device
     )
-    studio_model = (
-        diverse_models.load_studio_softloss(
-            diverse_models.fetch_verified_checkpoint(
-                diverse_models.get_model_spec(
-                    div_reg,
-                    "studio_softloss_20261023",
-                    allow_optional_verifiers=(target["sample_id"] != "PHerc0841"),
-                ),
-                ckpt_dir / "studio_softloss",
-            ),
+    studio_model = None
+    if args.include_studio:
+        st_spec = diverse_models.get_model_spec(
+            div_reg,
+            "studio_softloss_20261023",
+            allow_optional_verifiers=(target["sample_id"] != "PHerc0841"),
+        )
+        checkpoint_sha256s["studio_softloss_20261023"] = str(st_spec["sha256"])
+        studio_model = diverse_models.load_studio_softloss(
+            diverse_models.fetch_verified_checkpoint(st_spec, ckpt_dir / "studio_softloss"),
             device=device,
         )
-        if args.include_studio
-        else None
-    )
 
     unet_entries = list(unet_models.values())
     shared_unet_grid = (
@@ -964,50 +960,55 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     u_pos_s, u_neg_s = _run_unet_pair(sub24)
 
-                hc_pos_raw, _ = diverse_models.predict_hecate(
+                hc_pos_raw, hc_cov_pos = diverse_models.predict_hecate(
                     hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus_s,
                     reverse=False, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
                 )
-                hc_neg_raw, _ = diverse_models.predict_hecate(
+                hc_neg_raw, hc_cov_neg = diverse_models.predict_hecate(
                     hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus_s,
                     reverse=True, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
                 )
                 hc_pos = hunter.calibrate_hecate(hc_pos_raw)
                 hc_neg = hunter.calibrate_hecate(hc_neg_raw)
+                stage_b_support = papyrus_s & np.asarray(hc_cov_pos, dtype=bool) & np.asarray(hc_cov_neg, dtype=bool)
 
                 fam_pos = {"unet": u_pos_s, "hecate": hc_pos}
                 fam_neg = {"unet": u_neg_s, "hecate": hc_neg}
                 if v8in_model is not None:
-                    v8_pos, _ = diverse_models.predict_v8in(
+                    v8_pos, v8_cov_pos = diverse_models.predict_v8in(
                         v8in_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
                         reverse=False, stride=args.v8in_stride, batch_size=16,
                     )
-                    v8_neg, _ = diverse_models.predict_v8in(
+                    v8_neg, v8_cov_neg = diverse_models.predict_v8in(
                         v8in_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
                         reverse=True, stride=args.v8in_stride, batch_size=16,
                     )
                     fam_pos["v8in"] = v8_pos
                     fam_neg["v8in"] = v8_neg
+                    stage_b_support &= np.asarray(v8_cov_pos, dtype=bool) & np.asarray(v8_cov_neg, dtype=bool)
                 if studio_model is not None:
-                    st_pos, _ = diverse_models.predict_studio_softloss(
+                    st_pos, st_cov_pos = diverse_models.predict_studio_softloss(
                         studio_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
                         reverse=False, stride=args.studio_stride, batch_size=args.studio_batch_size,
                         precision="bf16",
                     )
-                    st_neg, _ = diverse_models.predict_studio_softloss(
+                    st_neg, st_cov_neg = diverse_models.predict_studio_softloss(
                         studio_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
                         reverse=True, stride=args.studio_stride, batch_size=args.studio_batch_size,
                         precision="bf16",
                     )
                     fam_pos["studio"] = st_pos
                     fam_neg["studio"] = st_neg
+                    stage_b_support &= np.asarray(st_cov_pos, dtype=bool) & np.asarray(st_cov_neg, dtype=bool)
+                if float(stage_b_support.mean()) < 0.05:
+                    continue
 
                 for face, f_fwd, f_opp in (("+n", fam_pos, fam_neg), ("-n", fam_neg, fam_pos)):
-                    cons = hunter.cross_architecture_consensus(f_fwd, opposite_maps=f_opp, valid=papyrus_s)
+                    cons = hunter.cross_architecture_consensus(f_fwd, opposite_maps=f_opp, valid=stage_b_support)
                     opp_mean = np.mean(list(f_opp.values()), axis=0, dtype=np.float32)
                     for area_cm2 in (4.0, 1.0):
                         hits = hunter.rank_piece_candidates(
-                            pname, f"{face}@dz{shift:+d}", f_fwd, f_opp, papyrus_s,
+                            pname, f"{face}@dz{shift:+d}", f_fwd, f_opp, stage_b_support,
                             pixel_size_um=um, target_area_cm2=area_cm2, max_candidates=4,
                         )
                         for h_cand in hits:
@@ -1040,7 +1041,7 @@ def main(argv: list[str] | None = None) -> int:
                             hunter.save_candidate_strip(
                                 cached_strip,
                                 ct_mid=ct_mid_s[sl],
-                                valid=papyrus_s[sl],
+                                valid=stage_b_support[sl],
                                 family_maps={k: v[sl] for k, v in f_fwd.items()},
                                 consensus=cons["directional"][sl],
                                 opposite_mean=opp_mean[sl],
@@ -1091,8 +1092,13 @@ def main(argv: list[str] | None = None) -> int:
     ct_io_summary = ct.stats()
     ct.close()
     reconciled_3d = hunt_state.reconcile_candidates_in_3d(exported_cands, distance_vox=160.0)
+    provenance = hunt_state.collect_run_provenance(checkpoint_sha256s=checkpoint_sha256s)
     summary = {
         "run_id": run_id,
+        "git_commit_sha": provenance["git_commit_sha"],
+        "git_dirty": provenance["git_dirty"],
+        "checkpoint_sha256s": provenance["checkpoint_sha256s"],
+        "verdict_passed": False,  # Exploratory hunt only; requires Step 3B + blind human review
         "gpu": live_gpu,
         "finished_utc": datetime.now(UTC).isoformat(),
         "target": target,

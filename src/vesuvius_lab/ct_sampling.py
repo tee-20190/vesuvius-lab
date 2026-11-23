@@ -70,6 +70,8 @@ def parse_zarray(text: str | bytes) -> ArraySpec:
         problems.append(f"order {meta.get('order')!r} != 'C'")
     if meta.get("dimension_separator") != "/":
         problems.append(f"dimension_separator {meta.get('dimension_separator')!r} != '/'")
+    if meta.get("fill_value") not in (None, 0):
+        problems.append(f"fill_value {meta.get('fill_value')!r} must be 0 or null")
     shape, chunks = meta.get("shape"), meta.get("chunks")
     if not (isinstance(shape, list) and isinstance(chunks, list) and len(shape) == len(chunks) == 3):
         problems.append(f"shape {shape!r} / chunks {chunks!r} must both be 3D")
@@ -136,7 +138,10 @@ class ChunkedVolume:
         self._seen: dict[ChunkIndex, tuple[int, str]] = {}
         self._lock = threading.Lock()
         self._cache_lock = threading.RLock()
-        self._chunk_bytes = int(np.prod(spec.chunks))
+        self._chunk_bytes = int(np.prod(spec.chunks, dtype=np.int64))
+        bind_size = getattr(self._fetch, "bind_expected_chunk_bytes", None)
+        if callable(bind_size):
+            bind_size(self._chunk_bytes)
         self._grid = _spec_grid(spec)
         self._ram_hits = 0
         self._prefetch_ram_hits = 0
@@ -420,16 +425,31 @@ class ChunkedVolume:
 
 
 class _DiskCachedFetcher:
-    """Thread-safe atomic on-disk chunk cache with single-flight per-key locking."""
+    """Thread-safe atomic on-disk chunk cache with SHA-256 verification and single-flight locking."""
 
     def __init__(
-        self, fetch: ChunkFetcher, cache_dir: Path, *, array_uri: str, zarray_sha256: str
+        self,
+        fetch: ChunkFetcher,
+        cache_dir: Path,
+        *,
+        array_uri: str,
+        zarray_sha256: str,
+        expected_chunk_bytes: int | None = None,
+        absent_ttl_seconds: float | None = 3600.0,
+        verify_sha256: bool = True,
     ) -> None:
         identity = json.dumps([array_uri.rstrip("/"), zarray_sha256], separators=(",", ":")).encode()
         self._fetch = fetch
         self.cache_dir = Path(cache_dir) / hashlib.sha256(identity).hexdigest()
+        self._expected_chunk_bytes = int(expected_chunk_bytes) if expected_chunk_bytes is not None else None
+        self._absent_ttl_seconds = float(absent_ttl_seconds) if absent_ttl_seconds is not None else None
+        self._verify_sha256 = bool(verify_sha256)
         self._locks_guard = threading.Lock()
         self._key_locks: dict[ChunkIndex, list[Any]] = {}
+
+    def bind_expected_chunk_bytes(self, nbytes: int) -> None:
+        if self._expected_chunk_bytes is None:
+            self._expected_chunk_bytes = int(nbytes)
 
     def _acquire_key_lock(self, index: ChunkIndex) -> threading.Lock:
         with self._locks_guard:
@@ -451,14 +471,57 @@ class _DiskCachedFetcher:
                 if entry[1] <= 0:
                     del self._key_locks[index]
 
-    def _paths(self, index: ChunkIndex) -> tuple[Path, Path]:
+    def _paths(self, index: ChunkIndex) -> tuple[Path, Path, Path]:
         path = self.cache_dir / str(index[0]) / str(index[1]) / str(index[2])
         marker = path.with_name(path.name + ".absent")
-        return path, marker
+        sha_path = path.with_name(path.name + ".sha256")
+        return path, marker, sha_path
+
+    def _is_fresh_absent(self, marker: Path) -> bool:
+        if not marker.is_file():
+            return False
+        if self._absent_ttl_seconds is None:
+            return True
+        if self._absent_ttl_seconds <= 0.0:
+            return False
+        try:
+            age = time.time() - marker.stat().st_mtime
+        except OSError:
+            return False
+        return age < self._absent_ttl_seconds
+
+    @staticmethod
+    def _read_bytes_retry(target: Path, *, attempts: int = 8) -> bytes:
+        for attempt in range(attempts):
+            try:
+                return target.read_bytes()
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+        raise RuntimeError(f"Unreachable read retry state for {target}")  # pragma: no cover
+
+    def _read_verified_disk_chunk(self, path: Path, sha_path: Path) -> bytes | None:
+        if not path.is_file():
+            return None
+        try:
+            data = self._read_bytes_retry(path)
+        except FileNotFoundError:
+            return None
+        if self._expected_chunk_bytes is not None and len(data) != self._expected_chunk_bytes:
+            return None
+        if self._verify_sha256 and sha_path.is_file():
+            try:
+                expected = self._read_bytes_retry(sha_path).decode("ascii").strip().lower()
+            except (FileNotFoundError, UnicodeDecodeError):
+                return None
+            if len(expected) == 64 and hashlib.sha256(data).hexdigest() != expected:
+                return None
+        return data
 
     def is_cached(self, index: ChunkIndex) -> bool:
-        path, marker = self._paths(index)
-        return path.is_file() or marker.is_file()
+        path, marker, sha_path = self._paths(index)
+        return (self._read_verified_disk_chunk(path, sha_path) is not None) or self._is_fresh_absent(marker)
 
     def _atomic_write_bytes(self, target: Path, data: bytes, *, prefix: str) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -468,12 +531,17 @@ class _DiskCachedFetcher:
                 partial = Path(stream.name)
                 if data:
                     stream.write(data)
-            try:
-                partial.replace(target)
-            except PermissionError:
-                if target.is_file():
-                    partial.unlink(missing_ok=True)
-                else:
+            for attempt in range(8):
+                try:
+                    partial.replace(target)
+                    return
+                except PermissionError:
+                    if attempt + 1 < 8:
+                        time.sleep(0.005 * (attempt + 1))
+                        continue
+                    if target.is_file():
+                        partial.unlink(missing_ok=True)
+                        return
                     raise
         except BaseException:
             if partial is not None:
@@ -481,34 +549,57 @@ class _DiskCachedFetcher:
             raise
 
     def fetch_with_source(self, index: ChunkIndex) -> tuple[bytes | None, str]:
-        path, marker = self._paths(index)
-        if path.is_file():
-            return path.read_bytes(), "disk"
-        if marker.is_file():
-            return None, "disk"
+        path, marker, sha_path = self._paths(index)
+        try:
+            cached = self._read_verified_disk_chunk(path, sha_path)
+            if cached is not None:
+                return cached, "disk"
+            if not path.is_file() and self._is_fresh_absent(marker):
+                return None, "disk"
+        except PermissionError:
+            pass
 
         lock = self._acquire_key_lock(index)
         try:
+            cached = self._read_verified_disk_chunk(path, sha_path)
+            if cached is not None:
+                return cached, "disk"
             if path.is_file():
-                return path.read_bytes(), "disk"
-            if marker.is_file():
+                # Corrupt/truncated cached file: evict cleanly before re-fetching from upstream
+                path.unlink(missing_ok=True)
+                sha_path.unlink(missing_ok=True)
+            if self._is_fresh_absent(marker):
                 return None, "disk"
             raw = self._fetch(index)
             if raw is None:
-                self._atomic_write_bytes(marker, b"", prefix=f".{index[2]}.absent.tmp.")
-            else:
-                self._atomic_write_bytes(path, raw, prefix=f".{index[2]}.tmp.")
+                if self._absent_ttl_seconds is None or self._absent_ttl_seconds > 0.0:
+                    self._atomic_write_bytes(marker, b"", prefix=f".{index[2]}.absent.tmp.")
+                return None, "remote"
+            if self._expected_chunk_bytes is not None and len(raw) != self._expected_chunk_bytes:
+                raise VolumeError(
+                    f"chunk {index} holds {len(raw)} bytes, expected {self._expected_chunk_bytes}; "
+                    "refusing to cache truncated or invalid payload"
+                )
+            if self._verify_sha256:
+                digest_bytes = hashlib.sha256(raw).hexdigest().encode("ascii")
+                self._atomic_write_bytes(sha_path, digest_bytes, prefix=f".{index[2]}.sha256.tmp.")
+            self._atomic_write_bytes(path, raw, prefix=f".{index[2]}.tmp.")
+            marker.unlink(missing_ok=True)
             return raw, "remote"
         finally:
             self._release_key_lock(index, lock)
 
     def warm_to_disk(self, index: ChunkIndex) -> tuple[str, int, bool]:
         """Ensure chunk is cached on disk without retaining its payload in RAM."""
-        path, marker = self._paths(index)
-        if path.is_file():
-            return "disk", path.stat().st_size, False
-        if marker.is_file():
-            return "disk", 0, True
+        path, marker, sha_path = self._paths(index)
+        try:
+            cached = self._read_verified_disk_chunk(path, sha_path)
+            if cached is not None:
+                return "disk", len(cached), False
+            if not path.is_file() and self._is_fresh_absent(marker):
+                return "disk", 0, True
+        except PermissionError:
+            pass
         raw, source = self.fetch_with_source(index)
         if raw is None:
             return source, 0, True
@@ -525,10 +616,25 @@ class _DiskCachedFetcher:
 
 
 def disk_cached(
-    fetch: ChunkFetcher, cache_dir: Path, *, array_uri: str, zarray_sha256: str
+    fetch: ChunkFetcher,
+    cache_dir: Path,
+    *,
+    array_uri: str,
+    zarray_sha256: str,
+    expected_chunk_bytes: int | None = None,
+    absent_ttl_seconds: float | None = 3600.0,
+    verify_sha256: bool = True,
 ) -> ChunkFetcher:
     """A level's URI and raw metadata digest namespace both present and absent chunk records."""
-    return _DiskCachedFetcher(fetch, cache_dir, array_uri=array_uri, zarray_sha256=zarray_sha256)
+    return _DiskCachedFetcher(
+        fetch,
+        cache_dir,
+        array_uri=array_uri,
+        zarray_sha256=zarray_sha256,
+        expected_chunk_bytes=expected_chunk_bytes,
+        absent_ttl_seconds=absent_ttl_seconds,
+        verify_sha256=verify_sha256,
+    )
 
 
 def _s3_uri_to_https_base(array_uri: str, storage_options: dict[str, Any]) -> str | None:
@@ -816,7 +922,13 @@ def open_s3_volume(
             close_fn()
         raise VolumeError(f"{array_uri}: array is {spec}, the pre-declared layout is {expected}")
     if cache_dir is not None:
-        fetch = disk_cached(fetch, cache_dir, array_uri=array_uri, zarray_sha256=digest)
+        fetch = disk_cached(
+            fetch,
+            cache_dir,
+            array_uri=array_uri,
+            zarray_sha256=digest,
+            expected_chunk_bytes=int(np.prod(spec.chunks, dtype=np.int64)),
+        )
     return ChunkedVolume(spec, fetch, **opts)
 
 

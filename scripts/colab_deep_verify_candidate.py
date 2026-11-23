@@ -48,6 +48,7 @@ try:
         benchmark,
         deep_verify,
         diverse_models,
+        hunt_state,
         hunter,
         storage,
         tifxyz,
@@ -454,10 +455,13 @@ def main(argv: list[str] | None = None) -> int:
     model_args = argparse.Namespace(patch_size=None, allow_unexpected_keys=False, amp="auto")
 
     unet_models: dict[str, dict[str, Any]] = {}
+    checkpoint_sha256s: dict[str, str] = {}
     for name in deep_verify.UNET_VERIFICATION_MODELS:
         if name not in models:
             continue
-        ck = baseline.fetch_checkpoint(name, bench_manifest["checkpoints"][name], ckpt_dir)
+        ck_spec = bench_manifest["checkpoints"][name]
+        ck = baseline.fetch_checkpoint(name, ck_spec, ckpt_dir)
+        checkpoint_sha256s[name] = str(ck_spec.get("sha256") or deep_verify.sha256_file(ck))
         entry = baseline.load_model(name, ck, bench_manifest, model_args, device)
         entry["batch_size"] = max(1, min(32, (8 * 384 * 384) // entry["patch_size"] ** 2))
         entry["predict_t1"] = _make_unet_predict_tta(entry, device, tta=1)
@@ -467,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     hecate_model = None
     if "hecate_9_6um" in models:
         spec = diverse_models.get_model_spec(div_reg, "hecate_9_6um")
+        checkpoint_sha256s["hecate_9_6um"] = str(spec["sha256"])
         hecate_model = diverse_models.load_hecate(
             diverse_models.fetch_verified_checkpoint(spec, ckpt_dir / "hecate"), device=device
         )
@@ -474,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     v8in_model = None
     if "ink_8um_v8in" in models:
         spec = diverse_models.get_model_spec(div_reg, "ink_8um_v8in")
+        checkpoint_sha256s["ink_8um_v8in"] = str(spec["sha256"])
         v8in_model = diverse_models.load_v8in(
             diverse_models.fetch_verified_checkpoint(spec, ckpt_dir / "v8in"), device=device
         )
@@ -483,6 +489,7 @@ def main(argv: list[str] | None = None) -> int:
         spec = diverse_models.get_model_spec(
             div_reg, "studio_softloss_20261023", allow_optional_verifiers=True
         )
+        checkpoint_sha256s["studio_softloss_20261023"] = str(spec["sha256"])
         studio_model = diverse_models.load_studio_softloss(
             diverse_models.fetch_verified_checkpoint(spec, ckpt_dir / "studio_softloss"), device=device
         )
@@ -638,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
         use_models: list[str],
         tta: int,
         run_opposite: bool = True,
-    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], np.ndarray]:
         fwd_out: dict[str, np.ndarray] = {}
         opp_out: dict[str, np.ndarray] = {}
         sub24_clean = sub24.copy()
@@ -663,8 +670,9 @@ def main(argv: list[str] | None = None) -> int:
             if run_opposite:
                 opp_out[mname] = maps["reverse"]
 
+        common_support = np.asarray(valid_2d, dtype=bool).copy()
         if "hecate_9_6um" in use_models and hecate_model is not None:
-            fwd_out["hecate_9_6um"], _ = diverse_models.predict_hecate(
+            fwd_out["hecate_9_6um"], hc_cov_f = diverse_models.predict_hecate(
                 hecate_model,
                 sub24_clean,
                 src_spacing_um=um,
@@ -676,8 +684,9 @@ def main(argv: list[str] | None = None) -> int:
                 precision="bf16",
                 tta=tta,
             )
+            common_support &= np.asarray(hc_cov_f, dtype=bool)
             if run_opposite:
-                opp_out["hecate_9_6um"], _ = diverse_models.predict_hecate(
+                opp_out["hecate_9_6um"], hc_cov_r = diverse_models.predict_hecate(
                     hecate_model,
                     sub24_clean,
                     src_spacing_um=um,
@@ -689,9 +698,10 @@ def main(argv: list[str] | None = None) -> int:
                     precision="bf16",
                     tta=tta,
                 )
+                common_support &= np.asarray(hc_cov_r, dtype=bool)
 
         if "ink_8um_v8in" in use_models and v8in_model is not None:
-            fwd_out["ink_8um_v8in"], _ = diverse_models.predict_v8in(
+            fwd_out["ink_8um_v8in"], v8_cov_f = diverse_models.predict_v8in(
                 v8in_model,
                 sub24_clean,
                 valid_mask=valid_2d,
@@ -701,8 +711,9 @@ def main(argv: list[str] | None = None) -> int:
                 batch_size=args.v8in_batch_size,
                 tta=tta,
             )
+            common_support &= np.asarray(v8_cov_f, dtype=bool)
             if run_opposite:
-                opp_out["ink_8um_v8in"], _ = diverse_models.predict_v8in(
+                opp_out["ink_8um_v8in"], v8_cov_r = diverse_models.predict_v8in(
                     v8in_model,
                     sub24_clean,
                     valid_mask=valid_2d,
@@ -712,9 +723,10 @@ def main(argv: list[str] | None = None) -> int:
                     batch_size=args.v8in_batch_size,
                     tta=tta,
                 )
+                common_support &= np.asarray(v8_cov_r, dtype=bool)
 
         if "studio_softloss_20261023" in use_models and studio_model is not None:
-            fwd_out["studio_softloss_20261023"], _ = diverse_models.predict_studio_softloss(
+            fwd_out["studio_softloss_20261023"], st_cov_f = diverse_models.predict_studio_softloss(
                 studio_model,
                 sub24_clean,
                 valid_mask=valid_2d,
@@ -725,8 +737,9 @@ def main(argv: list[str] | None = None) -> int:
                 precision="bf16",
                 tta=tta,
             )
+            common_support &= np.asarray(st_cov_f, dtype=bool)
             if run_opposite:
-                opp_out["studio_softloss_20261023"], _ = diverse_models.predict_studio_softloss(
+                opp_out["studio_softloss_20261023"], st_cov_r = diverse_models.predict_studio_softloss(
                     studio_model,
                     sub24_clean,
                     valid_mask=valid_2d,
@@ -737,7 +750,8 @@ def main(argv: list[str] | None = None) -> int:
                     precision="bf16",
                     tta=tta,
                 )
-        return fwd_out, opp_out
+                common_support &= np.asarray(st_cov_r, dtype=bool)
+        return fwd_out, opp_out, common_support
 
     def _to_families(maps: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
@@ -768,15 +782,15 @@ def main(argv: list[str] | None = None) -> int:
         sub24, meas24 = _extract_shift_window(band_stacks, band_measured, depth_plan, shift)
         valid_s = roi_patch.valid & meas24.all(axis=0)
         is_off = shift in off_shifts
-        f_maps, o_maps = _run_models_on_sub24(
+        f_maps, o_maps, sweep_support = _run_models_on_sub24(
             sub24, valid_s, roi_papyrus, use_models=sweep_models, tta=1, run_opposite=True
         )
         pt = deep_verify.summarize_depth_point(
             shift,
             is_off,
             ct_mid=sub24[12],
-            valid_mask=valid_s,
-            papyrus_mask=roi_papyrus,
+            valid_mask=sweep_support,
+            papyrus_mask=roi_papyrus & sweep_support,
             face_maps=_to_families(f_maps),
             opp_maps=_to_families(o_maps),
         )
@@ -822,15 +836,18 @@ def main(argv: list[str] | None = None) -> int:
     if not peak_papyrus.any():
         peak_papyrus = roi_papyrus.copy()
 
-    fwd_models, opp_models = _run_models_on_sub24(
+    fwd_models, opp_models, peak_support = _run_models_on_sub24(
         peak_sub24, peak_valid, peak_papyrus, use_models=models, tta=int(args.tta), run_opposite=True
     )
+    peak_papyrus = peak_papyrus & peak_support
 
     off_sub24, off_meas24 = _extract_shift_window(band_stacks, band_measured, depth_plan, best_off_shift)
     off_valid = roi_patch.valid & off_meas24.all(axis=0)
-    off_models, _ = _run_models_on_sub24(
+    off_models, _, off_support = _run_models_on_sub24(
         off_sub24, off_valid, peak_papyrus, use_models=models, tta=int(args.tta), run_opposite=False
     )
+    if (peak_papyrus & off_support).any():
+        peak_papyrus = peak_papyrus & off_support
 
     mm = deep_verify.compute_multimodel_summary(
         fwd_models, opp_models, off_models, peak_papyrus, pixel_size_um=um
@@ -1012,8 +1029,14 @@ def main(argv: list[str] | None = None) -> int:
     # 9. Write final summary.json (keeping blind_key strictly separate!)
     ct_io_summary = ct.stats()
     ct.close()
+    provenance = hunt_state.collect_run_provenance(checkpoint_sha256s=checkpoint_sha256s)
     summary = {
         "run_id": run_id,
+        "git_commit_sha": provenance["git_commit_sha"],
+        "git_dirty": provenance["git_dirty"],
+        "checkpoint_sha256s": provenance["checkpoint_sha256s"],
+        "verdict_passed": False,  # Depth control automated; full verdict requires blind human review
+        "depth_control_passed": bool(depth_analysis["depth_control_passed"]),
         "mode": "step3b_deep_verify",
         "gpu": live_gpu,
         "wall_seconds": round(time.perf_counter() - t_wall, 1),

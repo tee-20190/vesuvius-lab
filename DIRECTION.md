@@ -10,7 +10,7 @@
 
 **Uncover real, papyrologist-verified ancient Greek/Latin text inside unopened 79 AD Herculaneum scrolls — and solve the cross-scroll generalization & automated 3D unwrapping bottlenecks at prize-winning open-source quality.**
 
-This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DISCOVERYBREAKTHROUGH`) into **3D volumetric synchrotron micro-CT unwrapping and micro-topography ("crackle") ink detection** — running cloud-first on AWS Open Data OME-Zarr (`s3://vesuvius-challenge-open-data`) and Blackwell 95 GB GPUs, with zero local `C:` disk sprawl.
+This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DISCOVERYBREAKTHROUGH`) into **3D volumetric synchrotron micro-CT unwrapping and micro-topography ("crackle") ink detection** — running cloud-first on AWS Open Data OME-Zarr (`s3://vesuvius-challenge-open-data`) and Google Colab Pro+ GPUs (**NVIDIA L4 24 GB** for daily validation/hunting and **Blackwell 95 GB** when allocated), with zero local `C:` disk sprawl.
 
 ---
 
@@ -52,14 +52,17 @@ This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DIS
    - **Target:** Ship clean, reproducible open-source tooling, automated surface-tracing improvements, or generalist cross-scroll ink-detection benchmarks/weights integrated with `ScrollPrize/villa` (`vesuvius` + `VC3D`).
    - **Role:** Fastest concrete external feedback loop + non-dilutive monthly cash milestone while pushing toward First Letters and Grand Prize.
 
-3. **Track 3 — 2027 Grand Prize (`$1,000,000` total: `$800k / $100k / $50k / $50k`; Deadline `2027-06-25`):**
+3. **Track 3 — Title Prize (`$50,000` on `PHerc. Paris. 4` / Scroll 1):**
+   - **Target:** Uncover and verify the work's title / end-title (*subscriptio*) inside `PHerc. Paris. 4`, 100% programmatically from synchrotron micro-CT data with open-source code and reproducible provenance.
+
+4. **Track 4 — 2027 Grand Prize (`$1,000,000` total: `$800k / $100k / $50k / $50k`; Deadline `2027-06-25`):**
    - **Target:** Fully digitally unroll and read a complete eligible scroll with **`<= 8 hours` of human input**, **`>= 70%` letter-by-letter legibility** per counted column, 100% programmatic from CT data, permissive open-source release.
    - **Eligible scroll volumes (13), verified `2026-11-21` (`GRAND_PRIZE_ELIGIBLE_VOLUMES`):** the 11 scrolls marked "yes" above through the same volumes, plus `PHerc0211` `20250821151803` (`9.362 um` / `113 keV`) and `PHerc1447` `20250521151220` (`8.640 um` / `116 keV`).
    - **No higher-resolution data:** nothing derived from a higher-resolution scan of the submitted scroll may be used, so the `2.403 um` `PHerc1203` volume is off-limits for a `PHerc1203` Grand Prize entry.
 
 ---
 
-## Disciplined Execution Phases
+## Disciplined Execution Phases (Status: `2026-11-23`)
 
 ### Phase 0 — Day-1 Cloud-First Verification (Hours 0–48)
 - [x] Initialize clean git repo (`C:\dev\projects\active\vesuvius`) + heavy data root (`D:\vesuvius_data`).
@@ -67,18 +70,17 @@ This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DIS
 - [x] Stream real OME-Zarr multiscale cross-section slices from an eligible unread scroll (`PHerc0125`) directly to `D:\vesuvius_data\slices\` without downloading the full volume.
 - [x] Review official `ScrollPrize/villa` codebase (`vesuvius/ink_detection` + `VC3D` + Hugging Face `scrollprize` & community SOTA checkpoints: `argus-v3`, `argus-v3-ik-clean`, `reader-v3`) and verify exact unclaimed First Letters scroll statuses on `scrollprize.org/prizes` & `/winners` (`2026-11-21`).
 
-### Phase 1 — Baseline Reproduction & Cross-Scroll Holdout Benchmark (Days 3–14)
-- [x] Freeze the sealed cross-scroll holdout **`cross_scroll_v2`** (`configs/benchmarks/cross_scroll_v2/manifest.json` + SHA-256 `FREEZE.json`, superseding `cross_scroll_v1` prior to any GPU scoring; checked by `uv run vesuvius-lab freeze-verify configs/benchmarks/cross_scroll_v2 --check-catalog`):
-  - **Quantitative benchmark tier:** `PHerc0841` native `9.366 um` / `113 keV`, 3 segments (pinned S3 chunk + label inventories), scored against team ink labels (`registration=transferred`, `annotated_on=unknown`; pixel AUC, bAcc@0.5, descriptive best Dice, descriptive background at 80% recall, reversed-depth AUC).
-  - **Qualitative blind-reproduction tier:** the claimed First Letters segments of `PHerc0343` (same-scroll fragment `PHerc0343P` inherited/trained exposure documented; qualitative pipeline reproduction only), `PHerc0211`, and `PHerc0306B` (no labels, blinded visual review only).
-  - **Pinned checkpoints:** `scrollprize/ink_9um`, `domenicor046/reader-v3`, `ruiconte/argus-v3`, `l1t-w1n/argus-v3-ik-clean` (Hugging Face revision, SHA-256, and verified training-ledger provenance).
-- [ ] Run pre-holdout Villa activation parity & deterministic replay gate (`scripts/colab_villa_parity_check.py`) on Google Colab Pro+ Blackwell against pinned `ScrollPrize/villa@c8f3ba45` before touching any held-out segment.
-- [ ] Run the sealed `cross_scroll_v2` baselines on Google Colab Pro+ Blackwell with `scripts/colab_blackwell_baseline.py` (pure PyTorch, streams from AWS S3 `us-east-1`, verifies frozen S3 content inventories and `--parity-receipt`; reversed-depth, shifted-Z controls, and unlabeled blinded-review panels). Runner hardened and unit-tested; **not yet run on GPU**.
-- [ ] Build a true off-sheet negative control. The public surface volumes are only 28–31 layers deep, so a shifted 17-layer window still contains the surface (`off_sheet: false`); INVARIANTS rule 5(b) needs a surface volume re-rendered away from the sheet.
+### Phase 1 — Baseline Reproduction, Parity & Pre-Registered End-to-End Validation (Active)
+- [x] Freeze & run sealed **`cross_scroll_v2`** on Google Colab (`PHerc0841` 3 segments; `argus_v3`, `argus_v3_ik_clean`, `reader_v3`, `ink_9um` — verified `r = 0.999995` parity against official AWS S3 `argus-v3` renders; zero-exposure Family A U-Net reaches `0.85–0.92` aligned AUC vs `0.52–0.56` reversed).
+- [x] Run Step 1 live HerculeX surface-fitting & air-gap control benchmark on `PHerc0139 w040`, plus pooled direct-HTTPS S3 chunk prefetching (`36–40 ch/s` / `~80 MB/s`) and vectorized CUDA trilinear sampling (`10x` speedup on L4).
+- [x] Independent audit & scientific reset (`2026-11-23`): closed ranker symmetric-noise & delamination/recto-fiber cloud false positives (`hunter.py` now scores random two-face blobs `< 15/100` and single-sided `120–300 px` clouds `< 15/100`), fixed `v8-in` 3-px border erosion & dropped coverage masks across all runners, hardened `ct_sampling.py` disk cache with SHA-256 integrity & `.absent` TTL, and built a 5-min real-GPU parity suite (`scripts/colab_gpu_parity_check.py`).
+- [ ] Run the 5-min real-GPU parity suite (`scripts/colab_gpu_parity_check.py`) on Colab L4 verifying CUDA vs CPU CT sampling and upstream vs port parity for `hecate_9_6um`, `ink_8um_v8in`, and `studio_softloss_20261023`.
+- [ ] Run pre-registered **`PHerc0841 U5` dense HerculeX-vs-published + sparse label + dual blind-reader validation** (`configs/evals/pherc0841_u5_blind_retrieval_spec.json`, zero-exposure Family A U-Net primary, reusing archived `3,374`-piece HerculeX `U5` export) BEFORE touching untouched sealed holdout `PHerc1447` (`cross_scroll_v3`) or scaling unread-scroll hunts.
 - [x] Inspect existing precomputed `surface-prediction-zarr` layers (`surface-m7-L0-th0.2.zarr`) across all 19 eligible unread scrolls (`D:\vesuvius_data\slices\unclaimed_19_first_letters_contact_sheet.png`) to rank scroll scan quality, wrap separation, and crush severity (`#1 PHerc1203` jackpot band `z0 = 9,000–14,500`, `#2 PHerc0813`, `#3 PHerc0358`, `#4 PHerc0191`).
 
-### Phase 2 — First Monthly Prize / First Letters Push (Days 15–60)
-- [ ] Target **one concrete bottleneck** where cross-model iteration + Blackwell compute can beat baseline cleanly:
-  - **Option A (Generalist Cross-Scroll Ink):** Domain-invariant 3D micro-topography / multi-scale surface-crackle representations + physics/deformation augmentation beating `reader-v3` on sealed leave-one-scroll-out validation, then run blind inference on top clean wraps of an unclaimed eligible scroll.
-  - **Option B (Automated Wrapping / Sheet-Tracing Bridge):** Automated ML bridge-repair across crushed/fused papyrus zones in `VC3D` / winding-field pipelines, cutting human tracing hours toward the `<= 8h` Grand Prize bar.
-- [ ] Require blind multi-model visual verification (and zero papyrological hallucination) before submitting any Monthly Progress or First Letters entry.
+### Phase 2 — First Monthly Prize / First Letters Push (Gated on Phase 1 Decision Rule)
+- [ ] Execute the pre-registered Phase 1 branching decision:
+  - **PASS:** Freeze `cross_scroll_v3` on untouched `PHerc1447 U4` and scale verified zero-exposure hunting across unclaimed First Letters scrolls (`PHerc0846A`, `PHerc0175A`, `PHerc1203`, etc.).
+  - **FAIL on dense surface recovery:** Halt unread-scroll hunting and pivot directly to `surface-prediction-zarr` / surface-aware fine-tuning (fixing the true bottleneck first).
+  - **PASS dense/P1, FAIL ranker:** Iterate candidate ranking on `PHerc0841 U5` and confirm on sealed `PHerc1447` before scaling.
+- [ ] Require blind multi-model visual verification (and zero papyrological hallucination) before submitting any Monthly Progress, Title, or First Letters entry.

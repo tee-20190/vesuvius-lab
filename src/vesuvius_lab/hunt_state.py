@@ -342,15 +342,23 @@ def find_system_nvrtc(
     return None
 
 
+def _canonical_nvrtc_soname(target_name: str) -> str:
+    """Return the single canonical soname required by HerculeX ``gpu_library()``."""
+    m_builtins = re.match(r"^(libnvrtc-builtins\.so\.\d+\.\d+)", target_name)
+    if m_builtins:
+        return m_builtins.group(1)
+    m_nvrtc = re.match(r"^(libnvrtc\.so\.\d+)", target_name)
+    if m_nvrtc:
+        return m_nvrtc.group(1)
+    return target_name
+
+
 def _nvrtc_sonames(target_name: str) -> list[str]:
     """Return canonical symlink names (full filename + soname) for an NVRTC shared library."""
     names = [target_name]
-    m_builtins = re.match(r"^(libnvrtc-builtins\.so\.\d+\.\d+)", target_name)
-    if m_builtins and m_builtins.group(1) not in names:
-        names.append(m_builtins.group(1))
-    m_nvrtc = re.match(r"^(libnvrtc\.so\.\d+)", target_name)
-    if m_nvrtc and m_nvrtc.group(1) not in names:
-        names.append(m_nvrtc.group(1))
+    canonical = _canonical_nvrtc_soname(target_name)
+    if canonical not in names:
+        names.append(canonical)
     return names
 
 
@@ -362,11 +370,11 @@ def align_herculex_nvrtc_to_system(
     """Symlink HerculeX's venv wheel ``libnvrtc``/``builtins`` to the host CUDA driver's libraries.
 
     On Colab L4 runtimes (Driver 580 / CUDA 13.0), HerculeX's locked ``nvidia-cuda-nvrtc 13.2`` /
-    ``nvidia-cu13`` wheels emit PTX newer than Driver 580 accepts
-    (``CUDA_ERROR_UNSUPPORTED_PTX_VERSION`` / ``the CUDA driver refused the compiled kernel``).
-    Only modifies files inside ``<herculex_root>/runtime/python/**/nvidia/{cu13,cuda_nvrtc}/lib/``,
-    backing up original wheel files as ``*.wheel.bak`` before symlinking to matching system CUDA
-    libs and creating required soname symlinks (e.g. ``libnvrtc-builtins.so.13.0``).
+    ``nvidia-cu13`` wheels emit PTX newer than Driver 580 accepts. Moves wheel binaries out of
+    ``lib/`` into a sibling ``.nvrtc_wheel_backup/`` directory (never leaving ``*.wheel.bak`` or
+    duplicate ``libnvrtc*.so.*`` files inside ``lib/``, which breaks HerculeX's ``gpu_library()``
+    glob!) and leaves ONLY the clean canonical soname symlinks (``libnvrtc.so.<maj>`` and
+    ``libnvrtc-builtins.so.<maj>.<min>``).
     """
     hx_root = Path(herculex_root)
     venv_root = hx_root / "runtime" / "python"
@@ -392,37 +400,83 @@ def align_herculex_nvrtc_to_system(
         return {"applied": False, "reason": "No matching system libnvrtc + libnvrtc-builtins found"}
     sys_nvrtc, sys_builtins = sys_pair
     linked: list[dict[str, str]] = []
+    backup_dirs: list[str] = []
     for lib_dir in lib_dirs:
+        backup_dir = lib_dir.parent / ".nvrtc_wheel_backup"
+        backup_dirs.append(str(backup_dir))
         for pattern, target in (
             ("libnvrtc.so.*", sys_nvrtc),
             ("libnvrtc-builtins.so.*", sys_builtins),
         ):
-            existing = [
-                p
-                for p in sorted(lib_dir.glob(pattern))
-                if not p.name.endswith(".wheel.bak")
-            ]
-            # Replace every existing wheel library/symlink and ensure the system soname(s) exist
-            desired_paths: dict[Path, None] = {p: None for p in existing}
-            for sname in _nvrtc_sonames(target.name):
-                desired_paths[lib_dir / sname] = None
-            for item in desired_paths:
-                if item.is_symlink() and item.resolve() == target:
+            canonical_name = _canonical_nvrtc_soname(target.name)
+            canonical_path = lib_dir / canonical_name
+            for existing in sorted(lib_dir.glob(pattern)):
+                if existing == canonical_path and existing.is_symlink() and existing.resolve() == target:
                     continue
-                backup = item.with_name(item.name + ".wheel.bak")
-                if item.exists() or item.is_symlink():
-                    if not backup.exists() and not item.is_symlink():
-                        item.rename(backup)
+                if existing.is_symlink():
+                    existing.unlink()
+                elif existing.is_file():
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    dest = backup_dir / existing.name
+                    if dest.exists():
+                        existing.unlink()
                     else:
-                        item.unlink()
-                item.symlink_to(target)
-                linked.append({"link": str(item), "target": str(target)})
+                        existing.rename(dest)
+            if not (canonical_path.is_symlink() and canonical_path.resolve() == target):
+                if canonical_path.exists() or canonical_path.is_symlink():
+                    canonical_path.unlink()
+                canonical_path.symlink_to(target)
+                linked.append({"link": str(canonical_path), "target": str(target)})
     return {
         "applied": bool(linked),
         "system_nvrtc": str(sys_nvrtc),
         "system_builtins": str(sys_builtins),
         "lib_dirs": [str(d) for d in lib_dirs],
+        "backup_dirs": backup_dirs,
         "links": linked,
+    }
+
+
+def collect_run_provenance(
+    repo_root: Path | None = None,
+    *,
+    checkpoint_sha256s: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Capture exact git commit SHA, dirty-tree flag, and verified checkpoint SHA-256 digests."""
+    import subprocess
+
+    cwd = str(Path(repo_root).resolve()) if repo_root is not None else str(Path(__file__).resolve().parents[2])
+    commit_sha = "unknown"
+    git_dirty: bool | None = None
+    try:
+        r_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r_head.returncode == 0 and r_head.stdout.strip():
+            commit_sha = r_head.stdout.strip()
+        r_stat = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r_stat.returncode == 0:
+            git_dirty = bool(r_stat.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {
+        "git_commit_sha": commit_sha,
+        "git_dirty": git_dirty,
+        "checkpoint_sha256s": {
+            str(k): str(v).lower() for k, v in sorted((checkpoint_sha256s or {}).items()) if v
+        },
     }
 
 
