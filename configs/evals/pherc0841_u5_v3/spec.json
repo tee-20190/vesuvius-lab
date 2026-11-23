@@ -1,0 +1,265 @@
+{
+  "spec_id": "pherc0841_u5_blind_retrieval_v3",
+  "created_utc": "2026-11-23T23:28:00Z",
+  "supersedes": "pherc0841_u5_blind_retrieval_v2 (commit 7d41558; retained untouched in git history at configs/evals/pherc0841_u5_blind_retrieval_spec.json)",
+  "purpose": "Pre-registered standalone v3 specification for dense HerculeX-vs-published recovery (D1), all-5-named-patch unique-reference-pixel sparse label check (P1), adversarial+positive ranker controls & pure-blind shortlist recovery (R1), and cryptographically committed dual-reader blind review (B1) on PHerc0841 U5 (rows-0055-0067) prior to spending GPU scoring compute.",
+  "approved_code_commit": "900278cc66eb50b06dfd4f5aa1795f79a70d5018",
+  "approved_code_sha256": {
+    "scripts/colab_blackwell_baseline.py": "d10ff0fb8cf9e414283ff8ddbf63671483d8f91de0aff93c42cc4101e7fb9ee2",
+    "scripts/colab_blind_retrieval_eval.py": "150c82e119a0c517ce96f11e7cdfa825dd2d03e374200c2d947a4f66e22aeb79",
+    "scripts/colab_hunt_scroll.py": "c4e0fbe64f5de5a629b93438f9c73eea1629287862c8ec7a44e608643aceb4ce",
+    "src/vesuvius_lab/benchmark.py": "f1d39916eb8751b88660a46f5675c9ff5b56beef01863d06a0f2acf91e34cfaa",
+    "src/vesuvius_lab/blind_review.py": "8c58164a4c9c89776bbacb730292bb8484985075554f99c933b04b5aaaec8ff0",
+    "src/vesuvius_lab/ct_sampling.py": "38aa33b1d51fc62d609a630ea2499b3af7ac436f303bdbe5143544219a71d2be",
+    "src/vesuvius_lab/deep_verify.py": "5ecffc8cdf217a03c5bc52a7e100937b2233ebe41fb37e3dcc71b54147ddbb00",
+    "src/vesuvius_lab/diverse_models.py": "4feb59feb6eacfd7b50450847187b5c14d3986515736daf54b37777638727995",
+    "src/vesuvius_lab/flat_inference.py": "e0c704d0cf15b877cc9b064bc8b22d3f3748aa552370239736003f6296452353",
+    "src/vesuvius_lab/hunt_state.py": "4c6c95311cd66e843481c2ba17bc7fce1020282cf3300ce98d555b35a4755ee0",
+    "src/vesuvius_lab/hunter.py": "2ed7810f9ca2dadf3f722d3e825b504ac2c126c56e19e6a71f6e22f4286694eb",
+    "src/vesuvius_lab/metrics.py": "ab176ae51a8a6d7b4af60df0e45da7f33ecd030f0511561864089f8d400db4a9",
+    "src/vesuvius_lab/registration.py": "c8719699841818b4bd4d83964e720a4e1b14ace0ea3701405deb76d381571451",
+    "src/vesuvius_lab/retrieval_eval.py": "aab8a0c494ef921af81fe0e30247264f6ed7973bd2b363e6f7308859418983fa",
+    "src/vesuvius_lab/tifxyz.py": "e123c4c0f20575ddc34febc14cd99a0fb087312b1a248747c080160ddfeb832e"
+  },
+  "target": {
+    "scroll_id": "PHerc0841",
+    "volume_id": "20250821151531",
+    "pixel_size_um": 9.366,
+    "unit": "rows-0055-0067",
+    "z_center": 15616,
+    "unit_rows": 12,
+    "u5_z_range": [
+      14208.0,
+      17024.0
+    ],
+    "sealed_holdout_next": "PHerc1447 (cross_scroll_v3 \u2014 strictly blocked by guard_sealed_holdout_scroll until a target-specific committed v3 manifest & spec are frozen after FULL_PASS_FREEZE_PHERC1447)"
+  },
+  "u5_z_range": [
+    14208.0,
+    17024.0
+  ],
+  "reference_manifest": {
+    "path": "configs/benchmarks/cross_scroll_v2/manifest.json",
+    "benchmark_id": "cross_scroll_v2",
+    "freeze_digest": "6d2b3e18d635c9fc62ff9a7899988e250acc98bee41041a9d6b8fc61ca2e16e4"
+  },
+  "protocol": {
+    "normal_convention": "col_cross_row",
+    "pixel_convention": "node",
+    "cohort_sort_order": "locked_core_cm2_desc_then_nominal_desc_then_piece_asc",
+    "max_ref_distance_vox": 8.0,
+    "max_cell_spread": 4.0,
+    "min_piece_area_cm2": 1.0,
+    "min_overlap_piece_area_cm2": 0.1,
+    "max_screen_pieces": 80,
+    "top_k_deep": 10,
+    "rejected_sample_k": 10,
+    "rejected_seed": 20261123,
+    "depth_shifts_vox": [
+      -2,
+      0,
+      2
+    ],
+    "ranker_scorer_version": 4,
+    "support_rule_version": 2,
+    "unique_reference_pixel_selection": "closest_piece_distance_vox_tiebreak_piece_name",
+    "min_matched_px_streaming_filter": 500,
+    "geometry_and_cohort_reconciliation_note": "Recon Top-80 ranked by nominal_readable_cm2 coincides on 54/80 piece IDs with the frozen Stage A cohort order (locked_core_cm2_desc_then_nominal_desc_then_piece_asc). Recon coverage figures (83.24% at 15 vox vs 40.61% at 8 vox) used nearest-node KDTree distance between stride-16 HerculeX nodes and stride-20 reference nodes, whereas runtime D1/P1 uses registration.project_points surface-cell projection at max_ref_distance_vox=8.0 and max_cell_spread=4.0; neither recon figure pre-establishes runtime D1 coverage. To prevent the ~82.27 GiB logical projection allocation implied by retaining full rasters across ~1,918 bbox candidates, Phase 2B runs coarse node-level pre-filtering (min_matched_px=500), streams predictions piece-by-piece into fixed per-reference-segment canvases in StreamingReferenceEvaluator (~2.2 GiB total across the 3 reference segments), and releases per-piece arrays immediately after extracting compact 512x512 panel crops."
+  },
+  "u5_feasibility_grounding": {
+    "audit_source": "pherc0841_u5_feasibility_audit.json (2026-11-23 recon #101; verified by Codex 65c2f48 CPU checks)",
+    "whole_valid_u5_area_cm2": 22.238,
+    "supervised_u5_area_cm2": 2.2058,
+    "supervised_u5_ink_cm2": 0.5178,
+    "supervised_u5_blank_in_patch_cm2": 1.688,
+    "supervised_patches_in_u5": 5,
+    "supervised_patches_total_on_segments": 7,
+    "ink_label_components_ge400px_ge50pct_in_u5": 11,
+    "ink_label_components_ge400px_touching_u5": 13,
+    "u5_1cm2_windows_writing_strict50": 2,
+    "u5_1cm2_windows_blank_strict50": 0,
+    "u5_1cm2_windows_blank_any_sup_ge_10pct": 0,
+    "written_side_blank_fpr_measured_on_scroll": false,
+    "written_side_blank_disclaimer": "PHerc0841 U5 contains 0 strict-50% (and 0 >=10%-supervised) 1 cm^2 blank written-side windows; false-alarm rate on blank written-side papyrus is NOT measured on PHerc0841. Matched opposite/back-face controls reverse the same sampled layer stack (measuring direction sensitivity, not blank written-side papyrus FPR), and 24-layer off-sheet clean-air controls measure off-sheet false-positive rate.",
+    "segments": [
+      {
+        "long_id": "20260220213127-w00",
+        "segment_id": "20260220213127",
+        "native_hw": [
+          4220,
+          4760
+        ],
+        "valid_u5_cm2": 7.333,
+        "supervised_u5_cm2": 1.0138,
+        "ink_u5_cm2": 0.1996,
+        "patches_in_u5": [
+          2
+        ]
+      },
+      {
+        "long_id": "20260220214732-auto_grown_20260220144552896",
+        "segment_id": "20260220214732",
+        "native_hw": [
+          4640,
+          4720
+        ],
+        "valid_u5_cm2": 7.307,
+        "supervised_u5_cm2": 0.4179,
+        "ink_u5_cm2": 0.1321,
+        "patches_in_u5": [
+          2,
+          3
+        ]
+      },
+      {
+        "long_id": "20260221022814-auto_grown_20260220174252405",
+        "segment_id": "20260221022814",
+        "native_hw": [
+          3760,
+          4900
+        ],
+        "valid_u5_cm2": 7.598,
+        "supervised_u5_cm2": 0.7741,
+        "ink_u5_cm2": 0.1861,
+        "patches_in_u5": [
+          1,
+          2
+        ]
+      }
+    ]
+  },
+  "model_exposure_contract": {
+    "primary_zero_exposure_family": "Family A U-Net (argus_v3, argus_v3_ik_clean, unet_family_mean)",
+    "primary_models": [
+      "argus_v3",
+      "argus_v3_ik_clean",
+      "unet_family_mean"
+    ],
+    "quarantined_diagnostics": {
+      "hecate_9_6um": "exposed_dev_diagnostic_only (NEVER used in primary ranking or D1/P1 pass/fail)"
+    },
+    "hard_blocked_models": {
+      "studio_softloss_20261023": "exposed_direct_training_blocked"
+    },
+    "optional_zero_exposure_diagnostic": [
+      "ink_8um_v8in"
+    ],
+    "production_hunt_note": "Production colab_hunt_scroll.py includes Hecate in Stage B by default for unread-scroll cross-family agreement; this U5 specification validates the zero-exposure Family A U-Net configuration."
+  },
+  "archived_published_predictions": {
+    "source_run_id": "cross_scroll_v2-20261122T044936Z",
+    "source_freeze_digest": "6d2b3e18d635c9fc62ff9a7899988e250acc98bee41041a9d6b8fc61ca2e16e4",
+    "source_metrics_sha256": "b5b19d1334634029ff84989e81a173f2aa565df6db4f81fa6578afb07b9931ef",
+    "dtype_scaling": "uint8 / 255.0 (verified r=0.999995 vs AWS S3 official argus-v3 predictions)",
+    "files_sha256": {
+      "PHerc0841_20260220213127_argus_v3_forward.tif": "95e9a83ec46642378b5baccab0b9f88e8fc0c0449ac1a6b3b42e77975f2a0f96",
+      "PHerc0841_20260220213127_argus_v3_ik_clean_forward.tif": "c3ce039902a1eabc94b4575db79d3866836a3fd38bc65e9bbd917a5080964bbb",
+      "PHerc0841_20260220214732_argus_v3_forward.tif": "831f4e655424164d56226b7b252a6dd9baae0bcb17a88dc6ff9228bfe2aa4223",
+      "PHerc0841_20260220214732_argus_v3_ik_clean_forward.tif": "fc43d225d0227de4b70cd26a0f2045fbcc84047ee6c2d9466fbdcd180248e454",
+      "PHerc0841_20260221022814_argus_v3_forward.tif": "f4df2120b96f4e5265e71cf642f86ac2512a369e40ee7f583dc3033e0644d189",
+      "PHerc0841_20260221022814_argus_v3_ik_clean_forward.tif": "9024d7226e6a390063a8192b3d9cd8b24d680cac103918c9b7adedf7e0ade731"
+    }
+  },
+  "pass_fail_criteria": {
+    "D1_dense_herculex_vs_published_u5": {
+      "description": "Main dense validation across all ~22.24 cm^2 of valid U5 reference surface comparing raw zero-exposure HerculeX Family A U-Net predictions against archived Nov 22 published-surface predictions on unique geometrically selected reference pixels.",
+      "models_checked": [
+        "argus_v3_ik_clean",
+        "unet_family_mean"
+      ],
+      "min_whole_u5_sheet_coverage": 0.5,
+      "max_median_sheet_offset_vox": 5.0,
+      "min_dense_pearson_corr_forward": 0.6,
+      "min_dense_corr_forward_minus_reverse": 0.25
+    },
+    "P1_sparse_u5_label_check": {
+      "description": "Sparse pixel-level ground-truth label check over ALL 5 named U5 supervised patches (~2.206 cm^2) using strictly ONE geometrically selected HerculeX observation per unique U5 reference pixel (smallest 3D sheet offset, tie-break ascending piece name). Both pooled U5 and EVERY named patch must pass on every checked model; any missing patch or undefined AUC fails P1.",
+      "models_checked": [
+        "argus_v3_ik_clean",
+        "unet_family_mean"
+      ],
+      "required_patches": [
+        "20260220213127_p2",
+        "20260220214732_p2",
+        "20260220214732_p3",
+        "20260221022814_p1",
+        "20260221022814_p2"
+      ],
+      "unique_reference_pixel_selection": "closest_piece_distance_vox_tiebreak_piece_name",
+      "missing_patch_or_undefined_auc_outcome": "FAIL_P1",
+      "min_u5_supervised_coverage": 0.5,
+      "min_aligned_forward_auc": 0.8,
+      "min_forward_minus_reverse_auc": 0.25,
+      "min_per_patch_coverage": 0.35,
+      "min_per_patch_forward_auc": 0.75,
+      "min_per_patch_forward_minus_reverse_auc": 0.2
+    },
+    "R1_ranker_and_negative_controls": {
+      "description": "Ranker v4 adversarial & positive control suite (two-face blobs, solid & smooth single-sided clouds, 0/45-deg & crossed H+V one-sided fibers, continuous & broken one-sided curved crackle < 15.0; BCE-smoothed synthetic Greek writing >= 30.0 fwd / < 5.0 rev), plus independently human-labeled writing separation & actual promotion recall at score >= 15 (kept strictly separate from published-model proxy positives), pure-blind shortlist recovery at the frozen Top-80 -> Top-10 hunt budget, opposite-face directionality FPR, and measured 24-layer clean-air FPR with minimum pixel support.",
+      "max_ranker_null_score": 15.0,
+      "min_positive_control_score": 30.0,
+      "max_positive_control_reverse_score": 5.0,
+      "promotion_score_cut": 15.0,
+      "min_labeled_writing_windows": 5,
+      "min_opposite_face_windows": 5,
+      "min_window_auroc_writing_vs_opposite_face": 0.8,
+      "min_labeled_writing_promotion_recall": 0.5,
+      "max_opposite_face_false_promotion_rate": 0.1,
+      "max_measured_air_fpr_at_050": 0.05,
+      "min_measured_air_px": 10000,
+      "min_blind_screened_labeled_pieces": 1,
+      "min_blind_shortlist_labeled_windows_promoted": 1,
+      "min_blind_shortlist_labeled_piece_recall": 0.5,
+      "proxy_positives_separated_from_labeled_writing": true,
+      "ranker_development_evidence_note": "Archived PHerc0841/PHerc0306B/PHerc0343/PHerc0211 renders were used as development calibration evidence for ranker v4 morphology thresholds; prospective out-of-sample ranker confirmation belongs to cross_scroll_v3 on PHerc1447."
+    },
+    "B1_fresh_dual_blind_readers": {
+      "description": "Two distinct, independent blind readers scoring >=30 unmarked grayscale whole-U5 panels (eligible positive/negative truth classes only; zero fallback to unsupervised or opposite-face candidates; zero overlays; uniform gray=64 holes; >=400 vox 3D deduplication across positive locations; per-segment coverage across all 3 U5 segments) committed cryptographically to bundle_sha256 in pre_unseal_ballot.json BEFORE opening sealed blind_key.json.",
+      "min_panels": 30,
+      "min_positive_panels": 10,
+      "min_negative_panels": 10,
+      "min_labeled_positive_panels": 3,
+      "min_unique_positive_locations": 10,
+      "required_segments": [
+        "20260220213127-w00",
+        "20260220214732-auto_grown_20260220144552896",
+        "20260221022814-auto_grown_20260220174252405"
+      ],
+      "min_panels_per_segment": 2,
+      "eligible_positive_truth_classes": [
+        "known_writing",
+        "published_writing_window"
+      ],
+      "eligible_negative_truth_classes": [
+        "reversed_face_control",
+        "measured_air_control"
+      ],
+      "score_scale": "0_to_3_integer_per_panel",
+      "positive_score_threshold": 2,
+      "positive_call_rule": "score >= 2 predicts positive_writing; score <= 1 predicts negative_control",
+      "min_readers": 2,
+      "reader_pass_rule": "every_committed_reader_must_meet_accuracy_and_balanced_accuracy",
+      "min_discrimination_accuracy": 0.8,
+      "min_balanced_accuracy": 0.8,
+      "commitment_protocol": "vesuvius-lab retrieval-b1-roster -> retrieval-b1-commit (per reader) -> retrieval-b1-seal BEFORE retrieval-b1-score opens blind_key.json"
+    }
+  },
+  "branching_decisions": {
+    "INVALID_OR_INCOMPLETE_RUN": "Run preflight, comparator files, per-patch inputs, ranker control suite, or committed B1 review provenance was invalid or incomplete: INVALIDATE the run and fix inputs/harness before drawing any scientific conclusion (NEVER conflate with SURFACE_BOTTLENECK or FULL_PASS).",
+    "SURFACE_BOTTLENECK": "Valid run where D1 or P1 failed (raw HerculeX meshes miss whole-U5 sheet coverage/offset, lose dense U-Net ink correlation vs published surfaces, or fail on any of the 5 named U5 supervised patches): STOP blind scroll hunting and fix surface extraction (HerculeX config / VC3D / ThaumatoAnakalyptor / normal refinement).",
+    "RANKER_BOTTLENECK": "Valid run where D1 and all-5-patch P1 passed, but R1 failed (adversarial/positive ranker controls, labeled writing AUROC or promotion recall at cutoff 15, pure-blind shortlist recovery at Top-80->Top-10 budget, opposite-face FPR, or measured clean-air FPR): keep HerculeX and iterate strictly on candidate ranking/shortlisting.",
+    "PENDING_B1_DUAL_BLIND_REVIEW": "Valid automated run where D1, all-5-patch P1, and R1 all passed and a qualifying >=30-panel unmarked review bundle was sealed, awaiting two distinct committed blind reader responses prior to unsealing blind_key.json.",
+    "BLIND_LEGIBILITY_FAIL": "Valid run where D1, P1, and R1 passed automatically, but committed dual blind readers failed the >=0.80 accuracy / >=0.80 balanced-accuracy gate on >=30 qualifying panels (or insufficient qualifying panels existed): diagnose visual legibility/rendering/surface jitter before hunting.",
+    "FULL_PASS_FREEZE_PHERC1447": "Valid run where D1, all-5-patch P1, R1 (including pure-blind shortlist recovery), and cryptographically verified dual-reader B1 ALL passed: author & freeze target-specific cross_scroll_v3 manifest and spec for PHerc1447 (carrying full prior-exposure disclosure) before resuming unread-scroll hunting."
+  },
+  "pherc1447_prior_exposure_note": {
+    "scroll_id": "PHerc1447",
+    "target_band_planned": "U4 (rows-0044-0056, z_center=12800)",
+    "prior_recon_exposure_disclosed": [
+      "Measured three level-3 U4 CT cross-sections (z=11600, 12800, 14000) for scroll-quality survey (verify_provenance_and_bands_out.txt:322).",
+      "Counted w058 and w060 label feasibility geometry and connected components (pherc1447_label_feasibility.json).",
+      "Recorded published Argus V3 / Reader V3 model-card metrics for PHerc1447 w058 and w060 (recon_verify_details_out.txt:163)."
+    ],
+    "defensible_claim": "First prospective score of the frozen HerculeX-plus-ranker pipeline on PHerc1447, subject to the disclosed prior recon metadata history above; preserve the score seal on the new pipeline until a committed target-specific cross_scroll_v3 manifest and spec are frozen."
+  }
+}

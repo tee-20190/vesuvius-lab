@@ -1,0 +1,26 @@
+{
+  "algorithm": "sha256",
+  "canonicalization": "json: sort_keys, separators=(',', ':'), ensure_ascii",
+  "eval_spec_id": "pherc0841_u5_blind_retrieval_v3",
+  "files": {
+    "spec.json": "ed5f85b4fd39f4b0e1ad1663ec6c113a26d14eb3fae33322163cff92e00481f3"
+  },
+  "freeze_digest": "2b807c6b0f2c718c75fec5bfed2472b94f1e95182a0edcc3f6431d51f9c3d063",
+  "freeze_format": 1,
+  "sealed": {
+    "approved_code_files": 15,
+    "archived_published_metrics_sha256": "b5b19d1334634029ff84989e81a173f2aa565df6db4f81fa6578afb07b9931ef",
+    "primary_models": [
+      "argus_v3",
+      "argus_v3_ik_clean",
+      "unet_family_mean"
+    ],
+    "target_scroll": "PHerc0841",
+    "target_unit": "rows-0055-0067",
+    "target_volume_id": "20250821151531",
+    "u5_z_range": [
+      14208.0,
+      17024.0
+    ]
+  }
+}
