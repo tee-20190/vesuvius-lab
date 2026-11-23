@@ -304,18 +304,19 @@ def validate_hunt_handoff(
     expected_shas: set[str] = set()
     if cand.get("mesh_content_sha256"):
         expected_shas.add(str(cand["mesh_content_sha256"]))
-    for inv_path in sorted(summary_path.parent.rglob("meshes/inventory.json")):
-        try:
-            inv_rows = json.loads(inv_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        for row in inv_rows if isinstance(inv_rows, list) else []:
-            if (
-                isinstance(row, dict)
-                and str(row.get("piece")) == str(piece_name)
-                and row.get("content_sha256")
-            ):
-                expected_shas.add(str(row["content_sha256"]))
+    else:
+        for inv_path in sorted(summary_path.parent.rglob("meshes/inventory.json")):
+            try:
+                inv_rows = json.loads(inv_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            for row in inv_rows if isinstance(inv_rows, list) else []:
+                if (
+                    isinstance(row, dict)
+                    and str(row.get("piece")) == str(piece_name)
+                    and row.get("content_sha256")
+                ):
+                    expected_shas.add(str(row["content_sha256"]))
     if expected_shas and mesh_content_sha256 not in expected_shas:
         raise ValueError(
             f"Mesh content_sha256 {mesh_content_sha256} does not match hunt record "
@@ -387,7 +388,11 @@ def load_external_blind_panel(path: Path) -> np.ndarray:
     out = arr.astype(np.float32)
     if not np.isfinite(out).all():
         raise ValueError(f"External blind panel {p} contains non-finite values")
-    if arr.dtype == np.uint8 or float(out.max()) > 1.0 + 1e-4:
+    if arr.dtype == np.uint16:
+        out = out / 65535.0
+    elif arr.dtype == np.uint8:
+        out = out / 255.0
+    elif float(out.max()) > 1.0 + 1e-4:
         if float(out.max()) <= 255.0:
             out = out / 255.0
         elif float(out.max()) <= 65535.0:
@@ -824,19 +829,25 @@ def analyze_depth_response(
         on_to_off_air = None
     effective_on_to_off = on_to_off_air if on_to_off_air is not None else on_to_off_mean
 
-    # Compute FWHM using the full sorted curve (only including measured points as anchors).
+    # Compute FWHM using ONLY measured points (valid_px >= min_px) so unmeasured out-of-bounds
+    # on-sheet or off-sheet edges can never fake an interior peak or artificially narrow FWHM.
     all_measured = sorted(
-        (p for p in curve if (not p.get("is_off_sheet")) or p in measured_off_pts),
+        (p for p in curve if int(p.get("valid_px", 0)) >= min_px),
         key=lambda p: int(p["shift_vox"]),
     )
     all_shifts = [int(p["shift_vox"]) for p in all_measured]
     all_vals = [float(p["directional_mean_fwd"]) for p in all_measured]
-    peak_all_idx = all_shifts.index(peak_shift)
-    fwhm_info = _compute_curve_fwhm(all_shifts, all_vals, peak_all_idx)
+    if peak_shift in all_shifts:
+        peak_all_idx = all_shifts.index(peak_shift)
+        fwhm_info = _compute_curve_fwhm(all_shifts, all_vals, peak_all_idx)
+    else:
+        fwhm_info = {"fwhm_vox": None, "left_half_vox": None, "right_half_vox": None}
     fwhm_vox = fwhm_info["fwhm_vox"]
 
+    measured_on_pts = [p for p in on_pts if int(p.get("valid_px", 0)) >= min_px]
     peak_is_interior = (
-        len(on_pts) >= 3 and int(on_pts[0]["shift_vox"]) < peak_shift < int(on_pts[-1]["shift_vox"])
+        len(measured_on_pts) >= 3
+        and int(measured_on_pts[0]["shift_vox"]) < peak_shift < int(measured_on_pts[-1]["shift_vox"])
     )
     peak_has_support = peak_valid_px >= min_px
     has_measured_off_sheet_control = len(measured_off_pts) > 0

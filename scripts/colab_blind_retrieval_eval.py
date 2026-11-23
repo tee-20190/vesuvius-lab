@@ -216,10 +216,11 @@ def build_retrieval_plan(args: argparse.Namespace) -> dict[str, Any]:
 def _download_post_hoc_references(
     ref_specs: list[dict[str, Any]],
     cache_root: Path,
+    *,
+    target_volume_id: str | None = None,
 ) -> list[retrieval_eval.ReferenceSegmentGT]:
     """Download post-hoc reference meshes & ink/supervision Zarr labels (called ONLY after blind hunt)."""
     import s3fs
-    import zarr
 
     fs = s3fs.S3FileSystem(**S3_OPTIONS)
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -227,14 +228,24 @@ def _download_post_hoc_references(
     for seg in ref_specs:
         long_id = str(seg.get("long_id") or seg["segment_id"])
         sample_id = str(seg["sample_id"])
+        volume_id = str(seg.get("volume_id") or target_volume_id or "")
         mesh_dir = cache_root / long_id / "mesh"
         if not (mesh_dir / "meta.json").is_file():
             mesh_dir.mkdir(parents=True, exist_ok=True)
             s3_mesh_prefix = f"vesuvius-challenge-open-data/{sample_id}/segments/{long_id}/mesh"
-            for remote_path in fs.ls(s3_mesh_prefix, detail=False):
+            mesh_entries = fs.ls(s3_mesh_prefix, detail=True)
+            s3_mesh_subdir = retrieval_eval.select_reference_mesh_subdir(mesh_entries, volume_id)
+            for item in fs.ls(s3_mesh_subdir, detail=True):
+                if item.get("type") != "file":
+                    continue
+                remote_path = str(item["name"])
                 fname = remote_path.rsplit("/", 1)[-1]
                 if fname:
                     fs.get_file(remote_path, str(mesh_dir / fname))
+            if not (mesh_dir / "meta.json").is_file():
+                raise RuntimeError(
+                    f"Downloaded reference mesh dir {s3_mesh_subdir!r} is missing meta.json"
+                )
         ref_mesh = tifxyz.read_tifxyz(mesh_dir)
         native_hw = ref_mesh.pixel_shape
 
@@ -247,10 +258,8 @@ def _download_post_hoc_references(
             ink_lvl = np.load(ink_cache)
             sup_lvl = np.load(sup_cache)
         else:
-            ink_store = s3fs.S3Map(f"{labels_uri}/inklabels.zarr".removeprefix("s3://"), s3=fs)
-            sup_store = s3fs.S3Map(f"{labels_uri}/supervision.zarr".removeprefix("s3://"), s3=fs)
-            ink_lvl = np.asarray(zarr.open_group(ink_store, mode="r")[lvl]) > 0
-            sup_lvl = np.asarray(zarr.open_group(sup_store, mode="r")[lvl]) > 0
+            ink_lvl = np.asarray(baseline.open_s3_array(f"{labels_uri}/inklabels.zarr", lvl)[:]) > 0
+            sup_lvl = np.asarray(baseline.open_s3_array(f"{labels_uri}/supervision.zarr", lvl)[:]) > 0
             np.save(ink_cache, ink_lvl)
             np.save(sup_cache, sup_lvl)
 
@@ -267,6 +276,23 @@ def _download_post_hoc_references(
     return refs
 
 
+def _require_zarr_v3() -> str:
+    """Fail fast before HerculeX if Zarr v3 is unavailable for sharded label reading."""
+    import zarr
+
+    ver = str(getattr(zarr, "__version__", "0"))
+    try:
+        major = int(ver.split(".", 1)[0])
+    except ValueError:
+        major = 0
+    if major < 3:
+        raise SystemExit(
+            f"Blind retrieval requires zarr >= 3 for sharded Zarr v3 ink/supervision labels "
+            f"(found zarr {ver}); install with `pip install 'zarr>=3'`."
+        )
+    return ver
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     plan = build_retrieval_plan(args)
@@ -278,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     disk = storage.check_disk_guards(storage.load_storage_config())
     if not disk["ok"]:
         raise SystemExit(f"Disk safety guard tripped: {disk}")
+    _require_zarr_v3()
 
     import torch
 
@@ -415,7 +442,9 @@ def main(argv: list[str] | None = None) -> int:
     offsets_stage_a = offsets_all[stage_a_start : stage_a_start + 17]
     pap_a0 = 9 - fi.center_window_start(24, 17)
     pap_a1 = 15 - fi.center_window_start(24, 17)
-    offsets_air = tuple(i - 11.5 - 20.0 for i in range(24))
+    offsets_air_neg = tuple(i - 11.5 - 20.0 for i in range(24))
+    offsets_air_pos = tuple(i - 11.5 + 20.0 for i in range(24))
+    ref_pixel_shift = 0 if 0 in shifts else min(shifts, key=lambda s: (abs(s), s))
 
     def _sample_piece(entry: dict[str, Any], offsets: tuple[float, ...]) -> tuple[np.ndarray, np.ndarray] | None:
         mesh = tifxyz.read_tifxyz(Path(entry["folder"]))
@@ -446,20 +475,103 @@ def main(argv: list[str] | None = None) -> int:
             rev_m[mname] = maps["reverse"]
         return fwd_m, rev_m
 
+    def _run_all_families_dual(
+        sub24: np.ndarray, valid_mask: np.ndarray, eval_mask: np.ndarray
+    ) -> dict[str, Any]:
+        fwd_u, rev_u = _run_unet_models(sub24)
+        u_pos = np.mean(list(fwd_u.values()), axis=0, dtype=np.float32)
+        u_neg = np.mean(list(rev_u.values()), axis=0, dtype=np.float32)
+        fam_pos: dict[str, np.ndarray] = {"unet": u_pos}
+        fam_neg: dict[str, np.ndarray] = {"unet": u_neg}
+        model_fwd: dict[str, np.ndarray] = dict(fwd_u)
+        model_rev: dict[str, np.ndarray] = dict(rev_u)
+        supports_fwd: dict[str, np.ndarray] = {k: eval_mask.copy() for k in fwd_u}
+        supports_rev: dict[str, np.ndarray] = {k: eval_mask.copy() for k in rev_u}
+
+        if v8in_model is not None:
+            v8_p, v8_cov_p = diverse_models.predict_v8in(
+                v8in_model, sub24, valid_mask=valid_mask, eval_mask=eval_mask,
+                reverse=False, stride=args.v8in_stride, batch_size=16,
+            )
+            v8_n, v8_cov_n = diverse_models.predict_v8in(
+                v8in_model, sub24, valid_mask=valid_mask, eval_mask=eval_mask,
+                reverse=True, stride=args.v8in_stride, batch_size=16,
+            )
+            fam_pos["v8in"], fam_neg["v8in"] = v8_p, v8_n
+            model_fwd["ink_8um_v8in"], model_rev["ink_8um_v8in"] = v8_p, v8_n
+            supports_fwd["ink_8um_v8in"] = np.asarray(v8_cov_p, dtype=bool) & eval_mask
+            supports_rev["ink_8um_v8in"] = np.asarray(v8_cov_n, dtype=bool) & eval_mask
+
+        if hecate_model is not None:
+            hc_p_raw, hc_cov_p = diverse_models.predict_hecate(
+                hecate_model, sub24, src_spacing_um=um, valid_mask=valid_mask, eval_mask=eval_mask,
+                reverse=False, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
+            )
+            hc_n_raw, hc_cov_n = diverse_models.predict_hecate(
+                hecate_model, sub24, src_spacing_um=um, valid_mask=valid_mask, eval_mask=eval_mask,
+                reverse=True, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
+            )
+            fam_pos["hecate"] = hunter.calibrate_hecate(hc_p_raw)
+            fam_neg["hecate"] = hunter.calibrate_hecate(hc_n_raw)
+            model_fwd["hecate_9_6um"], model_rev["hecate_9_6um"] = hc_p_raw, hc_n_raw
+            supports_fwd["hecate_9_6um"] = np.asarray(hc_cov_p, dtype=bool) & eval_mask
+            supports_rev["hecate_9_6um"] = np.asarray(hc_cov_n, dtype=bool) & eval_mask
+
+        if studio_model is not None:
+            st_p, st_cov_p = diverse_models.predict_studio_softloss(
+                studio_model, sub24, valid_mask=valid_mask, eval_mask=eval_mask,
+                reverse=False, stride=args.studio_stride, batch_size=args.studio_batch_size, precision="bf16",
+            )
+            st_n, st_cov_n = diverse_models.predict_studio_softloss(
+                studio_model, sub24, valid_mask=valid_mask, eval_mask=eval_mask,
+                reverse=True, stride=args.studio_stride, batch_size=args.studio_batch_size, precision="bf16",
+            )
+            fam_pos["studio"], fam_neg["studio"] = st_p, st_n
+            model_fwd["studio_softloss_20261023"], model_rev["studio_softloss_20261023"] = st_p, st_n
+            supports_fwd["studio_softloss_20261023"] = np.asarray(st_cov_p, dtype=bool) & eval_mask
+            supports_rev["studio_softloss_20261023"] = np.asarray(st_cov_n, dtype=bool) & eval_mask
+
+        common_support = eval_mask.copy()
+        for sm in (*supports_fwd.values(), *supports_rev.values()):
+            common_support &= sm
+
+        cons_pos = hunter.cross_architecture_consensus(
+            fam_pos, opposite_maps=fam_neg, valid=common_support
+        )["directional"].astype(np.float32, copy=False)
+        cons_neg = hunter.cross_architecture_consensus(
+            fam_neg, opposite_maps=fam_pos, valid=common_support
+        )["directional"].astype(np.float32, copy=False)
+        return {
+            "fam_pos": fam_pos,
+            "fam_neg": fam_neg,
+            "model_fwd": model_fwd,
+            "model_rev": model_rev,
+            "supports_fwd": supports_fwd,
+            "supports_rev": supports_rev,
+            "common_support": common_support,
+            "cons_pos": cons_pos,
+            "cons_neg": cons_neg,
+        }
+
     # Stage A blind screen
     screen_scores: list[dict[str, Any]] = []
     stage_a_windows: list[dict[str, Any]] = []
     screened_meta_by_piece: dict[str, dict[str, Any]] = {}
+    stage_a_papyrus_by_piece: dict[str, np.ndarray] = {}
+    skipped_stage_a_pieces: list[dict[str, Any]] = []
     for idx, entry in enumerate(eligible):
         pname = entry["piece"]
-        screened_meta_by_piece[pname] = dict(entry)
         sampled = _sample_piece(entry, offsets_stage_a)
         if sampled is None:
+            skipped_stage_a_pieces.append({"piece": pname, "reason": "low_valid_surface"})
             continue
         stack17, valid17 = sampled
         papyrus = hunter.papyrus_continuity_mask(stack17[pap_a0:pap_a1], valid17)
         if float(papyrus.mean()) < 0.10:
+            skipped_stage_a_pieces.append({"piece": pname, "reason": "low_papyrus_continuity"})
             continue
+        screened_meta_by_piece[pname] = dict(entry)
+        stage_a_papyrus_by_piece[pname] = papyrus
         fwd_u, rev_u = _run_unet_models(stack17)
         del stack17
         u_pos = np.mean(list(fwd_u.values()), axis=0, dtype=np.float32)
@@ -494,7 +606,7 @@ def main(argv: list[str] | None = None) -> int:
     entry_by_name = {e["piece"]: e for e in eligible}
     stage_b_promoted_windows: list[dict[str, Any]] = []
     stage_b_rejected_windows: list[dict[str, Any]] = []
-    # Retain per-piece shift=0 maps + explicit model support masks for post-hoc scoring & blind panels
+    # Retain per-shift directional consensus + support masks, plus shift=0 dual-face model maps
     piece_maps_cache: dict[str, dict[str, Any]] = {}
 
     for pname, bucket in eval_queue:
@@ -503,9 +615,26 @@ def main(argv: list[str] | None = None) -> int:
         if sampled is None:
             continue
         stack, valid = sampled
-        air_sampled = _sample_piece(entry, offsets_air)
-        air_stack, air_valid = air_sampled if air_sampled is not None else (None, None)
-        print(f"\n[retrieval] [Blind Stage B ({bucket})] {unit_name}/{pname}", flush=True)
+        air_candidates: list[tuple[int, np.ndarray, np.ndarray]] = []
+        for a_shift, a_offsets in ((-20, offsets_air_neg), (20, offsets_air_pos)):
+            a_sampled = _sample_piece(entry, a_offsets)
+            if a_sampled is not None:
+                air_candidates.append((a_shift, a_sampled[0], a_sampled[1]))
+        air_sel = retrieval_eval.select_clean_air_stack(
+            air_candidates, max_air_ct=72, min_air_px=1000
+        )
+        del air_candidates
+        print(
+            f"\n[retrieval] [Blind Stage B ({bucket})] {unit_name}/{pname} | "
+            f"air_shift={air_sel['shift_vox']} ({air_sel['clean_air_px']} clean 24-layer px)",
+            flush=True,
+        )
+
+        shift_maps: dict[int, dict[str, Any]] = {}
+        ref_model_fwd: dict[str, np.ndarray] = {}
+        ref_model_rev: dict[str, np.ndarray] = {}
+        ref_supports_fwd: dict[str, np.ndarray] = {}
+        ref_supports_rev: dict[str, np.ndarray] = {}
 
         for shift in shifts:
             z0 = max_shift + shift
@@ -514,107 +643,23 @@ def main(argv: list[str] | None = None) -> int:
             if float(papyrus_s.mean()) < 0.05:
                 continue
 
-            fwd_u, rev_u = _run_unet_models(sub24)
-            u_pos = np.mean(list(fwd_u.values()), axis=0, dtype=np.float32)
-            u_neg = np.mean(list(rev_u.values()), axis=0, dtype=np.float32)
-            fam_pos: dict[str, np.ndarray] = {"unet": u_pos}
-            fam_neg: dict[str, np.ndarray] = {"unet": u_neg}
-            model_fwd_maps: dict[str, np.ndarray] = dict(fwd_u)
-            model_supports: dict[str, np.ndarray] = {k: papyrus_s.copy() for k in fwd_u}
+            res = _run_all_families_dual(sub24, valid, papyrus_s)
+            common_support = res["common_support"]
+            shift_maps[int(shift)] = {
+                "cons_pos": res["cons_pos"],
+                "cons_neg": res["cons_neg"],
+                "common_support": common_support,
+            }
+            if int(shift) == ref_pixel_shift:
+                ref_model_fwd = res["model_fwd"]
+                ref_model_rev = res["model_rev"]
+                ref_supports_fwd = res["supports_fwd"]
+                ref_supports_rev = res["supports_rev"]
 
-            if v8in_model is not None:
-                v8_p, v8_cov = diverse_models.predict_v8in(
-                    v8in_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
-                    reverse=False, stride=args.v8in_stride, batch_size=16,
-                )
-                v8_n, _ = diverse_models.predict_v8in(
-                    v8in_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
-                    reverse=True, stride=args.v8in_stride, batch_size=16,
-                )
-                fam_pos["v8in"], fam_neg["v8in"] = v8_p, v8_n
-                model_fwd_maps["ink_8um_v8in"] = v8_p
-                model_supports["ink_8um_v8in"] = np.asarray(v8_cov, dtype=bool) & papyrus_s
-
-            if hecate_model is not None:
-                hc_p_raw, hc_cov = diverse_models.predict_hecate(
-                    hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus_s,
-                    reverse=False, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
-                )
-                hc_n_raw, _ = diverse_models.predict_hecate(
-                    hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus_s,
-                    reverse=True, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
-                )
-                fam_pos["hecate"] = hunter.calibrate_hecate(hc_p_raw)
-                fam_neg["hecate"] = hunter.calibrate_hecate(hc_n_raw)
-                model_fwd_maps["hecate_9_6um"] = hc_p_raw
-                model_supports["hecate_9_6um"] = np.asarray(hc_cov, dtype=bool) & papyrus_s
-
-            if studio_model is not None:
-                st_p, st_cov = diverse_models.predict_studio_softloss(
-                    studio_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
-                    reverse=False, stride=args.studio_stride, batch_size=args.studio_batch_size, precision="bf16",
-                )
-                st_n, _ = diverse_models.predict_studio_softloss(
-                    studio_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
-                    reverse=True, stride=args.studio_stride, batch_size=args.studio_batch_size, precision="bf16",
-                )
-                fam_pos["studio"], fam_neg["studio"] = st_p, st_n
-                model_fwd_maps["studio_softloss_20261023"] = st_p
-                model_supports["studio_softloss_20261023"] = np.asarray(st_cov, dtype=bool) & papyrus_s
-
-            # Intersect all active model support masks cleanly (zero discarded support masks!)
-            common_support = papyrus_s.copy()
-            for sm in model_supports.values():
-                common_support &= sm
-
-            if shift == 0:
-                air_maps: dict[str, np.ndarray] = {}
-                air_supports: dict[str, np.ndarray] = {}
-                air_mask = np.zeros_like(valid)
-                if air_stack is not None and air_valid is not None:
-                    air_mask = air_valid & (air_stack[12] <= 72)
-                    if int(air_mask.sum()) >= 1000:
-                        air_fwd_u, _ = _run_unet_models(air_stack)
-                        for k_u, arr_u in air_fwd_u.items():
-                            air_maps[k_u] = arr_u
-                            air_supports[k_u] = air_mask.copy()
-                        if v8in_model is not None:
-                            v8_air, v8_air_cov = diverse_models.predict_v8in(
-                                v8in_model, air_stack, valid_mask=air_valid, eval_mask=air_mask,
-                                reverse=False, stride=args.v8in_stride, batch_size=16,
-                            )
-                            air_maps["ink_8um_v8in"] = v8_air
-                            air_supports["ink_8um_v8in"] = np.asarray(v8_air_cov, dtype=bool) & air_mask
-                        if hecate_model is not None:
-                            hc_air, hc_air_cov = diverse_models.predict_hecate(
-                                hecate_model, air_stack, src_spacing_um=um, valid_mask=air_valid,
-                                eval_mask=air_mask, reverse=False, stride=args.hecate_stride,
-                                batch_size=args.hecate_batch_size, precision="bf16",
-                            )
-                            air_maps["hecate_9_6um"] = hc_air
-                            air_supports["hecate_9_6um"] = np.asarray(hc_air_cov, dtype=bool) & air_mask
-                        if studio_model is not None:
-                            st_air, st_air_cov = diverse_models.predict_studio_softloss(
-                                studio_model, air_stack, valid_mask=air_valid, eval_mask=air_mask,
-                                reverse=False, stride=args.studio_stride,
-                                batch_size=args.studio_batch_size, precision="bf16",
-                            )
-                            air_maps["studio_softloss_20261023"] = st_air
-                            air_supports["studio_softloss_20261023"] = np.asarray(st_air_cov, dtype=bool) & air_mask
-                piece_maps_cache[pname] = {
-                    "bucket": bucket,
-                    "papyrus": papyrus_s,
-                    "common_support": common_support,
-                    "fam_pos": fam_pos,
-                    "fam_neg": fam_neg,
-                    "model_fwd": model_fwd_maps,
-                    "model_supports": model_supports,
-                    "air_maps": air_maps,
-                    "air_supports": air_supports,
-                    "air_mask": air_mask,
-                }
-
-            for face, f_fwd, f_opp in (("+n", fam_pos, fam_neg), ("-n", fam_neg, fam_pos)):
+            for face, f_fwd, f_opp in (
+                ("+n", res["fam_pos"], res["fam_neg"]),
+                ("-n", res["fam_neg"], res["fam_pos"]),
+            ):
                 hits = hunter.rank_piece_candidates(
                     pname, f"{face}@dz{shift:+d}", f_fwd, f_opp, common_support,
                     pixel_size_um=um, target_area_cm2=1.0, max_candidates=4,
@@ -623,12 +668,39 @@ def main(argv: list[str] | None = None) -> int:
                     d = h_cand.to_dict()
                     d["unit"] = unit_name
                     d["bucket"] = bucket
-                    d["depth_shift_vox"] = shift
+                    d["depth_shift_vox"] = int(shift)
                     d["candidate_id"] = f"{unit_name}_{pname}_{face}_dz{shift:+d}_y{h_cand.y0}_x{h_cand.x0}"
                     if bucket == "promoted":
                         stage_b_promoted_windows.append(d)
                     else:
                         stage_b_rejected_windows.append(d)
+
+        del stack
+        air_res = (
+            _run_all_families_dual(air_sel["stack"], air_sel["valid"], air_sel["air_mask"])
+            if air_sel["found"] and air_sel["stack"] is not None and air_sel["valid"] is not None
+            else None
+        )
+        if shift_maps:
+            piece_maps_cache[pname] = {
+                "bucket": bucket,
+                "shift_maps": shift_maps,
+                "model_fwd": ref_model_fwd,
+                "model_rev": ref_model_rev,
+                "model_supports_fwd": ref_supports_fwd,
+                "model_supports_rev": ref_supports_rev,
+                "air_shift_vox": air_sel["shift_vox"],
+                "air_per_shift_clean_px": air_sel["per_shift_clean_air_px"],
+                "air_model_fwd": air_res["model_fwd"] if air_res is not None else {},
+                "air_model_rev": air_res["model_rev"] if air_res is not None else {},
+                "air_supports_fwd": air_res["supports_fwd"] if air_res is not None else {},
+                "air_supports_rev": air_res["supports_rev"] if air_res is not None else {},
+                "air_common_support": (
+                    air_res["common_support"] if air_res is not None else np.zeros_like(valid)
+                ),
+                "air_cons_pos": air_res["cons_pos"] if air_res is not None else None,
+                "air_cons_neg": air_res["cons_neg"] if air_res is not None else None,
+            }
 
     ct_io_summary = ct.stats()
     ct.close()
@@ -638,14 +710,20 @@ def main(argv: list[str] | None = None) -> int:
     # ======================================================================================
     manifest_path = args.freeze_manifest if args.freeze_manifest is not None else args.benchmark_manifest
     ref_specs = retrieval_eval.load_manifest_reference_specs(manifest_path, target["sample_id"])
-    references = _download_post_hoc_references(ref_specs, run_dir / "post_hoc_refs")
+    references = _download_post_hoc_references(
+        ref_specs, run_dir / "post_hoc_refs", target_volume_id=target["volume_id"]
+    )
 
     gt_by_piece: dict[str, dict[str, Any]] = {}
     screened_pieces_report: list[dict[str, Any]] = []
     for pname, entry in screened_meta_by_piece.items():
         pmesh = tifxyz.read_tifxyz(Path(entry["folder"]))
         pgt = retrieval_eval.project_piece_to_reference_segments(
-            pmesh, references, pixel_convention="node", max_distance_vox=args.max_ref_distance_vox
+            pmesh,
+            references,
+            pixel_convention="node",
+            normal_convention=args.normal_convention,
+            max_distance_vox=args.max_ref_distance_vox,
         )
         gt_by_piece[pname] = pgt
         ink_px = int(pgt["ink"].sum())
@@ -654,62 +732,49 @@ def main(argv: list[str] | None = None) -> int:
             {
                 **entry,
                 "matched_segments": pgt["matched_segments"],
+                "normal_alignment_cosine": pgt["normal_alignment_cosine"],
+                "aligned_face": pgt["aligned_face"],
                 "gt_ink_px": ink_px,
                 "gt_blank_px": blank_px,
                 "has_known_writing": ink_px >= 200,
             }
         )
 
-    def _annotate_windows(windows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _annotate_windows(
+        windows: list[dict[str, Any]], *, use_stage_b_support: bool
+    ) -> list[dict[str, Any]]:
         out_w: list[dict[str, Any]] = []
         for w in windows:
             pname = str(w["piece"])
             pgt = gt_by_piece[pname]
-            cached = piece_maps_cache.get(pname)
-            eval_sup = (
-                cached["common_support"]
-                if cached is not None
-                else np.ones_like(pgt["matched"], dtype=bool)
-            )
+            eval_sup = stage_a_papyrus_by_piece[pname]
+            if use_stage_b_support:
+                cached = piece_maps_cache.get(pname)
+                if cached is not None:
+                    w_shift = int(w.get("depth_shift_vox", ref_pixel_shift))
+                    s_blob = cached["shift_maps"].get(w_shift)
+                    if s_blob is not None:
+                        eval_sup = s_blob["common_support"]
             gt_cls = retrieval_eval.classify_candidate_window(
                 int(w["y0"]), int(w["x0"]), int(w["size_px"]), piece_gt=pgt, eval_support_mask=eval_sup
             )
             out_w.append({**w, "gt": gt_cls})
         return out_w
 
-    stage_a_annotated = _annotate_windows(stage_a_windows)
+    stage_a_annotated = _annotate_windows(stage_a_windows, use_stage_b_support=False)
     stage_b_promoted_annotated = _annotate_windows(
-        hunter.deduplicate_candidates_across_shifts(stage_b_promoted_windows, overlap_threshold=0.35)
+        hunter.deduplicate_candidates_across_shifts(stage_b_promoted_windows, overlap_threshold=0.35),
+        use_stage_b_support=True,
     )
     stage_b_rejected_annotated = _annotate_windows(
-        hunter.deduplicate_candidates_across_shifts(stage_b_rejected_windows, overlap_threshold=0.35)
+        hunter.deduplicate_candidates_across_shifts(stage_b_rejected_windows, overlap_threshold=0.35),
+        use_stage_b_support=True,
     )
 
-    # Aggregate pixel metrics strictly over each model's own evaluated support mask
-    per_model_pixel_metrics: dict[str, dict[str, Any]] = {}
-    for mname in plan["stage_b_models"]:
-        probs_list, sup_list, ink_list, blank_list = [], [], [], []
-        air_p_list, air_s_list = [], []
-        for pname, cached in piece_maps_cache.items():
-            if mname not in cached["model_fwd"]:
-                continue
-            pgt = gt_by_piece[pname]
-            probs_list.append(cached["model_fwd"][mname].ravel())
-            sup_list.append(cached["model_supports"][mname].ravel())
-            ink_list.append(pgt["ink"].ravel())
-            blank_list.append(pgt["blank_paper"].ravel())
-            if mname in cached["air_maps"]:
-                air_p_list.append(cached["air_maps"][mname].ravel())
-                air_s_list.append(cached["air_supports"][mname].ravel())
-        if probs_list:
-            per_model_pixel_metrics[mname] = retrieval_eval.compute_pixel_support_metrics(
-                np.concatenate(probs_list),
-                np.concatenate(sup_list),
-                ink_mask=np.concatenate(ink_list),
-                blank_mask=np.concatenate(blank_list),
-                air_prob_map=np.concatenate(air_p_list) if air_p_list else None,
-                air_support_mask=np.concatenate(air_s_list) if air_s_list else None,
-            )
+    # Aggregate pixel metrics after label-free geometric normal alignment (BOTH forward & reverse!)
+    per_model_pixel_metrics = retrieval_eval.aggregate_aligned_pixel_metrics(
+        plan["stage_b_models"], piece_maps_cache, gt_by_piece
+    )
 
     report = retrieval_eval.summarize_blind_retrieval(
         scroll_id=target["sample_id"],
@@ -724,8 +789,12 @@ def main(argv: list[str] | None = None) -> int:
         per_model_pixel_metrics=per_model_pixel_metrics,
     )
 
-    # Build 100% unmarked grayscale blinded review pack (ZERO green overlays!)
+    # Build 100% unmarked grayscale blinded review pack (ZERO green overlays, EXACT winning shift,
+    # IDENTICAL multi-family directional consensus on air, and uniform background_gray=64 holes!)
     blind_panels: list[dict[str, Any]] = []
+    used_air_boxes: set[tuple[str, int, int]] = set()
+    n_reversed_controls = 0
+    n_air_controls = 0
     for bucket_label, win_list in (
         ("promoted", stage_b_promoted_annotated),
         ("rejected_sample", stage_b_rejected_annotated),
@@ -735,41 +804,79 @@ def main(argv: list[str] | None = None) -> int:
             cached = piece_maps_cache.get(pname)
             if cached is None:
                 continue
+            w_shift = int(w.get("depth_shift_vox", ref_pixel_shift))
+            s_blob = cached["shift_maps"].get(w_shift) or next(iter(cached["shift_maps"].values()))
             y0, x0, sz = int(w["y0"]), int(w["x0"]), int(w["size_px"])
             sl = (slice(y0, y0 + sz), slice(x0, x0 + sz))
             cat = str(w["gt"]["category"])
             face_base = str(w["face"]).split("@", 1)[0]
-            f_fwd = cached["fam_pos"] if face_base == "+n" else cached["fam_neg"]
-            f_opp = cached["fam_neg"] if face_base == "+n" else cached["fam_pos"]
-            cons_fwd = hunter.cross_architecture_consensus(f_fwd, opposite_maps=f_opp, valid=cached["common_support"])["directional"]
-            cons_opp = hunter.cross_architecture_consensus(f_opp, opposite_maps=f_fwd, valid=cached["common_support"])["directional"]
+            crop_mask = s_blob["common_support"][sl]
+            cons_fwd = s_blob["cons_pos"] if face_base == "+n" else s_blob["cons_neg"]
+            cons_opp = s_blob["cons_neg"] if face_base == "+n" else s_blob["cons_pos"]
             blind_panels.append(
                 {
                     "condition": f"{bucket_label}_{cat}",
                     "model_or_ensemble": "multi_family_directional_consensus",
                     "prob_map": cons_fwd[sl],
-                    "extra": {"piece": pname, "face": w["face"], "gt_category": cat},
+                    "shown_mask": crop_mask,
+                    "extra": {
+                        "piece": pname,
+                        "face": w["face"],
+                        "depth_shift_vox": w_shift,
+                        "gt_category": cat,
+                    },
                 }
             )
-            if len(blind_panels) <= 18:
+            if n_reversed_controls < 10:
+                n_reversed_controls += 1
                 blind_panels.append(
                     {
                         "condition": "reversed_face_control",
                         "model_or_ensemble": "multi_family_directional_consensus",
                         "prob_map": cons_opp[sl],
-                        "extra": {"piece": pname, "face": f"opposite_of_{w['face']}"},
+                        "shown_mask": crop_mask,
+                        "extra": {
+                            "piece": pname,
+                            "face": f"opposite_of_{w['face']}",
+                            "depth_shift_vox": w_shift,
+                        },
                     }
                 )
-            if cached["air_maps"] and int(cached["air_mask"][sl].sum()) >= 1000:
-                air_mean = np.mean(list(cached["air_maps"].values()), axis=0, dtype=np.float32)
-                blind_panels.append(
-                    {
-                        "condition": "measured_air_control",
-                        "model_or_ensemble": "unet_air_control",
-                        "prob_map": air_mean[sl],
-                        "extra": {"piece": pname, "air_px": int(cached["air_mask"][sl].sum())},
-                    }
+            if cached["air_cons_pos"] is not None and n_air_controls < 10:
+                air_hit = retrieval_eval.find_clean_air_crop(
+                    cached["air_common_support"],
+                    sz,
+                    preferred_y0=y0,
+                    preferred_x0=x0,
+                    preferred_mask=crop_mask,
+                    min_air_px=1000,
+                    min_coverage_frac=0.50,
                 )
+                if air_hit is not None:
+                    ay, ax, air_crop_mask = air_hit
+                    air_key = (pname, ay, ax)
+                    if air_key not in used_air_boxes:
+                        used_air_boxes.add(air_key)
+                        n_air_controls += 1
+                        air_cons = (
+                            cached["air_cons_pos"] if face_base == "+n" else cached["air_cons_neg"]
+                        )
+                        air_sl = (slice(ay, ay + sz), slice(ax, ax + sz))
+                        blind_panels.append(
+                            {
+                                "condition": "measured_air_control",
+                                "model_or_ensemble": "multi_family_directional_consensus",
+                                "prob_map": air_cons[air_sl],
+                                "shown_mask": air_crop_mask,
+                                "extra": {
+                                    "piece": pname,
+                                    "air_shift_vox": cached["air_shift_vox"],
+                                    "air_y0": ay,
+                                    "air_x0": ax,
+                                    "air_px": int(air_crop_mask.sum()),
+                                },
+                            }
+                        )
 
     blind_info = (
         retrieval_eval.build_retrieval_blind_pack(
@@ -791,6 +898,7 @@ def main(argv: list[str] | None = None) -> int:
         "finished_utc": datetime.now(UTC).isoformat(),
         "unit": unit_name,
         "ct_io_stats": ct_io_summary,
+        "stage_a_skipped_pieces": skipped_stage_a_pieces,
         "retrieval": report,
         "blinded_review": (
             {

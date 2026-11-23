@@ -682,3 +682,98 @@ def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
     Image.fromarray(rgb, mode="RGB").save(green_overlay)
     with pytest.raises(ValueError, match="color/overlay pixels"):
         dv.load_external_blind_panel(green_overlay)
+
+
+def test_analyze_depth_response_excludes_unmeasured_on_sheet_edges():
+    # Flat signal across measured -4..+4, with unmeasured (valid_px=0) edges at -6/+6 trying
+    # to spoof an interior peak and narrow FWHM: must FAIL sharp_surface_peak!
+    curve = [
+        {"shift_vox": -20, "is_off_sheet": True, "valid_px": 5000, "directional_mean_fwd": 0.01, "directional_mean_opp": 0.01, "geom_mean_fwd": 0.05, "geom_mean_opp": 0.05, "directional_frac_ge_030_fwd": 0.0},
+        {"shift_vox": -6, "is_off_sheet": False, "valid_px": 0, "directional_mean_fwd": 0.0, "directional_mean_opp": 0.0, "geom_mean_fwd": 0.0, "geom_mean_opp": 0.0, "directional_frac_ge_030_fwd": 0.0},
+        {"shift_vox": -4, "is_off_sheet": False, "valid_px": 5000, "directional_mean_fwd": 0.30, "directional_mean_opp": 0.03, "geom_mean_fwd": 0.55, "geom_mean_opp": 0.12, "directional_frac_ge_030_fwd": 0.04},
+        {"shift_vox": 0, "is_off_sheet": False, "valid_px": 5000, "directional_mean_fwd": 0.30, "directional_mean_opp": 0.03, "geom_mean_fwd": 0.55, "geom_mean_opp": 0.12, "directional_frac_ge_030_fwd": 0.04},
+        {"shift_vox": 4, "is_off_sheet": False, "valid_px": 5000, "directional_mean_fwd": 0.30, "directional_mean_opp": 0.03, "geom_mean_fwd": 0.55, "geom_mean_opp": 0.12, "directional_frac_ge_030_fwd": 0.04},
+        {"shift_vox": 6, "is_off_sheet": False, "valid_px": 0, "directional_mean_fwd": 0.0, "directional_mean_opp": 0.0, "geom_mean_fwd": 0.0, "geom_mean_opp": 0.0, "directional_frac_ge_030_fwd": 0.0},
+        {"shift_vox": 20, "is_off_sheet": True, "valid_px": 5000, "directional_mean_fwd": 0.01, "directional_mean_opp": 0.01, "geom_mean_fwd": 0.05, "geom_mean_opp": 0.05, "directional_frac_ge_030_fwd": 0.0},
+    ]
+    out = dv.analyze_depth_response(curve)
+    assert out["checks"]["sharp_surface_peak"] is False
+    assert out["depth_control_passed"] is False
+
+
+def test_validate_hunt_handoff_does_not_widen_sha_from_sibling_inventory(tmp_path: Path):
+    run_dir = tmp_path / "hunt_run"
+    real_sha = "a" * 64
+    other_sha = "b" * 64
+    inv_dir = run_dir / "unit_b" / "meshes"
+    inv_dir.mkdir(parents=True)
+
+    # Sibling inventory advertises other_sha for the same piece name!
+    (inv_dir / "inventory.json").write_text(
+        json.dumps([{"piece": "piece-0001", "content_sha256": other_sha}]),
+        encoding="utf-8",
+    )
+    target = {"sample_id": "PHerc0846A", "volume_id": "20250728152254"}
+    summary_path = run_dir / "hunt_summary.json"
+    summary_path.write_text(
+        json.dumps(
+            {
+                "run_id": "hunt1-test",
+                "target": target,
+                "normal_convention": "col_cross_row",
+                "pixel_convention": "node",
+                "top_candidates": [
+                    {
+                        "candidate_id": "unit_a_piece-0001_+n_y100_x100",
+                        "unit": "unit_a",
+                        "piece": "piece-0001",
+                        "face": "+n@dz0",
+                        "y0": 100,
+                        "x0": 100,
+                        "size_px": 256,
+                        "mesh_content_sha256": real_sha,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok = dv.validate_hunt_handoff(
+        summary_path,
+        target=target,
+        piece_name="piece-0001",
+        face="+n",
+        mesh_content_sha256=real_sha,
+        normal_convention="col_cross_row",
+        pixel_convention="node",
+        candidate_id="unit_a_piece-0001_+n_y100_x100",
+    )
+    assert ok["mesh_content_sha256"] == real_sha
+    with pytest.raises(ValueError, match="does not match hunt record"):
+        dv.validate_hunt_handoff(
+            summary_path,
+            target=target,
+            piece_name="piece-0001",
+            face="+n",
+            mesh_content_sha256=other_sha,
+            normal_convention="col_cross_row",
+            pixel_convention="node",
+            candidate_id="unit_a_piece-0001_+n_y100_x100",
+        )
+
+
+def test_load_external_blind_panel_handles_dark_uint16_correctly(tmp_path: Path):
+    import tifffile
+
+    arr_u16 = np.full((64, 64), 100, dtype=np.uint16)
+    dark_tif = tmp_path / "dark_blank_u16.tif"
+    tifffile.imwrite(dark_tif, arr_u16)
+    loaded_tif = dv.load_external_blind_panel(dark_tif)
+    assert loaded_tif.dtype == np.float32
+    assert float(loaded_tif.max()) == pytest.approx(100.0 / 65535.0, abs=1e-5)
+
+    dark_png = tmp_path / "dark_blank_u16.png"
+    Image.fromarray(arr_u16).save(dark_png)
+    loaded_png = dv.load_external_blind_panel(dark_png)
+    assert loaded_png.dtype == np.float32
+    assert float(loaded_png.max()) == pytest.approx(100.0 / 65535.0, abs=1e-5)

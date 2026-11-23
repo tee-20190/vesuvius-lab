@@ -185,3 +185,163 @@ def test_colab_blind_retrieval_eval_dry_run_without_torch(
     # Sealed holdout PHerc1447 strictly blocked without --freeze-manifest
     with pytest.raises(ValueError, match="sealed fresh holdout"):
         retrieval_runner.main(["--scroll", "PHerc1447", "--dry-run"])
+
+
+def test_select_reference_mesh_subdir_handles_nested_s3_layout():
+    prefix = "vesuvius-challenge-open-data/PHerc0841/segments/20260220213127-w00/mesh"
+    live_listing = [
+        {"name": f"{prefix}/20260220213127-w00-on-20250821151531-9.366um.tifxyz", "type": "directory"},
+        {"name": f"{prefix}/20260220213127-w00-on-20260319124803-2.403um-t2.tifxyz", "type": "directory"},
+        {"name": f"{prefix}/20260220213127-w00-on-20260319124803-2.403um.tifxyz", "type": "directory"},
+        {"name": f"{prefix}/intermediate", "type": "directory"},
+    ]
+    chosen = reval.select_reference_mesh_subdir(live_listing, "20250821151531")
+    assert chosen == f"{prefix}/20260220213127-w00-on-20250821151531-9.366um.tifxyz"
+    with pytest.raises(ValueError, match="No reference .tifxyz"):
+        reval.select_reference_mesh_subdir(live_listing, "99999999999999")
+    with pytest.raises(ValueError, match="Ambiguous reference .tifxyz"):
+        reval.select_reference_mesh_subdir(live_listing, "20260319124803")
+
+
+def test_require_zarr_v3_preflight_guard(retrieval_runner: ModuleType, monkeypatch: pytest.MonkeyPatch):
+    fake_v2 = ModuleType("zarr")
+    fake_v2.__version__ = "2.18.3"
+    monkeypatch.setitem(sys.modules, "zarr", fake_v2)
+    with pytest.raises(SystemExit, match="zarr >= 3"):
+        retrieval_runner._require_zarr_v3()
+
+    fake_v3 = ModuleType("zarr")
+    fake_v3.__version__ = "3.1.5"
+    monkeypatch.setitem(sys.modules, "zarr", fake_v3)
+    assert retrieval_runner._require_zarr_v3() == "3.1.5"
+
+
+def test_geometric_normal_alignment_and_dual_face_pixel_metrics():
+    from vesuvius_lab import tifxyz
+
+    ref_mesh = plane_mesh(16, 16, 16.0, origin=(120.0, 20.0, 30.0))
+    ref_h, ref_w = ref_mesh.pixel_shape
+    supervision = np.ones((ref_h, ref_w), dtype=bool)
+    ink = np.zeros((ref_h, ref_w), dtype=bool)
+    ink[20:100, 20:100] = True
+    ref_gt = reval.ReferenceSegmentGT("seg-demo", ref_mesh, ink, supervision)
+
+    # Piece 1: aligned with reference normal (+n)
+    p_same = plane_mesh(16, 16, 16.0, origin=(121.0, 20.0, 30.0))
+    # Piece 2: reversed row indexing flips cross-product normal polarity (-n)
+    p_flip = tifxyz.Tifxyz(
+        xyz=p_same.xyz[:, ::-1, :].copy(),
+        valid=p_same.valid[::-1, :].copy(),
+        stride=p_same.stride,
+        meta=dict(p_same.meta),
+    )
+
+    gt_same = reval.project_piece_to_reference_segments(
+        p_same, [ref_gt], normal_convention="col_cross_row", max_distance_vox=8.0
+    )
+    gt_flip = reval.project_piece_to_reference_segments(
+        p_flip, [ref_gt], normal_convention="col_cross_row", max_distance_vox=8.0
+    )
+    assert gt_same["normal_alignment_cosine"] > 0.99 and gt_same["aligned_face"] == "+n"
+    assert gt_flip["normal_alignment_cosine"] < -0.99 and gt_flip["aligned_face"] == "-n"
+
+    # Model predicts cleanly ONLY on the true writing face (+n on p_same, -n on p_flip)
+    good_same = np.where(gt_same["ink"], 0.90, 0.10).astype(np.float32)
+    bad_same = np.where(gt_same["ink"], 0.15, 0.45).astype(np.float32)
+    good_flip = np.where(gt_flip["ink"], 0.90, 0.10).astype(np.float32)
+    bad_flip = np.where(gt_flip["ink"], 0.15, 0.45).astype(np.float32)
+    sup = np.ones((ref_h, ref_w), dtype=bool)
+    air_low = np.full((32, 32), 0.04, dtype=np.float32)
+    air_sup = np.ones((32, 32), dtype=bool)
+
+    cache = {
+        "p_same": {
+            "model_fwd": {"argus_v3": good_same},
+            "model_rev": {"argus_v3": bad_same},
+            "model_supports_fwd": {"argus_v3": sup},
+            "model_supports_rev": {"argus_v3": sup},
+            "air_model_fwd": {"argus_v3": air_low},
+            "air_model_rev": {"argus_v3": air_low},
+            "air_supports_fwd": {"argus_v3": air_sup},
+            "air_supports_rev": {"argus_v3": air_sup},
+        },
+        "p_flip": {
+            "model_fwd": {"argus_v3": bad_flip},
+            "model_rev": {"argus_v3": good_flip},
+            "model_supports_fwd": {"argus_v3": sup},
+            "model_supports_rev": {"argus_v3": sup},
+            "air_model_fwd": {"argus_v3": air_low},
+            "air_model_rev": {"argus_v3": air_low},
+            "air_supports_fwd": {"argus_v3": air_sup},
+            "air_supports_rev": {"argus_v3": air_sup},
+        },
+    }
+    agg = reval.aggregate_aligned_pixel_metrics(
+        ["argus_v3"], cache, {"p_same": gt_same, "p_flip": gt_flip}
+    )
+    m = agg["argus_v3"]
+    assert m["aligned_pieces"] == 2 and m["normal_flipped_pieces"] == 1
+    assert m["aligned_forward"]["auc"] == pytest.approx(1.0)
+    assert m["aligned_forward"]["recall"] == pytest.approx(1.0)
+    assert m["aligned_forward"]["blank_fpr"] == pytest.approx(0.0)
+    assert m["aligned_forward"]["air_fpr"] == pytest.approx(0.0)
+    assert m["aligned_reverse"]["auc"] < 0.1
+
+
+def test_select_clean_air_stack_checks_all_24_layers_and_finds_dense_crop():
+    valid = np.ones((64, 64), dtype=bool)
+    # -20 side has clean air at center slice 12, BUT layer 23 clips an adjacent wrap (160 > 72)!
+    neg_stk = np.full((24, 64, 64), 45, dtype=np.uint8)
+    neg_stk[23] = 160
+    # +20 side has ALL 24 layers <= 55 in a 40x40 box [20:60, 20:60] (1600 clean px)
+    pos_stk = np.full((24, 64, 64), 175, dtype=np.uint8)
+    pos_stk[:, 20:60, 20:60] = 50
+
+    sel = reval.select_clean_air_stack(
+        [(-20, neg_stk, valid), (20, pos_stk, valid)], max_air_ct=72, min_air_px=1000
+    )
+    assert sel["found"] is True
+    assert sel["shift_vox"] == 20
+    assert sel["clean_air_px"] == 1600
+    assert sel["per_shift_clean_air_px"] == {-20: 0, 20: 1600}
+
+    # Dense air crop finder avoids sparse [0:40, 0:40] and locks onto [20:60, 20:60]
+    crop = reval.find_clean_air_crop(
+        sel["air_mask"], 40, preferred_y0=0, preferred_x0=0, min_air_px=1000, min_coverage_frac=0.50
+    )
+    assert crop is not None
+    ay, ax, cmask = crop
+    assert (ay, ax) == (20, 20) and int(cmask.sum()) == 1600
+
+
+def test_blind_pack_renders_herculex_holes_as_uniform_background_gray_64(tmp_path: Path):
+    import zipfile
+
+    from PIL import Image
+
+    prob = np.full((128, 128), 0.75, dtype=np.float32)
+    mask = np.ones((128, 128), dtype=bool)
+    mask[:32, :32] = False
+    prob[:32, :32] = 0.0  # raw black 0 hole value must render as background_gray=64!
+
+    pack = reval.build_retrieval_blind_pack(
+        tmp_path / "hole_pack",
+        panels=[
+            {
+                "condition": "promoted_known_writing",
+                "model_or_ensemble": "multi_family_directional_consensus",
+                "prob_map": prob,
+                "shown_mask": mask,
+            }
+        ],
+        pixel_size_um=9.366,
+        panel_px=128,
+        seed=11,
+    )
+    with zipfile.ZipFile(pack["bundle_zip"], "r") as zf:
+        png_names = [n for n in zf.namelist() if n.endswith(".png")]
+        assert len(png_names) == 1
+        with zf.open(png_names[0]) as fh:
+            arr = np.asarray(Image.open(fh))
+    assert np.all(arr[:32, :32] == 64)
+    assert np.all(arr[32:, 32:] > 150)

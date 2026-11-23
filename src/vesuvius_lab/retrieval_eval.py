@@ -266,15 +266,156 @@ class ReferenceSegmentGT:
             self.bbox_max = pts.max(axis=1)
 
 
+def select_reference_mesh_subdir(
+    entries: Sequence[str | dict[str, Any]], volume_id: str
+) -> str:
+    """Select the exact ``*-on-<volume_id>-*.tifxyz`` mesh directory from an S3 ``mesh/`` listing.
+
+    On AWS Open Data, segment ``mesh/`` folders contain nested subdirectories for multiple scan
+    resolutions (e.g. ``9.366um.tifxyz``, ``2.403um.tifxyz``, ``intermediate/``). Rejects flat
+    ambiguities or missing volume matches before downloading files.
+    """
+    needle = f"-on-{str(volume_id).strip()}-"
+    matches: list[str] = []
+    for entry in entries:
+        raw_path = entry["name"] if isinstance(entry, dict) else str(entry)
+        clean = raw_path.rstrip("/")
+        leaf = clean.rsplit("/", 1)[-1]
+        if needle in leaf and leaf.endswith(".tifxyz"):
+            matches.append(clean)
+    matches = sorted(set(matches))
+    if not matches:
+        raise ValueError(
+            f"No reference .tifxyz directory matching {needle!r} found in mesh listing: "
+            f"{[e['name'] if isinstance(e, dict) else str(e) for e in entries]}"
+        )
+    if len(matches) > 1:
+        raise ValueError(
+            f"Ambiguous reference .tifxyz directories matching {needle!r}: {matches}"
+        )
+    return matches[0]
+
+
+def select_clean_air_stack(
+    candidates: Sequence[tuple[int, np.ndarray, np.ndarray]],
+    *,
+    max_air_ct: int = 72,
+    min_air_px: int = 1000,
+) -> dict[str, Any]:
+    """Select the off-sheet candidate (e.g. ``-20`` vs ``+20`` vox) with the most full-depth clean air.
+
+    A pixel qualifies as clean air ONLY if ``valid`` is True AND **every** depth layer in the
+    stack satisfies ``stack[:, y, x] <= max_air_ct`` — preventing adjacent wraps on tightly wound
+    scrolls from clipping outer layers of an off-sheet control stack.
+    """
+    best_shift: int | None = None
+    best_stack: np.ndarray | None = None
+    best_valid: np.ndarray | None = None
+    best_mask: np.ndarray | None = None
+    best_px = 0
+    per_shift_px: dict[int, int] = {}
+
+    for shift_vox, stack, valid in candidates:
+        stk = np.asarray(stack)
+        val = np.asarray(valid, dtype=bool)
+        if stk.ndim != 3 or stk.shape[1:] != val.shape:
+            raise ValueError(
+                f"Air stack shape {stk.shape} incompatible with valid mask {val.shape}"
+            )
+        clean_mask = val & (stk <= int(max_air_ct)).all(axis=0)
+        n_px = int(clean_mask.sum())
+        per_shift_px[int(shift_vox)] = n_px
+        if n_px > best_px:
+            best_px = n_px
+            best_shift = int(shift_vox)
+            best_stack = stk
+            best_valid = val
+            best_mask = clean_mask
+
+    if best_px < int(min_air_px) or best_mask is None:
+        empty_shape = (
+            best_valid.shape
+            if best_valid is not None
+            else (np.asarray(candidates[0][2]).shape if candidates else (0, 0))
+        )
+        return {
+            "found": False,
+            "shift_vox": None,
+            "stack": None,
+            "valid": None,
+            "air_mask": np.zeros(empty_shape, dtype=bool),
+            "clean_air_px": 0,
+            "per_shift_clean_air_px": per_shift_px,
+        }
+
+    return {
+        "found": True,
+        "shift_vox": best_shift,
+        "stack": best_stack,
+        "valid": best_valid,
+        "air_mask": best_mask,
+        "clean_air_px": best_px,
+        "per_shift_clean_air_px": per_shift_px,
+    }
+
+
+def find_clean_air_crop(
+    air_support: np.ndarray,
+    size_px: int,
+    *,
+    preferred_y0: int = 0,
+    preferred_x0: int = 0,
+    preferred_mask: np.ndarray | None = None,
+    min_air_px: int = 1000,
+    min_coverage_frac: float = 0.50,
+) -> tuple[int, int, np.ndarray] | None:
+    """Locate a dense ``size_px x size_px`` clean-air crop avoiding sparse mask-silhouette tells."""
+    sup = np.asarray(air_support, dtype=bool)
+    h, w = sup.shape
+    sz = int(size_px)
+    if sz <= 0 or h < sz or w < sz:
+        return None
+    if 0 <= preferred_y0 <= h - sz and 0 <= preferred_x0 <= w - sz:
+        pref_air = sup[preferred_y0 : preferred_y0 + sz, preferred_x0 : preferred_x0 + sz]
+        if preferred_mask is not None and preferred_mask.shape == (sz, sz):
+            pref_m = np.asarray(preferred_mask, dtype=bool)
+            pref_air = pref_air & pref_m
+            target_px = max(1, int(pref_m.sum()))
+        else:
+            target_px = sz * sz
+        if int(pref_air.sum()) >= max(int(min_air_px), round(0.85 * target_px)):
+            return int(preferred_y0), int(preferred_x0), pref_air
+
+    ii = (
+        np.pad(sup.astype(np.int32), ((1, 0), (1, 0)), mode="constant")
+        .cumsum(axis=0)
+        .cumsum(axis=1)
+    )
+    box_sums = ii[sz:, sz:] - ii[:-sz, sz:] - ii[sz:, :-sz] + ii[:-sz, :-sz]
+    flat = int(np.argmax(box_sums))
+    best_px = int(box_sums.ravel()[flat])
+    if best_px < max(int(min_air_px), round(float(min_coverage_frac) * sz * sz)):
+        return None
+    by, bx = np.unravel_index(flat, box_sums.shape)
+    by, bx = int(by), int(bx)
+    return by, bx, sup[by : by + sz, bx : bx + sz]
+
+
 def project_piece_to_reference_segments(
     piece_mesh: tifxyz.Tifxyz,
     references: Sequence[ReferenceSegmentGT],
     *,
     pixel_convention: str = "node",
+    normal_convention: str = "col_cross_row",
     max_distance_vox: float = 8.0,
     max_cell_spread: float = 4.0,
 ) -> dict[str, Any]:
-    """Post-hoc project a blind HerculeX piece onto reference meshes to map ink & blank papyrus."""
+    """Post-hoc project a blind HerculeX piece onto reference meshes to map ink, blank & normal sign.
+
+    Computes label-free geometric normal alignment (``mean(dot(piece_normal, ref_normal))`` using
+    the same ``normal_convention`` on both surfaces) so downstream pixel AUC evaluation can orient
+    blind HerculeX pieces consistently to the reference writing face without ever inspecting labels.
+    """
     h_px, w_px = piece_mesh.pixel_shape
     if pixel_convention == "center":
         h_px, w_px = max(1, h_px - 1), max(1, w_px - 1)
@@ -293,15 +434,27 @@ def project_piece_to_reference_segments(
             "blank_paper": np.zeros((h_px, w_px), dtype=bool),
             "matched_segments": matched_segments,
             "median_distance_vox": None,
+            "normal_alignment_cosine": None,
+            "aligned_face": "+n",
         }
 
     p_pts = np.asarray(piece_mesh.xyz, dtype=np.float64)[:, p_valid]
+    # Compute piece unit normals with the SAME convention as ref (proj.normal is row_cross_col;
+    # dot(piece_cc, ref_cc) == dot(-piece_rc, -ref_rc) == dot(piece_rc, ref_rc)!)
+    p_norms_all, p_norms_ok = registration.reference_normals(
+        piece_mesh, normal_convention=normal_convention, normal_sign=1
+    )
+    ref_conv_sign = -1.0 if normal_convention == "col_cross_row" else 1.0
+    p_norms_valid = p_norms_all[:, p_valid].T  # [N, 3]
+    p_norms_known = p_norms_ok[p_valid]  # [N]
+
     p_min, p_max = p_pts.min(axis=1), p_pts.max(axis=1)
     gh, gw = piece_mesh.grid_shape
     px_off = tifxyz.pixel_offset_of(pixel_convention)
     row_cells = tifxyz.grid_cells(0, h_px, piece_mesh.stride, gh, px_off)
     col_cells = tifxyz.grid_cells(0, w_px, piece_mesh.stride, gw, px_off)
     ci, cj = row_cells[0][:, None], col_cells[0][None, :]
+    align_dots: list[np.ndarray] = []
 
     for ref in references:
         if ref.bbox_min is None or ref.bbox_max is None:
@@ -349,6 +502,11 @@ def project_piece_to_reference_segments(
             continue
 
         matched_segments.append(ref.segment_id)
+        dot_mask = good_nodes & p_norms_known
+        if dot_mask.any():
+            ref_n = proj.normal[dot_mask] * ref_conv_sign
+            dots = (p_norms_valid[dot_mask] * ref_n).sum(axis=1)
+            align_dots.append(dots)
         best_dist[better] = px_dist[better]
         matched[better] = True
         ry_b, rx_b = ry[better], rx[better]
@@ -357,6 +515,13 @@ def project_piece_to_reference_segments(
 
     blank_paper = supervised & ~ink
     median_dist = float(np.median(best_dist[matched])) if matched.any() else None
+    if align_dots:
+        all_dots = np.concatenate(align_dots)
+        mean_cos = float(np.mean(all_dots))
+        aligned_face = "+n" if mean_cos >= 0.0 else "-n"
+    else:
+        mean_cos = None
+        aligned_face = "+n"
     return {
         "matched": matched,
         "supervised": supervised,
@@ -364,6 +529,8 @@ def project_piece_to_reference_segments(
         "blank_paper": blank_paper,
         "matched_segments": matched_segments,
         "median_distance_vox": round(median_dist, 4) if median_dist is not None else None,
+        "normal_alignment_cosine": round(mean_cos, 6) if mean_cos is not None else None,
+        "aligned_face": aligned_face,
     }
 
 
@@ -473,6 +640,108 @@ def compute_pixel_support_metrics(
         "air_hits": air_hits,
         "air_fpr": air_fpr,
     }
+
+
+def aggregate_aligned_pixel_metrics(
+    models: Sequence[str],
+    piece_maps_cache: dict[str, dict[str, Any]],
+    gt_by_piece: dict[str, dict[str, Any]],
+    *,
+    threshold: float = 0.50,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate per-model pixel metrics after label-free geometric normal alignment.
+
+    Each blind HerculeX piece has arbitrary normal polarity (``+n`` vs ``-n``). Using ONLY the
+    label-free geometric ``aligned_face`` from :func:`project_piece_to_reference_segments`,
+    orients each piece to the reference writing face and reports BOTH ``aligned_forward`` and
+    ``aligned_reverse`` (negative control) metrics strictly over each model's own support mask.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for mname in models:
+        fwd_p, fwd_s, rev_p, rev_s = [], [], [], []
+        ink_list, blank_list = [], []
+        air_fwd_p, air_fwd_s, air_rev_p, air_rev_s = [], [], [], []
+        aligned_pieces = 0
+        flipped_pieces = 0
+
+        for pname, cached in piece_maps_cache.items():
+            if mname not in cached.get("model_fwd", {}) or mname not in cached.get("model_rev", {}):
+                continue
+            pgt = gt_by_piece.get(pname)
+            if pgt is None:
+                continue
+            aligned_face = str(pgt.get("aligned_face", "+n"))
+            has_geom = pgt.get("normal_alignment_cosine") is not None
+            is_flipped = aligned_face == "-n"
+            if has_geom:
+                aligned_pieces += 1
+                if is_flipped:
+                    flipped_pieces += 1
+                pf = cached["model_rev"][mname] if is_flipped else cached["model_fwd"][mname]
+                sf = (
+                    cached["model_supports_rev"][mname]
+                    if is_flipped
+                    else cached["model_supports_fwd"][mname]
+                )
+                pr = cached["model_fwd"][mname] if is_flipped else cached["model_rev"][mname]
+                sr = (
+                    cached["model_supports_fwd"][mname]
+                    if is_flipped
+                    else cached["model_supports_rev"][mname]
+                )
+                fwd_p.append(np.asarray(pf, dtype=np.float32).ravel())
+                fwd_s.append(np.asarray(sf, dtype=bool).ravel())
+                rev_p.append(np.asarray(pr, dtype=np.float32).ravel())
+                rev_s.append(np.asarray(sr, dtype=bool).ravel())
+                ink_list.append(np.asarray(pgt["ink"], dtype=bool).ravel())
+                blank_list.append(np.asarray(pgt["blank_paper"], dtype=bool).ravel())
+
+            air_mf = cached.get("air_model_fwd", {})
+            air_mr = cached.get("air_model_rev", {})
+            if mname in air_mf and mname in air_mr:
+                apf = air_mr[mname] if is_flipped else air_mf[mname]
+                asf = (
+                    cached["air_supports_rev"][mname]
+                    if is_flipped
+                    else cached["air_supports_fwd"][mname]
+                )
+                apr = air_mf[mname] if is_flipped else air_mr[mname]
+                asr = (
+                    cached["air_supports_fwd"][mname]
+                    if is_flipped
+                    else cached["air_supports_rev"][mname]
+                )
+                air_fwd_p.append(np.asarray(apf, dtype=np.float32).ravel())
+                air_fwd_s.append(np.asarray(asf, dtype=bool).ravel())
+                air_rev_p.append(np.asarray(apr, dtype=np.float32).ravel())
+                air_rev_s.append(np.asarray(asr, dtype=bool).ravel())
+
+        if fwd_p:
+            ink_cat = np.concatenate(ink_list)
+            blank_cat = np.concatenate(blank_list)
+            out[mname] = {
+                "aligned_pieces": aligned_pieces,
+                "normal_flipped_pieces": flipped_pieces,
+                "aligned_forward": compute_pixel_support_metrics(
+                    np.concatenate(fwd_p),
+                    np.concatenate(fwd_s),
+                    ink_mask=ink_cat,
+                    blank_mask=blank_cat,
+                    air_prob_map=np.concatenate(air_fwd_p) if air_fwd_p else None,
+                    air_support_mask=np.concatenate(air_fwd_s) if air_fwd_s else None,
+                    threshold=threshold,
+                ),
+                "aligned_reverse": compute_pixel_support_metrics(
+                    np.concatenate(rev_p),
+                    np.concatenate(rev_s),
+                    ink_mask=ink_cat,
+                    blank_mask=blank_cat,
+                    air_prob_map=np.concatenate(air_rev_p) if air_rev_p else None,
+                    air_support_mask=np.concatenate(air_rev_s) if air_rev_s else None,
+                    threshold=threshold,
+                ),
+            }
+    return out
 
 
 def summarize_blind_retrieval(
@@ -622,13 +891,15 @@ def build_retrieval_blind_pack(
     panels: Sequence[dict[str, Any]],
     pixel_size_um: float,
     panel_px: int = 512,
+    shared_mask: np.ndarray | None = None,
     seed: int | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export 100% unmarked grayscale blinded panels for fresh independent readers.
 
-    Rejects any panel with 3-channel/color overlays (zero green ink outlines!), enforces one
-    identical square footprint mask across all panels, and verifies the resulting ZIP with
+    Rejects any panel with 3-channel/color overlays (zero green ink outlines!), forwards optional
+    per-panel ``shown_mask`` footprints so HerculeX holes render uniformly as ``background_gray=64``
+    instead of black ``0`` telltales, and verifies the resulting ZIP with
     :func:`vesuvius_lab.deep_verify.verify_blinded_review_pack`.
     """
     validated_panels: list[dict[str, Any]] = []
@@ -641,19 +912,27 @@ def build_retrieval_blind_pack(
         prob = np.clip(arr.astype(np.float32), 0.0, 1.0)
         if not np.isfinite(prob).all():
             raise ValueError("Blinded retrieval panel contains non-finite values")
-        validated_panels.append(
-            {
-                "condition": str(spec["condition"]),
-                "model_or_ensemble": str(spec.get("model_or_ensemble", "unknown")),
-                "prob_map": prob,
-                "extra": dict(spec.get("extra") or {}),
-            }
-        )
-    shared_mask = np.ones((int(panel_px), int(panel_px)), dtype=bool)
+        item: dict[str, Any] = {
+            "condition": str(spec["condition"]),
+            "model_or_ensemble": str(spec.get("model_or_ensemble", "unknown")),
+            "prob_map": prob,
+            "extra": dict(spec.get("extra") or {}),
+        }
+        if spec.get("shown_mask") is not None:
+            sm = np.asarray(spec["shown_mask"], dtype=bool)
+            if sm.shape != prob.shape:
+                raise ValueError(f"Panel shown_mask shape {sm.shape} != prob_map shape {prob.shape}")
+            item["shown_mask"] = sm
+        validated_panels.append(item)
+    base_mask = (
+        np.asarray(shared_mask, dtype=bool)
+        if shared_mask is not None
+        else np.ones((int(panel_px), int(panel_px)), dtype=bool)
+    )
     pack = deep_verify.build_blinded_review_pack(
         out_dir,
         panels=validated_panels,
-        shown_mask=shared_mask,
+        shown_mask=base_mask,
         pixel_size_um=pixel_size_um,
         panel_px=int(panel_px),
         seed=seed,
