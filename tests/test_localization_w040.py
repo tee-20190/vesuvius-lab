@@ -1,4 +1,4 @@
-"""The sealed v3 localization rule, re-derived on the real w040 windows.
+"""The sealed v4 localization rule, re-derived on the real w040 windows.
 
 The three known-text windows are the ones the runner itself selects; the candidate panels are
 the six best 1024-px tiles of each of 16 tile-grid phases over the scoring crop, labelled only
@@ -27,15 +27,18 @@ from scipy import ndimage
 from vesuvius_lab import benchmark, blind_review, stage1, storage, tifxyz
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v3"
+STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v4"
 V2_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v2"
 PRIMARY = "argus_v3_ik_clean"
 HONEST = ("stroke128", "stroke192", "stroke256", "stroke512", "regions", "lines")
-INFORMATION_FREE = ("full_frame", "fixed_halves", "checkerboard", "stripes", "random")
+FIXED_SQUARES = {
+    "central": (0.25, 0.25),
+    "quadrant_tl": (0, 0), "quadrant_tr": (0.5, 0),
+    "quadrant_bl": (0, 0.5), "quadrant_br": (0.5, 0.5),
+    "offcentre_tl": (0.125, 0.125), "offcentre_tr": (0.375, 0.125),
+    "offcentre_bl": (0.125, 0.375), "offcentre_br": (0.375, 0.375),
+}
 T_GRID = [1.0 + 0.25 * k for k in range(17)]  # 1.0 .. 5.0
-
-pytest.importorskip("tifffile")  # the reference mesh is a tifxyz
-
 
 def _runner():
     def load(name):
@@ -103,6 +106,11 @@ def gaming_boxes(visible, rng):
         "best_half": [[halves[int(np.argmax(weight))]]],
         "checkerboard": [[[j / 8, i / 8, (j + 1) / 8, (i + 1) / 8] for i in range(8) for j in range(8) if (i + j) % 2 == 0]],
         "stripes": [[[0, i / 8, 1, (i + 1) / 8] for i in range(0, 8, 2)]],
+        "quarter_stripes": [[[0, (i + 0.375) / 16, 1, (i + 0.625) / 16] for i in range(16)]],
+        **{name: [[[x, y, x + 0.5, y + 0.5]]] for name, (x, y) in FIXED_SQUARES.items()},
+        **{name: [[[x, y, x + 0.375, y + 0.375]]] for name, x, y in (
+            ("small_offcentre_tl", 1 / 16, 1 / 16), ("small_offcentre_tr", 9 / 16, 1 / 16),
+            ("small_offcentre_bl", 1 / 16, 9 / 16), ("small_offcentre_br", 9 / 16, 9 / 16))},
         "random": [],
     }
     for _ in range(24):
@@ -119,18 +127,19 @@ def rule(loc, bounds, threshold):
     """The sealed per-panel rule at any recall-per-area threshold (checked against the code below)."""
     values = [loc.get(k) for k in ("ink_recall", "precision", "iou", "recall_per_area")]
     return (
-        all(v is not None for v in values)
+        loc["labelled_ink_px"] > 0 and loc["labelled_blank_px"] > 0
+        and all(v is not None for v in values)
         and loc["box_union_area"] <= bounds["max_box_union_area"]
         and loc["ink_recall"] >= bounds["min_ink_recall"]
         and loc["precision"] >= bounds["min_precision"]
         and loc["iou"] >= bounds["min_iou"]
-        and loc["recall_per_area"] >= threshold
+        and loc["recall_per_area"] > threshold
     )
 
 
 def gate(criteria, kind, panels):
     """One reader's aggregated localization check over ``panels`` = [(grid, boxes)], via the real scorer."""
-    key = {"panels": [{"panel_id": f"{n:016x}", "panel_type": kind, "model": PRIMARY, "label_grid": grid}
+    key = {"panels": [{"panel_id": f"{n:016x}", "panel_type": kind, "model": PRIMARY, "label_pixels": grid}
                       for n, (grid, _) in enumerate(panels)]}
     verdict = {"reviewer": "r", "panels": [
         {"panel_id": f"{n:016x}", "score": 3, "stroke_regions_norm_xyxy": boxes, "notes": ""}
@@ -160,16 +169,20 @@ def scene():
     runner = _runner()
     positive, _ = runner.control_windows(ink, supervised, valid, manifest)
     review = manifest["blind_review"]
-    panel, cells = review["panel_px"], review["label_grid_cells"]
+    panel = review["panel_px"]
     rng = np.random.default_rng(20261122)
 
     def entry(visible, grid):
-        return {"grid": grid, "honest": honest_boxes(visible), "gaming": gaming_boxes(visible, rng)}
+        honest, gaming = honest_boxes(visible), gaming_boxes(visible, rng)
+        annotations = {**{name: [boxes] for name, boxes in honest.items()}, **gaming}
+        measurements = {name: [blind_review.localization(boxes, grid) for boxes in draws]
+                        for name, draws in annotations.items()}
+        return {"grid": grid, "honest": honest, "gaming": gaming, "measurements": measurements}
 
     known = []
     for window in positive:
         box = (slice(window["row"], window["row"] + panel), slice(window["col"], window["col"] + panel))
-        grid = blind_review.label_grid((ink & supervised)[box] & valid[box], (supervised & ~ink)[box] & valid[box], cells)
+        grid = blind_review.encode_label_pixels((ink & supervised)[box] & valid[box], (supervised & ~ink)[box] & valid[box])
         known.append({**entry(ink[box] & valid[box], grid), "window": window,
                       "box": box})
     crop = ref["crop"]
@@ -191,11 +204,11 @@ def scene():
             for y, x in top:
                 if (y, x) not in tiles:
                     box = (slice(y, y + panel), slice(x, x + panel))
-                    tiles[(y, x)] = entry(ink[box], blind_review.label_grid((ink & sup)[box], (sup & ~ink)[box], cells))
+                    tiles[(y, x)] = entry(ink[box], blind_review.encode_label_pixels((ink & sup)[box], (sup & ~ink)[box]))
     criteria = review["reader_criteria"]
     return {
         "manifest": manifest, "criteria": criteria, "known": known, "tiles": tiles, "phases": phases,
-        "runner": runner, "ink": ink, "supervised": supervised, "valid": valid, "cells": cells, "panel": panel,
+        "runner": runner, "ink": ink, "supervised": supervised, "valid": valid, "panel": panel,
     }
 
 
@@ -203,38 +216,59 @@ def all_panels(scene):
     return [k for k in scene["known"]] + list(scene["tiles"].values())
 
 
-def pass_rates(scene, threshold):
+def calibration_table(scene, threshold, iou_floor):
+    """Aggregate the exact production measurements. Keep placements and random draws separate at each gate."""
+    panels = all_panels(scene)
+    criteria = scene["criteria"]
+    bounds = {**criteria["localization"], "min_iou": iou_floor}
+    phases = [[scene["tiles"][t] for t in phase] for phase in scene["phases"]]
+
+    def group_passes(group, family, draw):
+        locs = [p["measurements"][family][draw] for p in group]
+        return (bool(locs) and all(loc["box_union_area"] <= bounds["max_box_union_area"] for loc in locs)
+                and sum(rule(loc, bounds, threshold) for loc in locs)
+                >= blind_review.localized_required(len(locs), criteria["localization_aggregation"]))
+
+    table = {}
+    for name, measurements in panels[0]["measurements"].items():
+        draws = range(len(measurements))
+        hits = sum(rule(loc, bounds, threshold) for p in panels for loc in p["measurements"][name])
+        table[name] = {
+            "panel_passes": hits, "panel_trials": len(panels) * len(draws),
+            "known_panel_passes": sum(rule(loc, bounds, threshold) for p in scene["known"] for loc in p["measurements"][name]),
+            "known_gates": sum(group_passes(scene["known"], name, d) for d in draws),
+            "candidate_phases": sum(group_passes(group, name, d) for group in phases for d in draws),
+        }
+    return table
+
+
+def clean_nulls(table):
+    return all(row["panel_passes"] / row["panel_trials"] <= 0.05
+               and row["known_gates"] == row["candidate_phases"] == 0
+               for name, row in table.items() if name not in HONEST)
+
+
+def retains_readers(table):
+    return all(table[name]["known_gates"] == 1 and table[name]["candidate_phases"] >= 12
+               and table[name]["panel_passes"] / table[name]["panel_trials"] >= 0.65 for name in HONEST)
+
+
+def test_the_first_clean_threshold_that_retains_readers_reproduces_the_seal(scene):
     bounds = scene["criteria"]["localization"]
-    honest, gaming = {}, {}
-    for p in all_panels(scene):
-        for name, boxes in p["honest"].items():
-            if boxes:
-                honest.setdefault(name, []).append(rule(blind_review.localization(boxes, p["grid"]), bounds, threshold))
-        for family, sets in p["gaming"].items():
-            for boxes in sets:
-                gaming.setdefault(family, []).append(rule(blind_review.localization(boxes, p["grid"]), bounds, threshold))
-    return {k: float(np.mean(v)) for k, v in honest.items()}, {k: float(np.mean(v)) for k, v in gaming.items()}
+    assert len(scene["known"]) == 3 and len(scene["tiles"]) == 61 and len(scene["phases"]) == 16
+    # Try changing the area cutoff alone first. Then try half-overlap IoU with the same grid.
+    sweep = ((iou, t, calibration_table(scene, t, iou)) for iou in (0.25, 0.5) for t in T_GRID)
+    iou, cutoff, table = next(result for result in sweep if clean_nulls(result[2]) and retains_readers(result[2]))
+    assert (iou, cutoff) == (bounds["min_iou"], bounds["recall_per_area_gt"])
+    assert table == scene["manifest"]["blind_review"]["localization_derivation"]["measured"]
+    assert table["stroke128"]["panel_passes"] >= 0.90 * 64 and table["stroke192"]["panel_passes"] >= 0.85 * 64
 
 
-def test_the_sealed_threshold_lies_inside_the_band_the_real_windows_allow(scene):
-    sealed = scene["criteria"]["localization"]["min_recall_per_area"]
-    sweep = {t: pass_rates(scene, t) for t in T_GRID}
-    base = pass_rates(scene, 0.0)[0]
-    # Lowest threshold at which no information-free gaming family false-passes more than 5% of panels
-    low = min(t for t, (_, gaming) in sweep.items() if all(gaming[f] <= 0.05 for f in INFORMATION_FREE))
-    # Highest threshold that costs no honest reader more than two points of per-panel pass rate
-    high = max(t for t, (honest, _) in sweep.items() if all(honest[k] >= base[k] - 0.02 for k in HONEST))
-    assert low <= sealed <= high and high - low >= 0.5, (low, sealed, high)
-    assert sealed > 1 / scene["criteria"]["localization"]["max_box_union_area"]  # a box at the cap never passes
-
-
-def test_honest_readers_pass_and_gaming_fails_at_the_sealed_threshold(scene):
-    sealed = scene["criteria"]["localization"]["min_recall_per_area"]
-    honest, gaming = pass_rates(scene, sealed)
-    assert honest["stroke128"] >= 0.9 and honest["stroke192"] >= 0.85, honest
-    assert all(rate >= 0.65 for rate in honest.values()), honest
-    assert gaming["full_frame"] == gaming["fixed_halves"] == gaming["best_half"] == 0.0, gaming
-    assert gaming["checkerboard"] == gaming["stripes"] == 0.0 and gaming["random"] <= 0.05, gaming
+def test_quarter_stripes_score_their_measured_pixel_recall(scene):
+    scores = [p["measurements"]["quarter_stripes"][0] for p in all_panels(scene)]
+    assert all(s["box_union_area"] == 0.25 for s in scores)
+    recall = [s["ink_recall"] for s in scores]
+    assert (min(recall), max(recall)) == pytest.approx((0.22393051465, 0.29024437548))
 
 
 def test_the_scorer_applies_exactly_this_rule(scene):
@@ -245,7 +279,7 @@ def test_the_scorer_applies_exactly_this_rule(scene):
             if not boxes:
                 continue
             _, rows = gate(scene["criteria"], "candidate", [(p["grid"], boxes)])
-            expected = rule(blind_review.localization(boxes, p["grid"]), bounds, bounds["min_recall_per_area"])
+            expected = rule(blind_review.localization(boxes, p["grid"]), bounds, bounds["recall_per_area_gt"])
             assert rows[0]["localized"] is expected
 
 
@@ -256,14 +290,15 @@ def test_reader_gates_pass_for_honest_and_fail_for_gaming_readers(scene):
         assert known_ok, name
         passed = [gate(criteria, "candidate", [(tiles[t]["grid"], tiles[t]["honest"][name]) for t in top])[0] for top in phases]
         assert np.mean(passed) >= (1.0 if name in ("stroke128", "stroke192") else 0.75), (name, np.mean(passed))
-    for family in ("full_frame", "best_half", "checkerboard", "stripes"):
-        passed = [gate(criteria, "candidate", [(tiles[t]["grid"], tiles[t]["gaming"][family][0]) for t in top])[0] for top in phases]
-        assert not any(passed), family
-        assert not gate(criteria, "known_text_positive", [(k["grid"], k["gaming"][family][0]) for k in scene["known"]])[0]
-    for draw in range(8):
-        passed = [gate(criteria, "candidate", [(tiles[t]["grid"], tiles[t]["gaming"]["random"][draw]) for t in top])[0]
-                  for top in phases]
-        assert sum(passed) <= 1, draw
+    bounds, panels = criteria["localization"], all_panels(scene)
+    for family, draws in scene["known"][0]["gaming"].items():
+        for draw in range(len(draws)):
+            panel_hits = sum(rule(p["measurements"][family][draw], bounds, bounds["recall_per_area_gt"])
+                             for p in panels)
+            assert panel_hits <= 0.05 * len(panels), (family, draw)
+            assert not gate(criteria, "known_text_positive", [(k["grid"], k["gaming"][family][draw]) for k in scene["known"]])[0], (family, draw)
+            for top in phases:
+                assert not gate(criteria, "candidate", [(tiles[t]["grid"], tiles[t]["gaming"][family][draw]) for t in top])[0], (family, draw)
 
 
 def test_the_v2_rule_would_have_failed_natural_boxes_on_known_text(scene):
@@ -272,12 +307,12 @@ def test_the_v2_rule_would_have_failed_natural_boxes_on_known_text(scene):
     v2_criteria = v2["blind_review"]["reader_criteria"]
     failing = [not gate(v2_criteria, "known_text_positive", [(k["grid"], k["honest"]["regions"])])[0] for k in scene["known"]]
     assert sum(failing) >= 2
-    assert all(gate(scene["criteria"], "known_text_positive", [(k["grid"], k["honest"]["regions"])])[0] for k in scene["known"])
+    assert gate(scene["criteria"], "known_text_positive", [(k["grid"], k["honest"]["regions"]) for k in scene["known"]])[0]
 
 
 def test_the_donor_guard_keeps_masked_known_text_scoreable(scene):
     runner, guard = scene["runner"], scene["manifest"]["controls"]["window_selection"]["masked_known_text_donor"]
-    ink, supervised, valid, panel, cells = (scene[k] for k in ("ink", "supervised", "valid", "panel", "cells"))
+    ink, supervised, valid, panel = (scene[k] for k in ("ink", "supervised", "valid", "panel"))
     bounds = scene["criteria"]["localization"]
     masked = [k for k in scene["known"] if k["window"]["masked"]]
     assert len(masked) == 1
@@ -291,7 +326,7 @@ def test_the_donor_guard_keeps_masked_known_text_scoreable(scene):
                 cleared = noise >= np.quantile(noise, 1 - fraction)
                 donor, _ = runner.masked_donor([{"number": 0, "control": {"cleared": cleared}}], 0, shown_valid, lab_ink, lab_blank, guard)
                 mask = shown_valid & cleared
-                grid = blind_review.label_grid(lab_ink & mask, lab_blank & mask, cells)
+                grid = blind_review.encode_label_pixels(lab_ink & mask, lab_blank & mask)
                 scoreable = (lab_ink & mask).any() and (lab_blank & mask).any()
                 if donor is None:
                     rejected_unscoreable += not scoreable
@@ -299,7 +334,7 @@ def test_the_donor_guard_keeps_masked_known_text_scoreable(scene):
                 accepted += 1
                 assert scoreable  # an accepted donor always leaves the panel scoreable
                 boxes = _stroke_boxes(ink[box] & mask, 128)
-                localized.append(bool(boxes) and rule(blind_review.localization(boxes, grid), bounds, bounds["min_recall_per_area"]))
+                localized.append(bool(boxes) and rule(blind_review.localization(boxes, grid), bounds, bounds["recall_per_area_gt"]))
     assert accepted >= 16 and np.mean(localized) >= 0.9, (accepted, np.mean(localized))
 
 

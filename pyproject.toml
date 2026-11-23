@@ -26,6 +26,7 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
     "ruff>=0.7.0",
+    "tifffile>=2024.9.20",
 ]
 # Keep heavy GPU/ML packages strictly optional (install on Colab Blackwell or D: venv, never on C:)
 gpu = [
@@ -35,6 +36,14 @@ gpu = [
 
 [project.scripts]
 vesuvius-lab = "vesuvius_lab.cli:main"
+
+# uv installs this group by default. The dev extra above also supports pip installs.
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+    "tifffile>=2024.9.20",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vesuvius_lab"]

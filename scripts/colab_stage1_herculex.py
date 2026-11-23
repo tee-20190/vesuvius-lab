@@ -32,7 +32,7 @@ Colab setup (GPU runtime; run ``uv run vesuvius-lab doctor`` on the workstation 
     # --ct-cache-dir on the runtime's LOCAL disk (not Drive): every level-0 CT chunk read is kept
     # there, so a --resume re-reads it from disk instead of streaming it from S3 again.
     !python scripts/colab_stage1_herculex.py \
-        --stage-dir configs/stage1/herculex_pherc0139_w040_v3 \
+        --stage-dir configs/stage1/herculex_pherc0139_w040_v4 \
         --expected-freeze-digest <stage freeze_digest> --expected-commit <commit> \
         --parity-receipt /content/parity/parity_receipt.json \
         --ct-cache-dir /content/ct_cache --custody-dir /content/custody --zip
@@ -225,14 +225,15 @@ def write_custody(issued: dict[str, Path], custody_root: Path, run_id: str) -> d
     downloads before the runtime ends. It never goes to a reader and never joins the run archive.
     """
     paths = custody_paths(custody_root, run_id)
-    paths["folder"].mkdir(parents=True, exist_ok=False)
+    custody_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    paths["folder"].mkdir(mode=0o700)
     copied = {}
     for name in ("commitment", "key", "signer"):
-        shutil.copyfile(issued[name], paths[name])
+        with issued[name].open("rb") as source, stage1.private_output(paths[name]) as target:
+            shutil.copyfileobj(source, target)
         copied[name] = {"file": paths[name].name, "sha256": storage.sha256_file(paths[name])}
         if copied[name]["sha256"] != storage.sha256_file(issued[name]):
-            raise SystemExit(f"custody copy of {issued[name]} does not match its original")
-    os.chmod(paths["signer"], 0o600)
+            raise stage1.Stage1Error(f"custody copy of {issued[name]} does not match its original")
     index = {
         "run_id": run_id,
         "warning": "PRIVATE. Never give these files to a reader. Keep them apart from the reader ZIP and the run archive.",
@@ -241,7 +242,7 @@ def write_custody(issued: dict[str, Path], custody_root: Path, run_id: str) -> d
         "originals": {name: str(issued[name]) for name in ("bundle", "commitment", "key", "signer")},
     }
     paths["index"].write_text(json.dumps(index, indent=2, sort_keys=True), encoding="utf-8")
-    with zipfile.ZipFile(paths["zip"], "x", compression=zipfile.ZIP_STORED) as archive:
+    with stage1.private_output(paths["zip"]) as stream, zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
         for path in sorted(paths["folder"].iterdir()):
             archive.write(path, f"{paths['folder'].name}/{path.name}")
     return {"folder": str(paths["folder"]), "zip": str(paths["zip"]), "zip_sha256": storage.sha256_file(paths["zip"]), **index}
@@ -262,6 +263,31 @@ def custody_summary(issued: dict[str, Path], custody: dict[str, Any] | None, arc
     lines += [f"  Run archive part                               : {part}" for part in archives]
     lines += [rule]
     return "\n".join(lines)
+
+
+def export_run(run_dir, fitted_unit, issued, custody_root, archive_limit) -> int:
+    """Report recoverable originals and each completed part, even after a later export fails."""
+    archives, errors = [], []
+    custody = None
+    if issued:
+        try:
+            custody = write_custody(issued, custody_root, run_dir.name)
+        except (OSError, ValueError, stage1.Stage1Error, zipfile.LargeZipFile) as exc:
+            errors.append(f"Custody export failed ({exc}). Save the original reader ZIP, commitment, key and signer.")
+    if archive_limit is not None:
+        for folder, prefix in ((run_dir, run_dir), (fitted_unit, run_dir.with_name(run_dir.name + "_fitted_unit"))):
+            try:
+                stage1.zip_in_parts(folder, prefix, archive_limit, on_part_closed=archives.append)
+            except (OSError, ValueError, stage1.Stage1Error, zipfile.LargeZipFile) as exc:
+                errors.append(f"Archive export failed for {folder} ({exc}). Save the original directory.")
+    if issued:
+        print(custody_summary(issued, custody, archives), flush=True)
+    else:
+        for part in archives:
+            print(f"[out] {part}", flush=True)
+    for error in errors:
+        print(error, file=sys.stderr, flush=True)
+    return 1 if errors else 0
 
 
 def refuse_reissue(out_root: Path, run_id: str) -> None:
@@ -909,16 +935,18 @@ def masked_donor(donors, turn, valid, ink, blank, guard):
 # ------------------------------------------------------------------------------------------
 
 
-def panel_label_grid(ink: np.ndarray, blank: np.ndarray, y: np.ndarray, x: np.ndarray, panel: int, cells: int) -> dict[str, Any]:
-    """Label counts per cell of one panel from labelled pixels that land at ``(y, x)`` inside it."""
+def panel_label_pixels(ink, blank, y, x, panel, turn) -> str:
+    """Count each registered label at its nearest pixel in the selected tile, then orient for display."""
     inside = (y >= 0) & (y < panel) & (x >= 0) & (x < panel)
-    index = (np.minimum((y[inside] * cells) // panel, cells - 1).astype(np.int64) * cells
-             + np.minimum((x[inside] * cells) // panel, cells - 1).astype(np.int64))
-    return {
-        "cells": cells,
-        "ink_px": np.bincount(index[ink[inside]], minlength=cells * cells).reshape(cells, cells).tolist(),
-        "blank_px": np.bincount(index[blank[inside]], minlength=cells * cells).reshape(cells, cells).tolist(),
-    }
+    rows = np.minimum((y[inside] + 0.5).astype(np.intp), panel - 1)
+    cols = np.minimum((x[inside] + 0.5).astype(np.intp), panel - 1)
+    index = rows * panel + cols
+
+    def counts(labels):
+        raster = np.bincount(index[labels[inside]], minlength=panel * panel)
+        return turn.apply(raster.reshape(panel, panel).astype(np.uint32))
+
+    return blind_review.encode_label_pixels(counts(ink), counts(blank))
 
 
 def add_panels(panels, key, maps_by_model, shown, *, panel_type, display, models, **info) -> None:
@@ -1016,8 +1044,8 @@ def main(argv: list[str] | None = None) -> int:
             if registry["checkpoints"][name]["sha256"] != inference["checkpoint_sha256"][name]:
                 raise SystemExit(f"{name}: registry checkpoint SHA-256 differs from the one this stage pinned")
     problems = admission_problems(args, git_state, checkout_error)
-    if manifest["manifest_format"] != 3:
-        problems.append("the v1 and v2 seals are historical; execution requires the v3 protocol")
+    if manifest["manifest_format"] != 4:
+        problems.append("execution requires the v4 review protocol")
     elif manifest["blind_review"]["instructions_sha256"] != blind_review.instructions_sha256():
         problems.append("the reader instructions in blind_review.py are not the ones this stage sealed")
     plan = stage_plan(manifest)
@@ -1180,7 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
     #    render is applied here: if the published mesh does not recover the known writing through
     #    this path, a fitted result could not be interpreted, and no fit is started.
     review, control_spec, accept = manifest["blind_review"], manifest["controls"], manifest["acceptance"]
-    panel, cells = review["panel_px"], review["label_grid_cells"]
+    panel = review["panel_px"]
     threshold = accept["false_positive"]["threshold"]
     crop_roi = (crop["rows"][0], crop["rows"][1], crop["cols"][0], crop["cols"][1])
     rendered_reference = render_reference_window(ref, manifest, crop_roi, grids)
@@ -1281,12 +1309,11 @@ def main(argv: list[str] | None = None) -> int:
     tiles = []
     for cand in candidates:
         mine = (mapping.owner == cand["slot"]) & supervised & covered
-        rendered, turn = cand["rendered"], cand["turn"]
+        rendered = cand["rendered"]
         y = mapping.row[mine] * cand["stride"] - rendered["origin"][0]
         x = mapping.col[mine] * cand["stride"] - rendered["origin"][1]
         for ty, tx in stage1.tiles_inside(rendered["valid"].shape, panel):
             inside = (y >= ty) & (y < ty + panel) & (x >= tx) & (x < tx + panel)
-            local_y, local_x = turn.map_points(y[inside] - ty, x[inside] - tx, (panel, panel))
             tiles.append(
                 {
                     "cand": cand,
@@ -1295,8 +1322,8 @@ def main(argv: list[str] | None = None) -> int:
                     "shown_fraction": float(
                         stage1.extract_tile(rendered["valid"], ty, tx, panel, False).mean()
                     ),
-                    "y": local_y,
-                    "x": local_x,
+                    "y": y[inside] - ty,
+                    "x": x[inside] - tx,
                     "ink": ink[mine][inside],
                     "blank": blank[mine][inside],
                 }
@@ -1339,8 +1366,8 @@ def main(argv: list[str] | None = None) -> int:
             display_orientation=turn.to_json(),
             registered_supervised_px=tile["supervised_px"],
             owned_fraction_of_shown=float((shown & owned).sum() / max(int(shown.sum()), 1)),
-            label_grid=panel_label_grid(
-                tile["ink"], tile["blank"], tile["y"], tile["x"], panel, cells
+            label_pixels=panel_label_pixels(
+                tile["ink"], tile["blank"], tile["y"], tile["x"], panel, turn
             ),
             area_cm2=area * (manifest["ct"]["pixel_size_um"] * 1e-4) ** 2,
         )
@@ -1430,7 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
             add_panels(
                 panels, key, item["maps"], control["cleared"], panel_type="air_gap", display=review["display"],
                 models=review["models_in_bundle"], surface=source["surface"], tile_origin=source["origin"],
-                air_gap_number=item["number"], label_grid=None, control=control["info"],
+                air_gap_number=item["number"], label_pixels=None, control=control["info"],
             )
     air_summary = {
         name: {
@@ -1467,7 +1494,7 @@ def main(argv: list[str] | None = None) -> int:
             panels, key, entry["maps"], shown, panel_type=entry["kind"], display=review["display"], models=review["models_in_bundle"],
             surface="reference mesh", canvas_window=list(roi), selection_score_px=window["score_px"], masked_like_air_gap=like,
             masked_donor_guard=guarded,
-            label_grid=blind_review.label_grid(whole_ink[box] & shown, whole_blank[box] & shown, cells),
+            label_pixels=blind_review.encode_label_pixels(whole_ink[box] & shown, whole_blank[box] & shown),
             supervised_blank_fraction=float(whole_blank[box].mean()),
             area_cm2=mesh_audit.window_area_cm2(entry["points"], shown, manifest["ct"]["pixel_size_um"]),
         )
@@ -1618,31 +1645,10 @@ def main(argv: list[str] | None = None) -> int:
           f"(failed {acceptance['failed_gating_criteria']}, unevaluable {acceptance['unevaluable_gating_criteria']})", flush=True)
     if bundle_report:
         print(f"[out] {issued['bundle']}  -> readers get this zip and nothing else", flush=True)
-    custody = None
-    if bundle_report:
-        try:
-            custody = write_custody(issued, custody_root, run_id)
-        except (OSError, SystemExit) as exc:
-            # The originals are intact beside the run directory; the summary below still lists them.
-            print(f"[warn] the custody bundle could not be written ({exc}); save the four files listed below", flush=True)
-    archives, archive_error = [], None
-    if args.zip:
-        limit = manifest["outputs"]["archive_part_max_bytes"]
-        try:
-            for part in stage1.zip_in_parts(run_dir, out_root / run_id, limit):
-                archives.append(part)
-                print(f"[out] {part}  -> full run (contains blinded_key.json: keep sealed)", flush=True)
-            for part in stage1.zip_in_parts(Path(fit["pieces"]["unit_folder"]), out_root / f"{run_id}_fitted_unit", limit):
-                archives.append(part)
-                print(f"[out] {part}  -> every fitted piece of the unit", flush=True)
-        except (stage1.Stage1Error, OSError) as exc:
-            archive_error = exc
-    if bundle_report:
-        print(custody_summary(issued, custody, archives), flush=True)
-    if archive_error is not None:
-        # Nothing is lost: every result and the receipt are already on disk under run_dir.
-        raise SystemExit(f"The run finished and its receipt is written, but archiving did not complete: {archive_error}")
-    return 0
+    return export_run(
+        run_dir, Path(fit["pieces"]["unit_folder"]), issued if bundle_report else None, custody_root,
+        manifest["outputs"]["archive_part_max_bytes"] if args.zip else None,
+    )
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ from vesuvius_lab import benchmark, stage1, tifxyz
 from vesuvius_lab import ct_sampling as cs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v3"
+STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v4"
 SAMPLE, VOLUME = "PHerc0139", "20250728140407"
 
 
@@ -86,7 +86,7 @@ def test_dry_run_verifies_the_seal_and_lists_what_is_missing(runner, capsys):
     assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert (
-        report["stage_id"] == "stage1_herculex_pherc0139_w040_v3"
+        report["stage_id"] == "stage1_herculex_pherc0139_w040_v4"
         and len(report["freeze_digest"]) == 64
     )
     assert report["single_checkout_verified"] is True and len(report["code_sha256"]) == 18
@@ -146,11 +146,95 @@ def test_a_run_id_never_issues_a_second_blinded_bundle(runner, tmp_path):
         paths[name].unlink()
 
 
+def make_custody_originals(runner, tmp_path):
+    issued = runner.bundle_paths(tmp_path / "outputs", "run")
+    issued["key"].parent.mkdir(parents=True)
+    for name in ("key", "commitment", "bundle"):
+        issued[name].write_bytes(name.encode())
+    stage1.create_run_signer(issued["signer"])
+    return issued
+
+
+def test_private_custody_modes_at_creation(runner, monkeypatch, tmp_path):
+    import stat
+
+    opened, made = {}, {}
+    real_open, real_mkdir = os.open, os.mkdir
+
+    def record_open(path, flags, mode=0o777, **kwargs):
+        if flags & os.O_CREAT:
+            opened[Path(path)] = mode
+        return real_open(path, flags, mode, **kwargs)
+
+    def record_mkdir(path, mode=0o777, **kwargs):
+        made[Path(path)] = mode
+        return real_mkdir(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "open", record_open)
+    monkeypatch.setattr(os, "mkdir", record_mkdir)
+    root = tmp_path / "custody"
+    paths = runner.custody_paths(root, "run")
+    previous = os.umask(0o022)
+    try:
+        issued = make_custody_originals(runner, tmp_path)
+        runner.write_custody(issued, root, "run")
+    finally:
+        os.umask(previous)
+    for path in (root, paths["folder"]):
+        assert made[path] == 0o700
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    for path in (issued["signer"], paths["signer"], paths["zip"]):
+        assert opened[path] == 0o600
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(("custody_failure", "archive_failure"), [(True, False), (False, True), (True, True)])
+def test_incomplete_export_returns_failure_and_names_closed_parts_and_originals(
+    runner, monkeypatch, tmp_path, capsys, custody_failure, archive_failure
+):
+    issued = make_custody_originals(runner, tmp_path)
+    root = tmp_path / "custody"
+    run = issued["key"].parent
+    fitted = tmp_path / "fitted"
+    fitted.mkdir()
+    (fitted / "piece").write_bytes(b"mesh")
+    for name in ("a", "b"):
+        (run / name).write_bytes(b"x" * 750)
+    write = zipfile.ZipFile.write
+
+    def fail_during_write(archive, path, *args, **kwargs):
+        if custody_failure and Path(path).parent == runner.custody_paths(root, "run")["folder"]:
+            raise OSError("custody media full")
+        if archive_failure and Path(path) == run / "b":
+            raise OSError("second part failed")
+        return write(archive, path, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "write", fail_during_write)
+    assert runner.export_run(run, fitted, issued, root, 1100) != 0
+    report = capsys.readouterr()
+    block = report.out.split("STAGE 1 CUSTODY", 1)[1]
+    for original in issued.values():
+        assert original.is_file() and str(original) in block
+    for part in run.parent.glob("*.part*.zip"):
+        with zipfile.ZipFile(part) as archive:
+            assert archive.testzip() is None
+        assert str(part) in block
+    assert str(run.parent / "run.part01.zip") in block
+    assert str(run.parent / "run_fitted_unit.part01.zip") in block
+    if custody_failure:
+        assert "custody media full" in report.err and not runner.custody_paths(root, "run")["zip"].exists()
+    if archive_failure:
+        assert str(run) in report.err and "second part failed" in report.err
+        assert "run.part02.zip" not in block and not (run.parent / "run.part02.zip").exists()
+
+
 def test_historical_seals_and_other_reader_instructions_are_not_admissible(runner, capsys, monkeypatch):
-    for old in ("herculex_pherc0139_w040_v1", "herculex_pherc0139_w040_v2"):
+    for old in ("herculex_pherc0139_w040_v1", "herculex_pherc0139_w040_v2", "herculex_pherc0139_w040_v3"):
         assert runner.main(["--stage-dir", str(REPO_ROOT / "configs" / "stage1" / old), "--dry-run"]) == 0
         report = json.loads(capsys.readouterr().out)
-        assert "the v1 and v2 seals are historical; execution requires the v3 protocol" in report["not_admissible_because"]
+        assert "execution requires the v4 review protocol" in report["not_admissible_because"]
     monkeypatch.setattr(runner.blind_review, "INSTRUCTIONS", runner.blind_review.INSTRUCTIONS + "\nBox everything.\n")
     assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -558,13 +642,22 @@ def test_depth_averaging_is_the_mean_over_the_shifted_windows(runner):
     assert len(seen) == 6 and all(shape == (1, 1, 17, 32, 32) for shape in seen)  # 3 windows x 2 directions
 
 
-def test_panel_label_grid_counts_labelled_pixels_where_they_land(runner):
-    y = np.array([0.0, 10.0, 63.9, 64.0, -1.0, 30.0])
-    x = np.array([0.0, 10.0, 63.9, 5.0, 5.0, 40.0])
-    ink = np.array([True, True, False, True, True, False])
-    grid = runner.panel_label_grid(ink, ~ink, y, x, 64, 4)
-    assert np.sum(grid["ink_px"]) == 2 and np.sum(grid["blank_px"]) == 2  # two points fall outside the panel
-    assert grid["ink_px"][0][0] == 2 and grid["blank_px"][3][3] == 1 and grid["blank_px"][1][2] == 1
+def test_candidate_pixels_retain_colliding_labels_and_match_display_orientation(runner):
+    y = np.array([0.0, 0.2, 0.4, 63.9, 64.0, -1.0, 30.6])
+    x = np.array([0.0, 0.1, 0.4, 63.9, 5.0, 5.0, 40.1])
+    ink = np.array([True, True, False, False, True, True, False])
+    original_ink = np.zeros((64, 64), dtype=int)
+    original_blank = np.zeros_like(original_ink)
+    original_ink[0, 0] = 2
+    original_blank[[0, 63, 31], [0, 63, 40]] = 1
+    for transpose in (True, False):
+        for flip_rows in (True, False):
+            for flip_cols in (True, False):
+                turn = runner.reg.Dihedral(transpose, flip_rows, flip_cols)
+                encoded = runner.panel_label_pixels(ink, ~ink, y, x, 64, turn)
+                ink_map, blank_map = runner.blind_review.decode_label_pixels(encoded)
+                np.testing.assert_array_equal(ink_map, turn.apply(original_ink))
+                np.testing.assert_array_equal(blank_map, turn.apply(original_blank))
 
 
 def test_panels_get_one_fixed_display_and_a_sealed_key_entry(runner):
@@ -924,15 +1017,16 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
         assert all(entry["shown_fraction"] == 1.0 for entry in whole)
         for entry in masked:
             assert 0.7 < entry["shown_fraction"] <= 0.75 and entry["masked_like_air_gap"] in air_numbers
-            # its label grid counts only what is shown: nothing in the four cell columns under the mask
-            labelled = np.array(entry["label_grid"]["ink_px"]) + np.array(entry["label_grid"]["blank_px"])
-            assert labelled[:, :4].sum() == 0 and labelled[:, 4:].sum() > 0
+            ink_map, blank_map = runner.blind_review.decode_label_pixels(entry["label_pixels"])
+            labelled = ink_map | blank_map
+            edge = labelled.shape[1] // 4
+            assert not labelled[:, :edge].any() and labelled[:, edge:].any()
             if kind == "known_text_positive":  # the donor kept the window's labels evaluable
                 guard = small["controls"]["window_selection"]["masked_known_text_donor"]
                 kept = entry["masked_donor_guard"]
                 assert kept["kept_supervised_ink_px"] >= guard["min_shown_supervised_ink_px"]
                 assert kept["kept_supervised_blank_px"] >= guard["min_shown_supervised_blank_px"]
-                assert np.array(entry["label_grid"]["ink_px"]).sum() == kept["kept_supervised_ink_px"]
+                assert ink_map.sum() == kept["kept_supervised_ink_px"]
             else:
                 assert entry["masked_donor_guard"] is None
     # the known-text and blank windows share no air-gap mask when there are enough to go round
@@ -958,11 +1052,11 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
     }
     (tmp_path / "verdict.json").write_text(json.dumps(verdict), encoding="utf-8")
     votes = []
-    runner.blind_review.declare_roster(paths["bundle"], ["oracle-a", "oracle-b"])
+    runner.blind_review.declare_roster(paths["bundle"], ["oracle-a", "oracle-b"], pixel_path=run_dir / "run_receipt.json")
     for reader in ("oracle-a", "oracle-b"):
         path = tmp_path / f"{reader}.json"
         path.write_text(json.dumps({**verdict, "reviewer": reader}))
-        runner.blind_review.commit_verdict(paths["bundle"], path)
+        runner.blind_review.commit_verdict(paths["bundle"], path, pixel_path=run_dir / "run_receipt.json")
         votes.append(path)
     scored = runner.blind_review.unseal_and_score(
         paths["bundle"],

@@ -15,7 +15,10 @@ import json
 import os
 import re
 import zipfile
+from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -97,7 +100,7 @@ def validate_manifest(manifest: Any) -> None:
     """Structural and arithmetic checks every consumer relies on. Raises :class:`Stage1Error`."""
     _require(isinstance(manifest, dict), "manifest must be a JSON object")
     _require(
-        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2, 3),
+        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2, 3, 4),
         "unsupported Stage 1 manifest format",
     )
     missing = [key for key in _REQUIRED if key not in manifest]
@@ -208,7 +211,7 @@ def validate_manifest(manifest: Any) -> None:
                 "invalid localization thresholds",
             )
         else:
-            _validate_v3_review(manifest)
+            _validate_localization_review(manifest)
         _require(
             acceptance["same_winding"]["require_fitted_support"] is True,
             "fitted support must gate winding",
@@ -243,19 +246,24 @@ def validate_manifest(manifest: Any) -> None:
         _require(hx["sampling_mesh"]["reach"] <= 8, "bridge cap exceeds eight grid steps")
 
 
-def _validate_v3_review(manifest: dict[str, Any]) -> None:
-    """The v3 reader rules: area-normalized localization, k-of-n aggregation, donor guard."""
+def _validate_localization_review(manifest: dict[str, Any]) -> None:
+    """Check the versioned area threshold, aggregation and donor guard."""
     review = manifest["blind_review"]
     loc = review["reader_criteria"]["localization"]
+    area_threshold = "min_recall_per_area"
+    if manifest["manifest_format"] == 4:
+        area_threshold = "recall_per_area_gt"
+        _require(review.get("localization_footprint") == "half_open_display_pixel_centres",
+                 "v4 requires the exact display-pixel footprint")
     _require(
-        set(loc) == {"min_ink_recall", "min_precision", "min_iou", "min_recall_per_area", "max_box_union_area"},
-        "v3 localization names exactly recall, precision, IoU, recall per area and the area cap",
+        set(loc) == {"min_ink_recall", "min_precision", "min_iou", area_threshold, "max_box_union_area"},
+        "localization names exactly recall, precision, IoU, recall per area and the area cap",
     )
     _require(
         all(0 < loc[k] <= 1 for k in ("min_ink_recall", "min_precision", "min_iou"))
         and 0 < loc["max_box_union_area"] < 1
-        and loc["min_recall_per_area"] > 1 / loc["max_box_union_area"] >= 1,
-        "invalid v3 localization thresholds (recall per area must exceed one over the area cap)",
+        and loc[area_threshold] > 1 / loc["max_box_union_area"] >= 1,
+        "invalid localization thresholds (recall per area must exceed one over the area cap)",
     )
     agg = review["reader_criteria"]["localization_aggregation"]
     _require(
@@ -310,6 +318,8 @@ def _seal_summary(manifest: dict[str, Any]) -> dict[str, Any]:
             "aggregation": review["reader_criteria"]["localization_aggregation"],
         }
         summary["reader_instructions_sha256"] = review["instructions_sha256"]
+        if manifest["manifest_format"] == 4:
+            summary["reader_localization"]["footprint"] = review["localization_footprint"]
     return summary
 
 
@@ -790,22 +800,47 @@ def parse_json_bytes(raw):
     )
 
 
+@contextmanager
+def private_output(path):
+    """Exclusively create a 0600 file and discard it if writing or closing fails."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            yield stream
+    except BaseException:
+        Path(path).unlink(missing_ok=True)
+        raise
+
+
 def create_run_signer(path):
     """Create an exclusive run-private Ed25519 seed outside the run archive."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     key = Ed25519PrivateKey.generate()
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+    with private_output(path) as f:
         f.write(key.private_bytes_raw())
         f.flush()
         os.fsync(f.fileno())
     return key.public_key().public_bytes_raw().hex()
 
 
-def sign_artifact(payload, signer_path):
+def load_run_signer(path, public_key=None):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    key = Ed25519PrivateKey.from_private_bytes(Path(signer_path).read_bytes())
+    try:
+        key = Ed25519PrivateKey.from_private_bytes(Path(path).read_bytes())
+    except (ValueError, OSError) as exc:
+        raise Stage1Error(f"cannot load decision signer {path}: {exc}. Pass --signer from run custody.") from exc
+    if public_key is not None and key.public_key().public_bytes_raw().hex() != public_key:
+        raise Stage1Error("decision signer differs from the public bundle")
+    return key
+
+
+def sign_artifact(payload, signer):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    # Advance retains the verified key in memory through signing, even if its file is replaced.
+    key = signer if isinstance(signer, Ed25519PrivateKey) else load_run_signer(signer)
     return {
         **payload,
         "signature": {
@@ -820,9 +855,13 @@ def verify_signature(artifact, public_key):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    signature = artifact.get("signature", {})
+    signature = artifact.get("signature") if isinstance(artifact, dict) else None
     try:
-        if signature.get("algorithm") != "Ed25519" or signature.get("public_key") != public_key:
+        if (
+            not isinstance(signature, dict)
+            or signature.get("algorithm") != "Ed25519"
+            or signature.get("public_key") != public_key
+        ):
             raise ValueError("signer differs from the public bundle")
         payload = {k: v for k, v in artifact.items() if k != "signature"}
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key)).verify(
@@ -984,13 +1023,16 @@ def write_json(path: Path, payload: Any) -> Path:
     return path
 
 
-def zip_in_parts(folder: Path, out_prefix: Path, max_bytes: int) -> list[Path]:
+def zip_in_parts(folder: Path, out_prefix: Path, max_bytes: int, *,
+                 on_part_closed: Callable[[Path], None] | None = None) -> list[Path]:
     """Archive ``folder`` as ``<out_prefix>.partNN.zip`` files of at most ``max_bytes`` each.
 
     Stored, not compressed, so part sizes are known in advance. The data drive is FAT32: a
     single file may not exceed 4 GiB, and one larger than ``max_bytes`` is refused here.
     """
     folder = Path(folder)
+    if not folder.is_dir():
+        raise Stage1Error(f"archive source directory missing: {folder}")
     files = sorted(path for path in folder.rglob("*") if path.is_file())
     parts: list[list[Path]] = [[]]
     used = 0
@@ -1009,8 +1051,14 @@ def zip_in_parts(folder: Path, out_prefix: Path, max_bytes: int) -> list[Path]:
             continue
         out = Path(f"{out_prefix}.part{index + 1:02d}.zip")
         out.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
-            for path in members:
-                archive.write(path, path.relative_to(folder).as_posix())
-        written.append(out)
+        # Publish only closed parts. A write/close failure cannot leave a truncated final ZIP.
+        with TemporaryDirectory(dir=out.parent) as temp:
+            pending = Path(temp) / out.name
+            with zipfile.ZipFile(pending, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+                for path in members:
+                    archive.write(path, path.relative_to(folder).as_posix())
+            pending.replace(out)
+            written.append(out)
+            if on_part_closed is not None:
+                on_part_closed(out)
     return written

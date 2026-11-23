@@ -13,7 +13,6 @@ from .benchmark import (
     check_manifest_against_metadata,
     git_freeze_state,
     load_frozen_manifest,
-    load_json_strict,
     write_freeze,
 )
 from .catalog import (
@@ -288,26 +287,28 @@ def _cmd_verdict_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_verdict_roster(args: argparse.Namespace) -> int:
-    from . import blind_review
+    from . import blind_review, stage1
 
     try:
         if not _disk_guard_allows_writing("READER ROSTER"):
             return 2
-        declared = blind_review.declare_roster(args.bundle, args.readers)
-    except blind_review.VerdictError as exc:
+        declared = blind_review.declare_roster(
+            args.bundle, args.readers, pixel_path=args.pixel_receipt, signer_path=args.signer
+        )
+    except (ValueError, OSError, KeyError, stage1.Stage1Error) as exc:
         return _report_verdict_error(exc)
     print(json.dumps(declared, indent=2, allow_nan=False))
     return 0
 
 
 def _cmd_verdict_commit(args: argparse.Namespace) -> int:
-    from . import blind_review
+    from . import blind_review, stage1
 
     try:
         if not _disk_guard_allows_writing("READER COMMITMENT"):
             return 2
-        receipt = blind_review.commit_verdict(args.bundle, args.verdict)
-    except blind_review.VerdictError as exc:
+        receipt = blind_review.commit_verdict(args.bundle, args.verdict, pixel_path=args.pixel_receipt)
+    except (ValueError, OSError, KeyError, stage1.Stage1Error) as exc:
         return _report_verdict_error(exc)
     print(json.dumps(receipt, indent=2, allow_nan=False))
     if args.receipt:
@@ -327,28 +328,17 @@ def _cmd_verdict_score(args: argparse.Namespace) -> int:
 
     try:
         manifest, freeze = stage1.load_sealed(args.stage_dir)
-        if manifest["manifest_format"] != 3:
-            raise stage1.Stage1Error("unsealing requires the bound v3 review protocol")
+        if manifest["manifest_format"] != 4:
+            raise stage1.Stage1Error("unsealing requires the bound v4 review protocol")
         if not _disk_guard_allows_writing("ADVANCE DECISION"):
             return 2
         pixel = args.pixel_receipt or args.key.with_name("run_receipt.json")
-        run_id = str(load_json_strict(args.commitment).get("run_id"))
-        signer = args.signer or pixel.parent.parent / (run_id + "_decision_signer.key")
-        if not Path(signer).is_file():
-            # Checked before the roster is sealed or the key is read, so nothing is spent.
-            print(
-                f"STAGE 1 DECISION REFUSED: the run's decision signer {signer} is missing. Pass "
-                f"--signer <custody bundle>/{run_id}_decision_signer.key (it never travels with the "
-                "reader ZIP or the run archive).",
-                file=sys.stderr,
-            )
-            return 2
         decision = blind_review.unseal_and_score(
-            args.bundle, args.verdict, args.key, args.commitment, manifest, freeze, pixel
+            args.bundle, args.verdict, args.key, args.commitment, manifest, freeze, pixel,
+            signer_path=args.signer,
         )
-        signed = stage1.sign_artifact(decision, signer)
-        stage1.verify_signature(signed, decision["decision_public_key"])
-        raw = json.dumps(signed, indent=2, sort_keys=True, allow_nan=False).encode()
+        stage1.verify_signature(decision, decision["decision_public_key"])
+        raw = json.dumps(decision, indent=2, sort_keys=True, allow_nan=False).encode()
         out = pixel.with_name("advance_decision.json")
         with blind_review.FileLock(str(out) + ".lock"):
             blind_review.write_immutable(out, raw)
@@ -479,6 +469,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_vr.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
     p_vr.add_argument("readers", nargs="+", help="reader IDs exactly as the readers will write them")
+    p_vr.add_argument("--pixel-receipt", type=Path, required=True, help="run_receipt.json in the issuing run")
+    p_vr.add_argument("--signer", type=Path, help="run-private Ed25519 seed (default beside the run directory)")
     p_vr.set_defaults(func=_cmd_verdict_roster)
 
     p_vc = sub.add_parser(
@@ -487,6 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_vc.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
     p_vc.add_argument("verdict", type=Path, help="the reader's final verdict JSON")
+    p_vc.add_argument("--pixel-receipt", type=Path, required=True, help="run_receipt.json in the issuing run")
     p_vc.add_argument("--receipt", type=Path, default=None, help="also write the commitment receipt here")
     p_vc.set_defaults(func=_cmd_verdict_commit)
 

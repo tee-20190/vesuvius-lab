@@ -1,0 +1,65 @@
+{
+  "algorithm": "sha256",
+  "canonicalization": "json: sort_keys, separators=(',', ':'), ensure_ascii",
+  "files": {
+    "manifest.json": "518bf75fcf7647dc55e02b8923eafddb4759ad3a4e09a9a2c6f417f21fb6730a"
+  },
+  "freeze_digest": "dfe5d234ba6605c122297f960684c27a346c803c0cebf6d3bfdbdfdc23607963",
+  "freeze_format": 1,
+  "sealed": {
+    "air_gap_max_fraction": 0.02,
+    "checkpoints": {
+      "argus_v3": "2d887d2bffaadcefae1507bea269e04e1e79c47a6320cce6071d701b4089bbe3",
+      "argus_v3_ik_clean": "6d1d0ebe25a4aabad7f434adb5cdc732fd1b1673c763e07a6969229e83617c60",
+      "reader_v3": "ea405417450abd8ace1b8ff79ebce3adb646c5e48ab95da46844d77efe984d8a"
+    },
+    "ct": "PHerc0139:20250728140407",
+    "gating_model": "argus_v3_ik_clean",
+    "herculex_commit": "9f59e9669a2273e3bed6bbc39b519604f2a675b3",
+    "min_auc_on_covered": 0.8,
+    "min_supervised_coverage": 0.5,
+    "reader_instructions_sha256": "bbf2937da0efa70260d9e608047f9b050d5ec201b6db4601c2064ea3567b5d7d",
+    "reader_localization": {
+      "aggregation": {
+        "rule": "Of the n primary panels of one kind (known_text_positive, candidate) that a reader scores as text, at least max(1, min(n - 1, ceil(2n/3))) must be localized. One non-localized panel is always tolerated once two or more were called; a lone called panel must localize itself. Any called panel whose box union exceeds max_box_union_area fails the kind outright. A kind with no panel called text is unevaluable and fails.",
+        "share_denominator": 3,
+        "share_numerator": 2,
+        "strict_area_cap": true,
+        "tolerated_failures": 1
+      },
+      "footprint": "half_open_display_pixel_centres",
+      "max_box_union_area": 0.5,
+      "min_ink_recall": 0.5,
+      "min_iou": 0.5,
+      "min_precision": 0.5,
+      "recall_per_area_gt": 4.0
+    },
+    "reference_crop": {
+      "cols": [
+        1280,
+        3328
+      ],
+      "mesh_xyz_bounds": [
+        [
+          3426,
+          2283,
+          3069
+        ],
+        [
+          4444,
+          4031,
+          5218
+        ]
+      ],
+      "rows": [
+        768,
+        2816
+      ],
+      "supervised_ink_px": 220227,
+      "supervised_px": 450144
+    },
+    "reference_segment": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102",
+    "work_unit": "rows-0011-0023"
+  },
+  "stage_id": "stage1_herculex_pherc0139_w040_v4"
+}

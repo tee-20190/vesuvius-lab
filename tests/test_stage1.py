@@ -142,6 +142,7 @@ def test_committed_stage_directory_is_sealed():
 HISTORICAL_FREEZES = {
     "herculex_pherc0139_w040_v1": "ead9c55073df4632417f40cdc28ee34d23286d1bc449745dd1468cb0b9607caa",
     "herculex_pherc0139_w040_v2": "0506e9f0207aba645ba4fba6f47de1eb5248863c430d025fcad0fbadd52a3ef8",
+    "herculex_pherc0139_w040_v3": "6e2a2a01d365a99a12e1442187e4f3c7b55dcf52fd224904b37861115977256a",
 }
 
 
@@ -149,11 +150,32 @@ HISTORICAL_FREEZES = {
 def test_historical_seals_still_verify_unchanged(name):
     # The audit baselines are never edited and keep verifying under the current code.
     _, freeze = stage1.load_sealed(REPO_ROOT / "configs" / "stage1" / name)
-    assert freeze["freeze_digest"] == HISTORICAL_FREEZES[name] and "reader_localization" not in freeze["sealed"]
+    assert freeze["freeze_digest"] == HISTORICAL_FREEZES[name]
 
 
 def v3_manifest():
     return benchmark.load_json_strict(REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v3" / "manifest.json")
+
+
+def test_v4_seals_exact_footprint_and_preserves_the_v3_pixel_protocol():
+    from vesuvius_lab import blind_review
+
+    v3 = v3_manifest()
+    v4, freeze = stage1.load_sealed(STAGE_DIR.with_name("herculex_pherc0139_w040_v4"))
+    for section in ("herculex", "ct", "reference", "measured_on_reference", "inference", "sampling",
+                    "registration", "geometry_audit", "controls", "acceptance"):
+        assert v4[section] == v3[section], section
+    old = v3["blind_review"]["reader_criteria"]
+    new = v4["blind_review"]["reader_criteria"]
+    assert {**old, "localization": new["localization"]} == new
+    assert {k: v for k, v in old["localization"].items() if k not in ("min_recall_per_area", "min_iou")} == {
+        k: v for k, v in new["localization"].items() if k not in ("recall_per_area_gt", "min_iou")
+    }
+    assert freeze["sealed"]["reader_localization"]["footprint"] == "half_open_display_pixel_centres"
+    assert freeze["sealed"]["reader_localization"]["recall_per_area_gt"] == new["localization"]["recall_per_area_gt"]
+    assert freeze["sealed"]["reader_instructions_sha256"] == blind_review.instructions_sha256()
+    with pytest.raises(stage1.Stage1Error, match="exact display-pixel footprint"):
+        stage1.validate_manifest(changed(v4, ("blind_review", "localization_footprint"), "cells"))
 
 
 def test_v3_seal_pins_the_reader_rule_and_instructions():
