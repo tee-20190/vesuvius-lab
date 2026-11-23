@@ -1,0 +1,122 @@
+{
+  "spec_id": "pherc0841_u5_blind_retrieval_v2",
+  "created_utc": "2026-11-23T20:50:00Z",
+  "purpose": "Pre-registered dense HerculeX-vs-published validation, sparse label check, ranker/negative-control sanity gate, and dual blind-reader protocol on PHerc0841 U5 (rows-0055-0067) prior to spending GPU compute.",
+  "target": {
+    "scroll_id": "PHerc0841",
+    "volume_id": "20250821151531",
+    "pixel_size_um": 9.366,
+    "unit": "rows-0055-0067",
+    "z_center": 15616,
+    "unit_rows": 12,
+    "u5_z_range": [14208.0, 17024.0],
+    "sealed_holdout_next": "PHerc1447 (cross_scroll_v3 — strictly untouched until FULL_PASS_FREEZE_PHERC1447)"
+  },
+  "u5_z_range": [14208.0, 17024.0],
+  "u5_feasibility_grounding": {
+    "audit_source": "pherc0841_u5_feasibility_audit.json (2026-11-23 recon #101)",
+    "whole_valid_u5_area_cm2": 22.238,
+    "supervised_u5_area_cm2": 2.2058,
+    "supervised_u5_ink_cm2": 0.5178,
+    "supervised_u5_blank_in_patch_cm2": 1.688,
+    "supervised_patches_in_u5": 5,
+    "supervised_patches_total_on_segments": 7,
+    "letters_ge_50pct_in_u5": 11,
+    "letters_touching_u5": 13,
+    "u5_1cm2_windows_writing_strict50": 2,
+    "u5_1cm2_windows_blank_strict50": 0,
+    "u5_1cm2_windows_blank_any_sup_ge_10pct": 0,
+    "written_side_blank_fpr_measured_on_scroll": false,
+    "written_side_blank_disclaimer": "PHerc0841 U5 contains 0 strict-50% (and 0 >=10%-supervised) 1 cm^2 blank written-side windows; false-alarm rate on blank written-side papyrus is NOT measured on PHerc0841. Matched opposite/back-face and measured 24-layer clean-air controls serve as negative controls.",
+    "segments": [
+      {
+        "long_id": "20260220213127-w00",
+        "segment_id": "20260220213127",
+        "native_hw": [4220, 4760],
+        "valid_u5_cm2": 7.333,
+        "supervised_u5_cm2": 1.0138,
+        "ink_u5_cm2": 0.1996,
+        "patches_in_u5": [2]
+      },
+      {
+        "long_id": "20260220214732-auto_grown_20260220144552896",
+        "segment_id": "20260220214732",
+        "native_hw": [4640, 4720],
+        "valid_u5_cm2": 7.307,
+        "supervised_u5_cm2": 0.4179,
+        "ink_u5_cm2": 0.1321,
+        "patches_in_u5": [2, 3]
+      },
+      {
+        "long_id": "20260221022814-auto_grown_20260220174252405",
+        "segment_id": "20260221022814",
+        "native_hw": [3760, 4900],
+        "valid_u5_cm2": 7.598,
+        "supervised_u5_cm2": 0.7741,
+        "ink_u5_cm2": 0.1861,
+        "patches_in_u5": [1, 2]
+      }
+    ]
+  },
+  "model_exposure_contract": {
+    "primary_zero_exposure_family": "Family A U-Net (argus_v3, argus_v3_ik_clean, unet_family_mean)",
+    "primary_models": ["argus_v3", "argus_v3_ik_clean", "unet_family_mean"],
+    "quarantined_diagnostics": {
+      "hecate_9_6um": "exposed_dev_diagnostic_only (NEVER used in primary ranking or D1/P1 pass/fail)"
+    },
+    "hard_blocked_models": {
+      "studio_softloss_20261023": "exposed_direct_training_blocked"
+    },
+    "optional_zero_exposure_diagnostic": ["ink_8um_v8in"]
+  },
+  "archived_published_predictions": {
+    "source_run_id": "cross_scroll_v2-20261122T044936Z",
+    "source_freeze_digest": "6d2b3e18d635c9fc62ff9a7899988e250acc98bee41041a9d6b8fc61ca2e16e4",
+    "source_metrics_sha256": "b5b19d1334634029ff84989e81a173f2aa565df6db4f81fa6578afb07b9931ef",
+    "dtype_scaling": "uint8 / 255.0 (verified r=0.999995 vs AWS S3 official argus-v3 predictions)",
+    "files_sha256": {
+      "PHerc0841_20260220213127_argus_v3_forward.tif": "95e9a83ec46642378b5baccab0b9f88e8fc0c0449ac1a6b3b42e77975f2a0f96",
+      "PHerc0841_20260220213127_argus_v3_ik_clean_forward.tif": "c3ce039902a1eabc94b4575db79d3866836a3fd38bc65e9bbd917a5080964bbb",
+      "PHerc0841_20260220214732_argus_v3_forward.tif": "831f4e655424164d56226b7b252a6dd9baae0bcb17a88dc6ff9228bfe2aa4223",
+      "PHerc0841_20260220214732_argus_v3_ik_clean_forward.tif": "fc43d225d0227de4b70cd26a0f2045fbcc84047ee6c2d9466fbdcd180248e454",
+      "PHerc0841_20260221022814_argus_v3_forward.tif": "f4df2120b96f4e5265e71cf642f86ac2512a369e40ee7f583dc3033e0644d189",
+      "PHerc0841_20260221022814_argus_v3_ik_clean_forward.tif": "9024d7226e6a390063a8192b3d9cd8b24d680cac103918c9b7adedf7e0ade731"
+    }
+  },
+  "pass_fail_criteria": {
+    "D1_dense_herculex_vs_published_u5": {
+      "description": "Main dense validation across all ~22.24 cm^2 of valid U5 reference surface comparing raw zero-exposure HerculeX Family A U-Net predictions against archived Nov 22 published-surface predictions on the exact same physical pixels.",
+      "models_checked": ["argus_v3_ik_clean", "unet_family_mean"],
+      "min_whole_u5_sheet_coverage": 0.50,
+      "max_median_sheet_offset_vox": 5.0,
+      "min_dense_pearson_corr_forward": 0.60,
+      "min_dense_corr_forward_minus_reverse": 0.25
+    },
+    "P1_sparse_u5_label_check": {
+      "description": "Sparse pixel-level ground-truth label sanity check over the 5 supervised patches (~2.206 cm^2, ~11-13 letters) inside U5.",
+      "models_checked": ["argus_v3_ik_clean", "unet_family_mean"],
+      "min_u5_supervised_coverage": 0.50,
+      "min_aligned_forward_auc": 0.80,
+      "min_forward_minus_reverse_auc": 0.25
+    },
+    "R1_ranker_and_negative_controls": {
+      "description": "Ranker null-rejection gate (blobs + single-sided recto-fiber clouds < 15/100) plus separation of writing windows from matched opposite/back-face and 24-layer clean-air negative controls.",
+      "max_ranker_null_score": 15.0,
+      "min_window_auroc_writing_vs_opposite_face": 0.80,
+      "max_opposite_face_false_promotion_rate": 0.10,
+      "max_measured_air_fpr_at_050": 0.05
+    },
+    "B1_fresh_dual_blind_readers": {
+      "description": "Two fresh isolated blind readers scoring >=30 unmarked grayscale whole-U5 panels (writing vs reversed-face vs measured clean-air controls; zero overlays, uniform gray=64 holes) before opening sealed blind_key.json.",
+      "min_panels": 30,
+      "min_readers": 2,
+      "min_discrimination_accuracy": 0.80
+    }
+  },
+  "branching_decisions": {
+    "SURFACE_BOTTLENECK": "D1 or P1 failed (raw HerculeX meshes miss U5 sheet coverage/offset or lose dense U-Net ink signal vs published surfaces): STOP blind scroll hunting and fix surface extraction (HerculeX config / VC3D / ThaumatoAnakalyptor / normal refinement).",
+    "RANKER_BOTTLENECK": "D1 and P1 passed (HerculeX recovers crisp ink) but R1 failed (ranker cannot separate writing from opposite/back-face or air controls): keep HerculeX and iterate strictly on candidate scoring/filtering.",
+    "BLIND_LEGIBILITY_FAIL": "D1, P1, and R1 passed automatically, but fresh isolated blind readers scored <0.80 on >=30 unmarked grayscale panels: diagnose visual legibility/rendering/surface jitter before hunting.",
+    "FULL_PASS_FREEZE_PHERC1447": "D1, P1, R1, and B1 ALL passed: freeze cross_scroll_v3 on fresh sealed holdout scroll PHerc1447 before resuming any unread-scroll hunting."
+  }
+}
