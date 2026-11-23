@@ -602,6 +602,7 @@ def predict_hecate(
     *,
     src_spacing_um: float,
     valid_mask: np.ndarray | None = None,
+    eval_mask: np.ndarray | None = None,
     reverse: bool = False,
     stride: int = 32,
     batch_size: int = 32,
@@ -610,6 +611,8 @@ def predict_hecate(
     """Run ``hecate_9.6um`` on an isotropic ``uint8 [Z, Y, X]`` stack, resampling cleanly if needed.
 
     Returns ``(prob_hw float32 in [0, 1], coverage_hw bool)`` at native ``(Y, X)`` resolution.
+    When ``eval_mask`` is supplied, only tiles intersecting ``eval_mask`` are evaluated (exact on
+    every pixel inside ``eval_mask``).
     """
     import torch
 
@@ -625,12 +628,22 @@ def predict_hecate(
     d, p, _ = model.patch_size
     sub = select_central_layers(vol_rs, d, reverse=reverse)
     _, h, w = sub.shape
+    eval_rs: np.ndarray | None = None
+    if eval_mask is not None:
+        em = np.asarray(eval_mask, dtype=bool)
+        if did_resample:
+            eval_rs = resize_map_2d(em.astype(np.float32), (h, w)) > 0.0
+            eval_rs = ndimage.binary_dilation(eval_rs, iterations=2)
+        else:
+            eval_rs = em
     device = next(model.parameters()).device
     use_bf16 = precision == "bf16" and device.type == "cuda"
 
     win_np = hecate_hann_window(p)
     win_t = torch.from_numpy(win_np).to(device)
     origins = [(y, x) for y in hecate_axis_starts(h, p, stride) for x in hecate_axis_starts(w, p, stride)]
+    if eval_rs is not None:
+        origins = [(y, x) for y, x in origins if eval_rs[y : min(h, y + p), x : min(w, x + p)].any()]
     numerator = np.zeros((h, w), dtype=np.float32)
     denominator = np.zeros((h, w), dtype=np.float32)
     nonzero_mask = np.zeros((h, w), dtype=bool)

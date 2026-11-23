@@ -548,11 +548,11 @@ def _eval_w040_fitted_and_airgap(
             batch_size=args.v8in_batch_size,
         )
         f_out["hecate_9_6um"], _ = diverse_models.predict_hecate(
-            hecate_model, stack_24, src_spacing_um=um, valid_mask=valid_2d, reverse=False,
+            hecate_model, stack_24, src_spacing_um=um, valid_mask=valid_2d, eval_mask=eval_2d, reverse=False,
             stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16"
         )
         r_out["hecate_9_6um"], _ = diverse_models.predict_hecate(
-            hecate_model, stack_24, src_spacing_um=um, valid_mask=valid_2d, reverse=True,
+            hecate_model, stack_24, src_spacing_um=um, valid_mask=valid_2d, eval_mask=eval_2d, reverse=True,
             stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16"
         )
         return f_out, r_out
@@ -570,7 +570,7 @@ def _eval_w040_fitted_and_airgap(
             region[1],
             normal_convention=cand_settings["normal_convention"],
             pixel_convention=cand_settings["pixel_convention"],
-            normal_sign=int(cal["orientation"]["normal_sign"]),
+            normal_sign=int(cal["orientation"]["applied_sign"]),
         )
         center = float(cal["depth_alignment"]["window_center_vox"])
         offsets_24 = tuple(center + (i - 11.5) for i in range(24))

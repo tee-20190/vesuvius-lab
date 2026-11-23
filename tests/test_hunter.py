@@ -36,14 +36,18 @@ def test_papyrus_continuity_mask_rejects_dark_ct_voids():
 def test_consensus_crushes_single_family_air_void_artifact_and_symmetric_cracks():
     h, w = 128, 128
     valid = np.ones((h, w), dtype=bool)
-    # Single-family false positive (e.g., ik_clean firing on void while v8in/hecate stay low)
+    # Single-family false positive (e.g., ik_clean firing on void while v8in/hecate stay near zero)
     fam_fp = {
         "unet": np.full((h, w), 0.90, dtype=np.float32),
-        "v8in": np.full((h, w), 0.05, dtype=np.float32),
-        "hecate": np.full((h, w), 0.08, dtype=np.float32),
+        "v8in": np.full((h, w), 0.01, dtype=np.float32),
+        "hecate": np.full((h, w), 0.005, dtype=np.float32),
     }
     res_fp = hunter.cross_architecture_consensus(fam_fp, valid=valid)
     assert float(res_fp["geom_consensus"].max()) == 0.0
+
+    # Power-calibrated Hecate maps 0.20 -> ~0.447 while keeping 0.0 at 0.0
+    hc = hunter.calibrate_hecate(np.array([[0.0, 0.20, 1.0]], dtype=np.float32))
+    assert float(hc[0, 0]) == 0.0 and 0.44 < float(hc[0, 1]) < 0.46 and float(hc[0, 2]) == 1.0
 
     # Symmetric artifact firing identically in both +n and -n directions
     fam_sym = {k: np.full((h, w), 0.85, dtype=np.float32) for k in ("unet", "v8in", "hecate")}

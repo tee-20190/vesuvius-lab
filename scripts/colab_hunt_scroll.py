@@ -198,10 +198,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--run-id", default=None)
     p.add_argument("--min-piece-area-cm2", type=float, default=1.0)
     p.add_argument("--max-screen-pieces", type=int, default=40)
-    p.add_argument("--top-k-deep", type=int, default=8, help="Top pieces from Stage A sent to full 3-family verification")
+    p.add_argument("--top-k-deep", type=int, default=8, help="Top pieces from Stage A sent to full multi-family verification")
     p.add_argument("--depth-shifts", default="0", help="Comma-separated center-depth voxel shifts for Stage B (e.g. '-2,0,2' or '0')")
+    p.add_argument("--include-v8in", action="store_true", help="Also run v8-in ResNet3D-50 as a 3rd opinion in Stage B (slower; default uses U-Net + calibrated Hecate)")
     p.add_argument("--v8in-stride", type=int, default=32)
     p.add_argument("--hecate-stride", type=int, default=32)
+    p.add_argument("--hecate-batch-size", type=int, default=32)
     p.add_argument("--top-n-export", type=int, default=25)
     p.add_argument("--min-free-gb", type=float, default=15.0)
     p.add_argument("--dry-run", action="store_true")
@@ -294,7 +296,12 @@ def main() -> int:
         "z_center": args.z_center,
         "unit_rows": args.unit_rows,
         "stage_a_screen_models": ["argus_v3", "argus_v3_ik_clean"],
-        "stage_b_deep_models": ["argus_v3", "argus_v3_ik_clean", "ink_8um_v8in", "hecate_9_6um"],
+        "stage_b_deep_models": [
+            "argus_v3",
+            "argus_v3_ik_clean",
+            "hecate_9_6um",
+            *(["ink_8um_v8in"] if args.include_v8in else []),
+        ],
         "faces": ["+n", "-n"],
         "depth_shifts_vox": shifts,
         "min_piece_area_cm2": args.min_piece_area_cm2,
@@ -356,8 +363,13 @@ def main() -> int:
         entry["predict"] = baseline.make_predict(entry, device, tta=1)
         unet_models[name] = entry
 
-    v8in_model = diverse_models.load_v8in(
-        diverse_models.fetch_verified_checkpoint(model_specs["ink_8um_v8in"], ckpt_dir / "v8in"), device=device
+    v8in_model = (
+        diverse_models.load_v8in(
+            diverse_models.fetch_verified_checkpoint(model_specs["ink_8um_v8in"], ckpt_dir / "v8in"),
+            device=device,
+        )
+        if args.include_v8in
+        else None
     )
     hecate_model = diverse_models.load_hecate(
         diverse_models.fetch_verified_checkpoint(model_specs["hecate_9_6um"], ckpt_dir / "hecate"), device=device
@@ -454,13 +466,30 @@ def main() -> int:
                 u_pos_s, u_neg_s = blob["u_pos"], blob["u_neg"]
             else:
                 u_pos_s, u_neg_s = _run_unet_pair(sub24)
-            v8_pos, _ = diverse_models.predict_v8in(v8in_model, sub24, valid_mask=valid, reverse=False, stride=args.v8in_stride, batch_size=32)
-            v8_neg, _ = diverse_models.predict_v8in(v8in_model, sub24, valid_mask=valid, reverse=True, stride=args.v8in_stride, batch_size=32)
-            hc_pos, _ = diverse_models.predict_hecate(hecate_model, sub24, src_spacing_um=um, valid_mask=valid, reverse=False, stride=args.hecate_stride, batch_size=64, precision="bf16")
-            hc_neg, _ = diverse_models.predict_hecate(hecate_model, sub24, src_spacing_um=um, valid_mask=valid, reverse=True, stride=args.hecate_stride, batch_size=64, precision="bf16")
+            hc_pos_raw, _ = diverse_models.predict_hecate(
+                hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus,
+                reverse=False, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
+            )
+            hc_neg_raw, _ = diverse_models.predict_hecate(
+                hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus,
+                reverse=True, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
+            )
+            hc_pos = hunter.calibrate_hecate(hc_pos_raw)
+            hc_neg = hunter.calibrate_hecate(hc_neg_raw)
 
-            fam_pos = {"unet": u_pos_s, "v8in": v8_pos, "hecate": hc_pos}
-            fam_neg = {"unet": u_neg_s, "v8in": v8_neg, "hecate": hc_neg}
+            fam_pos = {"unet": u_pos_s, "hecate": hc_pos}
+            fam_neg = {"unet": u_neg_s, "hecate": hc_neg}
+            if v8in_model is not None:
+                v8_pos, _ = diverse_models.predict_v8in(
+                    v8in_model, sub24, valid_mask=valid, eval_mask=papyrus,
+                    reverse=False, stride=args.v8in_stride, batch_size=16,
+                )
+                v8_neg, _ = diverse_models.predict_v8in(
+                    v8in_model, sub24, valid_mask=valid, eval_mask=papyrus,
+                    reverse=True, stride=args.v8in_stride, batch_size=16,
+                )
+                fam_pos["v8in"] = v8_pos
+                fam_neg["v8in"] = v8_neg
 
             for face, f_fwd, f_opp in (("+n", fam_pos, fam_neg), ("-n", fam_neg, fam_pos)):
                 cons = hunter.cross_architecture_consensus(f_fwd, opposite_maps=f_opp, valid=papyrus)
