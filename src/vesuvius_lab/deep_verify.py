@@ -168,6 +168,237 @@ def compute_target_box_px(pixel_size_um: float, target_area_cm2: float = 4.0) ->
     }
 
 
+def validate_mesh_target_provenance(
+    meta: dict[str, Any],
+    target: dict[str, Any],
+    *,
+    require_metadata: bool = False,
+    max_spacing_rel_diff: float = 0.05,
+) -> dict[str, Any]:
+    """Verify ``tifxyz/meta.json`` belongs to the requested scroll & volume before touching S3.
+
+    Hard-rejects any mismatch in ``sample``/``sample_id``/``scroll`` or ``scan``/``volume_id``/
+    ``volume`` (and ``voxel_um`` when present) so a mesh from one scroll can never be verified
+    under another scroll's CT volume or prize label.
+    """
+    mesh_sample = (
+        meta.get("sample")
+        or meta.get("sample_id")
+        or meta.get("scroll")
+        or meta.get("scroll_id")
+    )
+    mesh_volume = (
+        meta.get("scan")
+        or meta.get("volume_id")
+        or meta.get("volume")
+        or meta.get("scan_id")
+    )
+    mesh_um = meta.get("voxel_um") if meta.get("voxel_um") is not None else meta.get("pixel_size_um")
+
+    if require_metadata and (not mesh_sample or not mesh_volume):
+        raise ValueError(
+            "tifxyz meta.json is missing required scroll/volume provenance fields "
+            f"(sample={mesh_sample!r}, scan={mesh_volume!r})"
+        )
+    if mesh_sample is not None and str(mesh_sample).strip() != str(target["sample_id"]).strip():
+        raise ValueError(
+            f"Mesh scroll mismatch: tifxyz meta.json belongs to scroll {mesh_sample!r}, "
+            f"not requested --scroll {target['sample_id']!r}"
+        )
+    if mesh_volume is not None and str(mesh_volume).strip() != str(target["volume_id"]).strip():
+        raise ValueError(
+            f"Mesh volume/scan mismatch: tifxyz meta.json belongs to volume {mesh_volume!r}, "
+            f"not target volume {target['volume_id']!r} ({target['sample_id']})"
+        )
+    if mesh_um is not None:
+        m_um = float(mesh_um)
+        t_um = float(target["pixel_size_um"])
+        if t_um > 0 and abs(m_um - t_um) / t_um > float(max_spacing_rel_diff):
+            raise ValueError(
+                f"Mesh voxel spacing mismatch: meta.json voxel_um={m_um} differs from "
+                f"target pixel_size_um={t_um} by > {max_spacing_rel_diff*100:.1f}%"
+            )
+    return {
+        "mesh_sample": str(mesh_sample) if mesh_sample is not None else None,
+        "mesh_volume": str(mesh_volume) if mesh_volume is not None else None,
+        "mesh_voxel_um": float(mesh_um) if mesh_um is not None else None,
+        "provenance_present": bool(mesh_sample is not None or mesh_volume is not None),
+        "matched": True,
+    }
+
+
+def validate_hunt_handoff(
+    hunt_summary_path: Path,
+    *,
+    target: dict[str, Any],
+    piece_name: str,
+    face: str,
+    mesh_content_sha256: str,
+    normal_convention: str,
+    pixel_convention: str,
+    explicit_roi: tuple[int, int, int, int] | None = None,
+    candidate_id: str | None = None,
+) -> dict[str, Any]:
+    """Bind Step 3B verification strictly to a Step 3A hunt ``summary.json`` custody record."""
+    summary_path = Path(hunt_summary_path)
+    if not summary_path.is_file():
+        raise ValueError(f"--hunt-summary file not found: {summary_path}")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    s_target = summary.get("target") or {}
+    if s_target.get("sample_id") != target["sample_id"]:
+        raise ValueError(
+            f"Hunt summary scroll {s_target.get('sample_id')!r} != requested {target['sample_id']!r}"
+        )
+    if s_target.get("volume_id") != target["volume_id"]:
+        raise ValueError(
+            f"Hunt summary volume {s_target.get('volume_id')!r} != target {target['volume_id']!r}"
+        )
+    if summary.get("normal_convention") and summary["normal_convention"] != normal_convention:
+        raise ValueError(
+            f"Hunt summary normal_convention {summary['normal_convention']!r} != {normal_convention!r}"
+        )
+    if summary.get("pixel_convention") and summary["pixel_convention"] != pixel_convention:
+        raise ValueError(
+            f"Hunt summary pixel_convention {summary['pixel_convention']!r} != {pixel_convention!r}"
+        )
+
+    cands = list(summary.get("top_candidates") or [])
+    matched: list[dict[str, Any]] = []
+    for c in cands:
+        c_face = str(c.get("face", "")).split("@", 1)[0]
+        if str(c.get("piece")) != str(piece_name):
+            continue
+        if c_face != face:
+            continue
+        if candidate_id is not None and str(c.get("candidate_id")) != str(candidate_id):
+            continue
+        matched.append(c)
+    if not matched:
+        raise ValueError(
+            f"No hunt candidate matching piece={piece_name!r}, face={face!r}"
+            + (f", candidate_id={candidate_id!r}" if candidate_id else "")
+            + f" in {summary_path}"
+        )
+    if len(matched) > 1 and candidate_id is None:
+        if explicit_roi is not None:
+            by_roi = [
+                c
+                for c in matched
+                if (
+                    int(c["y0"]),
+                    int(c["y0"]) + int(c["size_px"]),
+                    int(c["x0"]),
+                    int(c["x0"]) + int(c["size_px"]),
+                )
+                == explicit_roi
+            ]
+            if len(by_roi) == 1:
+                matched = by_roi
+        if len(matched) > 1:
+            ids = [str(c.get("candidate_id")) for c in matched]
+            raise ValueError(
+                f"Multiple hunt candidates match ({piece_name}, {face}): {ids}; pass --candidate-id"
+            )
+    cand = matched[0]
+
+    expected_shas: set[str] = set()
+    if cand.get("mesh_content_sha256"):
+        expected_shas.add(str(cand["mesh_content_sha256"]))
+    for inv_path in sorted(summary_path.parent.rglob("meshes/inventory.json")):
+        try:
+            inv_rows = json.loads(inv_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for row in inv_rows if isinstance(inv_rows, list) else []:
+            if (
+                isinstance(row, dict)
+                and str(row.get("piece")) == str(piece_name)
+                and row.get("content_sha256")
+            ):
+                expected_shas.add(str(row["content_sha256"]))
+    if expected_shas and mesh_content_sha256 not in expected_shas:
+        raise ValueError(
+            f"Mesh content_sha256 {mesh_content_sha256} does not match hunt record "
+            f"{sorted(expected_shas)} for {piece_name}"
+        )
+
+    locked_roi = (
+        int(cand["y0"]),
+        int(cand["y0"]) + int(cand["size_px"]),
+        int(cand["x0"]),
+        int(cand["x0"]) + int(cand["size_px"]),
+    )
+    if explicit_roi is not None and explicit_roi != locked_roi:
+        raise ValueError(
+            f"Explicit --roi {explicit_roi} disagrees with hunt candidate ROI {locked_roi} "
+            f"for {cand.get('candidate_id')!r}"
+        )
+    return {
+        "hunt_summary": str(summary_path),
+        "hunt_run_id": summary.get("run_id"),
+        "candidate_id": cand.get("candidate_id"),
+        "piece": piece_name,
+        "face": face,
+        "locked_roi": list(locked_roi),
+        "mesh_sha256_checked": bool(expected_shas),
+        "mesh_content_sha256": mesh_content_sha256,
+    }
+
+
+def load_external_blind_panel(path: Path) -> np.ndarray:
+    """Load an unmarked external 2D probability map (`.npy`, `.tif/.tiff`, or grayscale `.png`).
+
+    Strictly refuses color/overlay RGB images (e.g., green ink label outlines) so blinded review
+    packs can never accidentally embed annotated diagnostic panels.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"External blind panel file not found: {p}")
+    suffix = p.suffix.lower()
+    if suffix == ".npy":
+        arr = np.load(p)
+    elif suffix in (".tif", ".tiff"):
+        import tifffile
+
+        arr = tifffile.imread(p)
+    else:
+        with Image.open(p) as im:
+            arr = np.asarray(im)
+
+    arr = np.asarray(arr)
+    if arr.ndim == 3:
+        if arr.shape[2] == 1:
+            arr = arr[:, :, 0]
+        elif arr.shape[2] in (3, 4):
+            rgb = arr[:, :, :3]
+            if not (
+                np.array_equal(rgb[:, :, 0], rgb[:, :, 1])
+                and np.array_equal(rgb[:, :, 1], rgb[:, :, 2])
+            ):
+                raise ValueError(
+                    f"External blind panel {p} contains color/overlay pixels (R!=G or G!=B); "
+                    "only unmarked grayscale or float probability maps are permitted"
+                )
+            arr = rgb[:, :, 0]
+        else:
+            raise ValueError(f"External blind panel {p} must be 2D grayscale, got shape {arr.shape}")
+    if arr.ndim != 2:
+        raise ValueError(f"External blind panel {p} must be 2D, got shape {arr.shape}")
+    out = arr.astype(np.float32)
+    if not np.isfinite(out).all():
+        raise ValueError(f"External blind panel {p} contains non-finite values")
+    if arr.dtype == np.uint8 or float(out.max()) > 1.0 + 1e-4:
+        if float(out.max()) <= 255.0:
+            out = out / 255.0
+        elif float(out.max()) <= 65535.0:
+            out = out / 65535.0
+        else:
+            raise ValueError(
+                f"External blind panel {p} values exceed expected [0, 1] or uint8/16 range"
+            )
+    return np.clip(out, 0.0, 1.0)
+
+
 def parse_roi_spec(spec: str) -> tuple[int, int, int, int]:
     """Parse ``'u0,u1,v0,v1'`` (``row0,row1,col0,col1``) into four validated pixel bounds."""
     parts = [p.strip() for p in str(spec).split(",") if p.strip()]
@@ -433,7 +664,7 @@ def summarize_depth_point(
             "mean_ct": 0.0,
             "p10_ct": 0.0,
             "p90_ct": 0.0,
-            "air_frac": 1.0,
+            "air_frac": 0.0,
             "directional_mean_fwd": 0.0,
             "directional_p95_fwd": 0.0,
             "directional_frac_ge_030_fwd": 0.0,
@@ -442,6 +673,8 @@ def summarize_depth_point(
             "directional_frac_ge_030_opp": 0.0,
             "geom_mean_fwd": 0.0,
             "geom_mean_opp": 0.0,
+            "raw_geom_margin": 0.0,
+            "active_raw_face_margin": 0.0,
             "face_margin_mean": 0.0,
             "cross_arch_corr_fwd": 0.0,
             "family_means_fwd": {k: 0.0 for k in sorted(face_maps)},
@@ -455,6 +688,9 @@ def summarize_depth_point(
     gfwd = cons_fwd["geom_consensus"][mask]
     gopp = cons_opp["geom_consensus"][mask]
     ct_vals = ct[mask]
+    active_fwd = dfwd >= 0.30
+    active_raw_margin = float((gfwd[active_fwd] - gopp[active_fwd]).mean()) if active_fwd.any() else 0.0
+    raw_geom_margin = float(gfwd.mean() - gopp.mean())
 
     names = sorted(face_maps)
     corr = hunter._mean_pairwise_corr([face_maps[k] for k in names], mask)
@@ -468,12 +704,14 @@ def summarize_depth_point(
         "air_frac": round(float((ct_vals <= float(air_max_u8)).mean()), 6),
         "directional_mean_fwd": round(float(dfwd.mean()), 6),
         "directional_p95_fwd": round(float(np.percentile(dfwd, 95)), 6),
-        "directional_frac_ge_030_fwd": round(float((dfwd >= 0.30).mean()), 6),
+        "directional_frac_ge_030_fwd": round(float(active_fwd.mean()), 6),
         "directional_frac_ge_050_fwd": round(float((dfwd >= 0.50).mean()), 6),
         "directional_mean_opp": round(float(dopp.mean()), 6),
         "directional_frac_ge_030_opp": round(float((dopp >= 0.30).mean()), 6),
         "geom_mean_fwd": round(float(gfwd.mean()), 6),
         "geom_mean_opp": round(float(gopp.mean()), 6),
+        "raw_geom_margin": round(raw_geom_margin, 6),
+        "active_raw_face_margin": round(active_raw_margin, 6),
         "face_margin_mean": round(float(dfwd.mean() - dopp.mean()), 6),
         "cross_arch_corr_fwd": round(float(corr), 6),
         "family_means_fwd": {k: round(float(face_maps[k][mask].mean()), 6) for k in names},
@@ -522,16 +760,24 @@ def analyze_depth_response(
     min_on_to_off_ratio: float = 2.0,
     min_face_asymmetry_ratio: float = 1.5,
     min_peak_directional: float = 0.01,
-    max_sharp_fwhm_vox: float = 9.0,
+    min_stroke_frac: float = 0.002,
+    min_raw_face_margin: float = 0.08,
+    min_control_px: int = 1000,
+    max_sharp_fwhm_vox: float = 12.0,
     min_air_frac_for_verified_air: float = 0.50,
 ) -> dict[str, Any]:
     """Analyze dense depth sweep + far off-sheet negative controls for surface localization.
 
-    Reports BOTH raw off-sheet ratios (all off-sheet shifts) and air-verified off-sheet ratios
-    (off-sheet shifts whose CT ``air_frac >= min_air_frac_for_verified_air``). On tightly wound
-    scrolls where one of ``-20/+20`` lands in an adjacent papyrus wrap while the opposite shift
-    lands in clean CT air, gating on the verified-air shift prevents false failures while keeping
-    both ratios transparently visible.
+    Enforces four hard scientific guards against false passes:
+    1. **Measured control support:** off-sheet shifts with ``valid_px < min_control_px`` are
+       excluded from control ratios; missing off-sheet controls NEVER pass.
+    2. **Real stroke signal & raw face contrast:** requires ``directional_frac_ge_030_fwd >=
+       min_stroke_frac`` AND non-trivial raw forward-vs-reverse contrast on active pixels
+       (rejects flat constant fields like ``0.50`` vs ``0.49``).
+    3. **Off-sheet collapse:** requires ``>= min_on_to_off_ratio`` collapse on verified CT air
+       (or measured off-sheet controls if no shift lands in open air).
+    4. **Sharp interior surface peak:** requires ``peak_is_interior`` AND
+       ``fwhm_vox <= max_sharp_fwhm_vox`` so flat boundary peaks never pass.
     """
     on_pts = sorted((p for p in curve if not p.get("is_off_sheet")), key=lambda p: int(p["shift_vox"]))
     off_pts = sorted((p for p in curve if p.get("is_off_sheet")), key=lambda p: int(p["shift_vox"]))
@@ -542,12 +788,22 @@ def analyze_depth_response(
     peak = on_pts[peak_idx]
     peak_shift = int(peak["shift_vox"])
     peak_val = float(peak["directional_mean_fwd"])
+    peak_valid_px = int(peak.get("valid_px", 0))
+    peak_stroke_frac = float(peak.get("directional_frac_ge_030_fwd", 0.0))
     opp_val = float(peak["directional_mean_opp"])
     face_margin = peak_val - opp_val
     face_ratio = peak_val / max(opp_val, 1e-6)
+    raw_face_margin = (
+        float(peak["active_raw_face_margin"])
+        if "active_raw_face_margin" in peak
+        else float(peak.get("geom_mean_fwd", 0.0)) - float(peak.get("geom_mean_opp", 0.0))
+    )
 
-    off_vals = [float(p["directional_mean_fwd"]) for p in off_pts]
-    if off_vals:
+    min_px = int(min_control_px)
+    measured_off_pts = [p for p in off_pts if int(p.get("valid_px", 0)) >= min_px]
+    unmeasured_off_pts = [p for p in off_pts if p not in measured_off_pts]
+    if measured_off_pts:
+        off_vals = [float(p["directional_mean_fwd"]) for p in measured_off_pts]
         off_mean = float(np.mean(off_vals))
         off_max = float(max(off_vals))
         off_min = float(min(off_vals))
@@ -558,12 +814,8 @@ def analyze_depth_response(
         on_to_off_mean = on_to_off_worst = None
 
     air_thr = float(min_air_frac_for_verified_air)
-    verified_air_pts = [
-        p
-        for p in off_pts
-        if int(p.get("valid_px", 1)) > 0 and float(p.get("air_frac", 0.0)) >= air_thr
-    ]
-    adjacent_wrap_pts = [p for p in off_pts if p not in verified_air_pts]
+    verified_air_pts = [p for p in measured_off_pts if float(p.get("air_frac", 0.0)) >= air_thr]
+    adjacent_wrap_pts = [p for p in measured_off_pts if p not in verified_air_pts]
     if verified_air_pts:
         off_air_mean = float(np.mean([float(p["directional_mean_fwd"]) for p in verified_air_pts]))
         on_to_off_air = peak_val / max(off_air_mean, 1e-6)
@@ -572,10 +824,13 @@ def analyze_depth_response(
         on_to_off_air = None
     effective_on_to_off = on_to_off_air if on_to_off_air is not None else on_to_off_mean
 
-    # Compute FWHM using the full sorted curve (including off-sheet anchors so broad wings close).
-    all_pts = sorted(curve, key=lambda p: int(p["shift_vox"]))
-    all_shifts = [int(p["shift_vox"]) for p in all_pts]
-    all_vals = [float(p["directional_mean_fwd"]) for p in all_pts]
+    # Compute FWHM using the full sorted curve (only including measured points as anchors).
+    all_measured = sorted(
+        (p for p in curve if (not p.get("is_off_sheet")) or p in measured_off_pts),
+        key=lambda p: int(p["shift_vox"]),
+    )
+    all_shifts = [int(p["shift_vox"]) for p in all_measured]
+    all_vals = [float(p["directional_mean_fwd"]) for p in all_measured]
     peak_all_idx = all_shifts.index(peak_shift)
     fwhm_info = _compute_curve_fwhm(all_shifts, all_vals, peak_all_idx)
     fwhm_vox = fwhm_info["fwhm_vox"]
@@ -583,9 +838,15 @@ def analyze_depth_response(
     peak_is_interior = (
         len(on_pts) >= 3 and int(on_pts[0]["shift_vox"]) < peak_shift < int(on_pts[-1]["shift_vox"])
     )
+    peak_has_support = peak_valid_px >= min_px
+    has_measured_off_sheet_control = len(measured_off_pts) > 0
     signal_above_floor = peak_val >= float(min_peak_directional)
+    has_stroke_signal = peak_stroke_frac >= float(min_stroke_frac)
+    raw_face_contrast_ok = raw_face_margin >= float(min_raw_face_margin)
     collapses_off_sheet_raw = (
-        on_to_off_mean is not None and on_to_off_mean >= float(min_on_to_off_ratio)
+        has_measured_off_sheet_control
+        and on_to_off_mean is not None
+        and on_to_off_mean >= float(min_on_to_off_ratio)
     )
     collapses_off_sheet_air = (
         (on_to_off_air >= float(min_on_to_off_ratio)) if on_to_off_air is not None else None
@@ -595,17 +856,38 @@ def analyze_depth_response(
         if collapses_off_sheet_air is not None
         else bool(collapses_off_sheet_raw)
     )
-    face_asymmetric = face_margin > 0.0 and face_ratio >= float(min_face_asymmetry_ratio)
-    sharp_surface_peak = fwhm_vox is not None and fwhm_vox <= float(max_sharp_fwhm_vox)
+    face_asymmetric = (
+        face_margin > 0.0
+        and face_ratio >= float(min_face_asymmetry_ratio)
+        and raw_face_contrast_ok
+    )
+    sharp_surface_peak = (
+        peak_is_interior and fwhm_vox is not None and fwhm_vox <= float(max_sharp_fwhm_vox)
+    )
+    depth_passed = bool(
+        peak_has_support
+        and signal_above_floor
+        and has_stroke_signal
+        and raw_face_contrast_ok
+        and has_measured_off_sheet_control
+        and collapses_off_sheet
+        and face_asymmetric
+        and sharp_surface_peak
+    )
 
     return {
         "peak_shift_vox": peak_shift,
+        "peak_valid_px": peak_valid_px,
         "peak_directional_mean": round(peak_val, 6),
-        "peak_directional_frac_ge_030": round(float(peak["directional_frac_ge_030_fwd"]), 6),
+        "peak_directional_frac_ge_030": round(peak_stroke_frac, 6),
         "peak_geom_mean": round(float(peak["geom_mean_fwd"]), 6),
+        "peak_raw_face_margin": round(raw_face_margin, 6),
         "opposite_face_at_peak": round(opp_val, 6),
         "face_margin_at_peak": round(face_margin, 6),
         "face_asymmetry_ratio": round(face_ratio, 3),
+        "min_control_px": min_px,
+        "measured_off_sheet_shifts": [int(p["shift_vox"]) for p in measured_off_pts],
+        "unmeasured_off_sheet_shifts": [int(p["shift_vox"]) for p in unmeasured_off_pts],
         "off_sheet_mean_directional": round(off_mean, 6) if off_mean is not None else None,
         "off_sheet_max_directional": round(off_max, 6) if off_max is not None else None,
         "off_sheet_min_directional": round(off_min, 6) if off_min is not None else None,
@@ -621,14 +903,18 @@ def analyze_depth_response(
         **fwhm_info,
         "peak_is_interior": bool(peak_is_interior),
         "checks": {
+            "peak_has_support": bool(peak_has_support),
             "signal_above_floor": bool(signal_above_floor),
+            "has_stroke_signal": bool(has_stroke_signal),
+            "raw_face_contrast_ok": bool(raw_face_contrast_ok),
+            "has_measured_off_sheet_control": bool(has_measured_off_sheet_control),
             "collapses_off_sheet": bool(collapses_off_sheet),
             "collapses_off_sheet_raw": bool(collapses_off_sheet_raw),
             "collapses_off_sheet_air": collapses_off_sheet_air,
             "face_asymmetric": bool(face_asymmetric),
             "sharp_surface_peak": bool(sharp_surface_peak),
         },
-        "depth_control_passed": bool(signal_above_floor and collapses_off_sheet and face_asymmetric),
+        "depth_control_passed": depth_passed,
     }
 
 
@@ -1193,9 +1479,37 @@ def build_blinded_review_pack(
                 return pid
 
     rendered_records: list[tuple[str, bytes, dict[str, Any]]] = []
+    # Pre-resize the shared display mask once so even external panels (with different native
+    # dimensions) receive the EXACT same pixel footprint & mask silhouette after resizing!
+    shared_mask_u8 = (
+        np.asarray(
+            Image.fromarray(np.asarray(shown_mask, dtype=bool).astype(np.uint8) * 255, mode="L").resize(
+                (panel_px, panel_px), Image.Resampling.NEAREST
+            )
+        )
+        > 0
+    )
     for spec in panels:
         pid = _next_id()
-        prob_rs, mask_rs = _resize_prob_and_mask(spec["prob_map"], shown_mask, panel_px)
+        prob = np.asarray(spec["prob_map"], dtype=np.float32)
+        if prob.shape == (panel_px, panel_px):
+            prob_rs = np.clip(prob, 0.0, 1.0)
+        else:
+            prob_rs = np.clip(
+                np.asarray(
+                    Image.fromarray(prob, mode="F").resize(
+                        (panel_px, panel_px), Image.Resampling.BILINEAR
+                    ),
+                    dtype=np.float32,
+                ),
+                0.0,
+                1.0,
+            )
+        if spec.get("shown_mask") is not None:
+            _, mask_rs = _resize_prob_and_mask(prob, spec["shown_mask"], panel_px)
+            mask_rs = mask_rs & shared_mask_u8
+        else:
+            mask_rs = shared_mask_u8
         gray = blind_review.render_panel(
             prob_rs, mask_rs, low=low, high=high, background=background_gray
         )
@@ -1318,6 +1632,9 @@ def verify_blinded_review_pack(
             "reversed",
             "decoy",
             "real_peak",
+            "positive",
+            "blank_paper",
+            "known_writing",
             "argus",
             "hecate",
             "v8in",

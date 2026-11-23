@@ -413,26 +413,32 @@ def _run_herculex_unit(
     report = json.loads(rep_path.read_text(encoding="utf-8"))
 
     exported: list[dict[str, Any]] = []
-    px_cm2 = (target["pixel_size_um"] * 1e-4) ** 2
     for pdir in sorted(meshes_dir.iterdir()):
         if not pdir.is_dir() or not (pdir / "meta.json").is_file():
             continue
         loaded = tifxyz.load_verified(pdir, tifxyz.folder_sha256(pdir))
-        valid_cells = int(loaded.mesh.valid.sum())
-        approx_area_cm2 = float(valid_cells * (loaded.mesh.stride**2) * px_cm2)
+        area = hunt_state.compute_piece_area_metrics(
+            loaded.mesh, target["pixel_size_um"], piece_name=pdir.name
+        )
         exported.append(
             {
                 "piece": pdir.name,
                 "unit": str(report["unit"]),
                 "folder": str(pdir),
                 "content_sha256": loaded.content_sha256,
+                "source_piece_id": area["source_piece_id"],
                 "stride": float(loaded.mesh.stride),
                 "grid_shape": list(loaded.mesh.grid_shape),
-                "valid_nodes": valid_cells,
-                "approx_area_cm2": round(approx_area_cm2, 3),
+                "valid_nodes": area["valid_nodes"],
+                "locked_core_nodes": area["locked_core_nodes"],
+                "locked_core_cm2": area["locked_core_cm2"],
+                "nominal_readable_cm2": area["nominal_readable_cm2"],
+                "xyz_owned_locked_quads_cm2": area["xyz_owned_locked_quads_cm2"],
+                "herculex_recorded_core_cm2": area["herculex_recorded_core_cm2"],
+                "approx_area_cm2": area["nominal_readable_cm2"],
             }
         )
-    exported.sort(key=lambda e: -e["approx_area_cm2"])
+    exported.sort(key=lambda e: (-e["locked_core_cm2"], -e["nominal_readable_cm2"]))
     store.save_unit_export(
         sample_id=target["sample_id"],
         volume_id=target["volume_id"],
@@ -789,13 +795,35 @@ def main(argv: list[str] | None = None) -> int:
         seen_units.add(unit_name)
         for e in exported:
             piece_folder_index[(unit_name, e["piece"])] = Path(e["folder"])
+            # Backfill locked_core_cm2 & source_piece_id cleanly if resuming an older unit inventory
+            if "locked_core_cm2" not in e or "source_piece_id" not in e:
+                m_backfill = tifxyz.read_tifxyz(Path(e["folder"]))
+                a_bf = hunt_state.compute_piece_area_metrics(
+                    m_backfill, target["pixel_size_um"], piece_name=e["piece"]
+                )
+                e.setdefault("source_piece_id", a_bf["source_piece_id"])
+                e.setdefault("locked_core_nodes", a_bf["locked_core_nodes"])
+                e.setdefault("locked_core_cm2", a_bf["locked_core_cm2"])
+                e.setdefault("nominal_readable_cm2", a_bf["nominal_readable_cm2"])
+                e.setdefault("xyz_owned_locked_quads_cm2", a_bf["xyz_owned_locked_quads_cm2"])
+                e.setdefault("herculex_recorded_core_cm2", a_bf["herculex_recorded_core_cm2"])
 
         eligible_pieces = [
-            e for e in exported if e["approx_area_cm2"] >= args.min_piece_area_cm2
+            e
+            for e in exported
+            if e.get("nominal_readable_cm2", e["approx_area_cm2"]) >= args.min_piece_area_cm2
         ][: args.max_screen_pieces]
+        unit_unique_sources_exp = len({str(e["source_piece_id"]) for e in exported})
+        unit_unique_sources_scr = len({str(e["source_piece_id"]) for e in eligible_pieces})
+        unit_locked_exp_cm2 = round(sum(float(e["locked_core_cm2"]) for e in exported), 3)
+        unit_nominal_exp_cm2 = round(sum(float(e["nominal_readable_cm2"]) for e in exported), 3)
+        unit_locked_scr_cm2 = round(sum(float(e["locked_core_cm2"]) for e in eligible_pieces), 3)
+        unit_nominal_scr_cm2 = round(sum(float(e["nominal_readable_cm2"]) for e in eligible_pieces), 3)
         print(
-            f"[hunt] Unit {unit_name}: exported {len(exported)} pieces; screening top {len(eligible_pieces)} "
-            f"(>= {args.min_piece_area_cm2} cm^2)",
+            f"[hunt] Unit {unit_name}: exported {len(exported)} blocks ({unit_unique_sources_exp} "
+            f"unique source pieces, locked_core={unit_locked_exp_cm2:.1f} cm^2, "
+            f"nominal={unit_nominal_exp_cm2:.1f} cm^2); screening top {len(eligible_pieces)} "
+            f"({unit_unique_sources_scr} unique sources, locked_core={unit_locked_scr_cm2:.1f} cm^2)",
             flush=True,
         )
 
@@ -920,6 +948,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{_format_io_telemetry(io_delta_b)}",
                 flush=True,
             )
+            stage_b_mesh = tifxyz.read_tifxyz(Path(entry["folder"]))
             piece_hits: list[dict[str, Any]] = []
 
             for shift in shifts:
@@ -988,7 +1017,24 @@ def main(argv: list[str] | None = None) -> int:
                             d["unit"] = unit_name
                             d["depth_shift_vox"] = shift
                             d["normal_convention"] = args.normal_convention
+                            d["mesh_content_sha256"] = mesh_sha
+                            d["source_piece_id"] = entry["source_piece_id"]
+                            d["locked_core_cm2"] = float(entry["locked_core_cm2"])
+                            d["nominal_readable_cm2"] = float(entry["nominal_readable_cm2"])
                             y0, x0, sz = h_cand.y0, h_cand.x0, h_cand.size_px
+                            # Record 3D window centroid in native CT voxels for sibling-block reconciliation
+                            gs = float(stage_b_mesh.stride)
+                            gh_m, gw_m = stage_b_mesh.grid_shape
+                            gr0 = max(0, min(gh_m - 1, int(y0 // gs)))
+                            gr1 = max(gr0 + 1, min(gh_m, int((y0 + sz) // gs) + 1))
+                            gc0 = max(0, min(gw_m - 1, int(x0 // gs)))
+                            gc1 = max(gc0 + 1, min(gw_m, int((x0 + sz) // gs) + 1))
+                            sub_v = stage_b_mesh.valid[gr0:gr1, gc0:gc1]
+                            if sub_v.any():
+                                pts_sub = stage_b_mesh.xyz[:, gr0:gr1, gc0:gc1][:, sub_v]
+                                d["centroid_xyz_vox"] = [round(float(v), 2) for v in pts_sub.mean(axis=1)]
+                            else:
+                                d["centroid_xyz_vox"] = None
                             sl = (slice(y0, y0 + sz), slice(x0, x0 + sz))
                             cached_strip = store.strip_cache_path(cid)
                             hunter.save_candidate_strip(
@@ -1014,7 +1060,13 @@ def main(argv: list[str] | None = None) -> int:
                 "stage_a_resumed_pieces": stage_a_resumed_count,
                 "stage_b_resumed_pieces": stage_b_resumed_count,
                 "pieces_exported_total": len(exported),
+                "unique_source_pieces_exported": unit_unique_sources_exp,
+                "exported_locked_core_cm2_total": unit_locked_exp_cm2,
+                "exported_nominal_readable_cm2_total": unit_nominal_exp_cm2,
                 "pieces_screened": len(screen_scores),
+                "unique_source_pieces_screened": unit_unique_sources_scr,
+                "screened_locked_core_cm2_total": unit_locked_scr_cm2,
+                "screened_nominal_readable_cm2_total": unit_nominal_scr_cm2,
                 "pieces_deep_verified": deep_names,
                 "stage_a_ranking": screen_scores[:20],
             }
@@ -1038,6 +1090,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ct_io_summary = ct.stats()
     ct.close()
+    reconciled_3d = hunt_state.reconcile_candidates_in_3d(exported_cands, distance_vox=160.0)
     summary = {
         "run_id": run_id,
         "gpu": live_gpu,
@@ -1056,7 +1109,28 @@ def main(argv: list[str] | None = None) -> int:
         "herculex_units": [u["unit"] for u in unit_reports],
         "unit_reports": unit_reports,
         "pieces_exported_total": sum(u["pieces_exported_total"] for u in unit_reports),
+        "unique_source_pieces_exported": sum(u["unique_source_pieces_exported"] for u in unit_reports),
+        "exported_locked_core_cm2_total": round(
+            sum(u["exported_locked_core_cm2_total"] for u in unit_reports), 3
+        ),
+        "exported_nominal_readable_cm2_total": round(
+            sum(u["exported_nominal_readable_cm2_total"] for u in unit_reports), 3
+        ),
         "pieces_screened": sum(u["pieces_screened"] for u in unit_reports),
+        "unique_source_pieces_screened": sum(u["unique_source_pieces_screened"] for u in unit_reports),
+        "screened_locked_core_cm2_total": round(
+            sum(u["screened_locked_core_cm2_total"] for u in unit_reports), 3
+        ),
+        "screened_nominal_readable_cm2_total": round(
+            sum(u["screened_nominal_readable_cm2_total"] for u in unit_reports), 3
+        ),
+        "area_accounting_note": (
+            "locked_core_cm2 counts owned non-overlap core nodes with quality==1; "
+            "nominal_readable_cm2 counts all valid sampling nodes including programmatic infill "
+            "and overlap margins. Sibling blocks sharing source_piece_id overlap in 3D and are "
+            "reconciled in candidate_3d_reconciliation."
+        ),
+        "candidate_3d_reconciliation": reconciled_3d,
         "pieces_deep_verified": [
             f"{u['unit']}/{p}" if multi_band else p
             for u in unit_reports

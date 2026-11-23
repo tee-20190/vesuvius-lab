@@ -105,6 +105,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional explicit pixel ROI 'u0,u1,v0,v1' (row0,row1,col0,col1); auto-centered on peak 4 cm^2 box if omitted",
     )
+    p.add_argument(
+        "--hunt-summary",
+        type=Path,
+        default=None,
+        help=(
+            "Optional Step 3A hunt summary.json for strict custody binding "
+            "(verifies scroll, volume, piece, face, mesh SHA-256, conventions, and locks ROI)"
+        ),
+    )
+    p.add_argument(
+        "--candidate-id",
+        default=None,
+        help="Optional candidate_id inside --hunt-summary when multiple hits share (piece, face)",
+    )
+    p.add_argument(
+        "--expected-mesh-sha256",
+        default=None,
+        help="Optional expected SHA-256 content_sha256 of --tifxyz-dir; hard-fails on mismatch",
+    )
+    p.add_argument(
+        "--require-locked-roi",
+        action="store_true",
+        help="Refuse silent ROI auto-centering; requires explicit --roi or --hunt-summary binding",
+    )
+    p.add_argument(
+        "--positive-panel",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional unmarked known-writing probability panel (.npy/.tif/.png) for blinded review pack (repeatable)",
+    )
+    p.add_argument(
+        "--blank-paper-panel",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional unmarked verified blank-papyrus probability panel (.npy/.tif/.png) for blinded review pack (repeatable)",
+    )
     p.add_argument("--target-area-cm2", type=float, default=4.0, help="Target physical ROI area in cm^2 (default: 4.0)")
     p.add_argument(
         "--depth-shifts",
@@ -223,11 +261,35 @@ def build_verification_plan(args: argparse.Namespace) -> dict[str, Any]:
     depth_plan = deep_verify.build_depth_sampling_plan(on_shifts, off_shifts, window_depth=24)
     target_box = deep_verify.compute_target_box_px(target["pixel_size_um"], args.target_area_cm2)
     roi_parsed = deep_verify.parse_roi_spec(args.roi) if args.roi is not None else None
+    custody_binding: dict[str, Any] | None = None
+    mesh_provenance: dict[str, Any] | None = None
 
     tifxyz_info: dict[str, Any] = {"folder": str(args.tifxyz_dir), "exists": args.tifxyz_dir.is_dir()}
     if args.tifxyz_dir.is_dir():
         verified = tifxyz.load_verified(args.tifxyz_dir, tifxyz.folder_sha256(args.tifxyz_dir))
         mesh = verified.mesh
+        # Bug B fix: validate scroll/volume/spacing provenance in meta.json BEFORE prize_validated or S3!
+        mesh_provenance = deep_verify.validate_mesh_target_provenance(mesh.meta, target)
+        if args.expected_mesh_sha256 is not None:
+            exp_sha = str(args.expected_mesh_sha256).strip().lower()
+            if verified.content_sha256.lower() != exp_sha:
+                raise ValueError(
+                    f"Mesh content_sha256 mismatch: got {verified.content_sha256}, "
+                    f"expected --expected-mesh-sha256 {exp_sha}"
+                )
+        if args.hunt_summary is not None:
+            custody_binding = deep_verify.validate_hunt_handoff(
+                args.hunt_summary,
+                target=target,
+                piece_name=args.tifxyz_dir.name,
+                face=args.face,
+                mesh_content_sha256=verified.content_sha256,
+                normal_convention=args.normal_convention,
+                pixel_convention=args.pixel_convention,
+                explicit_roi=roi_parsed,
+                candidate_id=args.candidate_id,
+            )
+            roi_parsed = tuple(int(v) for v in custody_binding["locked_roi"])
         h_px, w_px = mesh.pixel_shape
         if args.pixel_convention == "center":
             h_px, w_px = max(1, h_px - 1), max(1, w_px - 1)
@@ -238,12 +300,28 @@ def build_verification_plan(args: argparse.Namespace) -> dict[str, Any]:
                 "piece": args.tifxyz_dir.name,
                 "content_sha256": verified.content_sha256,
                 "file_sha256": verified.file_sha256,
+                "provenance": mesh_provenance,
                 "grid_shape": list(mesh.grid_shape),
                 "pixel_shape": [int(h_px), int(w_px)],
                 "stride": float(mesh.stride),
                 "valid_nodes": int(mesh.valid.sum()),
             }
         )
+    elif args.expected_mesh_sha256 is not None or args.hunt_summary is not None:
+        raise ValueError(
+            f"Custody verification requires an existing --tifxyz-dir, not found: {args.tifxyz_dir}"
+        )
+
+    if args.require_locked_roi and roi_parsed is None:
+        raise ValueError(
+            "--require-locked-roi forbids silent ROI auto-centering; pass explicit --roi or --hunt-summary"
+        )
+
+    # Validate external blinded control panels up front (rejects missing files & colored overlays)
+    ext_positive = [Path(p) for p in (args.positive_panel or [])]
+    ext_blank = [Path(p) for p in (args.blank_paper_panel or [])]
+    for ext_p in (*ext_positive, *ext_blank):
+        deep_verify.load_external_blind_panel(ext_p)
 
     families = sorted(
         {
@@ -260,12 +338,18 @@ def build_verification_plan(args: argparse.Namespace) -> dict[str, Any]:
         "target": target,
         "benchmark_freeze_digest": freeze["freeze_digest"],
         "tifxyz": tifxyz_info,
+        "custody_binding": custody_binding,
+        "roi_locked": roi_parsed is not None,
         "face": args.face,
         "opposite_face": "-n" if args.face == "+n" else "+n",
         "normal_convention": args.normal_convention,
         "pixel_convention": args.pixel_convention,
         "target_box": target_box,
         "roi": list(roi_parsed) if roi_parsed is not None else "auto_center_on_peak",
+        "external_blind_controls": {
+            "positive_panels": [str(p) for p in ext_positive],
+            "blank_paper_panels": [str(p) for p in ext_blank],
+        },
         "models": models,
         "families": families,
         "tta": int(args.tta),
@@ -403,14 +487,15 @@ def main(argv: list[str] | None = None) -> int:
             diverse_models.fetch_verified_checkpoint(spec, ckpt_dir / "studio_softloss"), device=device
         )
 
-    # 3. Resolve ROI (explicit or auto-centered on peak 4 cm^2 box)
+    # 3. Resolve ROI (locked from --roi / --hunt-summary, or auto-centered on peak 4 cm^2 box)
     target_box = deep_verify.compute_target_box_px(um, args.target_area_cm2)
     roi_source = "explicit"
     auto_roi_info: dict[str, Any] | None = None
-    if args.roi is not None:
+    if isinstance(plan["roi"], list):
         r0, r1, c0, c1 = deep_verify.validate_roi_bounds(
-            (h_full, w_full), deep_verify.parse_roi_spec(args.roi)
+            (h_full, w_full), tuple(int(v) for v in plan["roi"])
         )
+        roi_source = "hunt_summary_locked" if plan.get("custody_binding") else "explicit"
     elif h_full <= target_box["side_px"] and w_full <= target_box["side_px"]:
         r0, r1, c0, c1 = 0, h_full, 0, w_full
         roi_source = "full_piece_fits_target_box"
@@ -878,6 +963,24 @@ def main(argv: list[str] | None = None) -> int:
                 "extra": {"face": args.face, "shift_vox": best_off_shift},
             }
         )
+    for pos_idx, pos_path in enumerate(args.positive_panel or [], start=1):
+        blind_panels.append(
+            {
+                "condition": "known_writing_positive",
+                "model_or_ensemble": f"external_positive_{pos_idx}",
+                "prob_map": deep_verify.load_external_blind_panel(Path(pos_path)),
+                "extra": {"source_file": Path(pos_path).name},
+            }
+        )
+    for blk_idx, blk_path in enumerate(args.blank_paper_panel or [], start=1):
+        blind_panels.append(
+            {
+                "condition": "verified_blank_paper",
+                "model_or_ensemble": f"external_blank_paper_{blk_idx}",
+                "prob_map": deep_verify.load_external_blind_panel(Path(blk_path)),
+                "extra": {"source_file": Path(blk_path).name},
+            }
+        )
 
     blind_info = deep_verify.build_blinded_review_pack(
         run_dir,
@@ -918,11 +1021,13 @@ def main(argv: list[str] | None = None) -> int:
         "prefetch_workers": int(args.prefetch_workers),
         "ct_io_stats": ct_io_summary,
         "target": target,
+        "custody_binding": plan.get("custody_binding"),
         "mesh": {
             "piece": piece_slug,
             "folder": str(args.tifxyz_dir),
             "content_sha256": verified_mesh.content_sha256,
             "file_sha256": verified_mesh.file_sha256,
+            "provenance": plan["tifxyz"].get("provenance"),
             "grid_shape": list(mesh.grid_shape),
             "pixel_shape": [int(h_full), int(w_full)],
             "stride": float(mesh.stride),

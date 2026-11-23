@@ -16,6 +16,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+import numpy as np
+
 from . import tifxyz
 
 _ROWS_NAME_RE = re.compile(r"^rows-(\d+)-(\d+)$")
@@ -421,4 +423,181 @@ def align_herculex_nvrtc_to_system(
         "system_builtins": str(sys_builtins),
         "lib_dirs": [str(d) for d in lib_dirs],
         "links": linked,
+    }
+
+
+# ------------------------------------------------------------------------------------------
+# Honest locked-core vs nominal area accounting & 3D sibling-hit reconciliation (Bug C)
+# ------------------------------------------------------------------------------------------
+
+
+def compute_piece_area_metrics(
+    mesh: tifxyz.Tifxyz, pixel_size_um: float, *, piece_name: str = ""
+) -> dict[str, Any]:
+    """Compute honest owned locked-core area vs nominal readable-mesh area & source_piece_id.
+
+    Distinguishes:
+    - ``locked_core_cm2``: owned non-overlap core nodes with ``quality == 1`` (``QUALITY_LOCKED``)
+    - ``nominal_readable_cm2``: all valid sampling nodes including programmatic infill & overlap margins
+    - ``xyz_owned_locked_quads_cm2``: conservative 3D triangle-pair area over owned 4-locked quads
+    - ``source_piece_id``: parent HerculeX source piece identifier (sibling blocks share one source)
+    """
+    um = float(pixel_size_um)
+    node_cm2 = (um * float(mesh.stride) * 1e-4) ** 2
+    valid = np.asarray(mesh.valid, dtype=bool)
+    gh, gw = valid.shape
+    meta = dict(mesh.meta or {})
+
+    raw_overlap = meta.get("overlap")
+    if (
+        isinstance(raw_overlap, (list, tuple))
+        and len(raw_overlap) == 4
+        and all(isinstance(v, (int, float)) and int(v) >= 0 for v in raw_overlap)
+    ):
+        top, bottom, left, right = (int(v) for v in raw_overlap)
+        if top + bottom < gh and left + right < gw:
+            owned = np.zeros((gh, gw), dtype=bool)
+            owned[top : gh - bottom, left : gw - right] = True
+            margins = [top, bottom, left, right]
+        else:
+            owned = np.ones((gh, gw), dtype=bool)
+            margins = [0, 0, 0, 0]
+    else:
+        owned = np.ones((gh, gw), dtype=bool)
+        margins = [0, 0, 0, 0]
+
+    quality = (
+        np.asarray(mesh.quality, dtype=np.uint8)
+        if mesh.quality is not None
+        else valid.astype(np.uint8)
+    )
+    locked_all = valid & (quality == tifxyz.QUALITY_LOCKED)
+    locked_core = owned & locked_all
+
+    valid_nodes = int(valid.sum())
+    locked_core_nodes = int(locked_core.sum())
+    nominal_readable_cm2 = float(valid_nodes * node_cm2)
+    locked_core_cm2 = float(locked_core_nodes * node_cm2)
+
+    xyz_owned_locked_cm2 = 0.0
+    xyz_nominal_valid_cm2 = 0.0
+    if gh >= 2 and gw >= 2:
+        pts = np.moveaxis(np.asarray(mesh.xyz, dtype=np.float64), 0, -1)
+        p00, p01 = pts[:-1, :-1], pts[:-1, 1:]
+        p10, p11 = pts[1:, :-1], pts[1:, 1:]
+        quad_cm2 = (
+            0.5
+            * (
+                np.linalg.norm(np.cross(p01 - p00, p10 - p00), axis=-1)
+                + np.linalg.norm(np.cross(p01 - p11, p10 - p11), axis=-1)
+            )
+            * (um * 1e-4) ** 2
+        )
+        valid_q = valid[:-1, :-1] & valid[:-1, 1:] & valid[1:, :-1] & valid[1:, 1:]
+        locked_q = (
+            owned[:-1, :-1]
+            & locked_all[:-1, :-1]
+            & locked_all[:-1, 1:]
+            & locked_all[1:, :-1]
+            & locked_all[1:, 1:]
+        )
+        xyz_nominal_valid_cm2 = float(quad_cm2[valid_q].sum())
+        xyz_owned_locked_cm2 = float(quad_cm2[locked_q].sum())
+
+    raw_source = meta.get("source")
+    if raw_source is not None:
+        source_piece_id = str(raw_source)
+    else:
+        source_piece_id = str(piece_name or meta.get("piece") or meta.get("uuid") or "")
+
+    hx_recorded_cm2 = (
+        round(float(meta["area_mm2"]) / 100.0, 4) if meta.get("area_mm2") is not None else None
+    )
+    return {
+        "source_piece_id": source_piece_id,
+        "valid_nodes": valid_nodes,
+        "locked_core_nodes": locked_core_nodes,
+        "locked_core_cm2": round(locked_core_cm2, 4),
+        "nominal_readable_cm2": round(nominal_readable_cm2, 4),
+        "xyz_owned_locked_quads_cm2": round(xyz_owned_locked_cm2, 4),
+        "xyz_nominal_valid_quads_cm2": round(xyz_nominal_valid_cm2, 4),
+        "herculex_recorded_core_cm2": hx_recorded_cm2,
+        "overlap_margin_nodes": margins,
+    }
+
+
+def reconcile_candidates_in_3d(
+    candidates: Sequence[dict[str, Any]], *, distance_vox: float = 160.0
+) -> dict[str, Any]:
+    """Group repeated/sibling-block candidate hits whose 3D centroids fall within ``distance_vox``.
+
+    Expects candidates already ordered best-first (descending score). Candidates without a 3D
+    centroid remain singleton groups; candidates from sibling blocks of the same parent piece
+    within ``distance_vox`` in native CT coordinates are clustered cleanly.
+    """
+    n = len(candidates)
+    if n == 0:
+        return {
+            "distance_vox": float(distance_vox),
+            "total_candidates": 0,
+            "unique_3d_groups": 0,
+            "unique_source_pieces": 0,
+            "sibling_overlap_candidates": 0,
+            "groups": [],
+        }
+
+    assigned = [-1] * n
+    groups: list[dict[str, Any]] = []
+    max_d = float(distance_vox)
+    for i, ci in enumerate(candidates):
+        if assigned[i] >= 0:
+            continue
+        gid = len(groups)
+        assigned[i] = gid
+        members = [i]
+        pi = ci.get("centroid_xyz_vox")
+        pi_arr = np.asarray(pi, dtype=np.float64) if pi is not None else None
+        if pi_arr is not None and pi_arr.shape == (3,) and np.isfinite(pi_arr).all():
+            for j in range(i + 1, n):
+                if assigned[j] >= 0:
+                    continue
+                pj = candidates[j].get("centroid_xyz_vox")
+                if pj is None:
+                    continue
+                pj_arr = np.asarray(pj, dtype=np.float64)
+                if (
+                    pj_arr.shape == (3,)
+                    and np.isfinite(pj_arr).all()
+                    and float(np.linalg.norm(pi_arr - pj_arr)) <= max_d
+                ):
+                    assigned[j] = gid
+                    members.append(j)
+        src_ids = sorted(
+            {
+                str(candidates[m].get("source_piece_id") or candidates[m].get("piece", ""))
+                for m in members
+            }
+        )
+        groups.append(
+            {
+                "group_id": gid + 1,
+                "lead_candidate_id": ci.get("candidate_id"),
+                "lead_piece": ci.get("piece"),
+                "member_count": len(members),
+                "member_candidate_ids": [candidates[m].get("candidate_id") for m in members],
+                "source_piece_ids": src_ids,
+                "centroid_xyz_vox": [round(float(v), 2) for v in pi_arr] if pi_arr is not None else None,
+            }
+        )
+
+    all_sources = {
+        str(c.get("source_piece_id") or c.get("piece", "")) for c in candidates if c.get("piece")
+    }
+    return {
+        "distance_vox": max_d,
+        "total_candidates": n,
+        "unique_3d_groups": len(groups),
+        "unique_source_pieces": len(all_sources),
+        "sibling_overlap_candidates": n - len(groups),
+        "groups": groups,
     }

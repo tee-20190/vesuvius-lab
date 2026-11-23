@@ -260,3 +260,46 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
     # Claimed scroll is hard-blocked on first_letters track
     with pytest.raises(ValueError):
         hunt_runner.main(["--scroll", "PHerc0211", "--track", "first_letters", "--dry-run"])
+
+
+def test_bug_c_locked_core_vs_nominal_area_and_3d_reconciliation():
+    # Synthetic mesh with 16-node overlap margin and partial infill (quality=2) inside margins
+    gh, gw, stride = 48, 48, 16.0
+    yy, xx = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    xyz = np.stack([1000.0 + xx * stride, 2000.0 + yy * stride, np.full_like(xx, 4350.0)], axis=0)
+    valid = np.ones((gh, gw), dtype=bool)
+    quality = np.full((gh, gw), 2, dtype=np.uint8)  # infill/margin quality=2
+    # Owned core [8:40, 8:40] = 32x32 = 1024 nodes, half locked (quality=1)
+    quality[8:40, 8:24] = 1
+    mesh = tifxyz.Tifxyz(
+        xyz=xyz,
+        valid=valid,
+        stride=stride,
+        meta={"format": "tifxyz", "stride": stride, "overlap": [8, 8, 8, 8], "source": 28, "area_mm2": 11.49},
+        quality=quality,
+    )
+    um = 9.362
+    m = hunt_state.compute_piece_area_metrics(mesh, um, piece_name="piece-9000028")
+    assert m["source_piece_id"] == "28"
+    assert m["valid_nodes"] == 48 * 48
+    assert m["locked_core_nodes"] == 32 * 16
+    assert m["locked_core_cm2"] < m["nominal_readable_cm2"]
+    node_cm2 = (um * stride * 1e-4) ** 2
+    assert m["locked_core_cm2"] == pytest.approx(32 * 16 * node_cm2, abs=1e-3)
+    assert m["nominal_readable_cm2"] == pytest.approx(48 * 48 * node_cm2, abs=1e-3)
+    assert m["xyz_owned_locked_quads_cm2"] > 0.0
+    assert m["xyz_owned_locked_quads_cm2"] < m["xyz_nominal_valid_quads_cm2"]
+    assert m["herculex_recorded_core_cm2"] == pytest.approx(0.1149, abs=1e-4)
+
+    # 3D reconciliation clusters sibling-block overlaps within distance_vox
+    cands = [
+        {"candidate_id": "c1", "piece": "p1", "source_piece_id": "28", "centroid_xyz_vox": [1000.0, 2000.0, 4350.0]},
+        {"candidate_id": "c2", "piece": "p2", "source_piece_id": "28", "centroid_xyz_vox": [1050.0, 2030.0, 4360.0]},
+        {"candidate_id": "c3", "piece": "p3", "source_piece_id": "99", "centroid_xyz_vox": [3000.0, 4000.0, 4350.0]},
+    ]
+    rec = hunt_state.reconcile_candidates_in_3d(cands, distance_vox=160.0)
+    assert rec["total_candidates"] == 3
+    assert rec["unique_3d_groups"] == 2
+    assert rec["unique_source_pieces"] == 2
+    assert rec["sibling_overlap_candidates"] == 1
+    assert rec["groups"][0]["member_candidate_ids"] == ["c1", "c2"]

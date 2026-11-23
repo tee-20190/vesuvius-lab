@@ -462,3 +462,223 @@ def test_colab_deep_verify_dry_run_without_torch(
                 "--dry-run",
             ]
         )
+
+
+def test_codex_bug_a_flat_signal_and_missing_air_counterexamples_rejected():
+    """Exact Codex adversarial counterexamples (ASSESSMENT.md / checks.json) must NEVER pass."""
+    solid = np.ones((32, 32), dtype=bool)
+    on, off = dv.DEFAULT_ON_SHEET_SHIFTS, dv.DEFAULT_OFF_SHEET_SHIFTS
+
+    def _run_null(air_measured: bool) -> dict:
+        curve = []
+        for dz in sorted((*on, *off)):
+            is_air = dz in off
+            fwd_val, rev_val = (0.30, 0.30) if is_air else (0.50, 0.49)
+            f = {k: np.full(solid.shape, fwd_val, np.float32) for k in ("a", "b")}
+            r = {k: np.full(solid.shape, rev_val, np.float32) for k in ("a", "b")}
+            curve.append(
+                dv.summarize_depth_point(
+                    dz,
+                    is_air,
+                    ct_mid=np.full(solid.shape, 38 if is_air else 138, np.uint8),
+                    valid_mask=solid if (air_measured or not is_air) else ~solid,
+                    papyrus_mask=solid,
+                    face_maps=f,
+                    opp_maps=r,
+                )
+            )
+        return dv.analyze_depth_response(curve)
+
+    # Counterexample 1: depth_null_with_measured_air (0.50 fwd vs 0.49 rev constant featureless map)
+    res_measured = _run_null(air_measured=True)
+    assert res_measured["depth_control_passed"] is False
+    assert res_measured["checks"]["has_stroke_signal"] is False
+    assert res_measured["checks"]["raw_face_contrast_ok"] is False
+    assert res_measured["checks"]["sharp_surface_peak"] is False
+
+    # Counterexample 2: depth_null_with_missing_air (0 measured pixels at both off-sheet shifts)
+    res_missing = _run_null(air_measured=False)
+    assert res_missing["depth_control_passed"] is False
+    assert res_missing["checks"]["has_measured_off_sheet_control"] is False
+    assert res_missing["checks"]["collapses_off_sheet"] is False
+    assert res_missing["on_to_off_sheet_ratio"] is None
+    assert res_missing["effective_on_to_off_sheet_ratio"] is None
+
+    # Counterexample 3: strong interior on-sheet stroke STILL fails if off-sheet has < min_control_px!
+    h, w = 64, 64
+    valid = np.ones((h, w), dtype=bool)
+    unmeasured_curve = []
+    for shift in (-20, -6, -4, -2, -1, 0, 1, 2, 4, 6, 20):
+        is_off = abs(shift) >= 20
+        amp = float(0.70 * np.exp(-0.5 * ((shift + 1.0) / 2.0) ** 2))
+        off_mask = np.zeros((h, w), dtype=bool)
+        off_mask[:10, :10] = True  # only 100 px < 1000 min_control_px
+        unmeasured_curve.append(
+            dv.summarize_depth_point(
+                shift,
+                is_off,
+                ct_mid=np.full((h, w), 38 if is_off else 155, np.uint8),
+                valid_mask=off_mask if is_off else valid,
+                papyrus_mask=valid,
+                face_maps={"unet": np.full((h, w), amp, np.float32)},
+                opp_maps={"unet": np.full((h, w), 0.03, np.float32)},
+            )
+        )
+    res_sparse_off = dv.analyze_depth_response(unmeasured_curve)
+    assert res_sparse_off["checks"]["has_measured_off_sheet_control"] is False
+    assert res_sparse_off["checks"]["collapses_off_sheet"] is False
+    assert res_sparse_off["depth_control_passed"] is False
+
+
+def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
+    verify_runner: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """Exact Codex wrong-scroll dry-run counterexample (PHerc0846A mesh under --scroll PHerc0175A)."""
+    pdir = _make_synthetic_tifxyz(tmp_path / "piece-9000028", gh=12, gw=14, stride=20)
+    meta_path = pdir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta.update({"sample": "PHerc0846A", "scan": "20250728152254", "voxel_um": 9.362, "source": 28})
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    mesh_sha = tifxyz.load_verified(pdir, tifxyz.folder_sha256(pdir)).content_sha256
+
+    # 1. Passing PHerc0846A mesh under --scroll PHerc0175A MUST hard-fail before CT reads!
+    with pytest.raises(ValueError, match="Mesh scroll mismatch"):
+        verify_runner.main(
+            [
+                "--scroll",
+                "PHerc0175A",
+                "--track",
+                "first_letters",
+                "--tifxyz-dir",
+                str(pdir),
+                "--face",
+                "+n",
+                "--roi",
+                "0,128,0,128",
+                "--dry-run",
+            ]
+        )
+
+    # 2. Matching scroll with wrong scan/volume_id MUST hard-fail!
+    bad_vol_dir = _make_synthetic_tifxyz(tmp_path / "piece-badvol")
+    bm = json.loads((bad_vol_dir / "meta.json").read_text(encoding="utf-8"))
+    bm.update({"sample": "PHerc0846A", "scan": "99999999999999", "voxel_um": 9.362})
+    (bad_vol_dir / "meta.json").write_text(json.dumps(bm), encoding="utf-8")
+    with pytest.raises(ValueError, match="Mesh volume/scan mismatch"):
+        verify_runner.main(
+            ["--scroll", "PHerc0846A", "--tifxyz-dir", str(bad_vol_dir), "--face", "+n", "--dry-run"]
+        )
+
+    # 3. --require-locked-roi refuses auto-centering when no --roi or --hunt-summary is given
+    with pytest.raises(ValueError, match="--require-locked-roi"):
+        verify_runner.main(
+            [
+                "--scroll",
+                "PHerc0846A",
+                "--tifxyz-dir",
+                str(pdir),
+                "--face",
+                "+n",
+                "--require-locked-roi",
+                "--dry-run",
+            ]
+        )
+
+    # 4. --expected-mesh-sha256 mismatch is hard-rejected
+    with pytest.raises(ValueError, match="content_sha256 mismatch"):
+        verify_runner.main(
+            [
+                "--scroll",
+                "PHerc0846A",
+                "--tifxyz-dir",
+                str(pdir),
+                "--face",
+                "+n",
+                "--expected-mesh-sha256",
+                "0" * 64,
+                "--dry-run",
+            ]
+        )
+
+    # 5. Strict --hunt-summary custody binding locks ROI & validates mesh SHA-256 + external controls
+    hunt_summary = tmp_path / "summary.json"
+    hunt_summary.write_text(
+        json.dumps(
+            {
+                "run_id": "hunt1-test",
+                "target": {"sample_id": "PHerc0846A", "volume_id": "20250728152254"},
+                "normal_convention": "col_cross_row",
+                "pixel_convention": "node",
+                "top_candidates": [
+                    {
+                        "candidate_id": "u1_piece-9000028_+n_dz0_1cm2_y20_x40",
+                        "piece": "piece-9000028",
+                        "face": "+n@dz+0",
+                        "y0": 20,
+                        "x0": 40,
+                        "size_px": 128,
+                        "mesh_content_sha256": mesh_sha,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pos_panel = tmp_path / "known_pos.png"
+    blank_panel = tmp_path / "blank_papyrus.npy"
+    Image.fromarray(np.full((64, 64), 180, dtype=np.uint8), mode="L").save(pos_panel)
+    np.save(blank_panel, np.full((64, 64), 0.05, dtype=np.float32))
+
+    code = verify_runner.main(
+        [
+            "--scroll",
+            "PHerc0846A",
+            "--tifxyz-dir",
+            str(pdir),
+            "--face",
+            "+n",
+            "--hunt-summary",
+            str(hunt_summary),
+            "--expected-mesh-sha256",
+            mesh_sha,
+            "--require-locked-roi",
+            "--positive-panel",
+            str(pos_panel),
+            "--blank-paper-panel",
+            str(blank_panel),
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["roi"] == [20, 148, 40, 168] and plan["roi_locked"] is True
+    assert plan["custody_binding"]["mesh_sha256_checked"] is True
+    assert plan["tifxyz"]["provenance"]["mesh_sample"] == "PHerc0846A"
+    assert len(plan["external_blind_controls"]["positive_panels"]) == 1
+    assert len(plan["external_blind_controls"]["blank_paper_panels"]) == 1
+
+    # Conflicting --roi against --hunt-summary is hard-rejected
+    with pytest.raises(ValueError, match="disagrees with hunt candidate ROI"):
+        verify_runner.main(
+            [
+                "--scroll",
+                "PHerc0846A",
+                "--tifxyz-dir",
+                str(pdir),
+                "--face",
+                "+n",
+                "--hunt-summary",
+                str(hunt_summary),
+                "--roi",
+                "0,128,0,128",
+                "--dry-run",
+            ]
+        )
+
+    # Colored green-overlay external panel is hard-rejected!
+    green_overlay = tmp_path / "bad_overlay.png"
+    rgb = np.full((64, 64, 3), 100, dtype=np.uint8)
+    rgb[10:20, 10:20] = (0, 255, 0)
+    Image.fromarray(rgb, mode="RGB").save(green_overlay)
+    with pytest.raises(ValueError, match="color/overlay pixels"):
+        dv.load_external_blind_panel(green_overlay)
