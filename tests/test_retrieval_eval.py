@@ -172,11 +172,28 @@ def test_colab_blind_retrieval_eval_dry_run_without_torch(
     assert plan["target"]["sample_id"] == "PHerc0841"
     assert plan["target"]["volume_id"] == "20250821151531"
     assert plan["z_center"] == 15616
+    assert plan["u5_z_range"] == [14208.0, 17024.0]
     assert plan["blind_contract"]["reference_used_during_unwrapping"] is False
     assert plan["blind_contract"]["post_hoc_gt_projection_only"] is True
+    assert plan["blind_contract"]["primary_ranking_zero_exposure_unet_only"] is True
+    assert plan["blind_contract"]["written_side_blank_fpr_measured_on_scroll"] is False
     assert len(plan["post_hoc_reference_segments"]) == 3
-    assert "ink_8um_v8in" in plan["model_exposure"]["zero_exposure_models"]
-    assert "hecate_9_6um" in plan["model_exposure"]["exposed_models"]
+    assert plan["primary_models"] == ["argus_v3", "argus_v3_ik_clean", "unet_family_mean"]
+    assert plan["diagnostic_models"] == []
+    assert plan["quarantined_diagnostic_models"] == {}
+    assert plan["model_exposure"]["exposed_models"] == []
+
+    # Opt-in Hecate is quarantined strictly as exposed_dev_diagnostic_only (never in primary!)
+    code2 = retrieval_runner.main(
+        ["--scroll", "PHerc0841", "--include-hecate-diagnostic", "--include-v8in", "--dry-run"]
+    )
+    assert code2 == 0
+    plan2 = json.loads(capsys.readouterr().out)
+    assert plan2["primary_models"] == ["argus_v3", "argus_v3_ik_clean", "unet_family_mean"]
+    assert plan2["diagnostic_models"] == ["ink_8um_v8in", "hecate_9_6um"]
+    assert plan2["quarantined_diagnostic_models"] == {"hecate_9_6um": "exposed_dev_diagnostic_only"}
+    assert "ink_8um_v8in" in plan2["model_exposure"]["zero_exposure_models"]
+    assert "hecate_9_6um" in plan2["model_exposure"]["exposed_models"]
 
     # Studio strictly blocked on PHerc0841
     with pytest.raises(ValueError, match="trained on PHerc0841"):
@@ -345,3 +362,368 @@ def test_blind_pack_renders_herculex_holes_as_uniform_background_gray_64(tmp_pat
             arr = np.asarray(Image.open(fh))
     assert np.all(arr[:32, :32] == 64)
     assert np.all(arr[32:, 32:] > 150)
+
+
+def test_dense_herculex_vs_published_and_per_patch_sparse_p1():
+    from vesuvius_lab import tifxyz
+
+    # Reference mesh spanning z in [30..270]; define 2 distinct supervised patches + dense pub map
+    ref_mesh = plane_mesh(16, 16, 16.0, origin=(120.0, 20.0, 30.0))
+    ref_h, ref_w = ref_mesh.pixel_shape
+    supervision = np.zeros((ref_h, ref_w), dtype=bool)
+    ink = np.zeros((ref_h, ref_w), dtype=bool)
+    # Patch 1 (top-left) and Patch 2 (bottom-right)
+    supervision[20:100, 20:100] = True
+    ink[35:75, 35:75] = True
+    supervision[140:220, 140:220] = True
+    ink[155:195, 155:195] = True
+
+    rng = np.random.default_rng(123)
+    pub_base = np.where(ink, 0.88, 0.12).astype(np.float32)
+    # Add an unsupervised dense writing block in top-right [20:100, 140:220]
+    pub_base[20:100, 140:220] = 0.86
+    pub_base = np.clip(pub_base + rng.normal(0.0, 0.03, size=pub_base.shape).astype(np.float32), 0, 1)
+    pub_ik = np.clip(pub_base * 0.95 + 0.02, 0, 1).astype(np.float32)
+    pub_mean = (0.5 * (pub_base + pub_ik)).astype(np.float32)
+
+    ref_gt = reval.ReferenceSegmentGT(
+        "seg-dense",
+        ref_mesh,
+        ink,
+        supervision,
+        published_pred_hw={
+            "argus_v3": pub_base,
+            "argus_v3_ik_clean": pub_ik,
+            "unet_family_mean": pub_mean,
+        },
+    )
+
+    # Closer piece (1.0 vox off, flipped normal -n) vs farther piece (5.0 vox off, +n)
+    p_base = plane_mesh(16, 16, 16.0, origin=(121.0, 20.0, 30.0))
+    p_close = tifxyz.Tifxyz(
+        xyz=p_base.xyz[:, ::-1, :].copy(),
+        valid=p_base.valid[::-1, :].copy(),
+        stride=p_base.stride,
+        meta=dict(p_base.meta),
+    )
+    p_far = plane_mesh(16, 16, 16.0, origin=(125.0, 20.0, 30.0))
+
+    gt_close = reval.project_piece_to_reference_segments(p_close, [ref_gt], max_distance_vox=8.0)
+    gt_far = reval.project_piece_to_reference_segments(p_far, [ref_gt], max_distance_vox=8.0)
+    assert gt_close["aligned_face"] == "-n" and gt_far["aligned_face"] == "+n"
+
+    # Build exact projected predictions on p_close (high correlation on aligned face -n)
+    # and deliberately noisy predictions on p_far (must lose to p_close everywhere!)
+    pub_on_close = reval.project_published_predictions_to_piece(gt_close, [ref_gt], model_key="unet_family_mean")
+    assert pub_on_close is not None
+    sup_full = np.ones((ref_h, ref_w), dtype=bool)
+    rev_noise = rng.uniform(0.05, 0.25, size=(ref_h, ref_w)).astype(np.float32)
+    far_junk = rng.uniform(0.0, 1.0, size=(ref_h, ref_w)).astype(np.float32)
+
+    cache = {
+        "p_far": {
+            "model_fwd": {"argus_v3": far_junk, "argus_v3_ik_clean": far_junk, "unet_family_mean": far_junk},
+            "model_rev": {"argus_v3": far_junk, "argus_v3_ik_clean": far_junk, "unet_family_mean": far_junk},
+            "model_supports_fwd": {"argus_v3": sup_full, "argus_v3_ik_clean": sup_full, "unet_family_mean": sup_full},
+            "model_supports_rev": {"argus_v3": sup_full, "argus_v3_ik_clean": sup_full, "unet_family_mean": sup_full},
+        },
+        "p_close": {
+            # p_close is flipped (-n), so aligned forward reads from model_rev!
+            "model_fwd": {"argus_v3": rev_noise, "argus_v3_ik_clean": rev_noise, "unet_family_mean": rev_noise},
+            "model_rev": {
+                "argus_v3": np.nan_to_num(pub_on_close, nan=0.1),
+                "argus_v3_ik_clean": np.nan_to_num(pub_on_close, nan=0.1),
+                "unet_family_mean": np.nan_to_num(pub_on_close, nan=0.1),
+            },
+            "model_supports_fwd": {"argus_v3": sup_full, "argus_v3_ik_clean": sup_full, "unet_family_mean": sup_full},
+            "model_supports_rev": {"argus_v3": sup_full, "argus_v3_ik_clean": sup_full, "unet_family_mean": sup_full},
+        },
+    }
+    models = ["argus_v3", "argus_v3_ik_clean", "unet_family_mean"]
+    dense = reval.evaluate_dense_herculex_vs_published(
+        models, [ref_gt], cache, {"p_far": gt_far, "p_close": gt_close}, z_range=(20.0, 280.0)
+    )
+    assert dense["whole_u5_sheet_coverage"] > 0.95
+    assert dense["u5_supervised_coverage"] > 0.95
+    assert dense["median_sheet_offset_vox"] == pytest.approx(1.0, abs=0.1)
+    # EVERY model (not just models[0]!) must receive p_close's pixels & pass high correlation!
+    for m in models:
+        assert dense["models"][m]["dense_pearson_corr_forward"] > 0.95
+        assert dense["models"][m]["dense_corr_forward_minus_reverse"] > 0.85
+
+    # Per-patch sparse P1 reports BOTH patches with high coverage & forward-minus-reverse AUC
+    p1 = reval.compute_per_patch_sparse_label_metrics(
+        models, [ref_gt], cache, {"p_close": gt_close}, z_range=(20.0, 280.0)
+    )
+    assert p1["patch_count"] == 2
+    for patch in p1["patches"]:
+        assert patch["patch_coverage"] > 0.95
+        assert patch["models"]["unet_family_mean"]["aligned_forward_auc"] > 0.98
+        assert patch["models"]["unet_family_mean"]["forward_minus_reverse_auc"] > 0.40
+
+    # Unsupervised dense writing region classifies as published_writing_window
+    pub_on_far = reval.project_published_predictions_to_piece(gt_far, [ref_gt], model_key="unet_family_mean")
+    w_pub = reval.classify_candidate_window(
+        15, 135, 90, piece_gt=gt_far, eval_support_mask=sup_full, published_prob_hw=pub_on_far
+    )
+    assert w_pub["category"] == "published_writing_window"
+    assert w_pub["published_hi_px"] > 5000
+
+
+def test_load_published_predictions_dir_and_sha256_verification(tmp_path: Path):
+    import tifffile
+
+    from vesuvius_lab import deep_verify
+
+    arr_a = np.full((32, 32), 204, dtype=np.uint8)
+    arr_b = np.full((32, 32), 102, dtype=np.uint8)
+    fa = tmp_path / "PHerc0841_20260220213127_argus_v3_forward.tif"
+    fb = tmp_path / "PHerc0841_20260220213127_argus_v3_ik_clean_forward.tif"
+    tifffile.imwrite(fa, arr_a)
+    tifffile.imwrite(fb, arr_b)
+    shas = {fa.name: deep_verify.sha256_file(fa), fb.name: deep_verify.sha256_file(fb)}
+
+    loaded = reval.load_published_predictions_dir(
+        tmp_path,
+        sample_id="PHerc0841",
+        segment_short_id="20260220213127",
+        expected_sha256s=shas,
+    )
+    assert loaded["argus_v3"].mean() == pytest.approx(204.0 / 255.0, abs=1e-5)
+    assert loaded["argus_v3_ik_clean"].mean() == pytest.approx(102.0 / 255.0, abs=1e-5)
+    assert loaded["unet_family_mean"].mean() == pytest.approx(153.0 / 255.0, abs=1e-5)
+
+    bad_shas = {**shas, fa.name: "0" * 64}
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        reval.load_published_predictions_dir(
+            tmp_path,
+            sample_id="PHerc0841",
+            segment_short_id="20260220213127",
+            expected_sha256s=bad_shas,
+        )
+
+
+def test_find_3d_bbox_overlapping_pieces_and_eval_spec_freeze(tmp_path: Path):
+    from vesuvius_lab import benchmark, tifxyz
+
+    ref_mesh = plane_mesh(12, 12, 16.0, origin=(100.0, 20.0, 30.0))
+    ref_h, ref_w = ref_mesh.pixel_shape
+    ref_gt = reval.ReferenceSegmentGT(
+        "seg-box", ref_mesh, np.zeros((ref_h, ref_w), dtype=bool), np.ones((ref_h, ref_w), dtype=bool)
+    )
+    near_dir = tmp_path / "piece-near"
+    far_dir = tmp_path / "piece-far"
+    tifxyz.write_tifxyz(near_dir, plane_mesh(10, 10, 16.0, origin=(104.0, 25.0, 35.0)))
+    tifxyz.write_tifxyz(far_dir, plane_mesh(10, 10, 16.0, origin=(500.0, 500.0, 500.0)))
+
+    hits = reval.find_3d_bbox_overlapping_pieces(
+        [{"piece": "piece-near", "folder": str(near_dir)}, {"piece": "piece-far", "folder": str(far_dir)}],
+        [ref_gt],
+        max_distance_vox=8.0,
+    )
+    assert [h["piece"] for h in hits] == ["piece-near"]
+    assert hits[0]["bbox_overlapping_segments"] == ["seg-box"]
+
+    # Eval spec FREEZE.json verification is CRLF-proof and rejects tampered specs
+    spec_obj = {"spec_id": "demo_v1", "value": 42}
+    spec_path = tmp_path / "demo_spec.json"
+    spec_path.write_bytes(json.dumps(spec_obj, indent=2).replace("\n", "\r\n").encode("utf-8"))
+    canon = benchmark.canonical_sha256(spec_obj)
+    files_map = {"demo_spec.json": canon}
+    freeze = {
+        "algorithm": "sha256",
+        "canonicalization": "json: sort_keys, separators=(',', ':'), ensure_ascii",
+        "files": files_map,
+        "freeze_digest": benchmark.canonical_sha256(files_map),
+        "freeze_format": 1,
+    }
+    (tmp_path / "FREEZE.json").write_text(json.dumps(freeze, indent=2), encoding="utf-8")
+
+    loaded, dig = reval.load_and_verify_eval_spec(spec_path, require_freeze=True)
+    assert loaded == spec_obj and dig == canon
+
+    # Tampering spec trips FREEZE.json guard
+    spec_path.write_text(json.dumps({"spec_id": "demo_v1", "value": 99}), encoding="utf-8")
+    with pytest.raises(ValueError, match="FREEZE.json mismatch"):
+        reval.load_and_verify_eval_spec(spec_path, require_freeze=True)
+
+
+def test_ranker_null_gate_and_spec_verdict_three_way_branching():
+    null_gate = reval.verify_ranker_null_gate(max_score=15.0, pixel_size_um=9.366)
+    assert null_gate["passed"] is True
+    assert null_gate["max_two_face_blob_score"] < 15.0
+    assert null_gate["max_single_sided_cloud_score"] < 15.0
+
+    spec = {
+        "spec_id": "pherc0841_u5_test_spec",
+        "pass_fail_criteria": {
+            "D1_dense_herculex_vs_published_u5": {
+                "models_checked": ["argus_v3_ik_clean", "unet_family_mean"],
+                "min_whole_u5_sheet_coverage": 0.50,
+                "max_median_sheet_offset_vox": 5.0,
+                "min_dense_pearson_corr_forward": 0.60,
+                "min_dense_corr_forward_minus_reverse": 0.25,
+            },
+            "P1_sparse_u5_label_check": {
+                "models_checked": ["argus_v3_ik_clean", "unet_family_mean"],
+                "min_u5_supervised_coverage": 0.50,
+                "min_aligned_forward_auc": 0.80,
+                "min_forward_minus_reverse_auc": 0.25,
+            },
+            "R1_ranker_and_negative_controls": {
+                "max_ranker_null_score": 15.0,
+                "min_window_auroc_writing_vs_opposite_face": 0.80,
+                "max_opposite_face_false_promotion_rate": 0.10,
+                "max_measured_air_fpr_at_050": 0.05,
+            },
+            "B1_fresh_dual_blind_readers": {
+                "min_panels": 30,
+                "min_readers": 2,
+                "min_discrimination_accuracy": 0.80,
+            },
+        },
+        "branching_decisions": {
+            "SURFACE_BOTTLENECK": "Fix surface extraction.",
+            "RANKER_BOTTLENECK": "Fix ranker.",
+            "BLIND_LEGIBILITY_FAIL": "Fix legibility.",
+            "FULL_PASS_FREEZE_PHERC1447": "Freeze PHerc1447.",
+        },
+    }
+    good_dense = {
+        "whole_u5_sheet_coverage": 0.78,
+        "u5_supervised_coverage": 0.90,
+        "median_sheet_offset_vox": 2.4,
+        "models": {
+            "argus_v3_ik_clean": {"dense_pearson_corr_forward": 0.74, "dense_corr_forward_minus_reverse": 0.42},
+            "unet_family_mean": {"dense_pearson_corr_forward": 0.76, "dense_corr_forward_minus_reverse": 0.44},
+        },
+    }
+    good_px = {
+        "argus_v3_ik_clean": {"aligned_forward": {"auc": 0.88}, "aligned_reverse": {"auc": 0.51}},
+        "unet_family_mean": {"aligned_forward": {"auc": 0.90}, "aligned_reverse": {"auc": 0.52}},
+    }
+
+    # Branch 1: D1 or P1 fail -> SURFACE_BOTTLENECK
+    bad_dense = {**good_dense, "median_sheet_offset_vox": 7.2}
+    v1 = reval.evaluate_spec_verdict(
+        spec,
+        dense_metrics=bad_dense,
+        pixel_metrics=good_px,
+        window_auroc_writing_vs_opposite=0.92,
+        opposite_face_false_promotion_rate=0.02,
+        measured_air_fpr=0.01,
+        ranker_null_max_score=0.0,
+        blind_panel_count=34,
+    )
+    assert v1["branching_decision_key"] == "SURFACE_BOTTLENECK"
+    assert v1["written_side_blank_fpr_measured_on_scroll"] is False
+
+    # Branch 2: D1+P1 pass, R1 fails -> RANKER_BOTTLENECK
+    v2 = reval.evaluate_spec_verdict(
+        spec,
+        dense_metrics=good_dense,
+        pixel_metrics=good_px,
+        window_auroc_writing_vs_opposite=0.65,
+        opposite_face_false_promotion_rate=0.25,
+        measured_air_fpr=0.01,
+        ranker_null_max_score=0.0,
+        blind_panel_count=34,
+    )
+    assert v2["branching_decision_key"] == "RANKER_BOTTLENECK"
+
+    # Branch 3a: D1+P1+R1 pass, awaiting dual blind readers -> PENDING_B1_DUAL_BLIND_REVIEW
+    v3a = reval.evaluate_spec_verdict(
+        spec,
+        dense_metrics=good_dense,
+        pixel_metrics=good_px,
+        window_auroc_writing_vs_opposite=0.92,
+        opposite_face_false_promotion_rate=0.03,
+        measured_air_fpr=0.01,
+        ranker_null_max_score=0.0,
+        blind_panel_count=34,
+        blind_reader_accuracy=None,
+    )
+    assert v3a["automated_gates_passed"] is True
+    assert v3a["verdict_passed"] is False
+    assert v3a["branching_decision_key"] == "PENDING_B1_DUAL_BLIND_REVIEW"
+
+    # Branch 3b: Dual blind readers score < 0.80 -> BLIND_LEGIBILITY_FAIL
+    v3b = reval.evaluate_spec_verdict(
+        spec,
+        dense_metrics=good_dense,
+        pixel_metrics=good_px,
+        window_auroc_writing_vs_opposite=0.92,
+        opposite_face_false_promotion_rate=0.03,
+        measured_air_fpr=0.01,
+        ranker_null_max_score=0.0,
+        blind_panel_count=34,
+        blind_reader_accuracy=0.62,
+    )
+    assert v3b["branching_decision_key"] == "BLIND_LEGIBILITY_FAIL" and v3b["verdict_passed"] is False
+
+    # Branch 4: D1+P1+R1+B1 all pass -> FULL_PASS_FREEZE_PHERC1447
+    v4 = reval.evaluate_spec_verdict(
+        spec,
+        dense_metrics=good_dense,
+        pixel_metrics=good_px,
+        window_auroc_writing_vs_opposite=0.92,
+        opposite_face_false_promotion_rate=0.03,
+        measured_air_fpr=0.01,
+        ranker_null_max_score=0.0,
+        blind_panel_count=34,
+        blind_reader_accuracy=0.88,
+    )
+    assert v4["verdict_passed"] is True
+    assert v4["branching_decision_key"] == "FULL_PASS_FREEZE_PHERC1447"
+
+
+def test_reference_segment_gt_handles_surface_volume_trailing_stride_padding():
+    """Regression (#103): handle surface-volume shape (gh*stride, gw*stride) > tifxyz.pixel_shape."""
+    # Grid (12, 14) @ stride 20 -> pixel_shape=(221, 261), while published surface_volume is (240, 280)
+    ref_mesh = plane_mesh(12, 14, 20.0, origin=(120.0, 20.0, 30.0))
+    assert ref_mesh.pixel_shape == (221, 261)
+    sv_hw = (240, 280)
+    sup = np.zeros(sv_hw, dtype=bool)
+    ink = np.zeros(sv_hw, dtype=bool)
+    sup[20:140, 20:160] = True
+    ink[40:100, 40:120] = True
+    rng = np.random.default_rng(9)
+    pub = np.clip(np.where(ink, 0.85, 0.15) + rng.normal(0, 0.02, sv_hw), 0, 1).astype(np.float32)
+
+    ref_gt = reval.ReferenceSegmentGT(
+        "20260220213127-w00",
+        ref_mesh,
+        ink,
+        sup,
+        published_pred_hw={"unet_family_mean": pub},
+    )
+    assert ref_gt.valid_surface_hw.shape == sv_hw
+    assert not ref_gt.valid_surface_hw[221:, :].any()
+    assert not ref_gt.valid_surface_hw[:, 261:].any()
+    assert np.isnan(ref_gt.z_coords_hw[221:, :]).all()
+    assert np.isnan(ref_gt.z_coords_hw[:, 261:]).all()
+    assert ref_gt.valid_surface_hw[:220, :260].all()
+
+    # Project a piece spanning the full ref plane (15x18 @ stride 16 -> 224x272 vox) with float16 cache
+    piece_mesh = plane_mesh(15, 18, 16.0, origin=(121.0, 20.0, 30.0))
+    pgt = reval.project_piece_to_reference_segments(piece_mesh, [ref_gt], max_distance_vox=8.0)
+    pub_on_p = reval.project_published_predictions_to_piece(pgt, [ref_gt], model_key="unet_family_mean")
+    assert pub_on_p is not None
+    p_hw = piece_mesh.pixel_shape
+    cache = {
+        "p0": {
+            "model_fwd": {"unet_family_mean": np.nan_to_num(pub_on_p, nan=0.1).astype(np.float16)},
+            "model_rev": {"unet_family_mean": np.full(p_hw, 0.15, dtype=np.float16)},
+            "model_supports_fwd": {"unet_family_mean": np.ones(p_hw, dtype=bool)},
+            "model_supports_rev": {"unet_family_mean": np.ones(p_hw, dtype=bool)},
+        }
+    }
+    dense = reval.evaluate_dense_herculex_vs_published(
+        ["unet_family_mean"], [ref_gt], cache, {"p0": pgt}, z_range=(20.0, 300.0)
+    )
+    assert dense["whole_u5_sheet_coverage"] > 0.80
+    assert dense["models"]["unet_family_mean"]["dense_pearson_corr_forward"] > 0.95
+    p1 = reval.compute_per_patch_sparse_label_metrics(
+        ["unet_family_mean"], [ref_gt], cache, {"p0": pgt}, z_range=(20.0, 300.0)
+    )
+    assert p1["patch_count"] == 1 and p1["patches"][0]["patch_coverage"] > 0.90
