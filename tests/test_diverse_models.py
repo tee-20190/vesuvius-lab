@@ -83,3 +83,79 @@ def test_hecate_hann_window_floor_and_axis_starts():
     assert float(w.max()) == pytest.approx(1.0)
     assert dm.hecate_axis_starts(100, 64, 32) == [0, 32, 36]
     assert dm.hecate_axis_starts(50, 64, 32) == [0]
+
+
+def test_hecate_masked_slab_eliminates_hole_halos_and_preserves_z_symmetry():
+    # Perforated 9.362 um HerculeX-style patch with a 16x16 hole inside uniform 160 CT papyrus
+    vol = np.full((24, 96, 96), 160, dtype=np.uint8)
+    valid = np.ones((96, 96), dtype=bool)
+    valid[32:48, 32:48] = False
+    vol[:, ~valid] = 0
+
+    slab, support_rs, did_rs = dm.sample_hecate_slab_masked(
+        vol, valid, src_spacing_um=9.362, dst_spacing_um=9.6, depth=16, reverse=False
+    )
+    assert did_rs is True
+    assert slab.shape[0] == 16
+    # Every valid resampled pixel stays at exact 160 (zero dark hole-rim bleeding!)
+    assert int(slab[:, support_rs].min()) == 160
+    assert int(slab[:, ~support_rs].max()) == 0
+
+    # Exact +n / -n Z symmetry on 24-layer 9.362 um and odd 31-layer 8.640 um stacks
+    for depth_in, spacing in ((24, 9.362), (31, 8.640)):
+        ramp = (np.arange(depth_in, dtype=np.uint8) * 6 + 20)[:, None, None] * np.ones(
+            (1, 32, 32), dtype=np.uint8
+        )
+        fwd, _, _ = dm.sample_hecate_slab_masked(
+            ramp, None, src_spacing_um=spacing, dst_spacing_um=9.6, depth=16, reverse=False
+        )
+        rev, _, _ = dm.sample_hecate_slab_masked(
+            ramp, None, src_spacing_um=spacing, dst_spacing_um=9.6, depth=16, reverse=True
+        )
+        np.testing.assert_array_equal(fwd, rev[::-1])
+
+    # Masked 2D back-resize preserves 0.80 probability up to the hole rim without zero dilution
+    prob_rs = np.where(support_rs, 0.80, 0.0).astype(np.float32)
+    prob_nat, cov_nat = dm.resize_map_2d_masked(prob_rs, support_rs, (96, 96))
+    assert float(prob_nat[cov_nat].min()) == pytest.approx(0.80, abs=1e-4)
+    assert float(prob_nat[~cov_nat].max()) == 0.0
+
+
+def test_studio_softloss_registry_guard_and_tiling_helpers(tmp_path: Path):
+    reg = dm.load_diverse_registry(REPO_ROOT / "configs/models/diverse_ensemble_v1.json")
+    # Optional verifier requires explicit opt-in (strictly excluded from cross_scroll_v2)
+    with pytest.raises(ValueError, match="optional verifier"):
+        dm.get_model_spec(reg, "studio_softloss_20261023", allow_optional_verifiers=False)
+    spec = dm.get_model_spec(reg, "studio_softloss_20261023", allow_optional_verifiers=True)
+    assert spec["family"] == "deep_resunet_3d_studio"
+    assert spec["trained_on_pherc0841"] is True
+    assert len(spec["sha256"]) == 64
+
+    w96 = dm.studio_hann_window(96)
+    assert w96.shape == (96, 96) and w96.dtype == np.float32
+    # At stride 48, the 4 overlapping 2D Hann96 quadrants form an exact partition of unity (= 1.0)!
+    pou = w96[:48, :48] + w96[:48, 48:] + w96[48:, :48] + w96[48:, 48:]
+    np.testing.assert_allclose(pou, np.ones((48, 48), dtype=np.float32), atol=1e-6)
+
+    vol = np.arange(16 * 100 * 100, dtype=np.uint32).reshape(16, 100, 100) % 200
+    tile = dm.studio_crop_tile(vol.astype(np.uint8), -16, -16, tile_size=128)
+    assert tile.shape == (16, 128, 128)
+    np.testing.assert_array_equal(tile[:, 16:116, 16:116], vol.astype(np.uint8))
+
+    valid = np.zeros((200, 200), dtype=bool)
+    valid[10:80, 10:80] = True
+    origins = dm.studio_tile_origins((200, 200), core_size=96, stride=48, valid_mask=valid)
+    assert (0, 0) in origins and (104, 104) not in origins
+
+    # Direct URL cache reuse + SHA-256 verification works offline when cached
+    import hashlib
+
+    payload = b"fake-studio-weights"
+    fake_spec = {
+        "url": "https://example.invalid/model.safetensors",
+        "filename": "studio-test.safetensors",
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    (tmp_path / "studio-test.safetensors").write_bytes(payload)
+    got = dm.fetch_verified_checkpoint(fake_spec, tmp_path)
+    assert got == tmp_path / "studio-test.safetensors"

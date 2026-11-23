@@ -1,21 +1,25 @@
-"""Step 3 First Letters Hunter: prize-compliant autonomous unwrapping + dual-face 3-family hunt.
+"""Step 3 First Letters Hunter: prize-compliant autonomous unwrapping + dual-face multi-family hunt.
 
 Given any prize-eligible Herculaneum scroll (validated via ``vesuvius_lab.catalog`` so non-prize
 2.4 um rescans are hard-blocked):
 
   1. Runs isolated HerculeX (``adambetka2/HerculeX@9f59e96`` inside its own locked Python 3.11
-     interpreter) over a target z-band directly from ``s3://vesuvius-challenge-open-data`` and
-     exports every ``readable_mesh`` ``tifxyz`` piece with SHA-256 hashes.
-  2. Stage A (Fast Dual-Face Screen): renders 24-layer CT surface stacks for every piece above
+     interpreter) over one or more target z-bands (``--z-center`` or ``--z-centers``) directly
+     from ``s3://vesuvius-challenge-open-data`` and exports every ``readable_mesh`` ``tifxyz``
+     piece with SHA-256 hashes.
+  2. Stage A (Fast Dual-Face Screen): renders CT surface stacks for every piece above
      ``--min-piece-area-cm2`` and screens BOTH normal polarities (``+n`` and ``-n``) with Family A
      (``argus_v3`` + ``argus_v3_ik_clean``).
-  3. Stage B (Deep 3-Family Consensus): takes the Top-K highest-contrast pieces from Stage A and
-     runs genuinely independent Family B (``ink_8um_v8in`` ResNet3D-50) and Family C
-     (``hecate_9_6um`` ResNet-152 3D + learned depth attention) across BOTH faces (``+n`` and ``-n``)
-     and requested depth shifts (e.g., ``-2,0,2``).
-  4. Masks dark CT voids via ``papyrus_continuity_mask``, ranks non-overlapping ``4 cm^2`` and
-     ``1 cm^2`` candidates across both faces, and exports compact inspectable contact strips +
-     top ``tifxyz`` meshes in one ZIP.
+  3. Stage B (Deep Multi-Family Consensus): takes the Top-K highest-contrast pieces from Stage A
+     and runs genuinely independent Family C (``hecate_9_6um``, hole-safe masked resampling +
+     calibrated) and optional Family B (``ink_8um_v8in``) across BOTH faces and requested depth
+     shifts (e.g. ``-2,0,2``).
+  4. Masks CT air voids per shift via ``papyrus_continuity_mask``, deduplicates overlapping
+     cross-shift / cross-scale hits per ``(unit, piece, face)``, ranks distinct ``4 cm^2`` and
+     ``1 cm^2`` candidates with honest ``actual_area_cm2``, and exports compact inspectable contact
+     strips + top ``tifxyz`` meshes in one ZIP.
+  5. Supports atomic per-stage checkpointing & ``--resume`` (HerculeX export, Stage A per piece,
+     Stage B per piece + cached strips) so a transient Colab disconnect never wastes CU.
 
 Locally on Windows, ``--dry-run`` verifies prize eligibility and prints the exact hunt plan
 without importing PyTorch or hitting S3.
@@ -27,8 +31,9 @@ import argparse
 import json
 import os
 import random
-import re
+import shutil
 import subprocess
+import sys
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,8 +47,10 @@ try:
     from vesuvius_lab import (
         benchmark,
         catalog,
+        deep_verify,
         diverse_models,
         herculex_guard,
+        hunt_state,
         hunter,
         storage,
         tifxyz,
@@ -57,16 +64,15 @@ except ImportError as exc:  # pragma: no cover
     ) from exc
 
 S3_OPTIONS = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
-_UM_RE = re.compile(r"(\d+\.\d+)um")
 
 _HERCULEX_FIT_SNIPPET = r'''
-import json, shutil, sys, time
+import json, re, shutil, sys, time
 from pathlib import Path
 import numpy as np
 import tifffile
 from storage import data_roots as roots
 from runner import stage_queue
-from unwrapping.detection import detect_nodes, gpu_nodes
+from unwrapping.detection import detect_nodes, gpu_nodes, kernel_bindings
 from unwrapping.level import run_levels
 from sampling import column_sampling as sampler
 
@@ -75,34 +81,83 @@ sample, volume = req["sample"], req["volume"]
 z_target = req.get("z_target")
 out_root = Path(req["out_dir"])
 min_cells = int(req.get("min_cells", 100))
+cell_size = int(getattr(kernel_bindings, "CELL", 8))
+rows_re = re.compile(r"^rows-(\d+)-(\d+)$")
 
 class Fetched:
     def __init__(self, folder): self.folder = folder
     def result(self): return self.folder
 
+def native_z_bounds(info):
+    level = int(info.get("level", 1))
+    scale = 2 ** level
+    planes = info.get("planes") or info.get("cell_planes")
+    if planes is not None and len(planes) == 2:
+        step = float(cell_size * scale)
+        return float(planes[0]) * step, float(planes[1]) * step
+    rows = info.get("rows")
+    if rows is not None and len(rows) == 2:
+        step = float(128 * scale)
+        return float(rows[0]) * step, float(rows[1]) * step
+    m = rows_re.match(str(info.get("name", "")))
+    if m:
+        step = float(128 * scale)
+        return float(int(m.group(1))) * step, float(int(m.group(2))) * step
+    raise RuntimeError(f"Cannot compute native Z bounds for unit: {info!r}")
+
 # Compile CUDA NVRTC kernel before downloading any bricks
 gpu_nodes.gpu_library()
 
-# Pick the single HerculeX rows-* unit matching z_target (or middle unit if omitted)
+# Build unified list of BOTH existing finished units and pending jobs, selecting by exact native Z
 pending = list(detect_nodes.jobs([sample], False, volume))
 nodes_dir = roots.stage_folder(roots.scan_folder(sample, volume, route=roots.NODE_ROUTE), "nodes")
-existing = sorted(p.name for p in nodes_dir.iterdir() if p.is_dir() and not p.name.endswith(".building")) if nodes_dir.is_dir() else []
+candidates = {}
+for j in pending:
+    name = j["out"].name
+    candidates[name] = {
+        "name": name,
+        "level": int(j.get("level", 1)),
+        "planes": [int(v) for v in j["planes"]],
+        "rows": [int(v) for v in j["rows"]] if j.get("rows") is not None else None,
+        "job": j,
+        "done": False,
+    }
+if nodes_dir.is_dir():
+    for p in sorted(nodes_dir.iterdir()):
+        if not p.is_dir() or p.name.endswith(".building"):
+            continue
+        is_done = stage_queue.done(p, detect_nodes.METHOD, detect_nodes.SAME_OUTPUT)
+        if not is_done:
+            continue
+        rec = stage_queue.record_of(p) or {}
+        candidates[p.name] = {
+            "name": p.name,
+            "level": int(rec.get("level", 1)),
+            "planes": rec.get("cell_planes") or rec.get("planes"),
+            "rows": rec.get("rows"),
+            "job": None,
+            "done": True,
+        }
 
-chosen_name = None
-if existing:
-    chosen_name = existing[0]
-    print(f"[hx-hunt] Reusing already-detected unit {chosen_name}", flush=True)
+if not candidates:
+    raise RuntimeError(f"No HerculeX units found for {sample}:{volume}")
+
+ordered = []
+for info in candidates.values():
+    z0, z1 = native_z_bounds(info)
+    ordered.append((0.5 * (z0 + z1), info["name"], z0, z1, info))
+ordered.sort(key=lambda t: (t[0], t[1]))
+
+if z_target is None:
+    mid, chosen_name, z0, z1, chosen = ordered[len(ordered) // 2]
 else:
-    if not pending:
-        raise RuntimeError(f"No pending HerculeX units found for {sample}:{volume}")
-    if z_target is None:
-        job = pending[len(pending) // 2]
-    else:
-        # Each job has level-1 planes (half of native Z)
-        z_lvl1 = z_target / 2.0
-        job = min(pending, key=lambda j: abs(0.5 * (j["planes"][0] + j["planes"][1]) - z_lvl1))
-    chosen_name = job["out"].name
-    print(f"[hx-hunt] Fetching & detecting unit {chosen_name} (lvl1 planes={job['planes']})", flush=True)
+    mid, chosen_name, z0, z1, chosen = min(ordered, key=lambda t: (abs(t[0] - float(z_target)), t[1]))
+
+if chosen["done"]:
+    print(f"[hx-hunt] Reusing already-detected unit {chosen_name} (native Z [{z0:.0f}, {z1:.0f}], mid={mid:.0f})", flush=True)
+else:
+    job = chosen["job"]
+    print(f"[hx-hunt] Fetching & detecting unit {chosen_name} (cell_planes={job['planes']}, native Z [{z0:.0f}, {z1:.0f}], mid={mid:.0f})", flush=True)
     t0 = time.perf_counter()
     folder = detect_nodes.fetch_chunk(job)
     if detect_nodes.detect_chunk(job, Fetched(folder)):
@@ -143,80 +198,122 @@ for pdir in sorted(pieces_out.iterdir()):
     (tgt / "meta.json").write_text(json.dumps({**meta, "unit": chosen_name}, indent=2))
     exported.append({"piece": pdir.name, "valid_nodes": int(valid.sum()), "stride": meta["stride"]})
 
-Path(req["report_path"]).write_text(json.dumps({"ok": True, "unit": chosen_name, "exported_count": len(exported), "exported": exported}, indent=2))
+Path(req["report_path"]).write_text(
+    json.dumps(
+        {
+            "ok": True,
+            "unit": chosen_name,
+            "native_z_bounds": [z0, z1],
+            "native_z_center": mid,
+            "exported_count": len(exported),
+            "exported": exported,
+        },
+        indent=2,
+    )
+)
 print(f"[hx-hunt] Exported {len(exported)} readable tifxyz pieces from {chosen_name}", flush=True)
 '''
 
 
 def resolve_scroll_target(sample_id: str, track: catalog.PrizeTrack = "first_letters") -> dict[str, Any]:
-    """Resolve and prize-validate a scroll sample_id to its official S3 OME-Zarr URL and voxel size."""
-    eligible = (
-        catalog.FIRST_LETTERS_ELIGIBLE_VOLUMES
-        if track == "first_letters"
-        else catalog.GRAND_PRIZE_ELIGIBLE_VOLUMES
-    )
-    if sample_id not in eligible:
-        raise ValueError(
-            f"{sample_id!r} is not in {track} eligible list. Eligible: {sorted(eligible)}"
-        )
-    volume_id = eligible[sample_id]
-    catalog.validate_prize_volume(sample_id, volume_id, track)
-    uri = catalog.PRIZE_ELIGIBLE_OME_ZARR_URLS[(sample_id, volume_id)]
-    m = _UM_RE.search(uri)
-    if not m:
-        raise ValueError(f"Could not parse voxel spacing from URI: {uri}")
-    return {
-        "sample_id": sample_id,
-        "volume_id": volume_id,
-        "track": track,
-        "uri": uri,
-        "pixel_size_um": float(m.group(1)),
-    }
+    """Resolve and strictly prize-validate a scroll sample_id to its official S3 OME-Zarr URI."""
+    return deep_verify.resolve_prize_scroll_target(sample_id, track=track)
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__)
+def _normalize_dash_value_args(
+    argv: list[str] | None, flags: tuple[str, ...]
+) -> list[str]:
+    """Rewrite ``['--depth-shifts', '-2,0,2']`` -> ``['--depth-shifts=-2,0,2']`` for argparse."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in flags and i + 1 < len(tokens):
+            out.append(f"{tok}={tokens[i + 1]}")
+            i += 2
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument(
         "--scroll",
         required=True,
-        help="Prize-eligible scroll ID, e.g. PHerc0257, PHerc1545, PHerc0268, PHerc0800, PHerc1203",
+        help="Prize-eligible scroll ID, e.g. PHerc0846A, PHerc0175A, PHerc0800, PHerc0813, PHerc1203",
     )
     p.add_argument("--track", choices=("first_letters", "grand_prize"), default="first_letters")
     p.add_argument(
         "--z-center",
         type=int,
         default=None,
-        help="Target native Z slice center; selects the closest HerculeX rows-* unit (default: middle unit)",
+        help="Single target native Z slice center; selects the closest HerculeX rows-* unit (default: middle unit)",
+    )
+    p.add_argument(
+        "--z-centers",
+        default=None,
+        help="Comma-separated native Z slice centers for multi-unit sweep in one invocation (e.g. '4350,7500,9980')",
     )
     p.add_argument("--unit-rows", type=int, default=12, help="HerculeX unit row count (12 ~= 3072 native Z slices)")
+    p.add_argument(
+        "--normal-convention",
+        choices=("col_cross_row", "row_cross_col"),
+        default="col_cross_row",
+        help="Normal cross-product convention (recorded in summary.json so Step 3B --face matches identically)",
+    )
     p.add_argument("--herculex-root", type=Path, default=Path("/content/HerculeX"))
     p.add_argument("--herculex-data", type=Path, default=Path("/content/herculex_hunt_data"))
+    p.add_argument(
+        "--no-auto-fix-nvrtc",
+        action="store_true",
+        help="Disable automatic system-libnvrtc symlink fallback on CUDA PTX version mismatch",
+    )
     p.add_argument("--diverse-registry", type=Path, default=Path("configs/models/diverse_ensemble_v1.json"))
     p.add_argument("--benchmark-manifest", type=Path, default=Path("configs/benchmarks/cross_scroll_v2/manifest.json"))
     p.add_argument("--out-dir", type=Path, default=Path("/content/outputs"))
     p.add_argument("--checkpoint-dir", type=Path, default=Path("/content/checkpoints"))
+    p.add_argument("--ct-cache-dir", type=Path, default=Path("/content/ct_cache"))
     p.add_argument("--run-id", default=None)
     p.add_argument("--min-piece-area-cm2", type=float, default=1.0)
     p.add_argument("--max-screen-pieces", type=int, default=40)
     p.add_argument("--top-k-deep", type=int, default=8, help="Top pieces from Stage A sent to full multi-family verification")
     p.add_argument("--depth-shifts", default="0", help="Comma-separated center-depth voxel shifts for Stage B (e.g. '-2,0,2' or '0')")
-    p.add_argument("--include-v8in", action="store_true", help="Also run v8-in ResNet3D-50 as a 3rd opinion in Stage B (slower; default uses U-Net + calibrated Hecate)")
+    p.add_argument("--include-v8in", action="store_true", help="Also run v8-in ResNet3D-50 as a 3rd opinion in Stage B")
     p.add_argument("--v8in-stride", type=int, default=32)
     p.add_argument("--hecate-stride", type=int, default=32)
     p.add_argument("--hecate-batch-size", type=int, default=32)
     p.add_argument("--top-n-export", type=int, default=25)
     p.add_argument("--min-free-gb", type=float, default=15.0)
+    p.add_argument("--resume", action="store_true", help="Resume interrupted run skipping completed HerculeX/Stage A/Stage B work")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--zip", action="store_true")
-    return p.parse_args()
+    return p.parse_args(_normalize_dash_value_args(argv, ("--depth-shifts",)))
 
 
 def _run_herculex_unit(
-    args: argparse.Namespace, target: dict[str, Any], run_dir: Path
-) -> tuple[str, list[dict[str, Any]]]:
-    """Run isolated HerculeX detect -> pieces -> readable_mesh export and verify every tifxyz."""
+    args: argparse.Namespace,
+    target: dict[str, Any],
+    unit_dir: Path,
+    z_target: int | None,
+    hx_data_dir: Path,
+    store: hunt_state.StageCheckpointStore,
+) -> tuple[str, list[dict[str, Any]], bool]:
+    """Run isolated HerculeX detect -> pieces -> readable_mesh export (with resume & NVRTC fallback)."""
+    if args.resume:
+        cached = store.load_unit_export_if_valid(
+            sample_id=target["sample_id"],
+            volume_id=target["volume_id"],
+        )
+        if cached is not None:
+            unit_name, exported = cached
+            print(f"[hunt] [RESUME] Reusing verified HerculeX export {unit_name} ({len(exported)} pieces)", flush=True)
+            return unit_name, exported, True
+
     hx_root = args.herculex_root.resolve()
-    hx_data = args.herculex_data.resolve()
+    hx_data = hx_data_dir.resolve()
     hx_data.mkdir(parents=True, exist_ok=True)
     hx_python = herculex_guard.interpreter_of(hx_root)
     declared = {
@@ -228,17 +325,18 @@ def _run_herculex_unit(
     env, _ = herculex_guard.isolated_environment(os.environ, hx_data, declared, hx_root)
     Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
 
-    work_dir = run_dir / "fit"
+    work_dir = unit_dir / "fit"
     work_dir.mkdir(parents=True, exist_ok=True)
-    meshes_dir = run_dir / "meshes" / "sampling"
+    meshes_dir = unit_dir / "meshes" / "sampling"
     req_path = work_dir / "hunt_fit_request.json"
     rep_path = work_dir / "hunt_fit_report.json"
+    rep_path.unlink(missing_ok=True)
     req_path.write_text(
         json.dumps(
             {
                 "sample": target["sample_id"],
                 "volume": target["volume_id"],
-                "z_target": args.z_center,
+                "z_target": z_target,
                 "out_dir": str(meshes_dir),
                 "report_path": str(rep_path),
                 "min_cells": 100,
@@ -247,14 +345,37 @@ def _run_herculex_unit(
         ),
         encoding="utf-8",
     )
-    proc = subprocess.run(
-        [str(hx_python), "-", str(req_path)],
-        input=_HERCULEX_FIT_SNIPPET,
-        cwd=str(hx_root),
-        env=env,
-        text=True,
-        check=False,
-    )
+
+    def _invoke() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(hx_python), "-", str(req_path)],
+            input=_HERCULEX_FIT_SNIPPET,
+            cwd=str(hx_root),
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    proc = _invoke()
+    if proc.stdout:
+        print(proc.stdout, end="", flush=True)
+    if proc.returncode != 0 and not args.no_auto_fix_nvrtc:
+        err_text = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        if any(tok in err_text.lower() for tok in ("unsupported_ptx", "ptx", "nvrtc", "error 222")):
+            compat = hunt_state.align_herculex_nvrtc_to_system(hx_root)
+            if compat.get("applied"):
+                print(
+                    f"[hunt] Detected CUDA/NVRTC PTX mismatch; aligned HerculeX venv libnvrtc -> "
+                    f"{compat['system_nvrtc']} and retrying...",
+                    flush=True,
+                )
+                rep_path.unlink(missing_ok=True)
+                proc = _invoke()
+                if proc.stdout:
+                    print(proc.stdout, end="", flush=True)
+    if proc.stderr:
+        print(proc.stderr, end="", flush=True)
     if proc.returncode != 0 or not rep_path.is_file():
         raise RuntimeError(f"Isolated HerculeX hunt fit failed (rc={proc.returncode})")
     report = json.loads(rep_path.read_text(encoding="utf-8"))
@@ -270,6 +391,7 @@ def _run_herculex_unit(
         exported.append(
             {
                 "piece": pdir.name,
+                "unit": str(report["unit"]),
                 "folder": str(pdir),
                 "content_sha256": loaded.content_sha256,
                 "stride": float(loaded.mesh.stride),
@@ -279,22 +401,32 @@ def _run_herculex_unit(
             }
         )
     exported.sort(key=lambda e: -e["approx_area_cm2"])
-    (run_dir / "meshes" / "inventory.json").write_text(json.dumps(exported, indent=2) + "\n", encoding="utf-8")
-    return str(report["unit"]), exported
+    store.save_unit_export(
+        sample_id=target["sample_id"],
+        volume_id=target["volume_id"],
+        unit_name=str(report["unit"]),
+        z_target=z_target,
+        exported=exported,
+    )
+    return str(report["unit"]), exported, False
 
 
-def main() -> int:
-    args = parse_args()
+def build_hunt_plan(args: argparse.Namespace) -> dict[str, Any]:
+    """Validate target/arguments and construct the deterministic hunt plan (no torch, no S3)."""
     target = resolve_scroll_target(args.scroll, track=args.track)
-    div_reg = diverse_models.load_diverse_registry(args.diverse_registry)
-    shifts = [int(s.strip()) for s in args.depth_shifts.split(",") if s.strip()]
-
-    plan = {
+    diverse_models.load_diverse_registry(args.diverse_registry)
+    shifts = deep_verify.parse_int_list(args.depth_shifts)
+    z_targets = hunt_state.parse_z_centers(args.z_center, args.z_centers)
+    stage_b_families = ["unet", "hecate", *(["v8in"] if args.include_v8in else [])]
+    return {
         "mode": "step3_hunt_dry_run" if args.dry_run else "step3_hunt",
         "prize_validated": True,
         "target": target,
-        "z_center": args.z_center,
-        "unit_rows": args.unit_rows,
+        "z_center": z_targets[0] if len(z_targets) == 1 else None,
+        "z_centers": z_targets,
+        "unit_rows": int(args.unit_rows),
+        "normal_convention": args.normal_convention,
+        "pixel_convention": "node",
         "stage_a_screen_models": ["argus_v3", "argus_v3_ik_clean"],
         "stage_b_deep_models": [
             "argus_v3",
@@ -302,15 +434,28 @@ def main() -> int:
             "hecate_9_6um",
             *(["ink_8um_v8in"] if args.include_v8in else []),
         ],
+        "candidate_strip_panel_order": hunter.candidate_strip_panel_order(
+            stage_b_families, has_opposite=True
+        ),
         "faces": ["+n", "-n"],
         "depth_shifts_vox": shifts,
-        "min_piece_area_cm2": args.min_piece_area_cm2,
-        "top_k_deep": args.top_k_deep,
-        "top_n_export": args.top_n_export,
+        "min_piece_area_cm2": float(args.min_piece_area_cm2),
+        "top_k_deep": int(args.top_k_deep),
+        "top_n_export": int(args.top_n_export),
+        "resume": bool(args.resume),
     }
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    plan = build_hunt_plan(args)
     if args.dry_run:
         print(json.dumps(plan, indent=2))
         return 0
+
+    target = plan["target"]
+    shifts = list(plan["depth_shifts_vox"])
+    z_targets = list(plan["z_centers"])
 
     baseline.check_workstation_guard()
     disk = storage.check_disk_guards(storage.load_storage_config())
@@ -323,17 +468,25 @@ def main() -> int:
         raise SystemExit("Scroll hunter requires a CUDA GPU.")
     device = torch.device("cuda")
     live_gpu = torch.cuda.get_device_name(0)
-    print(f"[hunt] Target: {target['sample_id']} ({target['volume_id']}, {target['pixel_size_um']} um) | GPU: {live_gpu}", flush=True)
+    print(
+        f"[hunt] Target: {target['sample_id']} ({target['volume_id']}, {target['pixel_size_um']} um) | "
+        f"z_centers={z_targets} | resume={args.resume} | GPU: {live_gpu}",
+        flush=True,
+    )
 
     random.seed(0)
     np.random.seed(0)
     torch.manual_seed(0)
     torch.cuda.manual_seed_all(0)
 
-    run_id = baseline.validate_run_id(args.run_id or f"hunt-{target['sample_id']}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}")
+    run_id = baseline.validate_run_id(
+        args.run_id or f"hunt-{target['sample_id']}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    )
     run_dir = (args.out_dir.resolve() / run_id).resolve()
     ckpt_dir = args.checkpoint_dir.resolve()
-    baseline.check_target_free_space_before_mkdir([args.out_dir.resolve(), ckpt_dir, args.herculex_data.resolve()], args.min_free_gb)
+    baseline.check_target_free_space_before_mkdir(
+        [args.out_dir.resolve(), ckpt_dir, args.herculex_data.resolve()], args.min_free_gb
+    )
     run_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -341,19 +494,14 @@ def main() -> int:
     ct = cs.open_s3_volume(
         f"{target['uri'].rstrip('/')}/0",
         S3_OPTIONS,
-        cache_dir=Path("/content/ct_cache") / target["sample_id"],
+        cache_dir=args.ct_cache_dir.resolve() / target["sample_id"],
         max_cached_chunks=1024,
     )
     print(f"[hunt] Opened prize CT {ct.spec.shape} ({target['pixel_size_um']} um)", flush=True)
 
-    # 2. Run isolated HerculeX on the selected unit and save every tifxyz mesh
-    unit_name, exported = _run_herculex_unit(args, target, run_dir)
-    eligible_pieces = [e for e in exported if e["approx_area_cm2"] >= args.min_piece_area_cm2][: args.max_screen_pieces]
-    print(f"[hunt] Unit {unit_name}: exported {len(exported)} pieces; screening top {len(eligible_pieces)} (>= {args.min_piece_area_cm2} cm^2)", flush=True)
-
-    # 3. Load Family A (screen) + Family B & C (deep) checkpoints
+    # 2. Load Family A (screen) + Family C (& optional B) checkpoints ONCE across all z-bands
+    div_reg = diverse_models.load_diverse_registry(args.diverse_registry)
     bench_manifest, _ = benchmark.load_frozen_manifest(args.benchmark_manifest)
-    model_specs = div_reg["models"]
     model_args = argparse.Namespace(patch_size=None, allow_unexpected_keys=False, amp="auto")
     unet_models: dict[str, dict[str, Any]] = {}
     for name in ("argus_v3", "argus_v3_ik_clean"):
@@ -365,14 +513,19 @@ def main() -> int:
 
     v8in_model = (
         diverse_models.load_v8in(
-            diverse_models.fetch_verified_checkpoint(model_specs["ink_8um_v8in"], ckpt_dir / "v8in"),
+            diverse_models.fetch_verified_checkpoint(
+                diverse_models.get_model_spec(div_reg, "ink_8um_v8in"), ckpt_dir / "v8in"
+            ),
             device=device,
         )
         if args.include_v8in
         else None
     )
     hecate_model = diverse_models.load_hecate(
-        diverse_models.fetch_verified_checkpoint(model_specs["hecate_9_6um"], ckpt_dir / "hecate"), device=device
+        diverse_models.fetch_verified_checkpoint(
+            diverse_models.get_model_spec(div_reg, "hecate_9_6um"), ckpt_dir / "hecate"
+        ),
+        device=device,
     )
 
     def _run_unet_pair(stack_24: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -392,181 +545,352 @@ def main() -> int:
             neg_list.append(maps["reverse"])
         return np.mean(pos_list, axis=0, dtype=np.float32), np.mean(neg_list, axis=0, dtype=np.float32)
 
-    um = target["pixel_size_um"]
+    um = float(target["pixel_size_um"])
     max_shift = max(abs(s) for s in shifts)
     total_depth = 24 + 2 * max_shift
     offsets_all = tuple(i - (total_depth - 1) / 2.0 for i in range(total_depth))
 
-    # 4. Stage A: Fast dual-face screen on all eligible pieces using Family A
-    screen_scores: list[dict[str, Any]] = []
-    cached_renders: dict[str, dict[str, Any]] = {}
-    for idx, entry in enumerate(eligible_pieces):
-        pname = entry["piece"]
+    stage_a_fp = hunt_state.compute_stage_fingerprint(
+        {
+            "stage": "A",
+            "scroll": target["sample_id"],
+            "volume": target["volume_id"],
+            "normal_convention": args.normal_convention,
+            "pixel_convention": "node",
+            "models": ["argus_v3", "argus_v3_ik_clean"],
+        }
+    )
+    stage_b_fp = hunt_state.compute_stage_fingerprint(
+        {
+            "stage": "B",
+            "scroll": target["sample_id"],
+            "volume": target["volume_id"],
+            "normal_convention": args.normal_convention,
+            "pixel_convention": "node",
+            "shifts": shifts,
+            "include_v8in": bool(args.include_v8in),
+            "hecate_stride": int(args.hecate_stride),
+            "v8in_stride": int(args.v8in_stride),
+        }
+    )
+
+    def _sample_piece_stack(entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray] | None:
         mesh = tifxyz.read_tifxyz(Path(entry["folder"]))
         h_px, w_px = mesh.pixel_shape
         patch = tifxyz.pixel_surface(
             mesh,
             (0, h_px),
             (0, w_px),
-            normal_convention="col_cross_row",
-            pixel_convention="grid_corners",
+            normal_convention=args.normal_convention,
+            pixel_convention="node",
             normal_sign=1,
         )
         if float(patch.valid.mean()) < 0.15:
-            continue
+            return None
         stack, measured = cs.sample_layers(
             ct, patch.points, patch.normals, patch.valid, offsets_all, tile=512, with_support=True
         )
         valid = patch.valid & measured.all(axis=0)
         stack[:, ~valid] = 0
-        ct_mid = stack[total_depth // 2]
-        papyrus = hunter.papyrus_continuity_mask(ct_mid, valid)
-        if float(papyrus.mean()) < 0.10:
+        return stack, valid
+
+    multi_band = len(z_targets) > 1
+    seen_units: set[str] = set()
+    unit_reports: list[dict[str, Any]] = []
+    all_candidates_raw: list[dict[str, Any]] = []
+    piece_folder_index: dict[tuple[str, str], Path] = {}
+
+    for band_idx, z_target in enumerate(z_targets):
+        band_tag = f"z{z_target}" if z_target is not None else "zmid"
+        unit_dir = (run_dir / "units" / band_tag) if multi_band else run_dir
+        hx_sub_data = args.herculex_data.resolve() / f"{target['sample_id']}_{target['volume_id']}_{band_tag}"
+        store = hunt_state.StageCheckpointStore(
+            unit_dir, stage_a_fingerprint=stage_a_fp, stage_b_fingerprint=stage_b_fp
+        )
+        print(f"\n[hunt] === Z-Band {band_idx+1}/{len(z_targets)} (z_target={z_target}) ===", flush=True)
+
+        unit_name, exported, unit_resumed = _run_herculex_unit(
+            args, target, unit_dir, z_target, hx_sub_data, store
+        )
+        if unit_name in seen_units:
+            print(
+                f"[hunt] z_target={z_target} resolved to already-processed unit {unit_name}; skipping duplicate.",
+                flush=True,
+            )
             continue
+        seen_units.add(unit_name)
+        for e in exported:
+            piece_folder_index[(unit_name, e["piece"])] = Path(e["folder"])
 
-        center_24 = stack[max_shift : max_shift + 24]
-        u_pos, u_neg = _run_unet_pair(center_24)
-        c_pos = hunter.rank_piece_candidates(
-            pname, "+n", {"unet": u_pos}, {"unet": u_neg}, papyrus,
-            pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+        eligible_pieces = [
+            e for e in exported if e["approx_area_cm2"] >= args.min_piece_area_cm2
+        ][: args.max_screen_pieces]
+        print(
+            f"[hunt] Unit {unit_name}: exported {len(exported)} pieces; screening top {len(eligible_pieces)} "
+            f"(>= {args.min_piece_area_cm2} cm^2)",
+            flush=True,
         )
-        c_neg = hunter.rank_piece_candidates(
-            pname, "-n", {"unet": u_neg}, {"unet": u_pos}, papyrus,
-            pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
-        )
-        best_a = max([c.score for c in (*c_pos, *c_neg)], default=0.0)
-        screen_scores.append({"piece": pname, "area_cm2": entry["approx_area_cm2"], "stage_a_score": best_a})
-        print(f"  [Stage A {idx+1}/{len(eligible_pieces)}] {pname:18s} | area={entry['approx_area_cm2']:5.2f} cm^2 | screen_score={best_a:5.1f}", flush=True)
-        cached_renders[pname] = {
-            "entry": entry, "stack": stack, "valid": valid, "papyrus": papyrus,
-            "ct_mid": ct_mid, "u_pos": u_pos, "u_neg": u_neg, "stage_a_score": best_a,
-        }
-        if len(cached_renders) > args.top_k_deep + 4:
-            worst = min(cached_renders, key=lambda k: cached_renders[k]["stage_a_score"])
-            del cached_renders[worst]
 
-    # 5. Stage B: Deep 3-family verification on Top-K pieces across both faces & requested depth shifts
-    screen_scores.sort(key=lambda r: -r["stage_a_score"])
-    deep_names = [r["piece"] for r in screen_scores[: args.top_k_deep] if r["piece"] in cached_renders]
-    all_candidates: list[dict[str, Any]] = []
-    cand_arrays: dict[str, dict[str, Any]] = {}
+        # Stage A: Fast dual-face screen on all eligible pieces (per-piece resumable!)
+        screen_scores: list[dict[str, Any]] = []
+        cached_renders: dict[str, dict[str, Any]] = {}
+        stage_a_resumed_count = 0
 
-    for pname in deep_names:
-        blob = cached_renders[pname]
-        stack = blob["stack"]
-        valid = blob["valid"]
-        papyrus = blob["papyrus"]
-        ct_mid = blob["ct_mid"]
-        print(f"\n[hunt] [Stage B Deep 3-Family] {pname} (screen={blob['stage_a_score']:.1f})", flush=True)
+        for idx, entry in enumerate(eligible_pieces):
+            pname = entry["piece"]
+            mesh_sha = entry["content_sha256"]
+            if args.resume:
+                rec_a = store.load_stage_a(pname, mesh_sha)
+                if rec_a is not None:
+                    stage_a_resumed_count += 1
+                    if not rec_a.get("skipped"):
+                        screen_scores.append(
+                            {
+                                "piece": pname,
+                                "area_cm2": entry["approx_area_cm2"],
+                                "stage_a_score": float(rec_a["stage_a_score"]),
+                            }
+                        )
+                    continue
 
-        for shift in shifts:
-            z_start = max_shift + shift
-            sub24 = stack[z_start : z_start + 24]
-            if shift == 0:
-                u_pos_s, u_neg_s = blob["u_pos"], blob["u_neg"]
+            sampled = _sample_piece_stack(entry)
+            if sampled is None:
+                store.save_stage_a(pname, mesh_sha, {"skipped": True, "reason": "low_valid_frac"})
+                continue
+            stack, valid = sampled
+            center_24 = stack[max_shift : max_shift + 24]
+            papyrus = hunter.papyrus_continuity_mask(center_24[9:15], valid)
+            if float(papyrus.mean()) < 0.10:
+                store.save_stage_a(pname, mesh_sha, {"skipped": True, "reason": "low_papyrus_frac"})
+                continue
+
+            u_pos, u_neg = _run_unet_pair(center_24)
+            c_pos = hunter.rank_piece_candidates(
+                pname, "+n", {"unet": u_pos}, {"unet": u_neg}, papyrus,
+                pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+            )
+            c_neg = hunter.rank_piece_candidates(
+                pname, "-n", {"unet": u_neg}, {"unet": u_pos}, papyrus,
+                pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
+            )
+            best_a = max([c.score for c in (*c_pos, *c_neg)], default=0.0)
+            store.save_stage_a(
+                pname,
+                mesh_sha,
+                {
+                    "skipped": False,
+                    "area_cm2": entry["approx_area_cm2"],
+                    "papyrus_frac": round(float(papyrus.mean()), 4),
+                    "stage_a_score": float(best_a),
+                },
+            )
+            screen_scores.append({"piece": pname, "area_cm2": entry["approx_area_cm2"], "stage_a_score": best_a})
+            print(
+                f"  [Stage A {idx+1}/{len(eligible_pieces)}] {pname:18s} | "
+                f"area={entry['approx_area_cm2']:5.2f} cm^2 | screen_score={best_a:5.1f}",
+                flush=True,
+            )
+            cached_renders[pname] = {
+                "entry": entry, "stack": stack, "valid": valid,
+                "u_pos": u_pos, "u_neg": u_neg, "stage_a_score": best_a,
+            }
+            if len(cached_renders) > args.top_k_deep + 4:
+                worst = min(cached_renders, key=lambda k: cached_renders[k]["stage_a_score"])
+                del cached_renders[worst]
+
+        if stage_a_resumed_count:
+            print(f"[hunt] [RESUME] Restored {stage_a_resumed_count} Stage A piece checkpoints", flush=True)
+
+        # Stage B: Deep multi-family verification on Top-K pieces (per-piece resumable!)
+        screen_scores.sort(key=lambda r: -r["stage_a_score"])
+        entry_by_name = {e["piece"]: e for e in eligible_pieces}
+        deep_names = [r["piece"] for r in screen_scores[: args.top_k_deep] if r["piece"] in entry_by_name]
+        stage_b_resumed_count = 0
+
+        for pname in deep_names:
+            entry = entry_by_name[pname]
+            mesh_sha = entry["content_sha256"]
+            if args.resume:
+                cached_b = store.load_stage_b(pname, mesh_sha)
+                if cached_b is not None:
+                    stage_b_resumed_count += 1
+                    all_candidates_raw.extend(cached_b)
+                    print(f"[hunt] [RESUME] Reused Stage B checkpoint for {pname} ({len(cached_b)} hits)", flush=True)
+                    continue
+
+            blob = cached_renders.get(pname)
+            if blob is None:
+                sampled = _sample_piece_stack(entry)
+                if sampled is None:
+                    store.save_stage_b(pname, mesh_sha, [])
+                    continue
+                stack, valid = sampled
+                u_pos_0, u_neg_0 = None, None
+                score_a = next((r["stage_a_score"] for r in screen_scores if r["piece"] == pname), 0.0)
             else:
-                u_pos_s, u_neg_s = _run_unet_pair(sub24)
-            hc_pos_raw, _ = diverse_models.predict_hecate(
-                hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus,
-                reverse=False, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
-            )
-            hc_neg_raw, _ = diverse_models.predict_hecate(
-                hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus,
-                reverse=True, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
-            )
-            hc_pos = hunter.calibrate_hecate(hc_pos_raw)
-            hc_neg = hunter.calibrate_hecate(hc_neg_raw)
+                stack, valid = blob["stack"], blob["valid"]
+                u_pos_0, u_neg_0 = blob["u_pos"], blob["u_neg"]
+                score_a = blob["stage_a_score"]
 
-            fam_pos = {"unet": u_pos_s, "hecate": hc_pos}
-            fam_neg = {"unet": u_neg_s, "hecate": hc_neg}
-            if v8in_model is not None:
-                v8_pos, _ = diverse_models.predict_v8in(
-                    v8in_model, sub24, valid_mask=valid, eval_mask=papyrus,
-                    reverse=False, stride=args.v8in_stride, batch_size=16,
-                )
-                v8_neg, _ = diverse_models.predict_v8in(
-                    v8in_model, sub24, valid_mask=valid, eval_mask=papyrus,
-                    reverse=True, stride=args.v8in_stride, batch_size=16,
-                )
-                fam_pos["v8in"] = v8_pos
-                fam_neg["v8in"] = v8_neg
+            print(f"\n[hunt] [Stage B Deep Multi-Family] {unit_name}/{pname} (screen={score_a:.1f})", flush=True)
+            piece_hits: list[dict[str, Any]] = []
 
-            for face, f_fwd, f_opp in (("+n", fam_pos, fam_neg), ("-n", fam_neg, fam_pos)):
-                cons = hunter.cross_architecture_consensus(f_fwd, opposite_maps=f_opp, valid=papyrus)
-                opp_mean = np.mean(list(f_opp.values()), axis=0, dtype=np.float32)
-                for area_cm2 in (4.0, 1.0):
-                    hits = hunter.rank_piece_candidates(
-                        pname, f"{face}@dz{shift:+d}", f_fwd, f_opp, papyrus,
-                        pixel_size_um=um, target_area_cm2=area_cm2, max_candidates=4,
+            for shift in shifts:
+                z_start = max_shift + shift
+                sub24 = stack[z_start : z_start + 24]
+                ct_mid_s = sub24[12]
+                papyrus_s = hunter.papyrus_continuity_mask(sub24[9:15], valid)
+                if float(papyrus_s.mean()) < 0.05:
+                    continue
+
+                if shift == 0 and u_pos_0 is not None and u_neg_0 is not None:
+                    u_pos_s, u_neg_s = u_pos_0, u_neg_0
+                else:
+                    u_pos_s, u_neg_s = _run_unet_pair(sub24)
+
+                hc_pos_raw, _ = diverse_models.predict_hecate(
+                    hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus_s,
+                    reverse=False, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
+                )
+                hc_neg_raw, _ = diverse_models.predict_hecate(
+                    hecate_model, sub24, src_spacing_um=um, valid_mask=valid, eval_mask=papyrus_s,
+                    reverse=True, stride=args.hecate_stride, batch_size=args.hecate_batch_size, precision="bf16",
+                )
+                hc_pos = hunter.calibrate_hecate(hc_pos_raw)
+                hc_neg = hunter.calibrate_hecate(hc_neg_raw)
+
+                fam_pos = {"unet": u_pos_s, "hecate": hc_pos}
+                fam_neg = {"unet": u_neg_s, "hecate": hc_neg}
+                if v8in_model is not None:
+                    v8_pos, _ = diverse_models.predict_v8in(
+                        v8in_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
+                        reverse=False, stride=args.v8in_stride, batch_size=16,
                     )
-                    for h_cand in hits:
-                        d = h_cand.to_dict()
-                        cid = f"{pname}_{face}_dz{shift:+d}_{int(area_cm2)}cm2_y{h_cand.y0}_x{h_cand.x0}"
-                        d["candidate_id"] = cid
-                        d["depth_shift_vox"] = shift
-                        all_candidates.append(d)
-                        cand_arrays[cid] = {
-                            "y0": h_cand.y0, "x0": h_cand.x0, "size": h_cand.size_px,
-                            "ct_mid": ct_mid, "papyrus": papyrus,
-                            "f_fwd": f_fwd, "cons": cons["directional"], "opp_mean": opp_mean,
-                        }
+                    v8_neg, _ = diverse_models.predict_v8in(
+                        v8in_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
+                        reverse=True, stride=args.v8in_stride, batch_size=16,
+                    )
+                    fam_pos["v8in"] = v8_pos
+                    fam_neg["v8in"] = v8_neg
 
-    # 6. Export Top-N candidate contact strips & summary
-    all_candidates.sort(key=lambda c: -c["score"])
-    top_cands = all_candidates[: args.top_n_export]
-    for rank, c in enumerate(top_cands, start=1):
-        arrs = cand_arrays[c["candidate_id"]]
-        y0, x0, sz = arrs["y0"], arrs["x0"], arrs["size"]
-        sl = (slice(y0, y0 + sz), slice(x0, x0 + sz))
-        fname = f"rank{rank:02d}_score{c['score']:05.1f}_{c['candidate_id']}.png"
-        hunter.save_candidate_strip(
-            run_dir / "candidates" / fname,
-            ct_mid=arrs["ct_mid"][sl],
-            valid=arrs["papyrus"][sl],
-            family_maps={k: v[sl] for k, v in arrs["f_fwd"].items()},
-            consensus=arrs["cons"][sl],
-            opposite_mean=arrs["opp_mean"][sl],
-            panel_px=512,
+                for face, f_fwd, f_opp in (("+n", fam_pos, fam_neg), ("-n", fam_neg, fam_pos)):
+                    cons = hunter.cross_architecture_consensus(f_fwd, opposite_maps=f_opp, valid=papyrus_s)
+                    opp_mean = np.mean(list(f_opp.values()), axis=0, dtype=np.float32)
+                    for area_cm2 in (4.0, 1.0):
+                        hits = hunter.rank_piece_candidates(
+                            pname, f"{face}@dz{shift:+d}", f_fwd, f_opp, papyrus_s,
+                            pixel_size_um=um, target_area_cm2=area_cm2, max_candidates=4,
+                        )
+                        for h_cand in hits:
+                            d = h_cand.to_dict()
+                            cid = f"{unit_name}_{pname}_{face}_dz{shift:+d}_{int(area_cm2)}cm2_y{h_cand.y0}_x{h_cand.x0}"
+                            d["candidate_id"] = cid
+                            d["unit"] = unit_name
+                            d["depth_shift_vox"] = shift
+                            d["normal_convention"] = args.normal_convention
+                            y0, x0, sz = h_cand.y0, h_cand.x0, h_cand.size_px
+                            sl = (slice(y0, y0 + sz), slice(x0, x0 + sz))
+                            cached_strip = store.strip_cache_path(cid)
+                            hunter.save_candidate_strip(
+                                cached_strip,
+                                ct_mid=ct_mid_s[sl],
+                                valid=papyrus_s[sl],
+                                family_maps={k: v[sl] for k, v in f_fwd.items()},
+                                consensus=cons["directional"][sl],
+                                opposite_mean=opp_mean[sl],
+                                panel_px=512,
+                            )
+                            d["cached_strip_path"] = str(cached_strip)
+                            piece_hits.append(d)
+
+            store.save_stage_b(pname, mesh_sha, piece_hits)
+            all_candidates_raw.extend(piece_hits)
+
+        unit_reports.append(
+            {
+                "unit": unit_name,
+                "z_target": z_target,
+                "resumed_unit_export": unit_resumed,
+                "stage_a_resumed_pieces": stage_a_resumed_count,
+                "stage_b_resumed_pieces": stage_b_resumed_count,
+                "pieces_exported_total": len(exported),
+                "pieces_screened": len(screen_scores),
+                "pieces_deep_verified": deep_names,
+                "stage_a_ranking": screen_scores[:20],
+            }
         )
+
+    # 3. Cross-shift/scale deduplication & Top-N contact strip export across all z-bands
+    deduped = hunter.deduplicate_candidates_across_shifts(all_candidates_raw, overlap_threshold=0.35)
+    top_cands = deduped[: args.top_n_export]
+    cands_dir = run_dir / "candidates"
+    if cands_dir.exists():
+        shutil.rmtree(cands_dir)
+    cands_dir.mkdir(parents=True, exist_ok=True)
+    exported_cands: list[dict[str, Any]] = []
+    for rank, cand in enumerate(top_cands, start=1):
+        c = dict(cand)
+        src_strip = Path(c.pop("cached_strip_path"))
+        fname = f"rank{rank:02d}_score{c['score']:05.1f}_{c['candidate_id']}.png"
+        shutil.copy2(src_strip, cands_dir / fname)
         c["strip_png"] = fname
+        exported_cands.append(c)
 
     summary = {
         "run_id": run_id,
         "gpu": live_gpu,
         "finished_utc": datetime.now(UTC).isoformat(),
         "target": target,
-        "herculex_unit": unit_name,
-        "pieces_exported_total": len(exported),
-        "pieces_screened": len(screen_scores),
-        "pieces_deep_verified": deep_names,
-        "stage_a_ranking": screen_scores[:20],
-        "top_candidates": top_cands,
+        "normal_convention": args.normal_convention,
+        "pixel_convention": "node",
+        "candidate_strip_panel_order": plan["candidate_strip_panel_order"],
+        "herculex_unit": unit_reports[0]["unit"] if len(unit_reports) == 1 else None,
+        "herculex_units": [u["unit"] for u in unit_reports],
+        "unit_reports": unit_reports,
+        "pieces_exported_total": sum(u["pieces_exported_total"] for u in unit_reports),
+        "pieces_screened": sum(u["pieces_screened"] for u in unit_reports),
+        "pieces_deep_verified": [
+            f"{u['unit']}/{p}" if multi_band else p
+            for u in unit_reports
+            for p in u["pieces_deep_verified"]
+        ],
+        "raw_candidates_count": len(all_candidates_raw),
+        "deduped_candidates_count": len(deduped),
+        "stage_a_ranking": unit_reports[0]["stage_a_ranking"] if len(unit_reports) == 1 else None,
+        "top_candidates": exported_cands,
     }
-    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    hunt_state.atomic_write_json(run_dir / "summary.json", summary)
 
     print("\n" + "=" * 84, flush=True)
-    print(f"HUNT COMPLETE: {target['sample_id']} unit={unit_name} | {len(top_cands)} top candidates exported", flush=True)
-    for rank, c in enumerate(top_cands[:10], start=1):
+    print(
+        f"HUNT COMPLETE: {target['sample_id']} units={[u['unit'] for u in unit_reports]} | "
+        f"{len(exported_cands)} top distinct candidates exported (from {len(all_candidates_raw)} raw)",
+        flush=True,
+    )
+    for rank, c in enumerate(exported_cands[:10], start=1):
         print(
-            f"  #{rank:02d} score={c['score']:5.1f} | {c['piece']:16s} {c['face']:9s} {c['target_area_cm2']:.0f}cm2 | "
+            f"  #{rank:02d} score={c['score']:5.1f} | {c.get('unit',''):14s} {c['piece']:14s} "
+            f"{c['face']:9s} {c.get('actual_area_cm2', c['target_area_cm2']):.2f}cm2 | "
             f"corr={c['cross_arch_corr']:.2f} | pol={c['polarity_margin_on_ink']:+.2f} | "
             f"strokes={c['stroke_components']:2d} | ink={c['ink_area_frac']*100:.1f}%",
             flush=True,
         )
     if args.zip:
-        top_piece_names = {c["piece"] for c in top_cands}
+        top_keys = {(c.get("unit", ""), c["piece"]) for c in exported_cands}
         zpath = run_dir.with_name(f"{run_id}_hunt.zip")
         with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4) as zf:
             zf.write(run_dir / "summary.json", f"{run_id}/summary.json")
-            zf.write(run_dir / "meshes" / "inventory.json", f"{run_id}/meshes/inventory.json")
-            for f in sorted((run_dir / "candidates").glob("*.png")):
+            for inv in sorted(run_dir.rglob("meshes/inventory.json")):
+                zf.write(inv, f"{run_id}/{inv.relative_to(run_dir).as_posix()}")
+            for f in sorted(cands_dir.glob("*.png")):
                 zf.write(f, f"{run_id}/candidates/{f.name}")
-            for pname in sorted(top_piece_names):
-                pdir = run_dir / "meshes" / "sampling" / pname
-                if pdir.is_dir():
+            for key in sorted(top_keys):
+                pdir = piece_folder_index.get(key)
+                if pdir and pdir.is_dir():
+                    rel_base = pdir.relative_to(run_dir).as_posix()
                     for f in sorted(pdir.rglob("*")):
                         if f.is_file():
-                            zf.write(f, f"{run_id}/meshes/sampling/{pname}/{f.relative_to(pdir).as_posix()}")
+                            zf.write(f, f"{run_id}/{rel_base}/{f.relative_to(pdir).as_posix()}")
         print(f"ZIP: {zpath} ({zpath.stat().st_size / 1e6:.2f} MB)", flush=True)
     print("=" * 84, flush=True)
     return 0

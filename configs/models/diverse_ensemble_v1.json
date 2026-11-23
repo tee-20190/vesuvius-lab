@@ -82,5 +82,27 @@
     "unet": ["argus_v3", "argus_v3_ik_clean"],
     "v8in": ["ink_8um_v8in"],
     "hecate": ["hecate_9_6um"]
+  },
+  "optional_verifier_models": {
+    "studio_softloss_20261023": {
+      "family": "deep_resunet_3d_studio",
+      "url": "https://github.com/priyankaranke/vesuvius-studio-multiscroll-cpt/releases/download/studio-softloss-20261023/studio-softloss-20261023-ema.safetensors",
+      "hf_repo": "paranke/vesuvius-studio-multiscroll-cpt-20261023",
+      "filename": "studio-softloss-20261023-ema.safetensors",
+      "revision": "eb704f3d88ad98b0d6b66eaf4f86a8a30bd0b162",
+      "sha256": "96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90",
+      "size_bytes": 893443724,
+      "license": "CC BY-NC 4.0",
+      "code_license": "MIT",
+      "input_depth": 16,
+      "patch_size": 128,
+      "core_size": 96,
+      "stride": 48,
+      "clip_max": 200,
+      "native_spacing_um": 9.0,
+      "trained_on_pherc0841": true,
+      "exclude_from_cross_scroll_v2": true,
+      "notes": "4th independent family: DeepResidualUNet(deeper=False) (223.4M params, GroupNorm+SiLU+learned global 16-plane softmax) by Priyank Aranke (28 Oct 2026 PHerc0211 First Letters winning model). Trained on PHerc0841 so strictly excluded from cross_scroll_v2 PHerc0841 scoring; enabled for Step 3B deep verification on unseen prize scrolls."
+    }
   }
 }

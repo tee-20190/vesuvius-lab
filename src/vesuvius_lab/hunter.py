@@ -36,24 +36,39 @@ def papyrus_continuity_mask(
     ct_mid: np.ndarray,
     valid: np.ndarray,
     *,
-    min_ct_floor: float = 25.0,
-    air_quantile: float = 0.12,
+    min_ct_floor: float = 60.0,
+    max_ct_cap: float = 85.0,
 ) -> np.ndarray:
     """Boolean mask selecting continuous papyrus (suppressing empty CT air voids and cracks).
 
-    Uses a conservative threshold combining an absolute CT floor with a smoothed local CT
-    intensity check so dark holes between fibers do not register as ink-bearing papyrus.
+    Accepts either a 2D ``[H, W]`` middle CT slice or a 3D ``[Z_slab, H, W]`` central slab (taking
+    ``max_z`` so a slightly depth-offset sheet still registers as intact papyrus). Anchors the
+    adaptive threshold to the papyrus mode (median / upper-quartile) with a bimodal air-valley
+    floor (default ``60.0``, above ``30..60`` CT air and below ``80..220`` papyrus) so pieces with
+    ``>= 12%`` air never collapse the threshold into the air band.
     """
     ct = np.asarray(ct_mid, dtype=np.float32)
+    if ct.ndim == 3:
+        ct = ct.max(axis=0)
+    if ct.ndim != 2:
+        raise ValueError(f"ct_mid must be 2D or 3D [Z, H, W], got shape {ct.shape}")
     val = np.asarray(valid, dtype=bool)
+    if ct.shape != val.shape:
+        raise ValueError(f"ct_mid shape {ct.shape} != valid shape {val.shape}")
     if not val.any():
         return np.zeros_like(val, dtype=bool)
     smooth = ndimage.uniform_filter(np.where(val, ct, 0.0), size=9, mode="constant")
     weight = ndimage.uniform_filter(val.astype(np.float32), size=9, mode="constant")
     local_ct = np.divide(smooth, weight, out=np.zeros_like(smooth), where=weight > 1e-4)
     vals = local_ct[val]
-    # Never push the threshold above 85 (papyrus is typically 90..220; air is 0..45)
-    adaptive = min(85.0, max(min_ct_floor, float(np.quantile(vals, air_quantile)) * 0.65))
+    floor = float(min_ct_floor)
+    cap = max(floor, float(max_ct_cap))
+    q50 = float(np.quantile(vals, 0.50))
+    if q50 >= floor:
+        anchor = q50 * 0.60
+    else:
+        anchor = float(np.quantile(vals, 0.75)) * 0.55
+    adaptive = min(cap, max(floor, anchor))
     return val & (local_ct >= adaptive)
 
 
@@ -203,6 +218,8 @@ class CandidateWindow:
     stroke_coherence: float
     stroke_components: int
     family_means: dict[str, float]
+    actual_area_cm2: float = 0.0
+    clamped_to_piece: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -235,9 +252,12 @@ def rank_piece_candidates(
     margin = cons["polarity_margin"]
     mask = np.asarray(papyrus_mask, dtype=bool)
     h, w = mask.shape
-    win = min(physical_window_px(target_area_cm2, pixel_size_um), h, w)
+    ideal_win = physical_window_px(target_area_cm2, pixel_size_um)
+    win = min(ideal_win, h, w)
     if win < 64:
         return []
+    clamped_to_piece = win < ideal_win
+    actual_area_cm2 = round(float((win * float(pixel_size_um) * 1e-4) ** 2), 4)
     stride = max(32, round(win * stride_frac))
 
     ys = list(range(0, max(1, h - win + 1), stride))
@@ -311,6 +331,8 @@ def rank_piece_candidates(
                     stroke_coherence=coherence,
                     stroke_components=n_comp,
                     family_means=fam_means,
+                    actual_area_cm2=actual_area_cm2,
+                    clamped_to_piece=clamped_to_piece,
                 )
             )
 
@@ -333,6 +355,70 @@ def rank_piece_candidates(
         if not overlaps:
             kept.append(cand)
     return kept
+
+
+def _base_face_label(face: str) -> str:
+    """Strip ``@dz...`` suffix so ``+n@dz-2`` and ``+n@dz+0`` share one physical face key."""
+    return str(face).split("@", 1)[0]
+
+
+def deduplicate_candidates_across_shifts(
+    candidates: list[dict[str, Any]],
+    *,
+    overlap_threshold: float = 0.35,
+) -> list[dict[str, Any]]:
+    """NMS across depth shifts and window scales on the same ``(unit, piece, base_face)``.
+
+    Uses intersection-over-smaller-area (``inter / min(area_a, area_b)``) so a ``1 cm^2`` hit
+    sitting inside the same ``4 cm^2`` spot (or identical spots at ``dz=-2, 0, +2``) collapses to
+    its single highest-scoring representative instead of flooding Top-N exports.
+    """
+    ordered = sorted(candidates, key=lambda c: -float(c["score"]))
+    kept: list[dict[str, Any]] = []
+    merged_counts: list[int] = []
+    for cand in ordered:
+        key = (
+            str(cand.get("unit", "")),
+            str(cand["piece"]),
+            _base_face_label(str(cand["face"])),
+        )
+        cy0, cx0, csz = int(cand["y0"]), int(cand["x0"]), int(cand["size_px"])
+        c_area = max(1, csz * csz)
+        matched_idx: int | None = None
+        for idx, prev in enumerate(kept):
+            pkey = (
+                str(prev.get("unit", "")),
+                str(prev["piece"]),
+                _base_face_label(str(prev["face"])),
+            )
+            if pkey != key:
+                continue
+            py0, px0, psz = int(prev["y0"]), int(prev["x0"]), int(prev["size_px"])
+            iy0, ix0 = max(cy0, py0), max(cx0, px0)
+            iy1, ix1 = min(cy0 + csz, py0 + psz), min(cx0 + csz, px0 + psz)
+            inter = max(0, iy1 - iy0) * max(0, ix1 - ix0)
+            denom = min(c_area, max(1, psz * psz))
+            if inter / denom > overlap_threshold:
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            kept.append(dict(cand))
+            merged_counts.append(1)
+        else:
+            merged_counts[matched_idx] += 1
+    for item, count in zip(kept, merged_counts):
+        item["merged_variants"] = count
+    return kept
+
+
+def candidate_strip_panel_order(
+    family_names: list[str] | tuple[str, ...], *, has_opposite: bool = True
+) -> list[str]:
+    """Exact left-to-right column labels produced by :func:`save_candidate_strip`."""
+    cols = ["ct_mid", *sorted(family_names), "directional_consensus"]
+    if has_opposite:
+        cols.append("opposite_mean")
+    return cols
 
 
 # ------------------------------------------------------------------------------------------

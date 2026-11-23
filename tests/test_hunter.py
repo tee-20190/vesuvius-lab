@@ -32,6 +32,47 @@ def test_papyrus_continuity_mask_rejects_dark_ct_voids():
     assert mask[200, 200]
     assert not mask[80, 80]
 
+    # Regression (#8): >=12% CT air at intensity 45 must NEVER collapse threshold and leak air
+    ct_air_heavy = np.full((h, w), 145.0, dtype=np.float32)
+    ct_air_heavy[:, :80] = 45.0  # >30% air gap
+    mask2 = hunter.papyrus_continuity_mask(ct_air_heavy, valid)
+    assert mask2[128, 200]
+    assert not mask2[128, 30]
+
+    # Pure air slab (all CT=45) must reject every pixel
+    ct_pure_air = np.full((h, w), 45.0, dtype=np.float32)
+    assert not hunter.papyrus_continuity_mask(ct_pure_air, valid).any()
+
+    # 3D central slab [Z, H, W] takes max_z so a sheet shifted by 2 layers still passes
+    slab = np.full((6, h, w), 40.0, dtype=np.uint8)
+    slab[4, :, 100:] = 150
+    mask3 = hunter.papyrus_continuity_mask(slab, valid)
+    assert mask3[128, 180] and not mask3[128, 30]
+
+
+def test_deduplicate_candidates_across_shifts_and_scales_and_panel_order():
+    cands = [
+        {"unit": "u1", "piece": "p1", "face": "+n@dz-2", "y0": 100, "x0": 100, "size_px": 1000, "score": 68.0},
+        {"unit": "u1", "piece": "p1", "face": "+n@dz+0", "y0": 110, "x0": 110, "size_px": 1000, "score": 62.0},
+        {"unit": "u1", "piece": "p1", "face": "+n@dz+2", "y0": 200, "x0": 200, "size_px": 400, "score": 65.0},
+        # Opposite face at the same coordinates is distinct and kept!
+        {"unit": "u1", "piece": "p1", "face": "-n@dz+0", "y0": 100, "x0": 100, "size_px": 1000, "score": 40.0},
+        # Non-overlapping region on same piece/face is kept!
+        {"unit": "u1", "piece": "p1", "face": "+n@dz+0", "y0": 1500, "x0": 1500, "size_px": 400, "score": 55.0},
+    ]
+    deduped = hunter.deduplicate_candidates_across_shifts(cands, overlap_threshold=0.35)
+    assert len(deduped) == 3
+    assert deduped[0]["face"] == "+n@dz-2" and deduped[0]["merged_variants"] == 3
+    assert deduped[1]["y0"] == 1500
+    assert deduped[2]["face"] == "-n@dz+0"
+    assert hunter.candidate_strip_panel_order(["unet", "hecate"]) == [
+        "ct_mid",
+        "hecate",
+        "unet",
+        "directional_consensus",
+        "opposite_mean",
+    ]
+
 
 def test_consensus_crushes_single_family_air_void_artifact_and_symmetric_cracks():
     h, w = 128, 128
