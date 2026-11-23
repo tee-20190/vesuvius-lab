@@ -223,7 +223,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out-dir", type=Path, default=Path("/content/outputs"))
     p.add_argument("--run-id", default=None)
     p.add_argument("--prefetch-workers", type=int, default=8)
-    p.add_argument("--min-free-gb", type=float, default=10.0)
+    p.add_argument("--min-free-gb", type=float, default=15.0)
     p.add_argument("--synthetic", action="store_true", help="Use offline synthetic CT volume instead of S3")
     p.add_argument("--dry-run", action="store_true", help="Validate plan locally with zero PyTorch or S3")
     p.add_argument("--zip", action="store_true")
@@ -380,7 +380,9 @@ def _verify_v8in_parity(
     port_model = diverse_models.load_v8in(ckpt_path, device=device)
 
     # 1. Exact fp32 tile-forward activation parity on 4 real 24x64x64 CT tiles
-    sub24 = np.clip(stack_24, 0, 200).astype(np.uint8)
+    # Upstream ink8um/inference.py:read_stack clips CT to [0, clip_max=200] before predict_stack.
+    clip_max = int(cfg.get("clip_max", 200))
+    sub24 = np.clip(stack_24, 0, clip_max).astype(np.uint8)
     tiles_np = np.stack(
         [sub24[:, y : y + 64, x : x + 64] for y in (0, 64) for x in (0, 64)], axis=0
     ).astype(np.float32) / 255.0
@@ -392,8 +394,8 @@ def _verify_v8in_parity(
         up_tile, port_tile, max_abs_tol=1e-3, mean_abs_tol=2e-4, min_corr=0.9999
     )
 
-    # 2. Full sliding-window parity (upstream predict_stack expects HxWx24 uint8 & count-normalized blend!)
-    up_stack_hwd = np.ascontiguousarray(np.moveaxis(stack_24, 0, -1), dtype=np.uint8)
+    # 2. Full sliding-window parity (upstream predict_stack expects clipped HxWx24 uint8 & count norm!)
+    up_stack_hwd = np.ascontiguousarray(np.moveaxis(sub24, 0, -1), dtype=np.uint8)
     up_prob = up_inference.predict_stack(
         up_model, up_stack_hwd, reverse=False, stride=32, batch_size=16, num_workers=0
     )

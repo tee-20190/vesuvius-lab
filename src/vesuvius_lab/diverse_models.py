@@ -370,9 +370,9 @@ def studio_crop_tile(volume_zyx: np.ndarray, y: int, x: int, tile_size: int = 12
     pad_right = max(0, int(x) + int(tile_size) - w)
     if not (pad_top or pad_bot or pad_left or pad_right):
         return np.ascontiguousarray(tile)
-    # Use reflect padding (matching upstream inference.py); fall back to edge if slab < pad.
-    can_reflect = tile.shape[1] > max(pad_top, pad_bot) and tile.shape[2] > max(pad_left, pad_right)
-    mode = "reflect" if can_reflect else "edge"
+    # Match upstream inference.py unconditionally: NumPy reflect padding handles pad >= tile.shape
+    # cleanly for any non-empty spatial slice (down to length 1).
+    mode = "reflect" if (tile.shape[1] > 0 and tile.shape[2] > 0) else "constant"
     return np.ascontiguousarray(
         np.pad(tile, ((0, 0), (pad_top, pad_bot), (pad_left, pad_right)), mode=mode)
     )

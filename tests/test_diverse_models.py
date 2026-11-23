@@ -178,3 +178,28 @@ def test_v8in_coverage_mask_has_zero_border_erosion_and_matches_opencv_ellipse()
     assert len(dm.v8in_tile_positions(cov, tile_size=64, stride=32)) == len(
         dm.v8in_tile_positions(valid, tile_size=64, stride=32)
     )
+
+
+def test_studio_crop_tile_matches_upstream_reflect_when_pad_ge_tile_size():
+    """Regression (#107/#109): border tiles with pad >= tile.shape (e.g. y=144 on 192x192) must reflect."""
+    rng = np.random.default_rng(17)
+    vol = rng.integers(10, 200, size=(16, 192, 192), dtype=np.uint8)
+    for y in (0, 48, 96, 144):
+        for x in (0, 48, 96, 144):
+            yy, xx = y - 16, x - 16
+            raw = vol[:, max(0, yy) : min(192, yy + 128), max(0, xx) : min(192, xx + 128)]
+            pad = (
+                (0, 0),
+                (max(0, -yy), max(0, yy + 128 - 192)),
+                (max(0, -xx), max(0, xx + 128 - 192)),
+            )
+            expected = np.pad(raw, pad, mode="reflect") if any(a or b for a, b in pad) else raw
+            got = dm.studio_crop_tile(vol, yy, xx, tile_size=128)
+            np.testing.assert_array_equal(got, expected)
+
+    # Also verify pad > tile.shape down to degenerate spatial size 1 and 2
+    for sz in (1, 2, 16):
+        small = rng.integers(0, 200, size=(16, sz, sz), dtype=np.uint8)
+        got_s = dm.studio_crop_tile(small, -16, -16, tile_size=128)
+        exp_s = np.pad(small, ((0, 0), (16, 112 - sz), (16, 112 - sz)), mode="reflect")
+        np.testing.assert_array_equal(got_s, exp_s)

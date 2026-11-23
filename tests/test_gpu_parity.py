@@ -43,6 +43,7 @@ def test_gpu_parity_dry_run_validates_pins_without_torch(
     code = parity_runner.main(["--scroll", "PHerc0846A", "--dry-run"])
     assert code == 0
     assert "torch" not in sys.modules
+    assert parity_runner.parse_args([]).min_free_gb >= 15.0
     plan = json.loads(capsys.readouterr().out)
     assert plan["zero_labels_used"] is True
     assert plan["target"]["sample_id"] == "PHerc0846A"
@@ -171,6 +172,7 @@ def test_upstream_predict_adapter_contracts_match_pinned_hf_apis(
         "import numpy as np\n"
         "def predict_stack(model, stack, *, reverse=False, stride=32, batch_size=16, num_workers=0):\n"
         "    assert stack.ndim == 3 and stack.shape[2] == 24 and stack.dtype == np.uint8\n"
+        "    assert int(stack.max()) <= 200, f'Expected [0, 200]-clipped stack, got max={stack.max()}'\n"
         "    return np.full(stack.shape[:2], 0.42, dtype=np.float32)\n",
         encoding="utf-8",
     )
@@ -245,6 +247,7 @@ def test_upstream_predict_adapter_contracts_match_pinned_hf_apis(
     )
 
     stack_24 = np.full((24, 128, 128), 110, dtype=np.uint8)
+    stack_24[:, :16, :16] = 245  # verify v8in upstream parity clips [0, 200] matching read_stack!
     valid_2d = np.ones((128, 128), dtype=bool)
     spec = {"hf_repo": "mock/repo", "revision": "deadbeef"}
     hc = parity_runner._verify_hecate_parity(spec, tmp_path / "h.pth", stack_24, valid_2d, tmp_path, "cpu")
