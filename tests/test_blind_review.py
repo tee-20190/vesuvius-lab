@@ -1,4 +1,4 @@
-"""Blinded bundle isolation, strict 1-to-1 verdict validation, the v5 reader rule and run custody."""
+"""Blinded bundle isolation, strict 1-to-1 verdict validation, the v5/v6 reader rule and run custody."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ from vesuvius_lab import blind_review as br
 from vesuvius_lab import cli, stage1
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v5"
+STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v6"
+V5_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v5"
 V4_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v4"
 
 CRITERIA = {
@@ -44,11 +45,13 @@ def pixels_with_ink_top_left():
 
 
 MANIFEST, FREEZE = stage1.load_sealed(STAGE_DIR)
+V5_MANIFEST, V5_FREEZE = stage1.load_sealed(V5_DIR)
 BINDING = {k: FREEZE[k] for k in ("stage_id", "freeze_digest")}
 PRIMARY = MANIFEST["inference"]["primary_model"]
 
 
-def pixel_evidence(folder, written, commitment, signer, statement_sha256):
+def pixel_evidence(folder, written, commitment, signer, statement_sha256, freeze=FREEZE):
+    binding = {k: freeze[k] for k in ("stage_id", "freeze_digest")}
     score = {
         "reference": {"auc": 0.96, "blank_fraction_at_or_above_threshold": 0.0},
         "reference_reverse_auc": 0.5,
@@ -77,15 +80,15 @@ def pixel_evidence(folder, written, commitment, signer, statement_sha256):
     models = MANIFEST["inference"]["models"]
     air = {"cleared_px": 220000, "fraction_at_or_above_threshold": 0.01}
     metrics = {
-        **BINDING, "run_id": "run", "reference_precheck": ref, "pieces": [wind],
+        **binding, "run_id": "run", "reference_precheck": ref, "pieces": [wind],
         "scores": dict.fromkeys(models, score), "air_gap": {"pooled": dict.fromkeys(models, air)},
     }
     folder.mkdir(parents=True, exist_ok=True)
     path = stage1.write_json(folder / "metrics.json", metrics)
     payload = {
-        **BINDING,
+        **binding,
         "run_id": "run",
-        "expected_freeze_digest": FREEZE["freeze_digest"],
+        "expected_freeze_digest": freeze["freeze_digest"],
         "repo_head": "a" * 40,
         "expected_commit": "a" * 40,
         "metrics_sha256": br.sha256_file(path),
@@ -100,20 +103,27 @@ def pixel_evidence(folder, written, commitment, signer, statement_sha256):
     return stage1.write_json(folder / "run_receipt.json", stage1.sign_artifact(payload, signer))
 
 
-def issue(tmp_path, panels, entries, *, bundle_name="run_blinded_review.zip"):
-    """What the runner issues: bundle, key, commitment, the custody folder and a signed receipt."""
+def issue(tmp_path, panels, entries, *, bundle_name="run_blinded_review.zip", manifest=MANIFEST, freeze=FREEZE):
+    """What the runner issues: bundle, key, commitment, the custody folder and a signed receipt.
+
+    The key names the stage's localization scorer exactly as the runner writes it (none before v6).
+    """
+    binding = {k: freeze[k] for k in ("stage_id", "freeze_digest")}
+    scorer = manifest["blind_review"].get("localization_scorer")
     layout = br.custody_layout(tmp_path / "custody" / "run_CUSTODY", "run")
     layout["folder"].mkdir(parents=True, mode=0o700)
     public = stage1.create_run_signer(layout["signer"])
     path = tmp_path / bundle_name
-    written = br.write_bundle(path, panels, bundle_id="run", pixel_size_um=9.362, binding=BINDING, public_key=public)
+    written = br.write_bundle(path, panels, bundle_id="run", pixel_size_um=9.362, binding=binding, public_key=public)
     key_path, commitment_path = tmp_path / "run" / "blinded_key.json", tmp_path / "run_blinded_commitment.json"
-    commitment = br.write_key(key_path, commitment_path, bundle=written, entries=entries, extra={**BINDING, "run_id": "run"})
+    extra = {**binding, "run_id": "run", **({"localization_scorer": scorer} if scorer else {})}
+    commitment = br.write_key(key_path, commitment_path, bundle=written, entries=entries, extra=extra)
     shutil.copyfile(key_path, layout["key"])
     shutil.copyfile(commitment_path, layout["commitment"])
     statement = br.write_custody_statement(layout, run_id="run", bundle=written, signer=layout["signer"])
-    pixel = pixel_evidence(key_path.parent, written, commitment, layout["signer"], statement["statement_sha256"])
+    pixel = pixel_evidence(key_path.parent, written, commitment, layout["signer"], statement["statement_sha256"], freeze)
     return {
+        "manifest": manifest, "freeze": freeze, "binding": binding,
         "pixel": pixel, "signer": layout["signer"], "public": public, "path": path, "sha256": written["sha256"],
         "key": layout["key"], "commitment": layout["commitment"], "run_key": key_path, "dir": tmp_path,
         "custody": layout["folder"], "layout": layout, "statement_sha256": statement["statement_sha256"],
@@ -143,7 +153,7 @@ def good_verdict(bundle):
     return {
         "bundle_sha256": bundle["sha256"],
         "independent": True,
-        "stage_binding_sha256": br.canonical_sha256(BINDING),
+        "stage_binding_sha256": br.canonical_sha256(bundle.get("binding", BINDING)),
         "reviewer": "reader-b",
         "panels": [
             {"panel_id": pid, "score": score, "stroke_regions_norm_xyxy": TIGHT if score else [], "notes": ""}
@@ -179,7 +189,7 @@ def commit_readers(bundle, verdict=None, readers=("reader-a", "reader-b"), *, se
 
 def decide(bundle, paths, *, freeze=None, anchor=ANCHOR, pixel=None):
     return br.unseal_and_score(
-        bundle["path"], paths, MANIFEST, freeze or FREEZE, pixel or bundle["pixel"],
+        bundle["path"], paths, bundle["manifest"], freeze or bundle["freeze"], pixel or bundle["pixel"],
         custody=bundle["custody"], anchor=anchor,
     )
 
@@ -596,7 +606,7 @@ def test_single_class_labels_never_localize_and_over_area_still_fails(kind, abse
 def test_the_displacement_rank_is_computed_only_for_called_localized_kinds(monkeypatch):
     calls = []
     real = br.displacement_rank
-    monkeypatch.setattr(br, "displacement_rank", lambda *a: calls.append(1) or real(*a))
+    monkeypatch.setattr(br, "displacement_rank", lambda *a, **k: calls.append(1) or real(*a, **k))
     grid = pixels_with_ink_top_left()
     key = {"panels": [{"panel_id": str(i), "panel_type": kind, "label_pixels": grid}
                       for i, kind in enumerate(("candidate", "known_text_positive", "blank_papyrus", "candidate"))]}
@@ -616,6 +626,208 @@ def test_v4_criteria_still_score_v4_keys_unchanged():
     key = {"panels": [{"panel_id": "a", "panel_type": "candidate", "label_pixels": v4_grid}]}
     vote = {"reviewer": "r", "panels": [{"panel_id": "a", "score": 3, "stroke_regions_norm_xyxy": [[0.05, 0.05, 0.45, 0.32]]}]}
     assert br.score_verdict(key, vote, criteria)["panels"][0]["localized"] is True
+
+
+# ---------------------------------------------------------------- the v6 translation-robust rank
+
+V6 = {"localization_scorer": br.ALIGNMENT_SCORER}
+ALPHA = BOUNDS["max_displacement_p"]
+
+
+def test_v6_keeps_every_v5_reader_threshold():
+    assert MANIFEST["blind_review"]["reader_criteria"] == V5_MANIFEST["blind_review"]["reader_criteria"]
+    assert MANIFEST["blind_review"]["localization_scorer"] == br.ALIGNMENT_SCORER
+    assert "localization_scorer" not in V5_MANIFEST["blind_review"]
+
+
+def score_field(marked, ink, negative):
+    """S(d) = tp(d) * N - fp(d) * I for every toroidal offset d, by np.roll and Python integers (no FFT)."""
+    ink_total, negative_total = int(ink.sum()), int(negative.sum())
+    h, w = marked.shape
+    field = np.zeros((h, w), dtype=object)
+    for dy in range(h):
+        for dx in range(w):
+            moved = np.roll(marked, (dy, dx), axis=(0, 1))
+            field[dy, dx] = int(ink[moved].sum()) * negative_total - int(negative[moved].sum()) * ink_total
+    return field
+
+
+def direct_counts(field, radius):
+    """(raw, robust) counts from an explicit sorted list of the (2r + 1)^2 wrapped neighbourhood scores."""
+    h, w = field.shape
+    near = sorted(field[dy % h, dx % w] for dy in range(-radius, radius + 1) for dx in range(-radius, radius + 1))
+    limit = min(field[0, 0], near[len(near) // 2])
+    return int(np.count_nonzero(field >= field[0, 0])), int(np.count_nonzero(field >= limit))
+
+
+def test_the_alignment_radius_is_the_rounded_256th_of_the_short_side():
+    sizes = {(1024, 1024): 4, (64, 64): 0, (127, 4000): 0, (128, 128): 1, (384, 640): 2, (1023, 2000): 4,
+             (1152, 1152): 5, (260, 513): 1}
+    assert {s: br.alignment_radius(s) for s in sizes} == sizes
+    assert br.alignment_radius((MANIFEST["blind_review"]["panel_px"],) * 2) == 4
+
+
+@pytest.mark.parametrize("shape", [(7, 13), (12, 20), (9, 9), (16, 5)])
+def test_the_robust_rank_matches_direct_enumeration_on_weighted_translated_arrays(shape):
+    rng = np.random.default_rng(sum(shape))
+    h, w = shape
+    for _ in range(4):
+        boxes = [[x, y, x + rng.uniform(0.15, 0.5), y + rng.uniform(0.15, 0.5)] for x, y in rng.uniform(0, 0.6, size=(2, 2))]
+        marked = br.box_union(boxes, shape)
+        shift = tuple(int(v) for v in rng.integers(-2, 3, size=2))
+        weights = rng.integers(1, 4, size=shape)
+        ink = np.roll(marked, shift, axis=(0, 1)) * weights + (rng.random(shape) < 0.1) * rng.integers(1, 3, size=shape)
+        negative = (ink == 0) * rng.integers(1, 3, size=shape)
+        if not marked.any() or not negative.any():
+            continue
+        field = score_field(marked, ink, negative)
+        for radius in (0, 1, 2, 3, max(shape)):  # the largest wraps the neighbourhood around the torus
+            rank = br.displacement_rank(marked, ink, negative, robust=True, radius=radius)
+            raw, robust = direct_counts(field, radius)
+            assert (rank["at_least_as_informed"], rank["robust_at_least_as_informed"]) == (raw, robust), radius
+            assert rank["robust_displacement_p"] == robust / (h * w) and rank["displacement_p"] == raw / (h * w)
+            assert rank["alignment_radius"] == radius and robust >= raw
+        assert br.displacement_rank(marked, ink, negative, robust=True)["alignment_radius"] == 0
+        # radius 0 is the raw identity rank
+        zero = br.displacement_rank(marked, ink, negative, robust=True, radius=0)
+        assert zero["robust_at_least_as_informed"] == zero["at_least_as_informed"]
+
+
+def test_the_robust_rank_is_exact_at_the_native_panel_size():
+    """1024 px, r = 4: sparse weighted ink 3 px below and 2 px left of the boxes; the field is accumulated
+    directly, one np.roll of the union per ink pixel, without any FFT."""
+    h = w = 1024
+    rng = np.random.default_rng(1024)
+    boxes = [[0.10, 0.20, 0.30, 0.26], [0.55, 0.60, 0.80, 0.64]]
+    marked = br.box_union(boxes, (h, w))
+    ys, xs = np.nonzero(np.roll(marked, (3, -2), axis=(0, 1)))
+    pick = rng.choice(ys.size, 80, replace=False)
+    ink = np.zeros((h, w), dtype=np.int64)
+    ink[ys[pick], xs[pick]] = rng.integers(1, 4, size=80)
+    ink[rng.integers(0, h, 16), rng.integers(0, w, 16)] += 1  # stray ink anywhere
+    labelled = ink > 0
+    negative = (~labelled).astype(np.int64)
+    ink_total, negative_total, area = int(ink.sum()), int(negative.sum()), int(marked.sum())
+    # flipped[k] = marked[-k]; the union moved by d covers ink pixel p iff flipped[d - p]
+    flipped = np.roll(marked[::-1, ::-1], 1, axis=(0, 1))
+    tp = np.zeros((h, w), dtype=np.int64)
+    covered = np.zeros((h, w), dtype=np.int64)
+    for y, x in zip(*np.nonzero(labelled), strict=True):
+        moved = np.roll(flipped, (y, x), axis=(0, 1))
+        tp += moved * ink[y, x]
+        covered += moved
+    field = tp * negative_total - (area - covered) * ink_total
+    near = np.sort(np.array([field[dy % h, dx % w] for dy in range(-4, 5) for dx in range(-4, 5)]))
+    limit = min(int(field[0, 0]), int(near[40]))
+    rank = br.displacement_rank(marked, ink, negative, robust=True)
+    assert rank["alignment_radius"] == 4
+    assert rank["at_least_as_informed"] == int(np.count_nonzero(field >= field[0, 0]))
+    assert rank["robust_at_least_as_informed"] == int(np.count_nonzero(field >= limit))
+    # the true placement is 3.6 px away: an honest reader still passes the robust rank
+    assert rank["robust_displacement_p"] <= ALPHA and rank["displacement_p"] <= ALPHA
+
+
+EIGHTH_STRIPES = [[0, i / 8, 1, (i + 1) / 8] for i in range(0, 8, 2)]  # the fixed v4_stripes control
+
+
+def eighth_stripe_labels(seed):
+    """Native-size weighted labels, denser inside the stripes, so the identity is the best vertical phase."""
+    h = w = 1024
+    rng = np.random.default_rng(seed)
+    marked = br.box_union(EIGHTH_STRIPES, (h, w))
+    ink = (rng.random((h, w)) < np.where(marked, 0.3, 0.1)) * rng.integers(1, 3, size=(h, w))
+    negative = (ink == 0) * rng.integers(1, 3, size=(h, w))
+    blank = (ink == 0) & (rng.random((h, w)) < 0.5)
+    return marked, ink, blank, negative
+
+
+def test_native_eighth_stripes_pass_the_raw_rank_but_never_the_robust_one():
+    """Four full-width boxes one eighth of the panel tall score the same at every horizontal offset and
+    repeat every 256 rows, so the raw rank is 1/256 whenever the identity is the best phase. The robust
+    rank needs five of the nine nearby phases, all tied across the 1024 columns: at least 5/256."""
+    for seed in (0, 1):
+        marked, ink, _, negative = eighth_stripe_labels(seed)
+        rows = marked[:, 0]
+        assert (marked == rows[:, None]).all()
+        ink_rows, negative_rows = ink.sum(axis=1), negative.sum(axis=1)
+        ink_total, negative_total = int(ink.sum()), int(negative.sum())
+        phase = np.array([int(ink_rows[np.roll(rows, dy)].sum()) * negative_total
+                          - int(negative_rows[np.roll(rows, dy)].sum()) * ink_total for dy in range(1024)])
+        median = int(np.sort(phase[np.arange(-4, 5) % 1024])[4])  # the 81 scores are the nine phases x 9
+        rank = br.displacement_rank(marked, ink, negative, robust=True)
+        assert rank["at_least_as_informed"] == 1024 * int(np.count_nonzero(phase >= phase[0])) == 4 * 1024
+        assert rank["robust_at_least_as_informed"] == 1024 * int(np.count_nonzero(phase >= min(phase[0], median)))
+        assert rank["displacement_p"] == 1 / 256 <= ALPHA < 5 / 256 <= rank["robust_displacement_p"]
+
+
+def stripe_vote_and_key(scorer):
+    _, ink, blank, negative = eighth_stripe_labels(0)
+    key = {"panels": [{"panel_id": "s", "panel_type": "candidate", "label_pixels": br.encode_label_pixels(ink, blank, negative)}]}
+    if scorer:
+        key["localization_scorer"] = scorer
+    vote = {"reviewer": "r", "panels": [{"panel_id": "s", "score": 3, "stroke_regions_norm_xyxy": EIGHTH_STRIPES}]}
+    return key, vote
+
+
+def test_v5_keys_replay_the_raw_rank_and_v6_keys_gate_on_the_robust_rank():
+    v5_key, vote = stripe_vote_and_key(None)
+    v5 = br.score_verdict(v5_key, vote, V5_CRITERIA)
+    loc = v5["panels"][0]["localization"]
+    # v5 replay: raw identity rank only, the same fields as before, and the stripes localize
+    assert "localization_scorer" not in v5 and not any(k.startswith(("robust", "alignment")) for k in loc)
+    assert loc["displacement_p"] == 1 / 256 and v5["panels"][0]["localized"] is True
+    assert loc["ink_recall"] >= BOUNDS["min_ink_recall"] and loc["informedness"] >= BOUNDS["min_informedness"]
+    v6_key, vote = stripe_vote_and_key(br.ALIGNMENT_SCORER)
+    v6 = br.score_verdict(v6_key, vote, V5_CRITERIA)
+    robust = v6["panels"][0]["localization"]
+    assert v6["localization_scorer"] == br.ALIGNMENT_SCORER and v6["panels"][0]["localized"] is False
+    assert {k: v for k, v in robust.items() if k in loc} == loc  # the raw diagnostics are reported unchanged
+    assert robust["alignment_radius"] == 4 and robust["robust_displacement_p"] >= 5 / 256
+    assert robust["robust_at_least_as_informed"] == robust["robust_displacement_p"] * 1024**2
+
+
+def test_unknown_scorers_are_refused_everywhere():
+    key, vote = stripe_vote_and_key("translation_robust_displacement_rank_v7")
+    with pytest.raises(br.VerdictError, match="unknown localization scorer"):
+        br.score_verdict(key, vote, V5_CRITERIA)
+    with pytest.raises(ValueError, match="unknown localization scorer"):
+        br.write_key(Path("unused.json"), Path("unused_commitment.json"), bundle={"manifest": {"panels": []}},
+                     entries=[], extra={"localization_scorer": "raw"})
+
+
+def issue_six(tmp_path, **stage):
+    rng = np.random.default_rng(0)
+    ids = [f"{i:016x}" for i in (11, 7, 300, 42, 5, 9001)]
+    panels = [(pid, rng.integers(0, 255, size=(64, 64), dtype=np.uint8)) for pid in ids]
+    entries = [{"panel_id": pid, "panel_type": kind, "model": PRIMARY,
+                "label_pixels": pixels_with_ink_top_left() if kind in ("candidate", "known_text_positive") else None}
+               for pid, kind in zip(ids, TYPES)]
+    return {**issue(tmp_path, panels, entries, **stage), "ids": ids, "panels": panels}
+
+
+def test_a_v5_run_replays_raw_through_the_full_unseal_path(tmp_path):
+    b = issue_six(tmp_path, manifest=V5_MANIFEST, freeze=V5_FREEZE)
+    assert "localization_scorer" not in json.loads(b["key"].read_bytes())
+    decision = decide(b, commit_readers(b))
+    assert decision["schema"] == br.DECISION_SCHEMA == "stage1-advance-v5" and "localization_scorer" not in decision
+    assert decision["stage_id"] == V5_FREEZE["stage_id"] and decision["advance"] is True
+    for reader in decision["readers"].values():
+        for row in reader["by_model"][PRIMARY]["panels"]:
+            assert not any(k.startswith(("robust", "alignment")) for k in row.get("localization", {}))
+
+
+@pytest.mark.parametrize("stage", ["v6_key_without_scorer", "v5_key_with_scorer"])
+def test_unsealing_refuses_a_key_scored_under_another_version(tmp_path, stage):
+    if stage == "v6_key_without_scorer":
+        b = issue_six(tmp_path, manifest={**MANIFEST, "blind_review": V5_MANIFEST["blind_review"]})
+        b["manifest"] = MANIFEST
+    else:
+        b = issue_six(tmp_path, manifest=MANIFEST, freeze=V5_FREEZE)
+        b["manifest"] = V5_MANIFEST
+    readers = commit_readers(b)
+    with pytest.raises(br.VerdictError, match="localization scorer is not the one this stage sealed"):
+        decide(b, readers)
+    assert not (ledger(b) / br.DECISION_NAME).exists()
 
 
 def test_scoring_applies_the_predeclared_reader_criteria(bundle):
@@ -740,7 +952,8 @@ def test_advance_needs_exactly_the_sealed_declared_roster(bundle):
     assert not (ledger(bundle) / br.ANCHOR_NAME).exists() and not (ledger(bundle) / br.DECISION_NAME).exists()
     decision = decide(bundle, [b, a])
     assert decision["declared_readers"] == ["reader-a", "reader-b"] and decision["advance"] is True
-    assert decision["schema"] == "stage1-advance-v5" and decision["external_anchor"] == ANCHOR
+    assert decision["schema"] == "stage1-advance-v6" and decision["external_anchor"] == ANCHOR
+    assert decision["localization_scorer"] == br.ALIGNMENT_SCORER
     assert decision["custody_statement_sha256"] == bundle["statement_sha256"]
     assert decision["pre_unseal_statement_sha256"] == br.sha256_file(ledger(bundle) / br.PRE_UNSEAL_NAME)
     assert (ledger(bundle) / br.DECISION_NAME).read_bytes() == br.decision_bytes(decision)
@@ -1139,7 +1352,13 @@ def test_cli_refuses_to_unseal_under_an_older_protocol(bundle, capsys):
         "stage1-advance", str(bundle["path"]), *map(str, readers), "--custody", str(bundle["custody"]),
         "--stage-dir", str(V4_DIR), "--pixel-receipt", str(bundle["pixel"]), "--anchor", ANCHOR,
     ])
-    assert code == 2 and "v5 review protocol" in capsys.readouterr().err
+    assert code == 2 and "v6 review protocol" in capsys.readouterr().err
+    code = cli.main([  # the rejected v5 seal cannot reach a live decision either
+        "stage1-advance", str(bundle["path"]), *map(str, readers), "--custody", str(bundle["custody"]),
+        "--stage-dir", str(V5_DIR), "--pixel-receipt", str(bundle["pixel"]), "--anchor", ANCHOR,
+    ])
+    assert code == 2 and "v6 review protocol" in capsys.readouterr().err
+    assert not (ledger(bundle) / br.ANCHOR_NAME).exists()
 
 
 @pytest.mark.parametrize(

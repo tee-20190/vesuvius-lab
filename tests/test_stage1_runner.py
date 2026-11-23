@@ -26,7 +26,7 @@ from vesuvius_lab import benchmark, stage1, tifxyz
 from vesuvius_lab import ct_sampling as cs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v5"
+STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v6"
 SAMPLE, VOLUME = "PHerc0139", "20250728140407"
 
 
@@ -86,7 +86,7 @@ def test_dry_run_verifies_the_seal_and_lists_what_is_missing(runner, capsys):
     assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert (
-        report["stage_id"] == "stage1_herculex_pherc0139_w040_v5"
+        report["stage_id"] == "stage1_herculex_pherc0139_w040_v6"
         and len(report["freeze_digest"]) == 64
     )
     assert report["single_checkout_verified"] is True and len(report["code_sha256"]) == 18
@@ -279,10 +279,10 @@ def test_incomplete_export_returns_failure_and_names_closed_parts_and_originals(
 
 def test_historical_seals_and_other_reader_instructions_are_not_admissible(runner, capsys, monkeypatch):
     for old in ("herculex_pherc0139_w040_v1", "herculex_pherc0139_w040_v2", "herculex_pherc0139_w040_v3",
-                "herculex_pherc0139_w040_v4"):
+                "herculex_pherc0139_w040_v4", "herculex_pherc0139_w040_v5"):
         assert runner.main(["--stage-dir", str(REPO_ROOT / "configs" / "stage1" / old), "--dry-run"]) == 0
         report = json.loads(capsys.readouterr().out)
-        assert "execution requires the v5 review protocol" in report["not_admissible_because"]
+        assert "execution requires the v6 review protocol" in report["not_admissible_because"]
     monkeypatch.setattr(runner.blind_review, "INSTRUCTIONS", runner.blind_review.INSTRUCTIONS + "\nBox everything.\n")
     assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -1055,6 +1055,7 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
     listing = json.dumps(bundle["manifest"])
     assert RUN_ID not in listing and SAMPLE not in listing and "piece-" not in listing
     key = read_json(run_dir / "blinded_key.json")
+    assert key["localization_scorer"] == runner.blind_review.ALIGNMENT_SCORER == small["blind_review"]["localization_scorer"]
     kinds = {entry["panel_id"]: entry["panel_type"] for entry in key["panels"]}
     # Mask shape must not name a panel's kind. Fitted panels are whole tiles inside the rendered region;
     # of each reference kind, two windows per model are whole and one carries an air-gap panel's mask.
@@ -1127,7 +1128,10 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
         # every labelled panel carries the presumptive-negative map, and frame boxes are never specific
         for row in primary["panels"]:
             if row["panel_type"] in text:
-                assert row["localization"]["presumptive_negative_px"] > 0 and row["localization"]["displacement_p"] == 1.0
+                loc = row["localization"]
+                assert loc["presumptive_negative_px"] > 0 and loc["displacement_p"] == loc["robust_displacement_p"] == 1.0
+                assert loc["alignment_radius"] == runner.blind_review.alignment_radius((small["blind_review"]["panel_px"],) * 2)
+    assert scored["schema"] == "stage1-advance-v6" and scored["localization_scorer"] == key["localization_scorer"]
 
     # Custody: one folder outside the outputs with the only signer, the key and commitment copies and
     # the signed issuance statement; the ZIP carries everything but the signer.

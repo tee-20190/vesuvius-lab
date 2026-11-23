@@ -100,7 +100,7 @@ def validate_manifest(manifest: Any) -> None:
     """Structural and arithmetic checks every consumer relies on. Raises :class:`Stage1Error`."""
     _require(isinstance(manifest, dict), "manifest must be a JSON object")
     _require(
-        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2, 3, 4, 5),
+        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2, 3, 4, 5, 6),
         "unsupported Stage 1 manifest format",
     )
     missing = [key for key in _REQUIRED if key not in manifest]
@@ -249,6 +249,9 @@ def validate_manifest(manifest: Any) -> None:
 V5_LOCALIZATION_KEYS = {"min_ink_recall", "min_informedness", "max_displacement_p", "max_box_union_area"}
 V5_NULL = "toroidal_display_pixel_displacements_of_the_same_union"
 V5_NEGATIVES = "eligible_displayed_pixels_without_any_ink_label"
+# v6: the displacement rule is gated on the translation-robust rank of the same score field.
+V6_LOCALIZATION_SCORER = "translation_robust_displacement_rank_v6"
+V6_ALIGNMENT_KEYS = ("radius", "neighbourhood", "threshold", "rank", "gate", "reported")
 
 
 def _validate_localization_review(manifest: dict[str, Any]) -> None:
@@ -258,19 +261,19 @@ def _validate_localization_review(manifest: dict[str, Any]) -> None:
     if manifest["manifest_format"] >= 4:
         _require(review.get("localization_footprint") == "half_open_display_pixel_centres",
                  "v4 and later require the exact display-pixel footprint")
-    if manifest["manifest_format"] == 5:
+    if manifest["manifest_format"] >= 5:
         _require(set(loc) == V5_LOCALIZATION_KEYS,
-                 "v5 localization names exactly recall, informedness, displacement rank and the area cap")
+                 "v5 and later localization names exactly recall, informedness, displacement rank and the area cap")
         _require(
             0 < loc["min_ink_recall"] <= 1
             and 0 < loc["min_informedness"] <= 1
             and 0 < loc["max_displacement_p"] < 1
             and 0 < loc["max_box_union_area"] < 1,
-            "invalid v5 localization thresholds",
+            "invalid v5 or later localization thresholds",
         )
         _require(
             review.get("localization_null") == V5_NULL and review.get("localization_negatives") == V5_NEGATIVES,
-            "v5 names its displacement null and its presumptive negatives",
+            "v5 and later name their displacement null and their presumptive negatives",
         )
     else:
         area_threshold = "recall_per_area_gt" if manifest["manifest_format"] == 4 else "min_recall_per_area"
@@ -284,6 +287,18 @@ def _validate_localization_review(manifest: dict[str, Any]) -> None:
             and loc[area_threshold] > 1 / loc["max_box_union_area"] >= 1,
             "invalid localization thresholds (recall per area must exceed one over the area cap)",
         )
+    if manifest["manifest_format"] >= 6:
+        alignment = review.get("localization_alignment")
+        _require(
+            review.get("localization_scorer") == V6_LOCALIZATION_SCORER
+            and isinstance(alignment, dict)
+            and set(alignment) == set(V6_ALIGNMENT_KEYS)
+            and all(isinstance(alignment[k], str) and alignment[k].strip() for k in V6_ALIGNMENT_KEYS),
+            "v6 names its translation-robust localization scorer and declares its alignment rule",
+        )
+    else:
+        _require("localization_scorer" not in review and "localization_alignment" not in review,
+                 "only v6 and later declare a translation-robust localization scorer")
     agg = review["reader_criteria"]["localization_aggregation"]
     _require(
         all(type(agg.get(k)) is int for k in ("share_numerator", "share_denominator", "tolerated_failures"))
@@ -302,13 +317,13 @@ def _validate_localization_review(manifest: dict[str, Any]) -> None:
         "the masked known-text donor guard must keep supervised ink and blank shown",
     )
     _require(bool(_HEX64.fullmatch(str(review.get("instructions_sha256")))), "blind_review.instructions_sha256 must be 64 hex")
-    if manifest["manifest_format"] == 5:
+    if manifest["manifest_format"] >= 5:
         anchor = review.get("external_anchor")
         _require(
             isinstance(anchor, dict)
             and all(isinstance(anchor.get(k), str) and anchor[k].strip()
                     for k in ("issuance", "pre_unseal", "channel", "auditor_checks", "limits")),
-            "v5 declares its external anchor procedure before the run",
+            "v5 and later declare their external anchor procedure before the run",
         )
 
 
@@ -351,6 +366,9 @@ def _seal_summary(manifest: dict[str, Any]) -> dict[str, Any]:
             summary["reader_localization"]["null"] = review["localization_null"]
             summary["reader_localization"]["negatives"] = review["localization_negatives"]
             summary["external_anchor_channel"] = review["external_anchor"]["channel"]
+        if manifest["manifest_format"] >= 6:
+            summary["reader_localization"]["scorer"] = review["localization_scorer"]
+            summary["reader_localization"]["alignment"] = review["localization_alignment"]
     return summary
 
 

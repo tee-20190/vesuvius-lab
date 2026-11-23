@@ -32,7 +32,7 @@ Colab setup (GPU runtime; run ``uv run vesuvius-lab doctor`` on the workstation 
     # --ct-cache-dir on the runtime's LOCAL disk (not Drive): every level-0 CT chunk read is kept
     # there, so a --resume re-reads it from disk instead of streaming it from S3 again.
     !python scripts/colab_stage1_herculex.py \
-        --stage-dir configs/stage1/herculex_pherc0139_w040_v5 \
+        --stage-dir configs/stage1/herculex_pherc0139_w040_v6 \
         --expected-freeze-digest <stage freeze_digest> --expected-commit <commit> \
         --parity-receipt /content/parity/parity_receipt.json \
         --ct-cache-dir /content/ct_cache --custody-dir /content/custody --zip
@@ -1075,8 +1075,8 @@ def main(argv: list[str] | None = None) -> int:
             if registry["checkpoints"][name]["sha256"] != inference["checkpoint_sha256"][name]:
                 raise SystemExit(f"{name}: registry checkpoint SHA-256 differs from the one this stage pinned")
     problems = admission_problems(args, git_state, checkout_error)
-    if manifest["manifest_format"] != 5:
-        problems.append("execution requires the v5 review protocol")
+    if manifest["manifest_format"] != 6:
+        problems.append("execution requires the v6 review protocol")
     elif manifest["blind_review"]["instructions_sha256"] != blind_review.instructions_sha256():
         problems.append("the reader instructions in blind_review.py are not the ones this stage sealed")
     plan = stage_plan(manifest)
@@ -1613,7 +1613,7 @@ def main(argv: list[str] | None = None) -> int:
         commitment = blind_review.write_key(
             issued["key"], issued["commitment"], bundle=bundle, entries=key,
             extra={"run_id": run_id, "stage_id": manifest["stage_id"], "freeze_digest": freeze["freeze_digest"],
-                   "display": review["display"]},
+                   "display": review["display"], "localization_scorer": review["localization_scorer"]},
         )
         counts = {kind: sum(1 for entry in key if entry["panel_type"] == kind) for kind in blind_review.PANEL_TYPES}
         issuance = issue_custody(issued, custody, run_id, bundle)

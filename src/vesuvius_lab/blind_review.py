@@ -60,6 +60,9 @@ PRE_UNSEAL_SCHEMA = "stage1-pre-unseal-v5"
 ANCHOR_NAME = "external_anchor.json"
 DECISION_NAME = "advance_decision.json"
 DECISION_SCHEMA = "stage1-advance-v5"
+DECISION_SCHEMA_V6 = "stage1-advance-v6"
+# v6 keys name their scorer; a key without one (v5 and earlier) is scored by the raw identity rank.
+ALIGNMENT_SCORER = stage1.V6_LOCALIZATION_SCORER
 _ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 
 INSTRUCTIONS = """\
@@ -287,6 +290,8 @@ def write_key(
     for entry in entries:
         if entry.get("panel_type") not in PANEL_TYPES:
             raise ValueError(f"panel {entry.get('panel_id')}: unknown panel_type {entry.get('panel_type')!r}")
+    if "localization_scorer" in (extra or {}) and extra["localization_scorer"] != ALIGNMENT_SCORER:
+        raise ValueError(f"unknown localization scorer {extra['localization_scorer']!r}")
     binding = {k: (extra or {}).get(k) for k in ("stage_id", "freeze_digest")}
     if canonical_sha256(binding) != bundle["manifest"]["stage_binding_sha256"]:
         raise VerdictError(["key stage/freeze binding differs from the bundle"])
@@ -772,7 +777,28 @@ def _correlate(marked: np.ndarray, counts: np.ndarray) -> np.ndarray:
     return np.rint(fft.irfft2(product, s=marked.shape)).astype(np.int64)
 
 
-def displacement_rank(marked: np.ndarray, ink: np.ndarray, negative: np.ndarray) -> dict[str, Any]:
+def alignment_radius(shape: tuple[int, ...]) -> int:
+    """``r = floor(min(H, W) / 256 + 1/2)`` display pixels: 4 at the 1024-pixel panel size."""
+    return (min(int(shape[0]), int(shape[1])) + 128) // 256
+
+
+def _robust_count(score: np.ndarray, radius: int) -> tuple[int, int]:
+    """``(median, count)`` for the v6 limiting score ``T = min(S(0, 0), median)``.
+
+    The median is the middle order statistic of the ``(2r + 1)^2`` integer scores at the offsets
+    ``[-r, r]^2`` around the identity, wrapping toroidally (an offset that wraps onto another is
+    counted once per pair); ``count`` is the number of all ``H x W`` offsets with ``S >= T``.
+    """
+    height, width = score.shape
+    offsets = np.arange(-radius, radius + 1)
+    near = score[np.ix_(offsets % height, offsets % width)].ravel()
+    median = int(np.partition(near, near.size // 2)[near.size // 2])  # odd size: an exact integer
+    return median, int(np.count_nonzero(score >= min(int(score[0, 0]), median)))
+
+
+def displacement_rank(
+    marked: np.ndarray, ink: np.ndarray, negative: np.ndarray, *, robust: bool = False, radius: int | None = None
+) -> dict[str, Any]:
     """Rank the union's informedness among every toroidal displacement of the same union.
 
     The same box union is moved by each of the H x W display-pixel offsets, wrapping at the
@@ -782,25 +808,49 @@ def displacement_rank(marked: np.ndarray, ink: np.ndarray, negative: np.ndarray)
     at most ``a`` when the writing's position in the panel is uniformly random, whatever its
     density, periodicity or mask. The counts are integers recovered exactly from a float FFT and
     checked against the direct count at offset zero; comparisons use integer cross-multiplication.
+
+    ``robust`` (v6) adds the translation-robust rank on the same two correlations: the limiting
+    score is ``T = min(S(0, 0), median of S over [-r, r]^2)`` with ``r = alignment_radius``, and
+    ``robust_displacement_p`` is the share of offsets with ``S >= T``. It is never below the raw
+    identity rank, so a box set the raw rank rejects stays rejected.
     """
     ink_total, negative_total = int(ink.sum()), int(negative.sum())
+    radius = alignment_radius(marked.shape) if radius is None else int(radius)
     if not marked.any() or ink_total == 0 or negative_total == 0:
-        return {"displacements": int(marked.size), "at_least_as_informed": None, "displacement_p": None}
+        out = {"displacements": int(marked.size), "at_least_as_informed": None, "displacement_p": None}
+        if robust:
+            out.update(alignment_radius=radius, robust_at_least_as_informed=None, robust_displacement_p=None,
+                       alignment_median_below_identity=None)
+        return out
     tp, fp = _correlate(marked, ink), _correlate(marked, negative)
     if tp[0, 0] != int(ink[marked].sum()) or fp[0, 0] != int(negative[marked].sum()):
         raise ArithmeticError("displacement counts are not exact; refusing to score")
     # informedness(s) = tp(s) / I - fp(s) / N  ->  compare tp(s) * N - fp(s) * I as integers
     score = tp * negative_total - fp * ink_total
     count = int(np.count_nonzero(score >= score[0, 0]))
-    return {"displacements": int(marked.size), "at_least_as_informed": count, "displacement_p": count / marked.size}
+    out = {"displacements": int(marked.size), "at_least_as_informed": count, "displacement_p": count / marked.size}
+    if robust:
+        median, robust_count = _robust_count(score, radius)
+        if robust_count < count:
+            raise ArithmeticError("the robust rank fell below the identity rank; refusing to score")
+        out.update(
+            alignment_radius=radius,
+            robust_at_least_as_informed=robust_count,
+            robust_displacement_p=robust_count / marked.size,
+            alignment_median_below_identity=median < int(score[0, 0]),
+        )
+    return out
 
 
-def localization(regions: list[list[float]], pixels: str, *, displacement: bool = False) -> dict[str, Any]:
+def localization(
+    regions: list[list[float]], pixels: str, *, displacement: bool = False, robust: bool = False
+) -> dict[str, Any]:
     """Count ink, blank and area on the union of display-pixel centres in half-open boxes.
 
     With a negative map in the key, also report informedness: the share of supervised ink inside
     the union minus the share of presumptive negatives (eligible displayed pixels with no ink
-    label) inside it. ``displacement`` adds the exact displacement rank of that informedness.
+    label) inside it. ``displacement`` adds the exact displacement rank of that informedness, and
+    ``robust`` its v6 translation-robust rank beside the raw identity rank.
     """
     maps = decode_label_pixels(pixels)
     ink, blank = maps[0], maps[1]
@@ -836,7 +886,7 @@ def localization(regions: list[list[float]], pixels: str, *, displacement: bool 
             else None
         )
         if displacement:
-            out.update(displacement_rank(marked, ink, negative))
+            out.update(displacement_rank(marked, ink, negative, robust=robust))
     return out
 
 
@@ -855,9 +905,19 @@ def localized_required(called: int, aggregation: dict[str, Any] | None) -> int:
 
 
 def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[str, Any]) -> dict[str, Any]:
-    """Per-type reader results and the pre-declared reader criteria. Call only after validation."""
+    """Per-type reader results and the pre-declared reader criteria. Call only after validation.
+
+    A key naming the v6 ``localization_scorer`` gates the displacement rule on the
+    translation-robust rank and reports the raw identity rank beside it; any other key is scored
+    exactly as before (raw identity rank).
+    """
     by_id = {entry["panel_id"]: entry for entry in verdict["panels"]}
     ranked = "max_displacement_p" in criteria.get("localization", {})
+    scorer = key.get("localization_scorer")
+    if scorer not in (None, ALIGNMENT_SCORER):
+        raise VerdictError([f"unknown localization scorer {scorer!r} in the key"])
+    robust = scorer == ALIGNMENT_SCORER
+    rank_p = "robust_displacement_p" if robust else "displacement_p"
     rows = []
     for panel in key["panels"]:
         entry = by_id[panel["panel_id"]]
@@ -872,7 +932,7 @@ def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[s
             # The displacement rank is only needed where a localization gate can use it.
             called = entry["score"] >= criteria["text_score_min"] and panel["panel_type"] in LOCALIZED_TYPES
             row["localization"] = localization(
-                entry["stroke_regions_norm_xyxy"], panel["label_pixels"], displacement=ranked and called
+                entry["stroke_regions_norm_xyxy"], panel["label_pixels"], displacement=ranked and called, robust=robust
             )
         rows.append(row)
     summary: dict[str, Any] = {}
@@ -972,7 +1032,7 @@ def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[s
                     )
                     and (
                         "max_displacement_p" not in bounds
-                        or (loc.get("displacement_p") is not None and loc["displacement_p"] <= bounds["max_displacement_p"])
+                        or (loc.get(rank_p) is not None and loc[rank_p] <= bounds["max_displacement_p"])
                     )
                 )
                 r["localized"] = bool(specific)
@@ -992,7 +1052,7 @@ def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[s
                 else "every panel called text must meet all localization minima and the union box-area cap",
             )
     gating = [c for c in checks if c["gating"]]
-    return {
+    result = {
         "reviewer": verdict["reviewer"],
         "panels": rows,
         "by_type": summary,
@@ -1000,6 +1060,9 @@ def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[s
         "all_gating_criteria_passed": all(c["passed"] is True for c in gating),
         "unevaluable_gating_criteria": [c["criterion"] for c in gating if c["passed"] is None],
     }
+    if robust:  # v5 and earlier results keep their exact shape
+        result["localization_scorer"] = scorer
+    return result
 
 
 def unseal_and_score(bundle_path, verdict_paths, manifest, freeze, pixel_path, *, custody, anchor):
@@ -1094,6 +1157,11 @@ def unseal_and_score(bundle_path, verdict_paths, manifest, freeze, pixel_path, *
             key.get(k) != commitment[k] for k in (*binding, "bundle_id", "bundle_sha256", "run_id")
         ) or sorted(p["panel_id"] for p in key["panels"]) != sorted(bundle["panel_ids"]):
             raise VerdictError(["key stage/freeze, run, bundle or panels mismatch"])
+        # The key names the scorer the run was issued for; it must be the one the stage sealed
+        # (v6: translation-robust rank; v5 and earlier: none, the raw identity rank).
+        scorer = review.get("localization_scorer")
+        if key.get("localization_scorer") != scorer:
+            raise VerdictError(["the panel key's localization scorer is not the one this stage sealed"])
         criteria = review["reader_criteria"]
         primary = criteria["primary_model"]
         models = [primary, *criteria["companion_models"]]
@@ -1106,7 +1174,9 @@ def unseal_and_score(bundle_path, verdict_paths, manifest, freeze, pixel_path, *
         for reader, vote in sorted(votes.items()):
             scores = {
                 model: score_verdict(
-                    {"panels": [p for p in key["panels"] if p["model"] == model]}, vote, criteria
+                    {"panels": [p for p in key["panels"] if p["model"] == model], "localization_scorer": scorer},
+                    vote,
+                    criteria,
                 )
                 for model in models
             }
@@ -1118,7 +1188,7 @@ def unseal_and_score(bundle_path, verdict_paths, manifest, freeze, pixel_path, *
         passed = sum(r["passed"] for r in readers.values())
         decision = {
             **binding,
-            "schema": DECISION_SCHEMA,
+            "schema": DECISION_SCHEMA_V6 if scorer else DECISION_SCHEMA,
             "run_id": receipt["run_id"],
             "bundle_sha256": bundle["sha256"],
             "key_sha256": commitment["key_sha256"],
@@ -1138,6 +1208,8 @@ def unseal_and_score(bundle_path, verdict_paths, manifest, freeze, pixel_path, *
             "advance": pixel["all_gating_criteria_passed"]
             and passed >= review["min_independent_readers"],
         }
+        if scorer:
+            decision["localization_scorer"] = scorer
         signed = stage1.sign_artifact(stage1.jsonable(decision), custody["signer"])
         write_immutable(ledger / DECISION_NAME, decision_bytes(signed))
     return signed

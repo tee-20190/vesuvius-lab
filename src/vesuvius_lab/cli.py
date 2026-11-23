@@ -365,8 +365,8 @@ def _cmd_verdict_score(args: argparse.Namespace) -> int:
 
     try:
         manifest, freeze = stage1.load_sealed(args.stage_dir)
-        if manifest["manifest_format"] != 5:
-            raise stage1.Stage1Error("unsealing requires the bound v5 review protocol")
+        if manifest["manifest_format"] != 6:
+            raise stage1.Stage1Error("unsealing requires the bound v6 review protocol")
         if not _disk_guard_allows_writing("ADVANCE DECISION"):
             return 2
         decision = blind_review.unseal_and_score(

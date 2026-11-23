@@ -225,6 +225,61 @@ def test_v5_reader_rules_are_validated(path, value, message):
         stage1.validate_manifest(changed(v5, path, value))
 
 
+V6_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v6"
+V5_FREEZE_DIGEST = "fd72172131a0dc71840d5763d71f6d14586f8e0a7881edb4303a2d915503a51a"
+
+
+def test_the_rejected_v5_seal_still_verifies_unchanged():
+    _, freeze = stage1.load_sealed(V5_DIR)
+    assert freeze["freeze_digest"] == V5_FREEZE_DIGEST and "scorer" not in freeze["sealed"]["reader_localization"]
+
+
+def test_v6_changes_only_the_gated_displacement_statistic():
+    from vesuvius_lab import blind_review
+
+    v5 = benchmark.load_json_strict(V5_DIR / "manifest.json")
+    v6, freeze = stage1.load_sealed(V6_DIR)
+    assert v6["manifest_format"] == 6 and v6["stage_id"] == "stage1_herculex_pherc0139_w040_v6" == freeze["stage_id"]
+    assert {k: v for k, v in v6.items() if k not in ("stage_id", "manifest_format", "handoff", "blind_review")} == {
+        k: v for k, v in v5.items() if k not in ("stage_id", "manifest_format", "handoff", "blind_review")}
+    changed_keys = {"localization_scorer", "localization_alignment", "reader_criteria_note", "localization_derivation"}
+    old, new = v5["blind_review"], v6["blind_review"]
+    assert {k: v for k, v in old.items() if k not in changed_keys} == {k: v for k, v in new.items() if k not in changed_keys}
+    assert new["reader_criteria"] == old["reader_criteria"]  # every scalar cutoff and the aggregation unchanged
+    assert new["localization_scorer"] == stage1.V6_LOCALIZATION_SCORER == blind_review.ALIGNMENT_SCORER
+    assert new["instructions_sha256"] == blind_review.instructions_sha256()
+    sealed = freeze["sealed"]["reader_localization"]
+    assert sealed["scorer"] == new["localization_scorer"] and sealed["alignment"] == new["localization_alignment"]
+    v5_sealed = stage1.load_sealed(V5_DIR)[1]["sealed"]
+    assert {k: v for k, v in sealed.items() if k not in ("scorer", "alignment")} == v5_sealed["reader_localization"]
+    derivation = new["localization_derivation"]
+    assert derivation["v5_rule_derivation"] == old["localization_derivation"]
+    assert derivation["provenance_sha256"]["CODEX_DRAFT_REVIEW.md"] == (
+        "17fbe84aa1e6a561200b6b3877dc9587c9b383e90e56e1d75bed87130132e1b4")
+    blind = derivation["v6_alignment_correction"]["cached_reference"]["blind"]
+    assert blind["v4_stripes"]["raw_panel_passes"] == 6 and blind["v4_stripes"]["panel_trials"] == 64
+    assert all(row["robust_panel_passes"] <= row["raw_panel_passes"] for row in blind.values())
+    assert all(row["known_gates"] == row["candidate_phases"] == 0 for row in blind.values())
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        (("blind_review", "localization_scorer"), "raw_identity_rank", "translation-robust localization scorer"),
+        (("blind_review", "localization_alignment"), {"radius": "4"}, "declares its alignment rule"),
+        (("blind_review", "reader_criteria", "localization", "max_displacement_p"), 1.0, "invalid v5 or later"),
+        (("blind_review", "external_anchor"), {"channel": "x"}, "external anchor"),
+    ],
+)
+def test_v6_reader_rules_are_validated(path, value, message):
+    v6 = benchmark.load_json_strict(V6_DIR / "manifest.json")
+    with pytest.raises(stage1.Stage1Error, match=message):
+        stage1.validate_manifest(changed(v6, path, value))
+    v5 = benchmark.load_json_strict(V5_DIR / "manifest.json")
+    with pytest.raises(stage1.Stage1Error, match="only v6 and later"):
+        stage1.validate_manifest(changed(v5, ("blind_review", "localization_scorer"), stage1.V6_LOCALIZATION_SCORER))
+
+
 def test_v3_seal_pins_the_reader_rule_and_instructions():
     from vesuvius_lab import blind_review
 

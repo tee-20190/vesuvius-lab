@@ -41,22 +41,22 @@ uv run pytest
 
 ## Sprint 3B Stage 1 runner (Colab only)
 
-`scripts/colab_stage1_herculex.py` validates the HerculeX-to-inference path on known writing (`PHerc0139` w040). Inputs, the one HerculeX work unit, sampling settings, every acceptance tolerance, the reader rules and the external anchor procedure are sealed in `configs/stage1/herculex_pherc0139_w040_v5` before any candidate output exists.
+`scripts/colab_stage1_herculex.py` validates the HerculeX-to-inference path on known writing (`PHerc0139` w040). Inputs, the one HerculeX work unit, sampling settings, every acceptance tolerance, the reader rules and the external anchor procedure are sealed in `configs/stage1/herculex_pherc0139_w040_v6` before any candidate output exists.
 
 ```powershell
 # Verify the Stage 1 seal and clean git state
-uv run vesuvius-lab stage1-verify configs/stage1/herculex_pherc0139_w040_v5
+uv run vesuvius-lab stage1-verify configs/stage1/herculex_pherc0139_w040_v6
 
 # Print the plan locally (no PyTorch, no S3, no HerculeX). With --parity-receipt the receipt is verified
 # strictly; the report lists what only the Colab runtime can check.
-uv run python scripts/colab_stage1_herculex.py --stage-dir configs/stage1/herculex_pherc0139_w040_v5 --dry-run
+uv run python scripts/colab_stage1_herculex.py --stage-dir configs/stage1/herculex_pherc0139_w040_v6 --dry-run
 
 # Re-measure the reference-only quantities the declaration was fixed on (CPU; published mesh, raw CT
 # and published stack only; no fitted mesh, no ink model; caches about 1.5 GB of CT under D:\vesuvius_data)
-uv run --with "zarr>=3" python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v5 --labels
+uv run --with "zarr>=3" python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v6 --labels
 
 # From the project checkout, set these paths to the issued bundle, run folder and custody folder.
-$stage = "configs/stage1/herculex_pherc0139_w040_v5"
+$stage = "configs/stage1/herculex_pherc0139_w040_v6"
 $run = "D:/vesuvius_data/outputs/<run_id>"
 $bundle = "${run}_blinded_review.zip"
 $custody = "D:/vesuvius_data/custody/<run_id>_CUSTODY"
@@ -109,9 +109,23 @@ custody folder, the signer, `<custody-dir>/<run_id>_CUSTODY.zip` (statement, com
 signer), the archive parts and the issuance digest. Download the custody ZIP and the signer file before the
 Colab runtime ends, unpack the ZIP under `D:/vesuvius_data/custody/` and put the signer into that folder;
 make no other copy. The run archive parts contain the sealed key: never give them to a reader. The v1
-(`5cfa6b0`), v2 (`c36ee46`), v3 (`ffb3256`) and v4 (`8bf174e`) directories preserve the historical audit
-baselines. An incomplete export returns a nonzero status and reports the original paths and every
-completed archive part.
+(`5cfa6b0`), v2 (`c36ee46`), v3 (`ffb3256`), v4 (`8bf174e`) and v5 (`5af0c58`) directories preserve the
+historical audit baselines. An incomplete export returns a nonzero status and reports the original paths
+and every completed archive part.
+
+v6 differs from v5 only in the displacement statistic that `max_displacement_p` gates. v5 was sealed
+and then rejected before any run: its fixed horizontal stripe boxes passed 6 of 64 cached w040 reference
+panels, above the 5% per-pattern ceiling. v6 ranks the same exact integer score field `S` at
+`T = min(S(0,0), median of S over the offsets [-r, r]^2)`, wrapping toroidally, with
+`r = (min(H, W) + 128) // 256` (4 px at 1024 px). The median is the middle order statistic of the
+`(2r + 1)^2` integer scores, never a float. The robust rank counts the offsets with `S >= T`, ties
+included, and is never below the raw identity rank. Every threshold, label definition, gate, the reader
+instructions, custody and the anchor procedure are those of v5. The runner writes `localization_scorer`
+into the sealed key, and `stage1-advance` refuses a key scored under another version. Each ranked panel
+reports the raw identity count and p, the robust count and p, and `alignment_radius`. A key without a
+scorer (v5) is scored by the raw rank exactly as before. `blind_review.localization_derivation` records
+how v6 was derived, including the v5 selection-timing correction. Dense, full-width, perfectly periodic
+line layouts can still have low power with line boxes; region boxes do better there.
 
 HerculeX runs from its own pinned checkout and locked interpreter in a fresh single-volume root (`src/vesuvius_lab/herculex_guard.py`, `herculex_driver.py`); meshes are rendered only after being written, hashed and reloaded (`tifxyz.py`). Everything that does not need the fit (seal, GPU match, HerculeX kernel preflight, reference pre-check, checkpoints, reference render gate) runs before it. The Colab setup and the resume rules are in the runner's docstring.
 
