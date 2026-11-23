@@ -11,7 +11,9 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import sys
+import zipfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -24,7 +26,7 @@ from vesuvius_lab import benchmark, stage1, tifxyz
 from vesuvius_lab import ct_sampling as cs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v2"
+STAGE_DIR = REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v3"
 SAMPLE, VOLUME = "PHerc0139", "20250728140407"
 
 
@@ -84,7 +86,7 @@ def test_dry_run_verifies_the_seal_and_lists_what_is_missing(runner, capsys):
     assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert (
-        report["stage_id"] == "stage1_herculex_pherc0139_w040_v2"
+        report["stage_id"] == "stage1_herculex_pherc0139_w040_v3"
         and len(report["freeze_digest"]) == 64
     )
     assert report["single_checkout_verified"] is True and len(report["code_sha256"]) == 18
@@ -134,12 +136,56 @@ def test_a_run_id_never_issues_a_second_blinded_bundle(runner, tmp_path):
     # Any one of the three is enough: the zip and the commitment are what gets moved out to readers,
     # and the key they leave behind must not be overwritten either.
     paths["key"].parent.mkdir()
-    for name in ("bundle", "commitment", "key"):
+    # The decision signer counts too: it is created exclusively, so a resumed run under the same id
+    # would otherwise fail only at its very last step.
+    for name in ("bundle", "commitment", "key", "signer"):
         paths[name].write_bytes(b"issued")
         with pytest.raises(SystemExit, match="already issued a blinded bundle"):
             runner.refuse_reissue(tmp_path, "stage1-20261122T000000Z")
         runner.refuse_reissue(tmp_path, "stage1-20261123T000000Z")  # another run id is unaffected
         paths[name].unlink()
+
+
+def test_historical_seals_and_other_reader_instructions_are_not_admissible(runner, capsys, monkeypatch):
+    for old in ("herculex_pherc0139_w040_v1", "herculex_pherc0139_w040_v2"):
+        assert runner.main(["--stage-dir", str(REPO_ROOT / "configs" / "stage1" / old), "--dry-run"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert "the v1 and v2 seals are historical; execution requires the v3 protocol" in report["not_admissible_because"]
+    monkeypatch.setattr(runner.blind_review, "INSTRUCTIONS", runner.blind_review.INSTRUCTIONS + "\nBox everything.\n")
+    assert runner.main(["--stage-dir", str(STAGE_DIR), "--dry-run"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert "the reader instructions in blind_review.py are not the ones this stage sealed" in report["not_admissible_because"]
+
+
+def test_masked_known_text_takes_the_first_donor_that_keeps_its_labels_evaluable(runner, manifest):
+    guard = manifest["controls"]["window_selection"]["masked_known_text_donor"]
+    size = 128
+    valid = np.ones((size, size), dtype=bool)
+    ink = np.zeros((size, size), dtype=bool)
+    ink[:, :64] = True  # left half supervised ink, right half supervised blank
+    blank = ~ink
+
+    def donor(number, columns):
+        cleared = np.zeros((size, size), dtype=bool)
+        cleared[:, columns] = True
+        return {"number": number, "control": {"cleared": cleared}}
+
+    donors = [donor(0, slice(100, 128)), donor(1, slice(0, 128)), donor(2, slice(32, 96))]
+    small = {**guard, "min_shown_supervised_ink_px": 64 * 64, "min_shown_supervised_blank_px": 1}
+    # turn 0: donor 0 shows blank only, so donor 1 is taken; turn 2 starts at donor 2, which qualifies
+    chosen, kept = runner.masked_donor(donors, 0, valid, ink, blank, small)
+    assert chosen["number"] == 1 and kept["kept_supervised_ink_px"] == 128 * 64 and kept["donors_tried"] == 2
+    assert runner.masked_donor(donors, 2, valid, ink, blank, small)[0]["number"] == 2
+    # a share of the window's own supervised ink is required as well
+    assert runner.masked_donor(donors, 2, valid, ink, blank, {**small, "min_shown_ink_share_of_window": 0.6})[0]["number"] == 1
+    # no donor keeps enough: the window is shown whole and the reason recorded
+    none, why = runner.masked_donor(donors[:1], 0, valid, ink, blank, small)
+    assert none is None and why["accepted"] is False and why["donors_tried"] == 1
+
+
+def test_custody_must_lie_outside_the_outputs(runner, monkeypatch, tmp_path, wide):
+    with pytest.raises(SystemExit, match="must lie outside --out-dir"):
+        stand_in_run(runner, monkeypatch, tmp_path, wide, pieces={}, extra=["--custody-dir", str(tmp_path / "out" / "custody")])
 
 
 def test_control_windows_follow_the_sealed_rule_and_mark_the_masked_ones(runner, manifest):
@@ -640,6 +686,10 @@ def wide(manifest, tmp_path_factory):
     small["sampling"]["render_tile_px"] = 64
     small["controls"]["panel_px"] = small["blind_review"]["panel_px"] = 48
     small["controls"]["window_selection"].update({"lattice_px": 16, "min_separation_px": 32})
+    # The donor guard counts label cells: two 3 x 3 cells of ink and one of blank on a 48-px panel.
+    small["controls"]["window_selection"]["masked_known_text_donor"].update(
+        {"min_shown_supervised_ink_px": 18, "min_shown_supervised_blank_px": 9}
+    )
     small["blind_review"]["min_supervised_px_per_candidate_panel"] = 500
     parity = small["acceptance"]["reference_parity"]
     parity.update({"patches": 4, "patch_vertices": 3, "face_lattice_px": 16})
@@ -763,7 +813,8 @@ def stand_in_run(
         "--stage-dir", str(STAGE_DIR), "--expected-freeze-digest", freeze["freeze_digest"], "--expected-commit", "c" * 40,
         "--parity-receipt", str(tmp_path / "parity_receipt.json"), "--herculex-root", str(tmp_path / "HerculeX"),
         "--herculex-data", str(tmp_path / "herculex_data"), "--out-dir", str(tmp_path / "out"),
-        "--checkpoint-dir", str(tmp_path / "checkpoints"), "--run-id", RUN_ID, "--workers", "1", *extra,
+        "--checkpoint-dir", str(tmp_path / "checkpoints"), "--custody-dir", str(tmp_path / "custody"),
+        "--run-id", RUN_ID, "--workers", "1", *extra,
     ]
     return runner.main(argv), events
 
@@ -772,7 +823,7 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_path, wide):
+def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_path, wide, capsys):
     pieces = {"piece-0001": fitted_mesh(), "piece-0002": fitted_mesh(radius=170.0)}  # the sheet, and another winding
     bridged = np.zeros(pieces["piece-0001"].grid_shape, dtype=bool)
     bridged[4:7, 5:9] = True  # twelve nodes the sampling mesh bridged: 4 x 5 cells of 16 px are not fully locked
@@ -780,6 +831,7 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
         runner, monkeypatch, tmp_path, wide, pieces=pieces, extra=["--zip"], bridged={"piece-0001": bridged}, narrow_gap=True,
     )
     assert code == 0
+    printed = capsys.readouterr().out
     out, small = tmp_path / "out", wide["manifest"]
     run_dir = out / RUN_ID
     receipt, measured, acceptance = (read_json(run_dir / name) for name in ("run_receipt.json", "metrics.json", "acceptance.json"))
@@ -875,6 +927,14 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
             # its label grid counts only what is shown: nothing in the four cell columns under the mask
             labelled = np.array(entry["label_grid"]["ink_px"]) + np.array(entry["label_grid"]["blank_px"])
             assert labelled[:, :4].sum() == 0 and labelled[:, 4:].sum() > 0
+            if kind == "known_text_positive":  # the donor kept the window's labels evaluable
+                guard = small["controls"]["window_selection"]["masked_known_text_donor"]
+                kept = entry["masked_donor_guard"]
+                assert kept["kept_supervised_ink_px"] >= guard["min_shown_supervised_ink_px"]
+                assert kept["kept_supervised_blank_px"] >= guard["min_shown_supervised_blank_px"]
+                assert np.array(entry["label_grid"]["ink_px"]).sum() == kept["kept_supervised_ink_px"]
+            else:
+                assert entry["masked_donor_guard"] is None
     # the known-text and blank windows share no air-gap mask when there are enough to go round
     donors = {kind: {entry["masked_like_air_gap"] for entry in by_kind[kind]} - {None} for kind in ("known_text_positive", "blank_papyrus")}
     assert len(donors["known_text_positive"]) == len(donors["blank_papyrus"]) == 1 and donors["known_text_positive"] != donors["blank_papyrus"]
@@ -898,6 +958,7 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
     }
     (tmp_path / "verdict.json").write_text(json.dumps(verdict), encoding="utf-8")
     votes = []
+    runner.blind_review.declare_roster(paths["bundle"], ["oracle-a", "oracle-b"])
     for reader in ("oracle-a", "oracle-b"):
         path = tmp_path / f"{reader}.json"
         path.write_text(json.dumps({**verdict, "reviewer": reader}))
@@ -917,6 +978,22 @@ def test_main_runs_from_seal_to_receipt_on_stand_ins(runner, monkeypatch, tmp_pa
         primary = score["by_model"][small["inference"]["primary_model"]]
         assert primary["by_type"]["candidate"]["median_ink_recall_of_text_panels"] == 1.0
         assert all(not row["localized"] for row in primary["panels"] if row["panel_type"] in text)
+
+    # Custody: copies of the commitment, the sealed key and the private signer, outside the outputs,
+    # byte for byte, in one bundle; and the run's last words list every path to save.
+    custody = runner.custody_paths(tmp_path / "custody", RUN_ID)
+    index = read_json(custody["index"])
+    for name in ("commitment", "key", "signer"):
+        assert custody[name].read_bytes() == paths[name].read_bytes()
+        assert index["files"][name]["sha256"] == runner.storage.sha256_file(paths[name])
+    with zipfile.ZipFile(custody["zip"]) as archive:
+        assert sorted(Path(name).name for name in archive.namelist()) == sorted(
+            [custody[name].name for name in ("commitment", "key", "signer")] + ["CUSTODY.json"]
+        )
+    block = printed[printed.index("STAGE 1 CUSTODY"):]
+    for path in (paths["bundle"], paths["commitment"], paths["key"], paths["signer"], custody["zip"], out / f"{RUN_ID}.part01.zip"):
+        assert str(path) in block
+    assert not any("_CUSTODY" in name for name in os.listdir(out))  # never inside the outputs
 
     # archives in parts, and the run id never issues a second bundle
     assert (out / f"{RUN_ID}.part01.zip").is_file() and (out / f"{RUN_ID}_fitted_unit.part01.zip").is_file()

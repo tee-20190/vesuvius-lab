@@ -14,7 +14,7 @@ from vesuvius_lab import blind_review as br
 from vesuvius_lab import cli, stage1
 
 STAGE_DIR = (
-    Path(__file__).resolve().parents[1] / "configs" / "stage1" / "herculex_pherc0139_w040_v2"
+    Path(__file__).resolve().parents[1] / "configs" / "stage1" / "herculex_pherc0139_w040_v3"
 )
 
 CRITERIA = {
@@ -216,7 +216,41 @@ def test_bundle_holds_only_panels_manifest_and_instructions(bundle):
         "scores",
         "stage_binding_sha256",
         "decision_public_key",
+        "instructions_sha256",
     }
+    with zipfile.ZipFile(bundle["path"]) as archive:
+        readme = archive.read("README.txt")
+    assert manifest["version"] == 3 and readme == br.INSTRUCTIONS.encode("utf-8")
+    assert manifest["instructions_sha256"] == br.instructions_sha256() == MANIFEST["blind_review"]["instructions_sha256"]
+
+
+def test_reader_instructions_ask_for_tight_boxes_and_name_nothing_about_the_stage():
+    text = br.INSTRUCTIONS
+    assert "Keep the boxes tight" in text and "one loose box around most of the panel" in text
+    assert "checked for format without committing it" in text and "declared roster" in text
+    for leak in ("w040", "PHerc", "0139", "Herculaneum", "segment", "crop", "known", "control", "air", "candidate"):
+        assert leak.lower() not in text.lower(), leak
+
+
+def test_a_readme_other_than_the_pinned_instructions_is_refused(bundle, tmp_path, monkeypatch):
+    target = tmp_path / "edited.zip"
+    with zipfile.ZipFile(bundle["path"]) as source, zipfile.ZipFile(target, "w") as out:
+        for name in source.namelist():
+            data = source.read(name)
+            out.writestr(name, data + b"\nBox the whole panel." if name == "README.txt" else data)
+    with pytest.raises(br.VerdictError, match="instructions hash"):
+        br.read_bundle(target)
+    # A self-consistent bundle written with other instructions is refused at unsealing.
+    monkeypatch.setattr(br, "INSTRUCTIONS", br.INSTRUCTIONS + "\nDraw one large box.\n")
+    other = br.write_bundle(
+        tmp_path / "other.zip", bundle["panels"], bundle_id="run", pixel_size_um=9.362, binding=BINDING,
+        public_key=bundle["public"],
+    )
+    assert br.read_bundle(tmp_path / "other.zip")["manifest"]["instructions_sha256"] != MANIFEST["blind_review"]["instructions_sha256"]
+    bundle["path"] = tmp_path / "other.zip"
+    bundle["sha256"] = other["sha256"]
+    with pytest.raises(br.VerdictError, match="instructions are not the sealed ones"):
+        decide(bundle, [tmp_path / "unused-a.json", tmp_path / "unused-b.json"])
 
 
 def test_bundle_is_a_function_of_its_panels(bundle, tmp_path):
@@ -374,9 +408,10 @@ def test_a_tampered_bundle_is_refused(bundle, tmp_path):
         br.read_bundle(bundle["key"])
 
 
-def commit_readers(bundle, verdict=None):
+def commit_readers(bundle, verdict=None, readers=("reader-a", "reader-b")):
+    br.declare_roster(bundle["path"], list(readers))
     paths = []
-    for reader in ("reader-a", "reader-b"):
+    for reader in readers:
         raw = {**(verdict or good_verdict(bundle)), "reviewer": reader}
         path = write(bundle, raw, reader + ".json")
         br.commit_verdict(bundle["path"], path)
@@ -434,6 +469,64 @@ def test_localization_scores_boxes_against_labelled_cells():
     assert br.localization([[0, 0, 1, 1]], empty)["ink_recall"] is None
 
 
+V3_CRITERIA = {
+    **CRITERIA,
+    "localization": MANIFEST["blind_review"]["reader_criteria"]["localization"],
+    "localization_aggregation": MANIFEST["blind_review"]["reader_criteria"]["localization_aggregation"],
+}
+TIGHT = [[0.05, 0.05, 0.45, 0.32]]  # around the ink of grid_with_ink_top_left
+MISS = [[0.65, 0.65, 0.9, 0.9]]  # a small box on blank support
+FRAME = [[0.0, 0.0, 1.0, 1.0]]
+HALF = [[0.0, 0.0, 1.0, 0.5]]  # holds all the ink, at the area cap
+
+
+def localization_check(kind, boxes_per_panel):
+    grid = grid_with_ink_top_left()
+    key_panels, votes = [], []
+    for n, boxes in enumerate(boxes_per_panel):
+        pid = f"{n:016x}"
+        key_panels.append({"panel_id": pid, "panel_type": kind, "model": PRIMARY, "label_grid": grid})
+        votes.append({"panel_id": pid, "score": 3 if boxes else 0, "stroke_regions_norm_xyxy": boxes or [], "notes": ""})
+    result = br.score_verdict({"panels": key_panels}, {"reviewer": "r", "panels": votes}, V3_CRITERIA)
+    return next(c for c in result["criteria"] if c["criterion"] == kind + "_spatial_localization")
+
+
+def test_v3_localization_is_area_normalized():
+    grid = grid_with_ink_top_left()
+    tight, half = br.localization(TIGHT, grid), br.localization(HALF, grid)
+    assert tight["recall_per_area"] == pytest.approx(1 / (0.4 * 0.27))
+    # The half frame holds every labelled stroke with perfect precision, but its recall per area is
+    # at most one over the area cap: the sealed threshold sits above that, so no box set at the cap passes.
+    assert half["ink_recall"] == 1.0 and half["precision"] == 1.0 and half["recall_per_area"] == 2.0
+    bounds = V3_CRITERIA["localization"]
+    assert bounds["min_recall_per_area"] > 1 / bounds["max_box_union_area"] and "min_enrichment" not in bounds
+    assert br.localization([], grid)["recall_per_area"] is None
+
+
+@pytest.mark.parametrize("kind", ["candidate", "known_text_positive"])
+@pytest.mark.parametrize(
+    ("boxes", "passed", "localized"),
+    [
+        ([TIGHT, TIGHT, MISS], True, 2),  # one noisy panel out of three is tolerated
+        ([TIGHT, MISS], True, 1),  # and out of two
+        ([TIGHT, MISS, MISS], False, 1),  # but not two out of three
+        ([MISS], False, 0),  # a lone panel called text must localize itself
+        ([TIGHT, TIGHT, FRAME], False, 2),  # a frame-wide box fails the kind outright
+        ([HALF, HALF, HALF], False, 0),  # half-frame gaming never localizes
+        ([TIGHT] * 4 + [MISS] * 2, True, 4),  # four of six
+        ([TIGHT] * 3 + [MISS] * 3, False, 3),  # three of six is not enough
+        ([None, None], None, 0),  # nothing called text: unevaluable, which fails
+    ],
+)
+def test_v3_localization_aggregation(kind, boxes, passed, localized):
+    check = localization_check(kind, boxes)
+    assert check["passed"] is passed and check["value"]["localized"] == localized
+    if passed is not None:
+        assert check["value"]["required"] == br.localized_required(
+            check["value"]["called"], V3_CRITERIA["localization_aggregation"]
+        )
+
+
 def test_scoring_applies_the_predeclared_reader_criteria(bundle):
     key = json.loads(bundle["key"].read_bytes())
     result = br.score_verdict(key, good_verdict(bundle), CRITERIA)
@@ -465,16 +558,94 @@ def test_panel_ids_are_random_and_opaque():
     assert len(ids) == 200 and all(len(i) == 16 and int(i, 16) >= 0 for i in ids)
 
 
-def test_cli_validates_a_verdict_without_the_key(bundle, capsys):
-    receipt_path = bundle["dir"] / "validation.json"
+def listing(folder):
+    return sorted((str(p.relative_to(folder)), p.stat().st_size) for p in folder.rglob("*"))
+
+
+def test_cli_validate_is_read_only_and_commit_is_explicit(bundle, capsys):
     good = write(bundle, good_verdict(bundle))
-    assert cli.main(["verdict-validate", str(bundle["path"]), str(good), "--receipt", str(receipt_path)]) == 0
-    assert json.loads(receipt_path.read_text())["validated"] is True
-    capsys.readouterr()
+    before = listing(bundle["dir"])
+    assert cli.main(["verdict-validate", str(bundle["path"]), str(good)]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out)["committed"] is False and "Nothing was committed" in out.err
+    for _ in range(2):  # a draft can be checked as often as needed
+        assert cli.main(["verdict-validate", str(bundle["path"]), str(good)]) == 0
+    assert listing(bundle["dir"]) == before  # nothing written: no ledger, no receipt
     bad = good_verdict(bundle)
     bad["panels"].pop()
     assert cli.main(["verdict-validate", str(bundle["path"]), str(write(bundle, bad, "bad.json"))]) == 2
     assert "the key stays sealed" in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # validation has no commit side door
+        cli.main(["verdict-validate", str(bundle["path"]), str(good), "--receipt", "x.json"])
+    capsys.readouterr()
+    # Committing needs a declared roster, then locks the file and can write its receipt.
+    assert cli.main(["verdict-commit", str(bundle["path"]), str(good)]) == 2
+    assert "declare the reader roster first" in capsys.readouterr().err
+    assert cli.main(["verdict-roster", str(bundle["path"]), "Reader-B", "reader-a"]) == 0
+    assert json.loads(capsys.readouterr().out)["declared_readers"] == ["reader-a", "reader-b"]
+    receipt_path = bundle["dir"] / "commitment-receipt.json"
+    assert cli.main(["verdict-commit", str(bundle["path"]), str(good), "--receipt", str(receipt_path)]) == 0
+    assert json.loads(receipt_path.read_text())["committed"] is True
+
+
+def test_the_roster_is_declared_once_and_only_declared_readers_commit(bundle):
+    with pytest.raises(br.VerdictError, match="at least 2"):
+        br.declare_roster(bundle["path"], ["solo"])
+    with pytest.raises(br.VerdictError, match="distinct after normalization"):
+        br.declare_roster(bundle["path"], ["Neon", " neon "])
+    declared = br.declare_roster(bundle["path"], ["Neon", "reader-2"])
+    assert declared["declared_readers"] == ["neon", "reader-2"]
+    br.declare_roster(bundle["path"], ["reader-2", "NEON"])  # the same roster again is a no-op
+    with pytest.raises(br.VerdictError, match="immutable"):
+        br.declare_roster(bundle["path"], ["neon", "reader-2", "smoke-test"])
+    stray = write(bundle, {**good_verdict(bundle), "reviewer": "smoke-test"}, "stray.json")
+    with pytest.raises(br.VerdictError, match="not on the declared roster"):
+        br.commit_verdict(bundle["path"], stray)
+    neon = write(bundle, {**good_verdict(bundle), "reviewer": "Neon"}, "neon.json")
+    assert br.commit_verdict(bundle["path"], neon)["committed"] is True
+    assert br.commit_verdict(bundle["path"], neon)["committed"] is True  # same bytes: idempotent
+    changed = {**good_verdict(bundle), "reviewer": "neon"}
+    changed["panels"][0]["notes"] = "second look"
+    with pytest.raises(br.VerdictError, match="immutable commitment differs"):
+        br.commit_verdict(bundle["path"], write(bundle, changed, "neon-2.json"))
+
+
+def test_advance_needs_exactly_the_declared_roster(bundle, capsys):
+    a, b = commit_readers(bundle, readers=("reader-a", "reader-b"))
+    stray = write(bundle, {**good_verdict(bundle), "reviewer": "smoke-test"}, "stray.json")
+    with pytest.raises(br.VerdictError, match="not on the declared roster"):
+        decide(bundle, [a, b, stray])
+    with pytest.raises(br.VerdictError, match="at least two"):
+        decide(bundle, [a])
+    with pytest.raises(br.VerdictError, match="not on the declared roster"):
+        decide(bundle, [a, stray])  # a stray cannot stand in for a declared reader
+    ledger = br._ledger(bundle["path"], br.read_bundle(bundle["path"]))
+    assert not (ledger / "roster.json").exists()  # nothing was sealed by the refused attempts
+    decision = decide(bundle, [b, a])
+    assert decision["declared_readers"] == ["reader-a", "reader-b"] and decision["advance"] is True
+
+
+def test_a_declared_reader_who_never_committed_blocks_the_decision(bundle):
+    br.declare_roster(bundle["path"], ["reader-a", "reader-b", "reader-c"])
+    paths = []
+    for reader in ("reader-a", "reader-b"):
+        path = write(bundle, {**good_verdict(bundle), "reviewer": reader}, reader + ".json")
+        br.commit_verdict(bundle["path"], path)
+        paths.append(path)
+    with pytest.raises(br.VerdictError, match="exactly one committed verdict per declared reader"):
+        decide(bundle, paths)
+
+
+def test_cli_advance_checks_the_signer_before_sealing_anything(bundle, capsys):
+    readers = commit_readers(bundle)
+    code = cli.main([
+        "stage1-advance", str(bundle["path"]), *map(str, readers), "--key", str(bundle["key"]),
+        "--commitment", str(bundle["commitment"]), "--stage-dir", str(STAGE_DIR),
+        "--pixel-receipt", str(bundle["pixel"]), "--signer", str(bundle["dir"] / "missing.key"),
+    ])
+    assert code == 2 and "decision signer" in capsys.readouterr().err
+    ledger = br._ledger(bundle["path"], br.read_bundle(bundle["path"]))
+    assert not (ledger / "roster.json").exists() and not (bundle["dir"] / "blind_unseal_roster.json").exists()
 
 
 def test_cli_scores_only_valid_verdicts_against_the_sealed_reader_criteria(bundle, capsys):

@@ -13,6 +13,7 @@ from .benchmark import (
     check_manifest_against_metadata,
     git_freeze_state,
     load_frozen_manifest,
+    load_json_strict,
     write_freeze,
 )
 from .catalog import (
@@ -265,7 +266,41 @@ def _cmd_stage1_verify(args: argparse.Namespace) -> int:
     return 0 if report["verified"] else 2
 
 
+def _report_verdict_error(exc: Exception) -> int:
+    problems = getattr(exc, "problems", [str(exc)])
+    print(f"VERDICT REJECTED ({len(problems)} problem(s)); the key stays sealed:", file=sys.stderr)
+    for problem in problems:
+        print(f"  - {problem}", file=sys.stderr)
+    return 2
+
+
 def _cmd_verdict_validate(args: argparse.Namespace) -> int:
+    """Check a draft or final verdict. Read-only: it never writes, commits or opens the key."""
+    from . import blind_review
+
+    try:
+        receipt = blind_review.validate_verdict(args.bundle, args.verdict)
+    except blind_review.VerdictError as exc:
+        return _report_verdict_error(exc)
+    print(json.dumps(receipt, indent=2, allow_nan=False))
+    print("Valid. Nothing was committed: lock a reader's FINAL file with verdict-commit.", file=sys.stderr)
+    return 0
+
+
+def _cmd_verdict_roster(args: argparse.Namespace) -> int:
+    from . import blind_review
+
+    try:
+        if not _disk_guard_allows_writing("READER ROSTER"):
+            return 2
+        declared = blind_review.declare_roster(args.bundle, args.readers)
+    except blind_review.VerdictError as exc:
+        return _report_verdict_error(exc)
+    print(json.dumps(declared, indent=2, allow_nan=False))
+    return 0
+
+
+def _cmd_verdict_commit(args: argparse.Namespace) -> int:
     from . import blind_review
 
     try:
@@ -273,13 +308,7 @@ def _cmd_verdict_validate(args: argparse.Namespace) -> int:
             return 2
         receipt = blind_review.commit_verdict(args.bundle, args.verdict)
     except blind_review.VerdictError as exc:
-        print(
-            f"VERDICT REJECTED ({len(exc.problems)} problem(s)); the key stays sealed:",
-            file=sys.stderr,
-        )
-        for problem in exc.problems:
-            print(f"  - {problem}", file=sys.stderr)
-        return 2
+        return _report_verdict_error(exc)
     print(json.dumps(receipt, indent=2, allow_nan=False))
     if args.receipt:
         try:
@@ -288,7 +317,7 @@ def _cmd_verdict_validate(args: argparse.Namespace) -> int:
                     args.receipt, json.dumps(receipt, indent=2, sort_keys=True).encode()
                 )
         except (blind_review.VerdictError, OSError) as exc:
-            print(f"Validation receipt refused: {exc}", file=sys.stderr)
+            print(f"Commitment receipt refused: {exc}", file=sys.stderr)
             return 2
     return 0
 
@@ -298,15 +327,25 @@ def _cmd_verdict_score(args: argparse.Namespace) -> int:
 
     try:
         manifest, freeze = stage1.load_sealed(args.stage_dir)
-        if manifest["manifest_format"] != 2:
-            raise stage1.Stage1Error("unsealing requires the bound v2 review protocol")
+        if manifest["manifest_format"] != 3:
+            raise stage1.Stage1Error("unsealing requires the bound v3 review protocol")
         if not _disk_guard_allows_writing("ADVANCE DECISION"):
             return 2
         pixel = args.pixel_receipt or args.key.with_name("run_receipt.json")
+        run_id = str(load_json_strict(args.commitment).get("run_id"))
+        signer = args.signer or pixel.parent.parent / (run_id + "_decision_signer.key")
+        if not Path(signer).is_file():
+            # Checked before the roster is sealed or the key is read, so nothing is spent.
+            print(
+                f"STAGE 1 DECISION REFUSED: the run's decision signer {signer} is missing. Pass "
+                f"--signer <custody bundle>/{run_id}_decision_signer.key (it never travels with the "
+                "reader ZIP or the run archive).",
+                file=sys.stderr,
+            )
+            return 2
         decision = blind_review.unseal_and_score(
             args.bundle, args.verdict, args.key, args.commitment, manifest, freeze, pixel
         )
-        signer = args.signer or pixel.parent.parent / (decision["run_id"] + "_decision_signer.key")
         signed = stage1.sign_artifact(decision, signer)
         stage1.verify_signature(signed, decision["decision_public_key"])
         raw = json.dumps(signed, indent=2, sort_keys=True, allow_nan=False).encode()
@@ -415,7 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fv.set_defaults(func=_cmd_freeze_verify)
 
     p_sf = sub.add_parser("stage1-freeze", help="Seal a Stage 1 directory (manifest.json) with FREEZE.json.")
-    p_sf.add_argument("stage_dir", type=Path, help="e.g. configs/stage1/herculex_pherc0139_w040_v2")
+    p_sf.add_argument("stage_dir", type=Path, help="e.g. configs/stage1/herculex_pherc0139_w040_v3")
     p_sf.add_argument("--force", action="store_true", help="Replace an existing FREEZE.json.")
     p_sf.set_defaults(func=_cmd_stage1_freeze)
 
@@ -428,24 +467,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_vv = sub.add_parser(
         "verdict-validate",
-        help="Validate a blind reader's verdict 1-to-1 against a blinded bundle. Never reads the key.",
+        help="Check a draft or final verdict 1-to-1 against a blinded bundle. Read-only: commits nothing.",
     )
     p_vv.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
     p_vv.add_argument("verdict", type=Path, help="the reader's verdict JSON")
-    p_vv.add_argument("--receipt", type=Path, default=None, help="write the validation receipt here")
     p_vv.set_defaults(func=_cmd_verdict_validate)
+
+    p_vr = sub.add_parser(
+        "verdict-roster",
+        help="Declare, once, the named independent readers of a bundle. Only they can ever commit.",
+    )
+    p_vr.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
+    p_vr.add_argument("readers", nargs="+", help="reader IDs exactly as the readers will write them")
+    p_vr.set_defaults(func=_cmd_verdict_roster)
+
+    p_vc = sub.add_parser(
+        "verdict-commit",
+        help="Lock a declared reader's FINAL verdict bytes, immutably, before the key is opened.",
+    )
+    p_vc.add_argument("bundle", type=Path, help="<run_id>_blinded_review.zip")
+    p_vc.add_argument("verdict", type=Path, help="the reader's final verdict JSON")
+    p_vc.add_argument("--receipt", type=Path, default=None, help="also write the commitment receipt here")
+    p_vc.set_defaults(func=_cmd_verdict_commit)
 
     p_vs = sub.add_parser(
         "verdict-score",
         aliases=["stage1-advance"],
-        help="Verify committed readers and pixel evidence, then sign the unified advance decision.",
+        help="Verify the declared roster and pixel evidence, then sign the unified advance decision.",
     )
     p_vs.add_argument("bundle", type=Path)
     p_vs.add_argument(
         "verdict",
         type=Path,
         nargs="+",
-        help="all immutable verdicts committed with verdict-validate",
+        help="one committed verdict per declared reader (verdict-roster, then verdict-commit)",
     )
     p_vs.add_argument("--key", type=Path, required=True, help="blinded_key.json from the run directory")
     p_vs.add_argument("--commitment", type=Path, required=True, help="<run_id>_blinded_commitment.json")

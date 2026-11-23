@@ -17,7 +17,7 @@ the other labelled segments); those numbers stand as recorded there.
 No fitted mesh and no ink model is involved, so running it never looks at a candidate output.
 It streams about 1.5 GB of CT chunks into the data root's cache on first use.
 
-    uv run python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v2
+    uv run python scripts/stage1_reference_probe.py --stage-dir configs/stage1/herculex_pherc0139_w040_v3
     uv run --with "zarr>=3" python scripts/stage1_reference_probe.py --stage-dir ... --labels
 """
 

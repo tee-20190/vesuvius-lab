@@ -29,17 +29,30 @@ Colab setup (GPU runtime; run ``uv run vesuvius-lab doctor`` on the workstation 
         --manifest configs/benchmarks/cross_scroll_v2/manifest.json \
         --villa-src /content/villa/vesuvius/src --out-dir /content/parity
 
+    # --ct-cache-dir on the runtime's LOCAL disk (not Drive): every level-0 CT chunk read is kept
+    # there, so a --resume re-reads it from disk instead of streaming it from S3 again.
     !python scripts/colab_stage1_herculex.py \
-        --stage-dir configs/stage1/herculex_pherc0139_w040_v2 \
+        --stage-dir configs/stage1/herculex_pherc0139_w040_v3 \
         --expected-freeze-digest <stage freeze_digest> --expected-commit <commit> \
-        --parity-receipt /content/parity/parity_receipt.json --zip
+        --parity-receipt /content/parity/parity_receipt.json \
+        --ct-cache-dir /content/ct_cache --custody-dir /content/custody --zip
+
+    # The run ends with a STAGE 1 CUSTODY block. Before the runtime ends, download the custody
+    # bundle (<custody-dir>/<run_id>_CUSTODY.zip: commitment, sealed key, PRIVATE decision signer)
+    # and the run archive parts, and keep the custody bundle apart from what readers receive.
+    # Without the commitment and the signer the run can never be unsealed or decided.
 
 Order of a run: seal and admission gates; GPU match against the parity receipt; HerculeX's
 kernel preflight (before any CT is read); reference inputs and the coordinate pre-check; the
 checkpoints; the reference render and its gate; only then the fit, which is the expensive step.
-If the session dies after the fit, rerun with ``--resume`` and the same ``--herculex-data``:
-the finished unit is reused, with the digest of the CT bricks it was detected from. A run id
-that has issued a blinded bundle never issues another; resume under a new ``--run-id``.
+If the session dies after the fit, rerun with ``--resume`` and the same ``--herculex-data`` and
+``--ct-cache-dir``: the finished unit is reused, with the digest of the CT bricks it was detected
+from, and CT already read comes from the local cache. A run id that has issued a blinded bundle
+(or created its decision signer) never issues another; resume under a new ``--run-id``.
+
+After the run, on the custodian's side (README.md): ``verdict-roster`` names the readers once,
+``verdict-validate`` checks a draft without committing it, ``verdict-commit`` locks each declared
+reader's final file, and ``stage1-advance`` decides from exactly the declared roster.
 
 Never run this on the Windows workstation. Locally, ``--dry-run`` verifies the seal and prints
 the plan without importing torch, touching S3 or starting HerculeX.
@@ -61,6 +74,7 @@ import random
 import shutil
 import sys
 import time
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -133,7 +147,7 @@ def stage_plan(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def export_box(manifest: dict[str, Any]) -> list[list[float]]:
     """The coordinate box handed to the HerculeX export step: crop bounds grown by the margin."""
-    if manifest["manifest_format"] == 2:
+    if manifest["manifest_format"] >= 2:
         return manifest["herculex"]["export_box_xyz"]
     low, high = manifest["reference"]["crop"]["mesh_xyz_bounds"]
     margin = manifest["registration"]["piece_box_margin_vox"]
@@ -182,12 +196,72 @@ def admission_problems(args: argparse.Namespace, git_state: dict[str, Any], chec
 
 
 def bundle_paths(out_root: Path, run_id: str) -> dict[str, Path]:
-    """The reader's zip and the public commitment beside the run directory; the sealed key inside it."""
+    """The reader's zip, the commitment and the signer beside the run directory; the key inside it."""
     return {
         "bundle": out_root / f"{run_id}_blinded_review.zip",
         "commitment": out_root / f"{run_id}_blinded_commitment.json",
         "key": out_root / run_id / "blinded_key.json",
+        "signer": out_root / f"{run_id}_decision_signer.key",
     }
+
+
+def custody_paths(custody_root: Path, run_id: str) -> dict[str, Path]:
+    """Where the custody bundle goes: copies of everything needed to unseal, outside the outputs."""
+    folder = custody_root / f"{run_id}_CUSTODY"
+    return {
+        "folder": folder,
+        "zip": custody_root / f"{run_id}_CUSTODY.zip",
+        "commitment": folder / f"{run_id}_blinded_commitment.json",
+        "key": folder / f"{run_id}_blinded_key.json",
+        "signer": folder / f"{run_id}_decision_signer.key",
+        "index": folder / "CUSTODY.json",
+    }
+
+
+def write_custody(issued: dict[str, Path], custody_root: Path, run_id: str) -> dict[str, Any]:
+    """Copy the commitment, the sealed key and the PRIVATE signer into one custody bundle.
+
+    The originals stay where verdict-score looks for them; the bundle is what the operator
+    downloads before the runtime ends. It never goes to a reader and never joins the run archive.
+    """
+    paths = custody_paths(custody_root, run_id)
+    paths["folder"].mkdir(parents=True, exist_ok=False)
+    copied = {}
+    for name in ("commitment", "key", "signer"):
+        shutil.copyfile(issued[name], paths[name])
+        copied[name] = {"file": paths[name].name, "sha256": storage.sha256_file(paths[name])}
+        if copied[name]["sha256"] != storage.sha256_file(issued[name]):
+            raise SystemExit(f"custody copy of {issued[name]} does not match its original")
+    os.chmod(paths["signer"], 0o600)
+    index = {
+        "run_id": run_id,
+        "warning": "PRIVATE. Never give these files to a reader. Keep them apart from the reader ZIP and the run archive.",
+        "needed_for": "stage1-advance: --commitment, --key and --signer",
+        "files": copied,
+        "originals": {name: str(issued[name]) for name in ("bundle", "commitment", "key", "signer")},
+    }
+    paths["index"].write_text(json.dumps(index, indent=2, sort_keys=True), encoding="utf-8")
+    with zipfile.ZipFile(paths["zip"], "x", compression=zipfile.ZIP_STORED) as archive:
+        for path in sorted(paths["folder"].iterdir()):
+            archive.write(path, f"{paths['folder'].name}/{path.name}")
+    return {"folder": str(paths["folder"]), "zip": str(paths["zip"]), "zip_sha256": storage.sha256_file(paths["zip"]), **index}
+
+
+def custody_summary(issued: dict[str, Path], custody: dict[str, Any] | None, archives: list[Path]) -> str:
+    """The run's last words: every path the operator must save before the runtime ends."""
+    rule = "=" * 96
+    lines = [rule, "STAGE 1 CUSTODY - download and persist these BEFORE this runtime ends (/content is erased)", rule]
+    lines += [
+        f"  Reader ZIP (readers get this and nothing else) : {issued['bundle']}",
+        f"  Blinded commitment (needed to unseal)          : {issued['commitment']}",
+        f"  Sealed key (keep sealed until stage1-advance)  : {issued['key']}",
+        f"  Decision signer (PRIVATE, never to a reader)   : {issued['signer']}",
+    ]
+    if custody:
+        lines.append(f"  Custody bundle (the three above + digests)     : {custody['zip']}")
+    lines += [f"  Run archive part                               : {part}" for part in archives]
+    lines += [rule]
+    return "\n".join(lines)
 
 
 def refuse_reissue(out_root: Path, run_id: str) -> None:
@@ -807,6 +881,29 @@ def owned_pixels(mapping: reg.WindowMapping, slot: int, stride: float, origin: t
     return controls.close_gaps(raster, 1)  # crop pixels land about one piece pixel apart
 
 
+def masked_donor(donors, turn, valid, ink, blank, guard):
+    """The air-gap panel a masked known-text window is shown through, or None (shown whole).
+
+    Starting at this window's own turn and cycling through the bundle's air-gap panels in their
+    cleared-fraction order, the first whose cleared mask keeps at least the sealed number of
+    supervised ink and blank pixels, and the sealed share of the window's supervised ink, is
+    taken. A reader who sees text there can then always be scored on labelled ink.
+    """
+    total = int((ink & valid).sum())
+    for step in range(len(donors)):
+        donor = donors[(turn + step) % len(donors)]
+        shown = valid & donor["control"]["cleared"]
+        kept_ink, kept_blank = int((ink & shown).sum()), int((blank & shown).sum())
+        if (
+            kept_ink >= guard["min_shown_supervised_ink_px"]
+            and kept_blank >= guard["min_shown_supervised_blank_px"]
+            and kept_ink >= guard["min_shown_ink_share_of_window"] * total
+        ):
+            return donor, {"kept_supervised_ink_px": kept_ink, "kept_supervised_blank_px": kept_blank,
+                           "window_supervised_ink_px": total, "donors_tried": step + 1}
+    return None, {"window_supervised_ink_px": total, "donors_tried": len(donors), "accepted": False}
+
+
 # ------------------------------------------------------------------------------------------
 # Blinded panels
 # ------------------------------------------------------------------------------------------
@@ -855,7 +952,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--herculex-data", type=Path, default=Path("/content/herculex_data"), help="fresh single-volume root")
     parser.add_argument("--out-dir", type=Path, default=Path("/content/outputs"))
     parser.add_argument("--checkpoint-dir", type=Path, default=Path("/content/checkpoints"))
-    parser.add_argument("--ct-cache-dir", type=Path, default=None, help="keep fetched level-0 CT chunks here")
+    parser.add_argument(
+        "--ct-cache-dir", type=Path, default=None,
+        help="keep fetched level-0 CT chunks here, on local disk, so --resume does not stream them again",
+    )
+    parser.add_argument(
+        "--custody-dir", type=Path, default=Path("/content/custody"),
+        help="where the custody bundle (commitment, sealed key, private signer) is written; outside --out-dir",
+    )
     parser.add_argument("--ct-cache-chunks", type=int, default=3000, help="CT chunks held in memory (2 MiB each)")
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--resume", action="store_true", help="reuse this run's own HerculeX root and fit")
@@ -912,8 +1016,10 @@ def main(argv: list[str] | None = None) -> int:
             if registry["checkpoints"][name]["sha256"] != inference["checkpoint_sha256"][name]:
                 raise SystemExit(f"{name}: registry checkpoint SHA-256 differs from the one this stage pinned")
     problems = admission_problems(args, git_state, checkout_error)
-    if manifest["manifest_format"] != 2:
-        problems.append("the v1 seal is historical; execution requires the v2 protocol")
+    if manifest["manifest_format"] != 3:
+        problems.append("the v1 and v2 seals are historical; execution requires the v3 protocol")
+    elif manifest["blind_review"]["instructions_sha256"] != blind_review.instructions_sha256():
+        problems.append("the reader instructions in blind_review.py are not the ones this stage sealed")
     plan = stage_plan(manifest)
 
     if args.dry_run:
@@ -953,7 +1059,12 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = (out_root / run_id).resolve()
     if run_dir.parent != out_root:
         raise SystemExit(f"Resolved run directory {run_dir} escapes --out-dir {out_root}")
+    custody_root = args.custody_dir.resolve()
+    if custody_root == out_root or out_root in custody_root.parents:
+        raise SystemExit(f"--custody-dir {custody_root} must lie outside --out-dir {out_root}")
     refuse_reissue(out_root, run_id)
+    if any(path.exists() for path in custody_paths(custody_root, run_id).values()):
+        raise SystemExit(f"Run id {run_id!r} already has a custody bundle under {custody_root}; use a new --run-id")
     disk_free = baseline.check_target_free_space_before_mkdir([out_root, ckpt_root, args.herculex_data.resolve()], args.min_free_gb)
 
     try:
@@ -1334,18 +1445,28 @@ def main(argv: list[str] | None = None) -> int:
     # 11. Panels of the reference windows, last: a masked window is shown through the cleared mask of
     #     one of the bundle's air-gap panels (the k-th masked window takes the k-th, cycling), so that
     #     a blotchy mask does not mark a panel as off-sheet. Its label grid counts only what is shown.
+    #     A masked known-text window only takes a donor whose mask keeps its labels evaluable
+    #     (controls.window_selection.masked_known_text_donor); otherwise it is shown whole.
+    donor_guard = control_spec["window_selection"]["masked_known_text_donor"]
     masked_so_far = 0
     for entry in reference_windows:
         window, roi = entry["window"], entry["roi"]
         box = (slice(roi[0], roi[1]), slice(roi[2], roi[3]))
-        shown, like = entry["valid"], None
+        shown, like, guarded = entry["valid"], None, None
         if window["masked"] and bundle_air:
-            donor = bundle_air[masked_so_far % len(bundle_air)]
-            shown, like = shown & donor["control"]["cleared"], donor["number"]
-            masked_so_far += 1
+            turn, masked_so_far = masked_so_far, masked_so_far + 1
+            if entry["kind"] == "known_text_positive":
+                donor, guarded = masked_donor(
+                    bundle_air, turn, entry["valid"], whole_ink[box], whole_blank[box], donor_guard
+                )
+            else:
+                donor = bundle_air[turn % len(bundle_air)]
+            if donor is not None:
+                shown, like = shown & donor["control"]["cleared"], donor["number"]
         add_panels(
             panels, key, entry["maps"], shown, panel_type=entry["kind"], display=review["display"], models=review["models_in_bundle"],
             surface="reference mesh", canvas_window=list(roi), selection_score_px=window["score_px"], masked_like_air_gap=like,
+            masked_donor_guard=guarded,
             label_grid=blind_review.label_grid(whole_ink[box] & shown, whole_blank[box] & shown, cells),
             supervised_blank_fraction=float(whole_blank[box].mean()),
             area_cm2=mesh_audit.window_area_cm2(entry["points"], shown, manifest["ct"]["pixel_size_um"]),
@@ -1385,7 +1506,7 @@ def main(argv: list[str] | None = None) -> int:
     bundle_report = None
     issued = bundle_paths(out_root, run_id)
     if panels:
-        signer = out_root / f"{run_id}_decision_signer.key"
+        signer = issued["signer"]
         public = stage1.create_run_signer(signer)
         bundle = blind_review.write_bundle(
             issued["bundle"],
@@ -1497,16 +1618,30 @@ def main(argv: list[str] | None = None) -> int:
           f"(failed {acceptance['failed_gating_criteria']}, unevaluable {acceptance['unevaluable_gating_criteria']})", flush=True)
     if bundle_report:
         print(f"[out] {issued['bundle']}  -> readers get this zip and nothing else", flush=True)
+    custody = None
+    if bundle_report:
+        try:
+            custody = write_custody(issued, custody_root, run_id)
+        except (OSError, SystemExit) as exc:
+            # The originals are intact beside the run directory; the summary below still lists them.
+            print(f"[warn] the custody bundle could not be written ({exc}); save the four files listed below", flush=True)
+    archives, archive_error = [], None
     if args.zip:
         limit = manifest["outputs"]["archive_part_max_bytes"]
         try:
             for part in stage1.zip_in_parts(run_dir, out_root / run_id, limit):
+                archives.append(part)
                 print(f"[out] {part}  -> full run (contains blinded_key.json: keep sealed)", flush=True)
             for part in stage1.zip_in_parts(Path(fit["pieces"]["unit_folder"]), out_root / f"{run_id}_fitted_unit", limit):
+                archives.append(part)
                 print(f"[out] {part}  -> every fitted piece of the unit", flush=True)
         except (stage1.Stage1Error, OSError) as exc:
-            # Nothing is lost: every result and the receipt are already on disk under run_dir.
-            raise SystemExit(f"The run finished and its receipt is written, but archiving did not complete: {exc}") from exc
+            archive_error = exc
+    if bundle_report:
+        print(custody_summary(issued, custody, archives), flush=True)
+    if archive_error is not None:
+        # Nothing is lost: every result and the receipt are already on disk under run_dir.
+        raise SystemExit(f"The run finished and its receipt is written, but archiving did not complete: {archive_error}")
     return 0
 
 

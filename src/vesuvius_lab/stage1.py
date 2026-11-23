@@ -97,7 +97,7 @@ def validate_manifest(manifest: Any) -> None:
     """Structural and arithmetic checks every consumer relies on. Raises :class:`Stage1Error`."""
     _require(isinstance(manifest, dict), "manifest must be a JSON object")
     _require(
-        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2),
+        type(manifest.get("manifest_format")) is int and manifest["manifest_format"] in (1, 2, 3),
         "unsupported Stage 1 manifest format",
     )
     missing = [key for key in _REQUIRED if key not in manifest]
@@ -185,7 +185,7 @@ def validate_manifest(manifest: Any) -> None:
     _require(set(manifest["blind_review"]["models_in_bundle"]) <= set(models), "models_in_bundle must be inference models")
     _require(acceptance["coverage"]["supervised_px"] == crop["supervised_px"], "acceptance.coverage.supervised_px must equal the crop's")
 
-    if manifest["manifest_format"] == 2:
+    if manifest["manifest_format"] >= 2:
         review = manifest["blind_review"]
         readers = review["reader_criteria"]
         _require(
@@ -200,12 +200,15 @@ def validate_manifest(manifest: Any) -> None:
             "reader model roles disagree",
         )
         loc = readers["localization"]
-        _require(
-            all(0 < loc[k] <= 1 for k in ("min_ink_recall", "min_precision", "min_iou"))
-            and loc["min_enrichment"] > 1
-            and 0 < loc["max_box_union_area"] < 1,
-            "invalid localization thresholds",
-        )
+        if manifest["manifest_format"] == 2:
+            _require(
+                all(0 < loc[k] <= 1 for k in ("min_ink_recall", "min_precision", "min_iou"))
+                and loc["min_enrichment"] > 1
+                and 0 < loc["max_box_union_area"] < 1,
+                "invalid localization thresholds",
+            )
+        else:
+            _validate_v3_review(manifest)
         _require(
             acceptance["same_winding"]["require_fitted_support"] is True,
             "fitted support must gate winding",
@@ -240,6 +243,40 @@ def validate_manifest(manifest: Any) -> None:
         _require(hx["sampling_mesh"]["reach"] <= 8, "bridge cap exceeds eight grid steps")
 
 
+def _validate_v3_review(manifest: dict[str, Any]) -> None:
+    """The v3 reader rules: area-normalized localization, k-of-n aggregation, donor guard."""
+    review = manifest["blind_review"]
+    loc = review["reader_criteria"]["localization"]
+    _require(
+        set(loc) == {"min_ink_recall", "min_precision", "min_iou", "min_recall_per_area", "max_box_union_area"},
+        "v3 localization names exactly recall, precision, IoU, recall per area and the area cap",
+    )
+    _require(
+        all(0 < loc[k] <= 1 for k in ("min_ink_recall", "min_precision", "min_iou"))
+        and 0 < loc["max_box_union_area"] < 1
+        and loc["min_recall_per_area"] > 1 / loc["max_box_union_area"] >= 1,
+        "invalid v3 localization thresholds (recall per area must exceed one over the area cap)",
+    )
+    agg = review["reader_criteria"]["localization_aggregation"]
+    _require(
+        all(type(agg.get(k)) is int for k in ("share_numerator", "share_denominator", "tolerated_failures"))
+        and 0 < agg["share_numerator"] <= agg["share_denominator"]
+        and agg["tolerated_failures"] in (0, 1)
+        and agg.get("strict_area_cap") is True,
+        "invalid localization aggregation",
+    )
+    guard = manifest["controls"]["window_selection"]["masked_known_text_donor"]
+    _require(
+        type(guard.get("min_shown_supervised_ink_px")) is int
+        and type(guard.get("min_shown_supervised_blank_px")) is int
+        and guard["min_shown_supervised_ink_px"] >= 1
+        and guard["min_shown_supervised_blank_px"] >= 1
+        and 0 <= guard.get("min_shown_ink_share_of_window", -1) <= 1,
+        "the masked known-text donor guard must keep supervised ink and blank shown",
+    )
+    _require(bool(_HEX64.fullmatch(str(review.get("instructions_sha256")))), "blind_review.instructions_sha256 must be 64 hex")
+
+
 def air_gap_half_span(manifest: dict[str, Any]) -> int:
     """Voxels either side of an air-gap window centre that must be clear of tissue."""
     sampling = manifest["sampling"]
@@ -254,7 +291,7 @@ def air_gap_half_span(manifest: dict[str, Any]) -> int:
 
 def _seal_summary(manifest: dict[str, Any]) -> dict[str, Any]:
     hx, ct, ref, accept = manifest["herculex"], manifest["ct"], manifest["reference"], manifest["acceptance"]
-    return {
+    summary = {
         "herculex_commit": hx["commit"],
         "ct": f"{ct['sample_id']}:{ct['volume_id']}",
         "work_unit": hx["work_unit"]["name"],
@@ -266,6 +303,14 @@ def _seal_summary(manifest: dict[str, Any]) -> dict[str, Any]:
         "min_auc_on_covered": accept["ink"]["min_auc_on_covered"],
         "air_gap_max_fraction": accept["false_positive"]["air_gap_max_fraction"],
     }
+    if manifest["manifest_format"] >= 3:  # earlier seals keep their exact summary
+        review = manifest["blind_review"]
+        summary["reader_localization"] = {
+            **review["reader_criteria"]["localization"],
+            "aggregation": review["reader_criteria"]["localization_aggregation"],
+        }
+        summary["reader_instructions_sha256"] = review["instructions_sha256"]
+    return summary
 
 
 def build_freeze(stage_dir: str | Path) -> dict[str, Any]:

@@ -139,6 +139,63 @@ def test_committed_stage_directory_is_sealed():
     assert freeze["files"] == {"manifest.json": benchmark.canonical_sha256(loaded)}
 
 
+HISTORICAL_FREEZES = {
+    "herculex_pherc0139_w040_v1": "ead9c55073df4632417f40cdc28ee34d23286d1bc449745dd1468cb0b9607caa",
+    "herculex_pherc0139_w040_v2": "0506e9f0207aba645ba4fba6f47de1eb5248863c430d025fcad0fbadd52a3ef8",
+}
+
+
+@pytest.mark.parametrize("name", sorted(HISTORICAL_FREEZES))
+def test_historical_seals_still_verify_unchanged(name):
+    # The audit baselines are never edited and keep verifying under the current code.
+    _, freeze = stage1.load_sealed(REPO_ROOT / "configs" / "stage1" / name)
+    assert freeze["freeze_digest"] == HISTORICAL_FREEZES[name] and "reader_localization" not in freeze["sealed"]
+
+
+def v3_manifest():
+    return benchmark.load_json_strict(REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v3" / "manifest.json")
+
+
+def test_v3_seal_pins_the_reader_rule_and_instructions():
+    from vesuvius_lab import blind_review
+
+    loaded, freeze = stage1.load_sealed(REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v3")
+    assert loaded["manifest_format"] == 3 and loaded["stage_id"] == freeze["stage_id"]
+    sealed = freeze["sealed"]["reader_localization"]
+    assert sealed["min_recall_per_area"] == 2.5 and "min_enrichment" not in sealed
+    assert sealed["aggregation"]["tolerated_failures"] == 1 and sealed["aggregation"]["strict_area_cap"] is True
+    assert freeze["sealed"]["reader_instructions_sha256"] == blind_review.instructions_sha256()
+    # Every pixel-level input, setting and tolerance is that of v2.
+    v2 = benchmark.load_json_strict(REPO_ROOT / "configs" / "stage1" / "herculex_pherc0139_w040_v2" / "manifest.json")
+    for section in ("herculex", "ct", "reference", "measured_on_reference", "inference", "sampling",
+                    "registration", "geometry_audit"):
+        assert loaded[section] == v2[section], section
+    for section in ("reference_parity", "reference_render", "candidate_calibration", "same_winding", "coverage",
+                    "ink", "false_positive"):
+        assert loaded["acceptance"][section] == v2["acceptance"][section], section
+    for section in ("panel_px", "known_text_positive", "blank_papyrus", "air_gap", "reverse_depth"):
+        assert loaded["controls"][section] == v2["controls"][section], section
+    selection = {k: v for k, v in loaded["controls"]["window_selection"].items() if k not in ("masked_windows", "masked_known_text_donor")}
+    assert selection == {k: v for k, v in v2["controls"]["window_selection"].items() if k != "masked_windows"}
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        (("blind_review", "reader_criteria", "localization", "min_recall_per_area"), 2.0, "one over the area cap"),
+        (("blind_review", "reader_criteria", "localization", "min_enrichment"), 1.25, "exactly recall"),
+        (("blind_review", "reader_criteria", "localization_aggregation", "tolerated_failures"), 2, "aggregation"),
+        (("blind_review", "reader_criteria", "localization_aggregation", "strict_area_cap"), False, "aggregation"),
+        (("blind_review", "reader_criteria", "localization_aggregation", "share_numerator"), 4, "aggregation"),
+        (("controls", "window_selection", "masked_known_text_donor", "min_shown_supervised_ink_px"), 0, "donor guard"),
+        (("blind_review", "instructions_sha256"), "x", "instructions_sha256"),
+    ],
+)
+def test_v3_reader_rules_are_validated(path, value, message):
+    with pytest.raises(stage1.Stage1Error, match=message):
+        stage1.validate_manifest(changed(v3_manifest(), path, value))
+
+
 def test_code_digests_cover_stage_and_parity_bound_files():
     digests = stage1.code_file_digests(REPO_ROOT)
     assert set(digests) == set(stage1.STAGE1_CODE_FILES) | set(benchmark.REQUIRED_CODE_FILES)

@@ -33,13 +33,15 @@ from .herculex_driver import durable_write
 from .storage import sha256_file
 
 BUNDLE_FORMAT = "vesuvius-lab blinded review bundle"
-BUNDLE_VERSION = 2
+BUNDLE_VERSION = 3
 PANEL_TYPES = ("candidate", "known_text_positive", "blank_papyrus", "air_gap")
 SCORES = (0, 1, 2, 3)
 VERDICT_PANEL_KEYS = ("panel_id", "score", "stroke_regions_norm_xyxy", "notes")
 VERDICT_TOP_KEYS = ("bundle_sha256", "stage_binding_sha256", "independent", "reviewer", "panels")
 MANIFEST_NAME = "manifest.json"
 README_NAME = "README.txt"
+DECLARED_ROSTER_NAME = "declared_roster.json"
+MIN_DECLARED_READERS = 2
 _ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 
 INSTRUCTIONS = """\
@@ -67,16 +69,28 @@ stroke_regions_norm_xyxy lists boxes [x0, y0, x1, y1] around what you scored, as
 the panel width (x) and height (y) with the origin at the top-left. Give at least one box for a
 score of 1 or more, and none for a score of 0.
 
+Keep the boxes tight. Draw one box around each stroke cluster, word or line of writing you
+scored, and use as many boxes as that takes. Leave out empty background and the gaps between
+lines. Do not draw one loose box around most of the panel: boxes are scored on how closely they
+enclose the writing, so loose boxes count against them.
+
 Return one JSON file:
 
   {"bundle_sha256": "<SHA-256 of this zip>", "stage_binding_sha256": "<copy from manifest>",
    "reviewer": "<your independent reader ID>", "independent": true, "panels": [ ... ]}
 
 Set independent to true only if you reviewed the panels independently, without access to the key
-or other readers' judgments. Submit your final file for immutable commitment before unsealing.
+or other readers' judgments. Use the reader ID the issuing team gave you. Send your final file to
+the issuing team: it is committed unchanged under that ID before the key is opened, and a
+committed verdict cannot be replaced. A draft can be checked for format without committing it.
 
-The issuing team opens the key after the full reader roster has committed.
+The issuing team opens the key after every reader on the declared roster has committed.
 """
+
+
+def instructions_sha256() -> str:
+    """SHA-256 of the README every bundle carries; the stage seal pins it."""
+    return hashlib.sha256(INSTRUCTIONS.encode("utf-8")).hexdigest()
 
 
 class VerdictError(ValueError):
@@ -161,6 +175,7 @@ def write_bundle(
         "bundle_id": bundle_id,
         "stage_binding_sha256": canonical_sha256(binding),
         "decision_public_key": public_key,
+        "instructions_sha256": instructions_sha256(),
         "panel_size_px": [int(height), int(width)],
         "pixel_size_um": float(pixel_size_um),
         "panel_count": len(entries),
@@ -212,9 +227,14 @@ def read_bundle(bundle_path: Path) -> dict[str, Any]:
         raise VerdictError(["invalid public panel entry"])
     if manifest.get("panel_count") != len(entries) or any(
         not isinstance(manifest.get(k), str) or not stage1._HEX64.fullmatch(manifest[k])
-        for k in ("stage_binding_sha256", "decision_public_key")
+        for k in ("stage_binding_sha256", "decision_public_key", "instructions_sha256")
     ):
-        raise VerdictError(["invalid public panel count, stage binding or decision public key"])
+        raise VerdictError(
+            ["invalid public panel count, stage binding, decision public key or instructions hash"]
+        )
+    readme = payload.get(README_NAME)
+    if readme is None or hashlib.sha256(readme).hexdigest() != manifest["instructions_sha256"]:
+        problems.append(f"{README_NAME} does not match the instructions hash in the manifest")
     ids = [entry.get("panel_id") for entry in entries]
     if len(set(ids)) != len(ids):
         problems.append("manifest panel ids are not unique")
@@ -375,7 +395,9 @@ def _validated(bundle, raw):
 
 
 def validate_verdict(bundle_path, verdict_path):
-    return _validated(read_bundle(bundle_path), Path(verdict_path).read_bytes())[1]
+    """Check a verdict against its bundle. Read-only: nothing is written, nothing is committed."""
+    receipt = _validated(read_bundle(bundle_path), Path(verdict_path).read_bytes())[1]
+    return {**receipt, "committed": False}
 
 
 def _reader_id(name):
@@ -394,21 +416,74 @@ def write_immutable(path, raw):
         durable_write(path, raw)
 
 
+def _roster_bytes(bundle, readers):
+    return benchmark.canonical_json_bytes(
+        {
+            "bundle_sha256": bundle["sha256"],
+            "stage_binding_sha256": bundle["manifest"]["stage_binding_sha256"],
+            "readers": sorted(readers),
+        }
+    )
+
+
+def declare_roster(bundle_path, readers):
+    """Name the independent readers once, before any verdict is committed.
+
+    Only these normalized IDs can ever commit, and unsealing needs exactly these verdicts, so a
+    stray or test verdict can neither join the roster nor stand in for a declared reader.
+    Declaring the same roster again is a no-op; a different one is refused.
+    """
+    bundle = read_bundle(bundle_path)
+    names = [_reader_id(str(name)) for name in readers]
+    problems = []
+    if any(not name for name in names):
+        problems.append("reader IDs must be non-empty")
+    if len(set(names)) != len(names):
+        problems.append("reader IDs must be distinct after normalization (NFKC, trimmed, casefolded)")
+    if len(set(names)) < MIN_DECLARED_READERS:
+        problems.append(f"declare at least {MIN_DECLARED_READERS} independent readers")
+    if problems:
+        raise VerdictError(problems)
+    ledger = _ledger(bundle_path, bundle)
+    ledger.mkdir(exist_ok=True)
+    with FileLock(str(ledger / "review.lock")):
+        path = ledger / DECLARED_ROSTER_NAME
+        if not path.exists() and any(ledger.glob("*.verdict")):
+            raise VerdictError(["verdicts were committed before any roster was declared"])
+        write_immutable(path, _roster_bytes(bundle, names))
+    return {"bundle_sha256": bundle["sha256"], "declared_readers": sorted(names), "roster_file": str(path)}
+
+
+def _declared_roster(ledger, bundle):
+    path = ledger / DECLARED_ROSTER_NAME
+    if not path.is_file():
+        raise VerdictError(["declare the reader roster first (verdict-roster)"])
+    raw = path.read_bytes()
+    declared = stage1.parse_json_bytes(raw)
+    readers = declared.get("readers") if isinstance(declared, dict) else None
+    if not isinstance(readers, list) or raw != _roster_bytes(bundle, readers):
+        raise VerdictError(["the declared roster does not belong to this bundle"])
+    return readers
+
+
 def commit_verdict(bundle_path, verdict_path):
-    """Persist the exact validated bytes once under the normalized reader ID, before unsealing."""
+    """Persist the exact validated bytes once under a declared reader's ID, before unsealing."""
     bundle = read_bundle(bundle_path)
     raw = Path(verdict_path).read_bytes()
     verdict, receipt = _validated(bundle, raw)
     ledger = _ledger(bundle_path, bundle)
-    ledger.mkdir(exist_ok=True)
-    name = canonical_sha256(_reader_id(verdict["reviewer"])) + ".verdict"
+    if not ledger.is_dir():
+        raise VerdictError(["declare the reader roster first (verdict-roster)"])
+    reader = _reader_id(verdict["reviewer"])
     with FileLock(str(ledger / "review.lock")):
-        snapshot = ledger / name
+        if reader not in _declared_roster(ledger, bundle):
+            raise VerdictError([f"reviewer {verdict['reviewer']!r} is not on the declared roster"])
+        snapshot = ledger / (canonical_sha256(reader) + ".verdict")
         if (ledger / "roster.json").exists() and not snapshot.exists():
             raise VerdictError(["reader roster already sealed"])
         write_immutable(snapshot, raw)
         write_immutable(snapshot.with_suffix(".sha256"), receipt["verdict_sha256"].encode())
-    return {**receipt, "committed_file": str(snapshot)}
+    return {**receipt, "committed": True, "committed_file": str(snapshot)}
 
 
 # ------------------------------------------------------------------------------------------
@@ -437,6 +512,8 @@ def localization(regions: list[list[float]], grid: dict[str, Any]) -> dict[str, 
     A cell is marked when its centre lies inside any box. ``ink_recall`` is the share of labelled
     ink pixels in marked cells; ``blank_marked_share`` the share of labelled-blank pixels in
     marked cells (boxes are coarse, so blank pixels between strokes are expected inside them).
+    ``recall_per_area`` is that recall over the boxes' continuous union area (a fraction of the
+    panel): how much more labelled ink the boxes hold than the same area placed blindly would.
     """
     cells = int(grid["cells"])
     centre = (np.arange(cells) + 0.5) / cells
@@ -448,21 +525,36 @@ def localization(regions: list[list[float]], grid: dict[str, Any]) -> dict[str, 
     tp, fp = float(ink[marked].sum()), float(blank[marked].sum())
     precision = tp / (tp + fp) if tp + fp else None
     prevalence = ink.sum() / (ink.sum() + blank.sum()) if ink.sum() and blank.sum() else None
+    area = float(shapely.union_all([shapely.box(*bounds) for bounds in regions]).area) if regions else 0.0
+    recall = float(ink[marked].sum() / ink.sum()) if ink.sum() > 0 else None
     return {
-        "box_union_area": float(
-            shapely.union_all([shapely.box(*bounds) for bounds in regions]).area
-        ),
+        "box_union_area": area,
         "precision": precision,
         "iou": tp / (ink.sum() + fp) if ink.sum() else None,
         "enrichment": float(precision / prevalence)
         if precision is not None and prevalence is not None
         else None,
+        "recall_per_area": recall / area if recall is not None and area > 0 else None,
         "marked_cell_share": float(marked.mean()),
         "labelled_ink_px": int(ink.sum()),
         "labelled_blank_px": int(blank.sum()),
-        "ink_recall": float(ink[marked].sum() / ink.sum()) if ink.sum() > 0 else None,
+        "ink_recall": recall,
         "blank_marked_share": float(blank[marked].sum() / blank.sum()) if blank.sum() > 0 else None,
     }
+
+
+def localized_required(called: int, aggregation: dict[str, Any] | None) -> int:
+    """How many of ``called`` panels must localize: all of them without an aggregation rule.
+
+    With one, at least ``ceil(share * n)``, but ``tolerated_failures`` panels are always
+    excused once two or more were called, and a lone called panel must localize itself.
+    """
+    if called <= 0:
+        return 0
+    if aggregation is None:
+        return called
+    share = -(-aggregation["share_numerator"] * called // aggregation["share_denominator"])
+    return max(1, min(called - int(aggregation["tolerated_failures"]), share))
 
 
 def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[str, Any]) -> dict[str, Any]:
@@ -553,29 +645,39 @@ def score_verdict(key: dict[str, Any], verdict: dict[str, Any], criteria: dict[s
     )
     if "localization" in criteria:
         bounds = criteria["localization"]
+        aggregation = criteria.get("localization_aggregation")
+        minima = sorted(key.removeprefix("min_") for key in bounds if key.startswith("min_"))
+        cap = bounds["max_box_union_area"]
         for kind in ("known_text_positive", "candidate"):
             called = [
                 r
                 for r in rows
                 if r["panel_type"] == kind and r["score"] >= criteria["text_score_min"]
             ]
-            passed = []
+            passed, frame_wide = [], 0
             for r in called:
-                loc = r.get("localization", {})
+                loc = r.get("localization") or {}
+                area = loc.get("box_union_area")
                 specific = (
-                    all(
-                        loc.get(k) is not None and loc[k] >= bounds["min_" + k]
-                        for k in ("ink_recall", "precision", "iou", "enrichment")
-                    )
-                    and loc["box_union_area"] <= bounds["max_box_union_area"]
+                    area is not None
+                    and area <= cap
+                    and all(loc.get(k) is not None and loc[k] >= bounds["min_" + k] for k in minima)
                 )
                 r["localized"] = bool(specific)
-                passed.append(specific)
+                passed.append(bool(specific))
+                frame_wide += area is not None and area > cap
+            need = localized_required(len(called), aggregation)
+            strict = aggregation is None or aggregation.get("strict_area_cap", True)
             check(
                 kind + "_spatial_localization",
-                sum(passed),
-                all(passed) if called else None,
-                "every panel called text must meet all four localization minima and the union box-area cap",
+                {"called": len(called), "localized": sum(passed), "required": need,
+                 "over_area_cap": frame_wide},
+                (sum(passed) >= need and not (strict and frame_wide)) if called else None,
+                (f"of the primary {kind} panels called text, at least {need} must meet "
+                 f"{', '.join('min_' + k for k in minima)} and the union area cap {cap}; any panel "
+                 "called text over the cap fails outright")
+                if aggregation is not None
+                else "every panel called text must meet all localization minima and the union box-area cap",
             )
     gating = [c for c in checks if c["gating"]]
     return {
@@ -595,6 +697,9 @@ def unseal_and_score(
     bundle = read_bundle(bundle_path)
     binding = {k: freeze[k] for k in ("stage_id", "freeze_digest")}
     review = manifest["blind_review"]
+    pinned = review.get("instructions_sha256")
+    if pinned is not None and bundle["manifest"].get("instructions_sha256") != pinned:
+        raise VerdictError(["the bundle's reader instructions are not the sealed ones"])
     paths = [verdict_paths] if isinstance(verdict_paths, (Path, str)) else verdict_paths
     if len(paths) < max(2, review["min_independent_readers"]):
         raise VerdictError(
@@ -621,23 +726,30 @@ def unseal_and_score(
     )
     ledger = _ledger(bundle_path, bundle)
     if not ledger.is_dir():
-        raise VerdictError(["first commit independent verdicts with verdict-validate"])
+        raise VerdictError(["declare the roster and commit every reader's verdict first"])
     votes, roster = {}, {}
     with FileLock(str(ledger / "review.lock")):
+        declared = _declared_roster(ledger, bundle)
+        if len(declared) < max(2, review["min_independent_readers"]):
+            raise VerdictError(["the declared roster names too few independent readers"])
         for path in paths:
             raw = Path(path).read_bytes()
             vote, valid = _validated(bundle, raw)
             reader = _reader_id(vote["reviewer"])
+            if reader not in declared:
+                raise VerdictError([f"reviewer {vote['reviewer']!r} is not on the declared roster"])
             snapshot = ledger / (canonical_sha256(reader) + ".verdict")
             if reader in roster or not snapshot.is_file() or snapshot.read_bytes() != raw:
                 raise VerdictError(
-                    ["expected distinct readers with matching immutable verdict files"]
+                    ["expected distinct declared readers with matching immutable verdict files"]
                 )
             if snapshot.with_suffix(".sha256").read_text() != valid["verdict_sha256"]:
                 raise VerdictError(["committed verdict SHA-256 mismatch"])
             votes[reader], roster[reader] = vote, valid["verdict_sha256"]
-        if len(roster) != len(list(ledger.glob("*.verdict"))):
-            raise VerdictError(["supply the entire committed reader roster"])
+        committed = sorted(path.name for path in ledger.glob("*.verdict"))
+        expected = sorted(canonical_sha256(reader) + ".verdict" for reader in declared)
+        if sorted(roster) != sorted(declared) or committed != expected:
+            raise VerdictError(["supply exactly one committed verdict per declared reader"])
         roster_bytes = benchmark.canonical_json_bytes(
             {"bundle_sha256": bundle["sha256"], **binding, "readers": roster}
         )
@@ -687,6 +799,7 @@ def unseal_and_score(
         "metrics_sha256": receipt["metrics_sha256"],
         "pixel_gates": pixel,
         "readers": readers,
+        "declared_readers": sorted(declared),
         "roster_sha256": hashlib.sha256(roster_bytes).hexdigest(),
         "primary_model": primary,
         "passing_readers": passed,
