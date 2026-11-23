@@ -35,7 +35,7 @@ try:
     import colab_blackwell_baseline as baseline
     import colab_stage1_herculex as s1
 
-    from vesuvius_lab import benchmark, metrics, stage1, storage
+    from vesuvius_lab import benchmark, mesh_audit, metrics, stage1, storage, tifxyz
     from vesuvius_lab import registration as reg
 except ImportError as exc:  # pragma: no cover
     raise SystemExit(
@@ -366,8 +366,64 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[step1] Exported {len(export['exported'])} HerculeX pieces intersecting w040 box", flush=True)
     tick = lap("herculex_export", tick)
 
-    # 6. Reload saved meshes from disk, audit 3D geometry, register to w040
-    pieces = s1.load_pieces(export, ref, manifest, run_dir)
+    # 6. Pre-filter exported pieces to those landing near w040 crop (within 10 vox), then audit & register
+    conventions_reg = manifest["reference"]["conventions"]
+    reg_spec = manifest["registration"]
+    normals_ref, known_ref = reg.reference_normals(
+        ref["mesh"].mesh,
+        normal_convention=conventions_reg["normal"],
+        normal_sign=conventions_reg["normal_sign"],
+    )
+    stride_ref = int(ref["mesh"].mesh.stride)
+    nr0, nr1 = max(0, r0 // stride_ref - 2), min(ref["mesh"].mesh.grid_shape[0], r1 // stride_ref + 3)
+    nc0, nc1 = max(0, c0 // stride_ref - 2), min(ref["mesh"].mesh.grid_shape[1], c1 // stride_ref + 3)
+    crop_node_mask = np.zeros(ref["mesh"].mesh.grid_shape, dtype=bool)
+    crop_node_mask[nr0:nr1, nc0:nc1] = True
+    ref_index = reg.ProjectionGrid.of(ref["mesh"].mesh)
+    pieces = []
+    for entry in export["exported"]:
+        sampling = tifxyz.load_verified(Path(entry["sampling_folder"]), entry["sampling_sha256"])
+        found = reg.match_reference_nodes(
+            ref["mesh"].mesh,
+            normals_ref,
+            known_ref,
+            sampling.mesh,
+            search_distance=reg_spec["search_distance_vox"],
+            min_abs_cosine=reg_spec["min_abs_normal_cosine"],
+        )
+        on_crop = found.ok & crop_node_mask & (np.abs(found.offset) <= 10.0)
+        if not on_crop.any():
+            continue
+        fitted = tifxyz.load_verified(run_dir / "meshes" / "fitted" / entry["piece"], entry["fitted_sha256"])
+        winding = reg.winding_consistency(found, reg_spec["winding_consistency_tolerance_vox"])
+        median = winding["median_offset_vox"]
+        if median is not None:
+            median *= conventions_reg["normal_sign"] * (1 if conventions_reg["normal"] == "row_cross_col" else -1)
+        winding.update(
+            reg.fitted_winding_support(
+                fitted.mesh,
+                ref["mesh"].mesh,
+                index=ref_index,
+                search_distance=reg_spec["search_distance_vox"],
+                min_abs_cosine=reg_spec["min_abs_normal_cosine"],
+                tolerance=reg_spec["winding_consistency_tolerance_vox"],
+                median=median,
+            )
+        )
+        cal = s1.calibrate_piece(sampling.mesh, ref["ct"], manifest)
+        pieces.append(
+            {
+                "name": entry["piece"],
+                "fitted": fitted,
+                "sampling": sampling,
+                "cells": entry["cells"],
+                "source": mesh_audit.source_id(sampling.mesh),
+                "match": found,
+                "winding": winding,
+                "calibration": cal,
+            }
+        )
+    print(f"[step1] Pre-filtered {len(export['exported'])} -> {len(pieces)} on-sheet w040 pieces", flush=True)
     audit = s1.audit_pieces(pieces, manifest)
     mapping, keep = s1.register_crop(pieces, ref, manifest)
     for piece in pieces:

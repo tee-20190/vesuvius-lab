@@ -293,8 +293,49 @@ class FaceSupport:
             local = self.partial.get((r, c, side), _UNIT)
             sign = 1 - 2 * side
             geom = affine_transform(local, [sign, 0, 0, sign, c + side, r + side])
-            total += 2 * self.areas[r, c, side] * footprint.intersection(geom).area
+            total += 2 * self.areas[r, c, side] * _safe_intersection(footprint, geom).area
         return float(total)
+
+
+def _polygonal(geom):
+    """Extract only polygonal components after repairing a degenerate GEOS geometry."""
+    repaired = shapely.make_valid(geom)
+    if repaired.geom_type in ("Polygon", "MultiPolygon"):
+        return repaired
+    if repaired.geom_type == "GeometryCollection":
+        polys = [
+            part
+            for part in repaired.geoms
+            if part.geom_type in ("Polygon", "MultiPolygon") and not part.is_empty
+        ]
+        return shapely.unary_union(polys) if polys else Polygon()
+    return Polygon()
+
+
+def _safe_intersection(a, b, grid_size: float = 1e-7):
+    """Polygon intersection with a deterministic grid-snapped fallback on GEOS TopologyException."""
+    try:
+        return a.intersection(b)
+    except shapely.errors.GEOSException:
+        pa, pb = _polygonal(a), _polygonal(b)
+        if pa.is_empty or pb.is_empty:
+            return Polygon()
+        return _polygonal(shapely.intersection(pa, pb, grid_size=grid_size))
+
+
+def _safe_difference_union(base, clips, grid_size: float = 1e-7):
+    """Subtract a list of clip geometries from ``base``, falling back cleanly on GEOS TopologyException."""
+    try:
+        return base.difference(shapely.union_all(clips))
+    except shapely.errors.GEOSException:
+        polys = [p for p in (_polygonal(c) for c in clips) if not p.is_empty]
+        if not polys:
+            return base
+        return _polygonal(
+            shapely.difference(
+                base, shapely.union_all(polys, grid_size=grid_size), grid_size=grid_size
+            )
+        )
 
 
 def _slab(vertices, distances, radius):
@@ -393,13 +434,12 @@ def face_union(meshes, counted, radius, min_abs_normal_cosine):
                 if src in partial:
                     p, q, t = coords
                     x, y = q - p, t - p
-                    shape = shape.intersection(
-                        affine_transform(partial[src], [x[0], y[0], x[1], y[1], *p])
-                    )
+                    other = affine_transform(partial[src], [x[0], y[0], x[1], y[1], *p])
+                    shape = _safe_intersection(shape, other)
                 if not shape.is_empty:
                     clips.append(shape)
             if clips:
-                rest = _UNIT.difference(shapely.union_all(clips))
+                rest = _safe_difference_union(_UNIT, clips)
                 fraction = 2 * rest.area
                 if fraction <= _EPS:
                     fractions[target] = 0

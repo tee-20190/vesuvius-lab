@@ -179,3 +179,19 @@ def test_seven_stepped_plane_seams_excluded_from_panel_area_and_scoring():
     assert report["area_cm2"]["counted"] / CM2_PER_VOXEL2 == pytest.approx(10752)
     assert support.window_area((0, 0), np.ones((113, 113), bool), 16) == pytest.approx(10752)
     assert not support.at(np.array([1.5]), np.array([3.5])).item()
+
+
+def test_safe_overlay_recovers_from_invalid_bowtie_and_mixed_collections():
+    from shapely.geometry import GeometryCollection, LineString, Polygon
+
+    # Self-intersecting bowtie triggers GEOS TopologyException in raw overlay ops
+    bowtie = Polygon([(0, 0), (1, 1), (1, 0), (0, 1), (0, 0)])
+    unit = Polygon([(0, 0), (1, 0), (0, 1)])
+    inter = audit._safe_intersection(unit, bowtie)
+    assert inter.is_valid and inter.area > 0.0
+
+    # Mixed-dimension GeometryCollection with sliver + line must subtract cleanly
+    mixed = GeometryCollection([bowtie, LineString([(0, 0), (1, 1)])])
+    rest = audit._safe_difference_union(unit, [mixed])
+    assert rest.is_valid and 0.0 <= rest.area <= unit.area
+
