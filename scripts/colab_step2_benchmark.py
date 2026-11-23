@@ -280,13 +280,25 @@ def main() -> int:
             rev_maps[name] = maps["reverse"]
             print(f"  {name:18s} done in {time.perf_counter()-t1:.1f}s", flush=True)
 
-        # Family B (24-layer ResNet3D-50 v8-in)
+        # Family B (24-layer ResNet3D-50 v8-in; eval_mask=supervised is bit-for-bit exact on scored pixels)
         t1 = time.perf_counter()
         fwd_maps["ink_8um_v8in"], _ = diverse_models.predict_v8in(
-            v8in_model, vol, valid_mask=valid_vol, reverse=False, stride=args.v8in_stride, batch_size=args.v8in_batch_size
+            v8in_model,
+            vol,
+            valid_mask=valid_vol,
+            eval_mask=supervised,
+            reverse=False,
+            stride=args.v8in_stride,
+            batch_size=args.v8in_batch_size,
         )
         rev_maps["ink_8um_v8in"], _ = diverse_models.predict_v8in(
-            v8in_model, vol, valid_mask=valid_vol, reverse=True, stride=args.v8in_stride, batch_size=args.v8in_batch_size
+            v8in_model,
+            vol,
+            valid_mask=valid_vol,
+            eval_mask=supervised,
+            reverse=True,
+            stride=args.v8in_stride,
+            batch_size=args.v8in_batch_size,
         )
         print(f"  {'ink_8um_v8in':18s} done in {time.perf_counter()-t1:.1f}s", flush=True)
 
@@ -500,7 +512,9 @@ def _eval_w040_fitted_and_airgap(
     panel_px = int(manifest["controls"]["panel_px"])
     um = float(ct_spec["pixel_size_um"])
 
-    def _infer_all_24(stack_24: np.ndarray, valid_2d: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    def _infer_all_24(
+        stack_24: np.ndarray, valid_2d: np.ndarray, eval_2d: np.ndarray | None = None
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         f_out, r_out = {}, {}
         sub17 = diverse_models.select_central_layers(stack_24, 17, reverse=False)
         for mname, entry in unet_models.items():
@@ -516,10 +530,22 @@ def _eval_w040_fitted_and_airgap(
             f_out[mname] = maps["forward"]
             r_out[mname] = maps["reverse"]
         f_out["ink_8um_v8in"], _ = diverse_models.predict_v8in(
-            v8in_model, stack_24, valid_mask=valid_2d, reverse=False, stride=args.v8in_stride, batch_size=args.v8in_batch_size
+            v8in_model,
+            stack_24,
+            valid_mask=valid_2d,
+            eval_mask=eval_2d,
+            reverse=False,
+            stride=args.v8in_stride,
+            batch_size=args.v8in_batch_size,
         )
         r_out["ink_8um_v8in"], _ = diverse_models.predict_v8in(
-            v8in_model, stack_24, valid_mask=valid_2d, reverse=True, stride=args.v8in_stride, batch_size=args.v8in_batch_size
+            v8in_model,
+            stack_24,
+            valid_mask=valid_2d,
+            eval_mask=eval_2d,
+            reverse=True,
+            stride=args.v8in_stride,
+            batch_size=args.v8in_batch_size,
         )
         f_out["hecate_9_6um"], _ = diverse_models.predict_hecate(
             hecate_model, stack_24, src_spacing_um=um, valid_mask=valid_2d, reverse=False,
@@ -556,8 +582,17 @@ def _eval_w040_fitted_and_airgap(
         face_ok = piece["face_support"].at(*np.broadcast_arrays(y / stride, x / stride))
         valid = patch.valid & measured_24.all(axis=0) & face_ok
         stack_24[:, ~valid] = 0
-        f_maps, r_maps = _infer_all_24(stack_24, valid)
         origin = (region[0][0], region[1][0])
+        # Build exact piece-space mask of supervised w040 crop pixels owned by this piece
+        mine_sup = (mapping.owner == slot) & supervised
+        eval_piece = np.zeros(valid.shape, dtype=bool)
+        if mine_sup.any():
+            pr = np.rint(mapping.row[mine_sup] * stride - origin[0]).astype(np.int64)
+            pc = np.rint(mapping.col[mine_sup] * stride - origin[1]).astype(np.int64)
+            inb = (pr >= 0) & (pr < valid.shape[0]) & (pc >= 0) & (pc < valid.shape[1])
+            eval_piece[pr[inb], pc[inb]] = True
+            eval_piece = ndimage.binary_dilation(eval_piece, iterations=2)
+        f_maps, r_maps = _infer_all_24(stack_24, valid, eval_2d=eval_piece)
         for mname in all_names:
             mine, vals, _ok = s1.to_canvas(f_maps[mname], valid, origin, mapping, slot, stride)
             cand_fwd[mname][mine] = vals
@@ -601,7 +636,8 @@ def _eval_w040_fitted_and_airgap(
         )
         air_valid = ctrl["cleared"] & air_meas.all(axis=0)
         air_stack_24[:, ~air_valid] = 0
-        f_air, r_air = _infer_all_24(air_stack_24, air_valid)
+        air_eval = ctrl["scored"] & air_valid & src["owned"]
+        f_air, r_air = _infer_all_24(air_stack_24, air_valid, eval_2d=air_eval)
         fam_af = {"unet": 0.5 * (f_air["argus_v3"] + f_air["argus_v3_ik_clean"]), "v8in": f_air["ink_8um_v8in"], "hecate": f_air["hecate_9_6um"]}
         fam_ar = {"unet": 0.5 * (r_air["argus_v3"] + r_air["argus_v3_ik_clean"]), "v8in": r_air["ink_8um_v8in"], "hecate": r_air["hecate_9_6um"]}
         c_air = hunter.cross_architecture_consensus(fam_af, opposite_maps=fam_ar, valid=air_valid)

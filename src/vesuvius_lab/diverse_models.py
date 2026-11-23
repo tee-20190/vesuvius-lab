@@ -98,14 +98,28 @@ def v8in_coverage_mask(
 
 
 def v8in_tile_positions(
-    mask: np.ndarray, tile_size: int = 64, stride: int = 21
+    mask: np.ndarray,
+    tile_size: int = 64,
+    stride: int = 21,
+    *,
+    eval_mask: np.ndarray | None = None,
 ) -> list[tuple[int, int]]:
-    """Top-left ``(y, x)`` coordinates of every ``tile_size`` square fully inside ``mask``."""
+    """Top-left ``(y, x)`` coordinates of every ``tile_size`` square fully inside ``mask``.
+
+    When ``eval_mask`` is supplied, restricts to tiles overlapping at least one ``True`` pixel
+    of ``eval_mask``. Because ``v8-in`` normalizes and predicts each tile independently, this is
+    bit-for-bit identical on every pixel of ``eval_mask`` while skipping irrelevant canvas regions.
+    """
     inside = np.asarray(mask, dtype=bool)
     h, w = inside.shape
     if h < tile_size or w < tile_size:
         return []
     integral = np.pad(inside.astype(np.int64).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    eval_int = (
+        np.pad(np.asarray(eval_mask, dtype=bool).astype(np.int64).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+        if eval_mask is not None
+        else None
+    )
     target = tile_size * tile_size
     ys = range(0, h - tile_size + 1, stride)
     xs = range(0, w - tile_size + 1, stride)
@@ -115,8 +129,13 @@ def v8in_tile_positions(
         for x in xs:
             x1 = x + tile_size
             total = integral[y1, x1] - integral[y, x1] - integral[y1, x] + integral[y, x]
-            if total == target:
-                points.append((y, x))
+            if total != target:
+                continue
+            if eval_int is not None:
+                ov = eval_int[y1, x1] - eval_int[y, x1] - eval_int[y1, x] + eval_int[y, x]
+                if ov == 0:
+                    continue
+            points.append((y, x))
     return points
 
 
@@ -326,6 +345,7 @@ def predict_v8in(
     stack_zyx: np.ndarray,
     *,
     valid_mask: np.ndarray | None = None,
+    eval_mask: np.ndarray | None = None,
     reverse: bool = False,
     stride: int = 21,
     batch_size: int = 64,
@@ -349,7 +369,7 @@ def predict_v8in(
     sub = np.clip(sub, 0, clip_max).astype(np.uint8, copy=False)
     _, h, w = sub.shape
     mask = v8in_coverage_mask(sub, valid_mask=valid_mask)
-    points = v8in_tile_positions(mask, tile_size=tile_size, stride=stride)
+    points = v8in_tile_positions(mask, tile_size=tile_size, stride=stride, eval_mask=eval_mask)
     numerator = np.zeros((h, w), dtype=np.float32)
     denom = np.zeros((h, w), dtype=np.float32)
     if not points:
@@ -633,14 +653,14 @@ def predict_hecate(
                 continue
             stacked = np.stack(patches, axis=0)
             raw_t = torch.from_numpy(stacked).to(device)
-            support = raw_t.any(1)
+            support = (raw_t > 0).any(1)
             image = (raw_t.float() / float(model.divisor)).unsqueeze(1)
             valid = support[:, None, None].expand(-1, 1, d, -1, -1)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 logits = model(image, valid)
                 prob = logits.float().sigmoid()[:, 0]
             weighted = (prob * support * win_t).cpu().numpy()
-            sup_np = support.cpu().numpy()
+            sup_np = support.cpu().numpy().astype(bool)
             for pred, sup, (y, x, ph, pw) in zip(weighted, sup_np, active):
                 numerator[y : y + ph, x : x + pw] += pred[:ph, :pw]
                 nonzero_mask[y : y + ph, x : x + pw] |= sup[:ph, :pw]

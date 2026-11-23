@@ -39,6 +39,13 @@ def test_v8in_gaussian_kernel_and_tile_positions():
     assert len(pts) >= 4
     for y, x in pts:
         assert mask[y : y + 64, x : x + 64].all()
+    # Restricting via eval_mask keeps only tiles touching that mask
+    roi = np.zeros_like(mask)
+    roi[25:35, 35:45] = True
+    pts_roi = dm.v8in_tile_positions(mask, tile_size=64, stride=21, eval_mask=roi)
+    assert 1 <= len(pts_roi) < len(pts)
+    for y, x in pts_roi:
+        assert roi[y : y + 64, x : x + 64].any()
 
 
 def test_select_central_layers_forward_and_reverse_symmetry():
