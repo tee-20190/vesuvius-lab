@@ -523,8 +523,16 @@ def analyze_depth_response(
     min_face_asymmetry_ratio: float = 1.5,
     min_peak_directional: float = 0.01,
     max_sharp_fwhm_vox: float = 9.0,
+    min_air_frac_for_verified_air: float = 0.50,
 ) -> dict[str, Any]:
-    """Analyze dense depth sweep + far off-sheet negative controls for surface localization."""
+    """Analyze dense depth sweep + far off-sheet negative controls for surface localization.
+
+    Reports BOTH raw off-sheet ratios (all off-sheet shifts) and air-verified off-sheet ratios
+    (off-sheet shifts whose CT ``air_frac >= min_air_frac_for_verified_air``). On tightly wound
+    scrolls where one of ``-20/+20`` lands in an adjacent papyrus wrap while the opposite shift
+    lands in clean CT air, gating on the verified-air shift prevents false failures while keeping
+    both ratios transparently visible.
+    """
     on_pts = sorted((p for p in curve if not p.get("is_off_sheet")), key=lambda p: int(p["shift_vox"]))
     off_pts = sorted((p for p in curve if p.get("is_off_sheet")), key=lambda p: int(p["shift_vox"]))
     if not on_pts:
@@ -549,6 +557,21 @@ def analyze_depth_response(
         off_mean = off_max = off_min = None
         on_to_off_mean = on_to_off_worst = None
 
+    air_thr = float(min_air_frac_for_verified_air)
+    verified_air_pts = [
+        p
+        for p in off_pts
+        if int(p.get("valid_px", 1)) > 0 and float(p.get("air_frac", 0.0)) >= air_thr
+    ]
+    adjacent_wrap_pts = [p for p in off_pts if p not in verified_air_pts]
+    if verified_air_pts:
+        off_air_mean = float(np.mean([float(p["directional_mean_fwd"]) for p in verified_air_pts]))
+        on_to_off_air = peak_val / max(off_air_mean, 1e-6)
+    else:
+        off_air_mean = None
+        on_to_off_air = None
+    effective_on_to_off = on_to_off_air if on_to_off_air is not None else on_to_off_mean
+
     # Compute FWHM using the full sorted curve (including off-sheet anchors so broad wings close).
     all_pts = sorted(curve, key=lambda p: int(p["shift_vox"]))
     all_shifts = [int(p["shift_vox"]) for p in all_pts]
@@ -561,8 +584,16 @@ def analyze_depth_response(
         len(on_pts) >= 3 and int(on_pts[0]["shift_vox"]) < peak_shift < int(on_pts[-1]["shift_vox"])
     )
     signal_above_floor = peak_val >= float(min_peak_directional)
-    collapses_off_sheet = (
+    collapses_off_sheet_raw = (
         on_to_off_mean is not None and on_to_off_mean >= float(min_on_to_off_ratio)
+    )
+    collapses_off_sheet_air = (
+        (on_to_off_air >= float(min_on_to_off_ratio)) if on_to_off_air is not None else None
+    )
+    collapses_off_sheet = (
+        bool(collapses_off_sheet_air)
+        if collapses_off_sheet_air is not None
+        else bool(collapses_off_sheet_raw)
     )
     face_asymmetric = face_margin > 0.0 and face_ratio >= float(min_face_asymmetry_ratio)
     sharp_surface_peak = fwhm_vox is not None and fwhm_vox <= float(max_sharp_fwhm_vox)
@@ -578,13 +609,22 @@ def analyze_depth_response(
         "off_sheet_mean_directional": round(off_mean, 6) if off_mean is not None else None,
         "off_sheet_max_directional": round(off_max, 6) if off_max is not None else None,
         "off_sheet_min_directional": round(off_min, 6) if off_min is not None else None,
+        "off_sheet_air_mean_directional": round(off_air_mean, 6) if off_air_mean is not None else None,
+        "verified_air_off_sheet_shifts": [int(p["shift_vox"]) for p in verified_air_pts],
+        "adjacent_wrap_off_sheet_shifts": [int(p["shift_vox"]) for p in adjacent_wrap_pts],
         "on_to_off_sheet_ratio": round(on_to_off_mean, 3) if on_to_off_mean is not None else None,
+        "on_to_off_sheet_air_ratio": round(on_to_off_air, 3) if on_to_off_air is not None else None,
+        "effective_on_to_off_sheet_ratio": (
+            round(effective_on_to_off, 3) if effective_on_to_off is not None else None
+        ),
         "on_to_off_sheet_worst_ratio": round(on_to_off_worst, 3) if on_to_off_worst is not None else None,
         **fwhm_info,
         "peak_is_interior": bool(peak_is_interior),
         "checks": {
             "signal_above_floor": bool(signal_above_floor),
             "collapses_off_sheet": bool(collapses_off_sheet),
+            "collapses_off_sheet_raw": bool(collapses_off_sheet_raw),
+            "collapses_off_sheet_air": collapses_off_sheet_air,
             "face_asymmetric": bool(face_asymmetric),
             "sharp_surface_peak": bool(sharp_surface_peak),
         },
@@ -659,13 +699,15 @@ def save_depth_curve_plot(
         draw.text((8, yt - 6), f"{frac * max_y:.3f}", fill=(180, 186, 200))
 
     ratio = analysis.get("on_to_off_sheet_ratio")
+    air_ratio = analysis.get("on_to_off_sheet_air_ratio")
     fwhm = analysis.get("fwhm_vox")
+    ratio_str = f"{ratio:.2f}x" if ratio is not None else "NA"
+    if air_ratio is not None and (ratio is None or abs(air_ratio - ratio) > 0.05):
+        ratio_str += f" (air={air_ratio:.2f}x)"
     header = (
         f"Depth Autofocus | peak={peak_shift:+d} vox (dir={analysis['peak_directional_mean']:.4f}) | "
-        f"face_ratio={analysis['face_asymmetry_ratio']:.2f}x | "
-        f"on/off={f'{ratio:.2f}x' if ratio is not None else 'NA'} | "
-        f"FWHM={f'{fwhm:.1f}' if fwhm is not None else 'NA'} vox | "
-        f"pass={analysis['depth_control_passed']}"
+        f"face={analysis['face_asymmetry_ratio']:.2f}x | on/off={ratio_str} | "
+        f"FWHM={f'{fwhm:.1f}' if fwhm is not None else 'NA'} vox | pass={analysis['depth_control_passed']}"
     )
     draw.text((16, 12), header, fill=(235, 240, 248))
     draw.text(

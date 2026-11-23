@@ -405,6 +405,25 @@ def _cmd_verdict_score(args: argparse.Namespace) -> int:
         return 2
 
 
+def _cmd_render_review(args: argparse.Namespace) -> int:
+    from . import review_viewer
+
+    if not _disk_guard_allows_writing("REVIEW DASHBOARD"):
+        return 2
+    try:
+        report = review_viewer.render_review_dashboard(
+            args.run_dir,
+            out_path=args.out,
+            inline_images=bool(args.inline_images),
+            title=args.title,
+        )
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"RENDER REVIEW FAILED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vesuvius-lab",
@@ -559,6 +578,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_av.add_argument("--issuance-sha256", required=True, help="the first CUSTODY.json digest recorded for the run")
     p_av.add_argument("--pre-unseal-sha256", required=True, help="the first pre-unseal digest recorded for the run")
     p_av.set_defaults(func=_cmd_anchor_verify)
+
+    p_rr = sub.add_parser(
+        "render-review",
+        help="Generate a zero-dependency local HTML visual review dashboard for a Step 3A hunt or Step 3B deep-verify dir.",
+    )
+    p_rr.add_argument("run_dir", type=Path, help="Extracted Step 3A or Step 3B output directory containing summary.json")
+    p_rr.add_argument("--out", type=Path, default=None, help="Output HTML path (default: <run_dir>/review.html)")
+    p_rr.add_argument("--inline-images", action="store_true", help="Embed PNGs as base64 data URIs for a single portable HTML file")
+    p_rr.add_argument("--title", default=None, help="Optional custom page title")
+    p_rr.set_defaults(func=_cmd_render_review)
 
     return parser
 

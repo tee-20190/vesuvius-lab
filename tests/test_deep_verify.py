@@ -216,6 +216,53 @@ def test_depth_autofocus_analysis_and_plot_pass_and_reject(tmp_path: Path):
     assert res_bad["depth_control_passed"] is False
     assert res_bad["checks"]["face_asymmetric"] is False
 
+    # 3. Tight-wrap scroll (#21 Note #1): -20 lands in verified clean CT air (100x collapse),
+    #    while +20 hits an adjacent written wrap (low air_frac, high signal).
+    tight_curve = []
+    for shift in (-20, -4, -2, -1, 0, 1, 2, 4, 20):
+        is_off = abs(shift) >= 20
+        if shift == -20:
+            amp, ct_val = 0.002, 40.0  # verified clean air gap
+        elif shift == 20:
+            amp, ct_val = 0.48, 155.0  # adjacent written papyrus wrap!
+        else:
+            amp = float(0.55 * np.exp(-0.5 * ((shift + 1.0) / 2.0) ** 2))
+            ct_val = float(45.0 + 120.0 * np.exp(-0.5 * ((shift + 1.0) / 3.0) ** 2))
+        ct_mid = np.full((h, w), ct_val, dtype=np.float32)
+        fwd = {
+            "unet": np.full((h, w), amp + 0.02, dtype=np.float32),
+            "hecate": np.full((h, w), amp * 0.95 + 0.02, dtype=np.float32),
+        }
+        opp = {
+            "unet": np.full((h, w), 0.03, dtype=np.float32),
+            "hecate": np.full((h, w), 0.03, dtype=np.float32),
+        }
+        tight_curve.append(
+            dv.summarize_depth_point(
+                shift, is_off, ct_mid=ct_mid, valid_mask=valid, papyrus_mask=papyrus, face_maps=fwd, opp_maps=opp
+            )
+        )
+    res_tight = dv.analyze_depth_response(tight_curve)
+    assert res_tight["verified_air_off_sheet_shifts"] == [-20]
+    assert res_tight["adjacent_wrap_off_sheet_shifts"] == [20]
+    assert res_tight["on_to_off_sheet_ratio"] < 3.0
+    assert res_tight["on_to_off_sheet_air_ratio"] > 100.0
+    assert res_tight["checks"]["collapses_off_sheet_air"] is True
+    assert res_tight["checks"]["collapses_off_sheet"] is True
+    assert res_tight["depth_control_passed"] is True
+    tight_plot = dv.save_depth_curve_plot(tmp_path / "tight_curve.png", tight_curve, res_tight)
+    assert tight_plot.is_file()
+
+    # 4. If verified clean air DOES NOT collapse (model fires falsely in air), still FAILS!
+    air_fp_curve = [dict(p) for p in tight_curve]
+    for p in air_fp_curve:
+        if p["shift_vox"] == -20:
+            p["directional_mean_fwd"] = 0.45
+    res_air_fp = dv.analyze_depth_response(air_fp_curve)
+    assert res_air_fp["verified_air_off_sheet_shifts"] == [-20]
+    assert res_air_fp["checks"]["collapses_off_sheet_air"] is False
+    assert res_air_fp["depth_control_passed"] is False
+
 
 def test_orthogonal_ct_cross_sections_and_proof_png(tmp_path: Path):
     offsets = [float(i - 31.5) for i in range(64)]  # -31.5 .. +31.5

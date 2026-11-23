@@ -204,6 +204,33 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
         "opposite_mean",
     ]
     assert plan["resume"] is True
+    assert "studio_softloss_20261023" not in plan["stage_b_deep_models"]
+
+    # Optional --include-studio enables 4th family in Stage B & candidate strip order
+    code_st = hunt_runner.main(
+        [
+            "--scroll",
+            "PHerc0175A",
+            "--track",
+            "first_letters",
+            "--z-center",
+            "7168",
+            "--include-studio",
+            "--dry-run",
+        ]
+    )
+    assert code_st == 0
+    assert "torch" not in sys.modules
+    plan_st = json.loads(capsys.readouterr().out)
+    assert "studio_softloss_20261023" in plan_st["stage_b_deep_models"]
+    assert plan_st["candidate_strip_panel_order"] == [
+        "ct_mid",
+        "hecate",
+        "studio",
+        "unet",
+        "directional_consensus",
+        "opposite_mean",
+    ]
 
     # Supplying both --z-center and --z-centers is rejected
     with pytest.raises(ValueError, match="not both"):

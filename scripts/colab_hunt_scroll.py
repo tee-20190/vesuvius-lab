@@ -282,9 +282,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--top-k-deep", type=int, default=8, help="Top pieces from Stage A sent to full multi-family verification")
     p.add_argument("--depth-shifts", default="0", help="Comma-separated center-depth voxel shifts for Stage B (e.g. '-2,0,2' or '0')")
     p.add_argument("--include-v8in", action="store_true", help="Also run v8-in ResNet3D-50 as a 3rd opinion in Stage B")
+    p.add_argument(
+        "--include-studio",
+        action="store_true",
+        help=(
+            "Also run studio_softloss_20261023 (4th independent 3D ResUNet family) during Stage B "
+            "on top-K pieces (default off for speed; strictly blocked on PHerc0841)"
+        ),
+    )
     p.add_argument("--v8in-stride", type=int, default=32)
     p.add_argument("--hecate-stride", type=int, default=32)
     p.add_argument("--hecate-batch-size", type=int, default=32)
+    p.add_argument("--studio-stride", type=int, default=48)
+    p.add_argument("--studio-batch-size", type=int, default=8)
     p.add_argument("--top-n-export", type=int, default=25)
     p.add_argument("--min-free-gb", type=float, default=15.0)
     p.add_argument("--resume", action="store_true", help="Resume interrupted run skipping completed HerculeX/Stage A/Stage B work")
@@ -414,10 +424,24 @@ def _run_herculex_unit(
 def build_hunt_plan(args: argparse.Namespace) -> dict[str, Any]:
     """Validate target/arguments and construct the deterministic hunt plan (no torch, no S3)."""
     target = resolve_scroll_target(args.scroll, track=args.track)
-    diverse_models.load_diverse_registry(args.diverse_registry)
+    div_reg = diverse_models.load_diverse_registry(args.diverse_registry)
     shifts = deep_verify.parse_int_list(args.depth_shifts)
     z_targets = hunt_state.parse_z_centers(args.z_center, args.z_centers)
-    stage_b_families = ["unet", "hecate", *(["v8in"] if args.include_v8in else [])]
+    if args.include_studio:
+        deep_verify.validate_models_for_scroll(
+            ["argus_v3", "studio_softloss_20261023"], target["sample_id"]
+        )
+        diverse_models.get_model_spec(
+            div_reg,
+            "studio_softloss_20261023",
+            allow_optional_verifiers=(target["sample_id"] != "PHerc0841"),
+        )
+    stage_b_families = [
+        "unet",
+        "hecate",
+        *(["v8in"] if args.include_v8in else []),
+        *(["studio"] if args.include_studio else []),
+    ]
     return {
         "mode": "step3_hunt_dry_run" if args.dry_run else "step3_hunt",
         "prize_validated": True,
@@ -433,6 +457,7 @@ def build_hunt_plan(args: argparse.Namespace) -> dict[str, Any]:
             "argus_v3_ik_clean",
             "hecate_9_6um",
             *(["ink_8um_v8in"] if args.include_v8in else []),
+            *(["studio_softloss_20261023"] if args.include_studio else []),
         ],
         "candidate_strip_panel_order": hunter.candidate_strip_panel_order(
             stage_b_families, has_opposite=True
@@ -527,6 +552,21 @@ def main(argv: list[str] | None = None) -> int:
         ),
         device=device,
     )
+    studio_model = (
+        diverse_models.load_studio_softloss(
+            diverse_models.fetch_verified_checkpoint(
+                diverse_models.get_model_spec(
+                    div_reg,
+                    "studio_softloss_20261023",
+                    allow_optional_verifiers=(target["sample_id"] != "PHerc0841"),
+                ),
+                ckpt_dir / "studio_softloss",
+            ),
+            device=device,
+        )
+        if args.include_studio
+        else None
+    )
 
     def _run_unet_pair(stack_24: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         sub17 = diverse_models.select_central_layers(stack_24, 17, reverse=False)
@@ -569,8 +609,10 @@ def main(argv: list[str] | None = None) -> int:
             "pixel_convention": "node",
             "shifts": shifts,
             "include_v8in": bool(args.include_v8in),
+            "include_studio": bool(args.include_studio),
             "hecate_stride": int(args.hecate_stride),
             "v8in_stride": int(args.v8in_stride),
+            "studio_stride": int(args.studio_stride),
         }
     )
 
@@ -772,6 +814,19 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     fam_pos["v8in"] = v8_pos
                     fam_neg["v8in"] = v8_neg
+                if studio_model is not None:
+                    st_pos, _ = diverse_models.predict_studio_softloss(
+                        studio_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
+                        reverse=False, stride=args.studio_stride, batch_size=args.studio_batch_size,
+                        precision="bf16",
+                    )
+                    st_neg, _ = diverse_models.predict_studio_softloss(
+                        studio_model, sub24, valid_mask=valid, eval_mask=papyrus_s,
+                        reverse=True, stride=args.studio_stride, batch_size=args.studio_batch_size,
+                        precision="bf16",
+                    )
+                    fam_pos["studio"] = st_pos
+                    fam_neg["studio"] = st_neg
 
                 for face, f_fwd, f_opp in (("+n", fam_pos, fam_neg), ("-n", fam_neg, fam_pos)):
                     cons = hunter.cross_architecture_consensus(f_fwd, opposite_maps=f_opp, valid=papyrus_s)
