@@ -319,3 +319,97 @@ def test_bug_c_locked_core_vs_nominal_area_and_3d_reconciliation():
     assert rec["unique_source_pieces"] == 2
     assert rec["sibling_overlap_candidates"] == 1
     assert rec["groups"][0]["member_candidate_ids"] == ["c1", "c2"]
+
+
+def test_production_stage_fingerprints_invalidate_legacy_v2_scores_while_reusing_mesh_export(
+    tmp_path: Path,
+):
+    """Codex 65c2f48 regression: ranker v4 / support v2 invalidates stale v2 Stage A/B checkpoints."""
+    from vesuvius_lab import hunter
+
+    assert hunter.RANKER_SCORER_VERSION >= 4
+    assert hunter.SUPPORT_RULE_VERSION >= 2
+
+    unit_dir = tmp_path / "hunt_unit"
+    pdir, sha = _write_piece(unit_dir / "meshes" / "sampling" / "piece-0001")
+
+    legacy_a_fp = hunt_state.compute_stage_fingerprint(
+        {
+            "stage": "A",
+            "scorer_version": 2,
+            "scroll": "PHerc0846A",
+            "volume": "20250728152254",
+            "normal_convention": "col_cross_row",
+            "pixel_convention": "node",
+            "models": ["argus_v3", "argus_v3_ik_clean"],
+        }
+    )
+    legacy_b_fp = hunt_state.compute_stage_fingerprint(
+        {
+            "stage": "B",
+            "scorer_version": 2,
+            "scroll": "PHerc0846A",
+            "volume": "20250728152254",
+            "normal_convention": "col_cross_row",
+            "pixel_convention": "node",
+            "shifts": [-2, 0, 2],
+            "include_v8in": False,
+            "include_studio": False,
+            "hecate_stride": 32,
+            "v8in_stride": 32,
+            "studio_stride": 48,
+        }
+    )
+    old_store = hunt_state.StageCheckpointStore(
+        unit_dir, stage_a_fingerprint=legacy_a_fp, stage_b_fingerprint=legacy_b_fp
+    )
+    old_store.save_unit_export(
+        sample_id="PHerc0846A",
+        volume_id="20250728152254",
+        unit_name="rows-0011-0023",
+        z_target=4350,
+        exported=[{"piece": "piece-0001", "folder": str(pdir), "content_sha256": sha}],
+    )
+    old_store.save_stage_a("piece-0001", sha, {"skipped": False, "stage_a_score": 88.0})
+    strip_p = old_store.strip_cache_path("old_cand")
+    Image.fromarray(np.zeros((16, 32, 3), dtype=np.uint8)).save(strip_p)
+    old_store.save_stage_b("piece-0001", sha, [{"candidate_id": "old_cand", "score": 88.0, "cached_strip_path": str(strip_p)}])
+
+    # Current production fingerprints use RANKER_SCORER_VERSION & SUPPORT_RULE_VERSION
+    new_a_fp = hunt_state.compute_stage_fingerprint(
+        {
+            "stage": "A",
+            "scorer_version": hunter.RANKER_SCORER_VERSION,
+            "support_rule_version": hunter.SUPPORT_RULE_VERSION,
+            "scroll": "PHerc0846A",
+            "volume": "20250728152254",
+            "normal_convention": "col_cross_row",
+            "pixel_convention": "node",
+            "models": ["argus_v3", "argus_v3_ik_clean"],
+        }
+    )
+    new_b_fp = hunt_state.compute_stage_fingerprint(
+        {
+            "stage": "B",
+            "scorer_version": hunter.RANKER_SCORER_VERSION,
+            "support_rule_version": hunter.SUPPORT_RULE_VERSION,
+            "scroll": "PHerc0846A",
+            "volume": "20250728152254",
+            "normal_convention": "col_cross_row",
+            "pixel_convention": "node",
+            "shifts": [-2, 0, 2],
+            "include_v8in": False,
+            "include_studio": False,
+            "hecate_stride": 32,
+            "v8in_stride": 32,
+            "studio_stride": 48,
+        }
+    )
+    assert new_a_fp != legacy_a_fp and new_b_fp != legacy_b_fp
+    new_store = hunt_state.StageCheckpointStore(
+        unit_dir, stage_a_fingerprint=new_a_fp, stage_b_fingerprint=new_b_fp
+    )
+    # Verified mesh export stays reusable while stale v2 Stage A and Stage B scores are invalidated!
+    assert new_store.load_unit_export_if_valid(sample_id="PHerc0846A", volume_id="20250728152254") is not None
+    assert new_store.load_stage_a("piece-0001", sha) is None
+    assert new_store.load_stage_b("piece-0001", sha) is None

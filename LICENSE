@@ -30,7 +30,7 @@ interfaces in this repository derive from or interoperate with the following
 MIT-licensed upstream open-source projects:
 
 1. ScrollPrize/villa (vesuvius ink_detection & VC3D)
-   Copyright (c) Vesuvius Challenge / ScrollPrize contributors
+   Copyright (c) 2024 Vesuvius Challenge
    License: MIT (https://github.com/ScrollPrize/villa)
 
 2. scrollprize/hecate
@@ -42,7 +42,7 @@ MIT-licensed upstream open-source projects:
    License: MIT (https://huggingface.co/YoussefMoNader/ink-8um-v8in)
 
 4. priyankaranke/vesuvius-studio-multiscroll-cpt (code)
-   Copyright (c) Priyank Aranke
+   Copyright (c) 2026 Priyank Aranke
    Code License: MIT (https://github.com/priyankaranke/vesuvius-studio-multiscroll-cpt)
    Note: Pretrained checkpoint weights for studio-softloss-20261023 are
    distributed upstream under CC BY-NC 4.0 and are downloaded at runtime only

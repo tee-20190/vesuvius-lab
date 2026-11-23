@@ -438,7 +438,7 @@ def _run_herculex_unit(
                 "approx_area_cm2": area["nominal_readable_cm2"],
             }
         )
-    exported.sort(key=lambda e: (-e["locked_core_cm2"], -e["nominal_readable_cm2"]))
+    exported.sort(key=lambda e: (-e["locked_core_cm2"], -e["nominal_readable_cm2"], str(e["piece"])))
     store.save_unit_export(
         sample_id=target["sample_id"],
         volume_id=target["volume_id"],
@@ -699,7 +699,8 @@ def main(argv: list[str] | None = None) -> int:
     stage_a_fp = hunt_state.compute_stage_fingerprint(
         {
             "stage": "A",
-            "scorer_version": 2,
+            "scorer_version": hunter.RANKER_SCORER_VERSION,
+            "support_rule_version": hunter.SUPPORT_RULE_VERSION,
             "scroll": target["sample_id"],
             "volume": target["volume_id"],
             "normal_convention": args.normal_convention,
@@ -710,7 +711,8 @@ def main(argv: list[str] | None = None) -> int:
     stage_b_fp = hunt_state.compute_stage_fingerprint(
         {
             "stage": "B",
-            "scorer_version": 2,
+            "scorer_version": hunter.RANKER_SCORER_VERSION,
+            "support_rule_version": hunter.SUPPORT_RULE_VERSION,
             "scroll": target["sample_id"],
             "volume": target["volume_id"],
             "normal_convention": args.normal_convention,

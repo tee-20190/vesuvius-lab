@@ -510,12 +510,16 @@ class _DiskCachedFetcher:
             return None
         if self._expected_chunk_bytes is not None and len(data) != self._expected_chunk_bytes:
             return None
-        if self._verify_sha256 and sha_path.is_file():
+        if self._verify_sha256:
+            if not sha_path.is_file():
+                return None
             try:
                 expected = self._read_bytes_retry(sha_path).decode("ascii").strip().lower()
             except (FileNotFoundError, UnicodeDecodeError):
                 return None
-            if len(expected) == 64 and hashlib.sha256(data).hexdigest() != expected:
+            if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
+                return None
+            if hashlib.sha256(data).hexdigest() != expected:
                 return None
         return data
 

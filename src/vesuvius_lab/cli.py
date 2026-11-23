@@ -424,6 +424,74 @@ def _cmd_render_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_retrieval_b1_roster(args: argparse.Namespace) -> int:
+    from . import retrieval_eval
+
+    if not _disk_guard_allows_writing("B1 ROSTER"):
+        return 2
+    try:
+        out = retrieval_eval.declare_b1_roster(args.bundle, args.readers, ledger_dir=args.ledger)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"B1 ROSTER REFUSED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2, allow_nan=False))
+    return 0
+
+
+def _cmd_retrieval_b1_commit(args: argparse.Namespace) -> int:
+    from . import retrieval_eval
+
+    if not _disk_guard_allows_writing("B1 COMMIT"):
+        return 2
+    try:
+        out = retrieval_eval.commit_b1_response(args.bundle, args.response, ledger_dir=args.ledger)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"B1 COMMIT REFUSED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2, allow_nan=False))
+    return 0
+
+
+def _cmd_retrieval_b1_seal(args: argparse.Namespace) -> int:
+    from . import retrieval_eval
+
+    if not _disk_guard_allows_writing("B1 BALLOT SEAL"):
+        return 2
+    try:
+        out = retrieval_eval.seal_b1_ballot(args.bundle, ledger_dir=args.ledger)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"B1 SEAL REFUSED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2, allow_nan=False))
+    return 0
+
+
+def _cmd_retrieval_b1_score(args: argparse.Namespace) -> int:
+    from . import hunt_state, retrieval_eval
+
+    if args.out is not None and not _disk_guard_allows_writing("B1 SCORE"):
+        return 2
+    try:
+        out = retrieval_eval.finalize_retrieval_b1_verdict(
+            args.bundle,
+            key_path=args.key,
+            commitment_path=args.commitment,
+            ledger_dir=args.ledger,
+            eval_spec_path=args.eval_spec,
+            summary_path=args.summary,
+        )
+        if args.out is not None:
+            hunt_state.atomic_write_json(args.out, out)
+    except (OSError, ValueError, KeyError, FreezeError) as exc:
+        print(f"B1 SCORE REFUSED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2, allow_nan=False))
+    verdict = out.get("final_spec_verdict")
+    if isinstance(verdict, dict):
+        return 0 if verdict.get("verdict_passed") else 3
+    return 0 if out["b1_review"]["passed"] else 3
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vesuvius-lab",
@@ -588,6 +656,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_rr.add_argument("--inline-images", action="store_true", help="Embed PNGs as base64 data URIs for a single portable HTML file")
     p_rr.add_argument("--title", default=None, help="Optional custom page title")
     p_rr.set_defaults(func=_cmd_render_review)
+
+    p_b1r = sub.add_parser(
+        "retrieval-b1-roster",
+        help="Declare >=2 independent blind readers for a retrieval blinded_review.zip before committing responses.",
+    )
+    p_b1r.add_argument("bundle", type=Path, help="blinded_review.zip")
+    p_b1r.add_argument("readers", nargs="+", help="Distinct reader IDs")
+    p_b1r.add_argument("--ledger", type=Path, required=True, help="B1 ledger directory")
+    p_b1r.set_defaults(func=_cmd_retrieval_b1_roster)
+
+    p_b1c = sub.add_parser(
+        "retrieval-b1-commit",
+        help="Validate and immutably commit one declared reader's blind B1 response JSON before sealing.",
+    )
+    p_b1c.add_argument("bundle", type=Path, help="blinded_review.zip")
+    p_b1c.add_argument("response", type=Path, help="Reader response JSON (schema retrieval_b1_response_v1)")
+    p_b1c.add_argument("--ledger", type=Path, required=True, help="B1 ledger directory")
+    p_b1c.set_defaults(func=_cmd_retrieval_b1_commit)
+
+    p_b1s = sub.add_parser(
+        "retrieval-b1-seal",
+        help="Seal the B1 ballot once all declared readers have committed, before opening blind_key.json.",
+    )
+    p_b1s.add_argument("bundle", type=Path, help="blinded_review.zip")
+    p_b1s.add_argument("--ledger", type=Path, required=True, help="B1 ledger directory")
+    p_b1s.set_defaults(func=_cmd_retrieval_b1_seal)
+
+    p_b1x = sub.add_parser(
+        "retrieval-b1-score",
+        help="Verify the sealed B1 ballot & commitment, open blind_key.json, and score the dual-reader verdict.",
+    )
+    p_b1x.add_argument("bundle", type=Path, help="blinded_review.zip")
+    p_b1x.add_argument("--key", type=Path, required=True, help="Sealed blind_key.json")
+    p_b1x.add_argument("--commitment", type=Path, required=True, help="blind_commitment.json")
+    p_b1x.add_argument("--ledger", type=Path, required=True, help="B1 ledger directory")
+    p_b1x.add_argument("--eval-spec", type=Path, required=True, help="Frozen evaluation spec JSON")
+    p_b1x.add_argument("--summary", type=Path, default=None, help="Optional retrieval_summary.json to produce full final verdict")
+    p_b1x.add_argument("--out", type=Path, default=None, help="Optional output JSON path for the scored verdict")
+    p_b1x.set_defaults(func=_cmd_retrieval_b1_score)
 
     return parser
 

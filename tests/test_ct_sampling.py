@@ -814,12 +814,34 @@ def test_disk_cache_integrity_absent_ttl_fill_value_and_transport_error(tmp_path
 
     # 3. Same-size silent bit-rot/zeroing of a cached chunk is caught by .sha256 and re-fetched
     victim = next(p for p in cache_a.rglob("*") if p.is_file() and p.name == "0")
+    victim_sha = victim.with_name(victim.name + ".sha256")
     victim.write_bytes(bytes(nbytes))  # corrupted to all zeros, exact same byte length!
     v3 = cs.ChunkedVolume(
         spec,
         cs.disk_cached(flaky_upstream, cache_a, array_uri="s3://b/a/0", zarray_sha256="a" * 64),
     )
     assert int(v3.read_box((0, 0, 0), (4, 4, 4)).max()) == 7 and calls["n"] == 3
+
+    # 3b. Codex 65c2f48 regression: truncated/non-hex .sha256 AND missing .sha256 MUST reject
+    #     corrupt same-length payloads and refresh from upstream when verify_sha256=True!
+    disk_f = cs.disk_cached(
+        flaky_upstream, cache_a, array_uri="s3://b/a/0", zarray_sha256="a" * 64, expected_chunk_bytes=nbytes
+    )
+    victim.write_bytes(bytes([9]) * nbytes)
+    victim_sha.write_text("truncated", encoding="ascii")
+    payload_bad_sha, src_bad_sha = disk_f.fetch_with_source((0, 0, 0))
+    assert src_bad_sha == "remote" and payload_bad_sha == good and calls["n"] == 4
+
+    victim.write_bytes(bytes([9]) * nbytes)
+    victim_sha.write_text("z" * 64, encoding="ascii")  # 64 chars but non-hex!
+    payload_nonhex, src_nonhex = disk_f.fetch_with_source((0, 0, 0))
+    assert src_nonhex == "remote" and payload_nonhex == good and calls["n"] == 5
+
+    victim.write_bytes(bytes([9]) * nbytes)
+    victim_sha.unlink()  # missing sidecar (legacy/unverifiable chunk)
+    payload_missing, src_missing = disk_f.fetch_with_source((0, 0, 0))
+    assert src_missing == "remote" and payload_missing == good and calls["n"] == 6
+    assert victim_sha.is_file()  # refreshed with valid SHA-256 sidecar!
 
     # 4. Configurable absent_ttl_seconds=0.0 rechecks .absent instead of permanently caching 404
     uploaded = {"ok": False}

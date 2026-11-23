@@ -27,6 +27,12 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
+# Monotonic provenance versions embedded in Stage A/B resume fingerprints so ranker or
+# model-support-mask changes always invalidate stale score checkpoints without discarding
+# independently verified HerculeX mesh exports.
+RANKER_SCORER_VERSION = 4
+SUPPORT_RULE_VERSION = 2
+
 # ------------------------------------------------------------------------------------------
 # CT papyrus gate & cross-architecture directional consensus
 # ------------------------------------------------------------------------------------------
@@ -206,28 +212,111 @@ def _component_circularity(binary_ink: np.ndarray, pixel_size_um: float) -> floa
     """Area-weighted isoperimetric circularity (``4 * pi * A / P^2``) of stroke-scale components.
 
     Branched, curved, and looped Herculaneum Greek pen strokes (``PHerc0841``, ``PHerc0306B``,
-    ``PHerc0211``, synthetic letters) have low compactness (``0.18–0.38``), whereas isotropic
+    ``PHerc0211``, synthetic letters) sit in a mid-range band (``0.18–0.42``), whereas isotropic
     smooth Gaussian noise blobs (``sigma = 25–120 px``) and rectangular recto-fiber clouds
-    (``#96``) are isoperimetrically compact (``0.58–0.80``).
+    (``#96``) are compact (``0.58–0.80``), and percolating crackle webs collapse below ``0.12``.
+    """
+    circ, _, _ = _component_morphology_metrics(binary_ink, pixel_size_um)
+    return circ
+
+
+def _component_morphology_metrics(
+    binary_ink: np.ndarray,
+    pixel_size_um: float,
+    *,
+    labeled: np.ndarray | None = None,
+    count: int | None = None,
+) -> tuple[float, float, float]:
+    """Vectorized rotation-invariant component geometry: ``(circularity, ellipse_fill, elongation)``.
+
+    Evaluates all stroke-scale connected components (``area >= 0.04 mm^2``):
+      - ``circularity``: area-weighted isoperimetric ratio ``4 * pi * A / P^2`` (crackle webs
+        ``0.01–0.11`` << Greek letters ``0.18–0.42`` << solid clouds/blobs ``0.58–0.80``).
+      - ``ellipse_fill``: area-weighted ratio ``A / (4 * pi * sqrt(lambda_1 * lambda_2))`` of each
+        component's area to its equivalent 2nd-moment inertia ellipse (meandering zero-crossing
+        crackle contours ``0.10–0.26`` << real Greek letters ``0.38–0.70``).
+      - ``elongation``: area-weighted inertia-ellipse aspect ratio ``sqrt(lambda_1 / lambda_2)``
+        (Greek letters ``1.2–2.8`` << elongated fiber streaks ``6.0–12.0`` at any rotation angle).
     """
     mask = np.asarray(binary_ink, dtype=bool)
     if not mask.any():
-        return 1.0
+        return 1.0, 0.0, 1.0
     px_mm2 = (float(pixel_size_um) * 1e-3) ** 2
     min_px = max(16, round(0.04 / px_mm2))
-    labeled, count = ndimage.label(mask)
+    if labeled is None or count is None:
+        labeled, count = ndimage.label(mask)
     if count == 0:
-        return 1.0
-    perim_mask = mask & ~ndimage.binary_erosion(mask)
-    areas = np.bincount(labeled.ravel())[1:]
-    perims = np.bincount(labeled[perim_mask].ravel(), minlength=count + 1)[1:]
+        return 1.0, 0.0, 1.0
+
+    ys, xs = np.nonzero(mask)
+    ids = labeled[ys, xs]
+    areas = np.bincount(ids, minlength=count + 1)[1:].astype(np.float64)
     good = areas >= min_px
     if not good.any():
-        return 1.0
-    a = areas[good].astype(np.float64)
-    p = np.maximum(perims[good].astype(np.float64), 1.0)
+        return 1.0, 0.0, 1.0
+
+    perim_mask = mask & ~ndimage.binary_erosion(mask)
+    perims = np.bincount(labeled[perim_mask].ravel(), minlength=count + 1)[1:].astype(np.float64)
+
+    # Center coordinates before squaring to keep second-moment sums numerically exact.
+    h, w = mask.shape
+    yf = ys.astype(np.float64) - (0.5 * h)
+    xf = xs.astype(np.float64) - (0.5 * w)
+    sum_x = np.bincount(ids, weights=xf, minlength=count + 1)[1:]
+    sum_y = np.bincount(ids, weights=yf, minlength=count + 1)[1:]
+    sum_xx = np.bincount(ids, weights=xf * xf, minlength=count + 1)[1:]
+    sum_yy = np.bincount(ids, weights=yf * yf, minlength=count + 1)[1:]
+    sum_xy = np.bincount(ids, weights=xf * yf, minlength=count + 1)[1:]
+
+    a = areas[good]
+    p = np.maximum(perims[good], 1.0)
     circ = np.minimum(1.0, (4.0 * np.pi * a) / (p * p))
-    return float(np.sum(a * circ) / np.sum(a))
+
+    mx = sum_x[good] / a
+    my = sum_y[good] / a
+    cxx = np.maximum(0.0, sum_xx[good] / a - mx * mx) + 1e-6
+    cyy = np.maximum(0.0, sum_yy[good] / a - my * my) + 1e-6
+    cxy = sum_xy[good] / a - mx * my
+    tr = cxx + cyy
+    disc = np.sqrt(np.maximum(0.0, (cxx - cyy) ** 2 + 4.0 * cxy * cxy))
+    lam1 = np.maximum(1e-6, 0.5 * (tr + disc))
+    lam2 = np.maximum(1e-6, 0.5 * (tr - disc))
+    elong = np.sqrt(lam1 / lam2)
+    ell_area = np.maximum(4.0 * np.pi * np.sqrt(lam1 * lam2), 1.0)
+    ell_fill = np.minimum(1.0, a / ell_area)
+
+    total_a = float(np.sum(a))
+    return (
+        float(np.sum(a * circ) / total_a),
+        float(np.sum(a * ell_fill) / total_a),
+        float(np.sum(a * elong) / total_a),
+    )
+
+
+def _gradient_nematic_coherence(directional_map: np.ndarray, binary_ink: np.ndarray) -> float:
+    """Rotation-invariant gradient nematic order ``|sum w * exp(i * 2 * theta)| / sum w``.
+
+    Parallel one-sided papyrus fibers (at any angle 0..180 deg) align nearly all ink gradients along
+    one axis (``0.78–0.94``), whereas multi-directional Greek pen strokes stay isotropic
+    (``0.04–0.35``).
+    """
+    mask = np.asarray(binary_ink, dtype=bool)
+    if int(mask.sum()) < 32:
+        return 0.0
+    smooth = ndimage.gaussian_filter(np.asarray(directional_map, dtype=np.float32), sigma=2.0)
+    gy, gx = np.gradient(smooth)
+    mag = np.hypot(gx, gy)
+    sel = mask & (mag > 1e-4)
+    if not sel.any():
+        return 0.0
+    gxs = gx[sel].astype(np.float64)
+    gys = gy[sel].astype(np.float64)
+    ms = mag[sel].astype(np.float64)
+    # cos(2*theta) = (gx^2 - gy^2) / mag^2, sin(2*theta) = 2*gx*gy / mag^2 -> avoids trig calls!
+    inv_m = 1.0 / np.maximum(ms, 1e-12)
+    c2 = np.sum((gxs * gxs - gys * gys) * inv_m)
+    s2 = np.sum((2.0 * gxs * gys) * inv_m)
+    return float(np.hypot(c2, s2) / max(float(np.sum(ms)), 1e-12))
 
 
 def _mean_pairwise_corr(maps: list[np.ndarray], mask: np.ndarray) -> float:
@@ -280,6 +369,9 @@ class CandidateWindow:
     window_face_asymmetry: float = 0.0
     thin_stroke_frac: float = 1.0
     component_circularity: float = 0.0
+    inertia_ellipse_fill: float = 1.0
+    component_elongation: float = 1.0
+    gradient_nematic_coherence: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -380,12 +472,26 @@ def rank_piece_candidates(
                 ink_margin = 0.5
 
             corr = _mean_pairwise_corr([a[y0:y1, x0:x1] for a in fam_list], sub_mask)
-            coherence, n_comp = _stroke_coherence_score(ink_bin, pixel_size_um)
+            labeled_ink, n_lbl = ndimage.label(ink_bin)
+            if n_lbl > 0:
+                px_mm2 = (float(pixel_size_um) * 1e-3) ** 2
+                min_px = max(16, round(0.04 / px_mm2))
+                max_px = max(min_px * 4, round(25.0 / px_mm2))
+                sizes = np.bincount(labeled_ink.ravel())[1:]
+                good_sz = (sizes >= min_px) & (sizes <= max_px)
+                coherence = float(int(sizes[good_sz].sum()) / max(int(ink_bin.sum()), 1))
+                n_comp = int(good_sz.sum())
+            else:
+                coherence, n_comp = 0.0, 0
             # Evaluate anti-cloud morphology on bright stroke cores (>=0.60 when present) so U-Net
             # halos around dense real Greek columns don't merge adjacent letters, combined with a
-            # wider 0.58 mm halo check & classical isoperimetric non-circularity (4*pi*A/P^2) that
-            # cleanly separates branched/curved Greek strokes (circ 0.19-0.37) from isotropic smooth
-            # Gaussian blobs (sigma=25-120px, circ 0.58-0.80) and #96 solid recto-fiber clouds (0.79).
+            # wider 0.58 mm halo check & rotation-invariant two-sided geometry controls:
+            #   - isoperimetric circularity band-pass: rejects BOTH solid clouds/blobs (>=0.55) AND
+            #     percolating meandering crackle webs (<=0.12), leaving Greek strokes (0.19-0.42) at 1.0.
+            #   - inertia-ellipse fill ratio: rejects hollow/meandering crackle webs & broken arcs
+            #     (0.10-0.38) while leaving real Greek strokes (0.50-0.74) at 1.0.
+            #   - gradient nematic coherence & component elongation: rejects one-sided parallel and
+            #     crossed fiber streaks at any rotation angle (0..180 deg) without penalizing letters.
             core_bin = sub_mask & (sub_dir >= 0.60)
             core_ok = int(core_bin.sum()) >= max(200, int(0.005 * int(sub_mask.sum())))
             thin_core = _thin_stroke_fraction(
@@ -395,8 +501,16 @@ def rank_piece_candidates(
             thin_frac = float(np.sqrt(max(0.0, thin_core) * max(0.0, thin_halo)))
             thin_factor = float(np.clip(thin_frac, 0.0, 1.0) ** 1.5)
 
-            comp_circ = _component_circularity(ink_bin, pixel_size_um)
-            noncirc_factor = float(np.clip((0.70 - comp_circ) / 0.30, 0.05, 1.0) ** 2.0)
+            comp_circ, ell_fill, comp_elong = _component_morphology_metrics(
+                ink_bin, pixel_size_um, labeled=labeled_ink, count=n_lbl
+            )
+            circ_upper = float(np.clip((0.70 - comp_circ) / 0.30, 0.05, 1.0) ** 2.0)
+            circ_lower = float(np.clip((comp_circ - 0.07) / 0.10, 0.02, 1.0) ** 2.0)
+            noncirc_factor = circ_upper * circ_lower
+            ellipse_fill_factor = float(np.clip((ell_fill - 0.34) / 0.12, 0.02, 1.0) ** 2.0)
+            nematic_coh = _gradient_nematic_coherence(sub_dir, ink_bin)
+            isotropy_factor = float(np.clip((0.72 - nematic_coh) / 0.32, 0.04, 1.0) ** 2.0)
+            elong_factor = float(np.clip((5.5 - comp_elong) / 2.2, 0.05, 1.0) ** 2.0)
 
             # Saturating ink-density factor: real dense Greek columns on [0.25, 0.75]-smoothed
             # U-Nets span ~5%-38% at directional>=0.28; roll off saturated fog slabs >42%.
@@ -420,6 +534,9 @@ def rank_piece_candidates(
                 * face_dom_factor
                 * thin_factor
                 * noncirc_factor
+                * ellipse_fill_factor
+                * isotropy_factor
+                * elong_factor
                 * strength_factor
                 * density_factor
                 * np.sqrt(cov)
@@ -448,6 +565,9 @@ def rank_piece_candidates(
                     window_face_asymmetry=round(win_face_asym, 4),
                     thin_stroke_frac=round(thin_frac, 4),
                     component_circularity=round(comp_circ, 4),
+                    inertia_ellipse_fill=round(ell_fill, 4),
+                    component_elongation=round(comp_elong, 4),
+                    gradient_nematic_coherence=round(nematic_coh, 4),
                 )
             )
 

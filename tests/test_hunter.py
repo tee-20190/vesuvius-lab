@@ -315,3 +315,122 @@ def test_ranker_null_symmetric_random_blobs_and_delamination_clouds_score_below_
     )
     assert bce_hits and bce_hits[0].score >= 30.0
     assert max([c.score for c in bce_rev], default=0.0) < 5.0
+
+
+def test_ranker_rejects_one_sided_crackle_and_rotated_fibers_while_keeping_letters():
+    """Codex 65c2f48 finding 4: one-sided crackle (78.2) & elongated fibers (64-87) must score < 15."""
+    from scipy import ndimage
+
+    um = 9.366
+    h = w = 1200
+    mask = np.ones((h, w), dtype=bool)
+
+    # 1. Codex exact one-sided zero-crossing crackle (seed=1, sigma=30, [0.25, 0.74]) -> < 15
+    rng = np.random.default_rng(1)
+    z = ndimage.gaussian_filter(rng.standard_normal((1536, 1536)).astype(np.float32), 30.0)
+    a = np.abs((z - z.mean()) / z.std())
+    q = np.quantile(a, 0.10)
+    lines = 1.0 / (1.0 + np.exp(np.clip((a - q) / (0.25 * q), -50.0, 50.0)))
+    crackle_fwd = (0.25 + 0.50 * lines).astype(np.float32)
+    crackle_rev = np.full_like(crackle_fwd, 0.25)
+    c_hits = hunter.rank_piece_candidates(
+        "codex-crackle",
+        "+n",
+        {"unet": crackle_fwd},
+        {"unet": crackle_rev},
+        np.ones_like(crackle_fwd, dtype=bool),
+        pixel_size_um=um,
+        target_area_cm2=1.0,
+        max_candidates=2,
+    )
+    assert max([c.score for c in c_hits], default=0.0) < 15.0
+
+    # 2. Broken curved crackle arcs -> < 15
+    z1 = ndimage.gaussian_filter(np.random.default_rng(4).standard_normal((h, w)).astype(np.float32), 30.0)
+    z2 = ndimage.gaussian_filter(np.random.default_rng(5).standard_normal((h, w)).astype(np.float32), 50.0)
+    a1 = np.abs((z1 - z1.mean()) / z1.std())
+    q1 = np.quantile(a1, 0.14)
+    broken = (1.0 / (1.0 + np.exp(np.clip((a1 - q1) / (0.25 * q1), -50.0, 50.0)))) * (z2 > 0)
+    b_hits = hunter.rank_piece_candidates(
+        "broken-crackle",
+        "+n",
+        {"unet": (0.25 + 0.50 * broken).astype(np.float32)},
+        {"unet": np.full((h, w), 0.25, dtype=np.float32)},
+        mask,
+        pixel_size_um=um,
+        target_area_cm2=1.0,
+        max_candidates=2,
+    )
+    assert max([c.score for c in b_hits], default=0.0) < 15.0
+
+    # 3. One-sided parallel fibers (horizontal + 45-deg rotated) and crossed H+V fibers -> < 15
+    flat_18 = np.full((h, w), 0.18, dtype=np.float32)
+    for name, (sy, sx, fr, pk, rot_deg) in (
+        ("fiber_5x40", (5.0, 40.0, 0.08, 0.85, 0.0)),
+        ("fiber_4x25", (4.0, 25.0, 0.06, 0.80, 0.0)),
+        ("fiber_rot45", (4.0, 35.0, 0.08, 0.85, 45.0)),
+    ):
+        src_sz = 1600 if rot_deg else h
+        zf = ndimage.gaussian_filter(
+            np.random.default_rng(10).standard_normal((src_sz, src_sz)).astype(np.float32), (sy, sx)
+        )
+        if rot_deg:
+            zf = ndimage.rotate(zf, rot_deg, reshape=False)[200 : 200 + h, 200 : 200 + w]
+        zf = (zf - zf.mean()) / max(float(zf.std()), 1e-6)
+        t = float(np.quantile(zf, 1.0 - fr))
+        fwd = (0.18 + (pk - 0.18) / (1.0 + np.exp(-(zf - t) / 0.25))).astype(np.float32)
+        fhits = hunter.rank_piece_candidates(
+            name,
+            "+n",
+            {"unet": fwd},
+            {"unet": flat_18},
+            mask,
+            pixel_size_um=um,
+            target_area_cm2=1.0,
+            max_candidates=2,
+        )
+        assert max([c.score for c in fhits], default=0.0) < 15.0, f"{name} scored >= 15"
+
+    # Crossed H+V fibers -> < 15
+    zh = ndimage.gaussian_filter(np.random.default_rng(1).standard_normal((h, w)).astype(np.float32), (4, 35))
+    zv = ndimage.gaussian_filter(np.random.default_rng(2).standard_normal((h, w)).astype(np.float32), (35, 4))
+    zh = (zh - zh.mean()) / zh.std()
+    zv = (zv - zv.mean()) / zv.std()
+    fh = 1.0 / (1.0 + np.exp(-(zh - np.quantile(zh, 0.96)) / 0.25))
+    fv = 1.0 / (1.0 + np.exp(-(zv - np.quantile(zv, 0.96)) / 0.25))
+    xhits = hunter.rank_piece_candidates(
+        "crossed-fibers",
+        "+n",
+        {"unet": (0.18 + 0.67 * np.maximum(fh, fv)).astype(np.float32)},
+        {"unet": flat_18},
+        mask,
+        pixel_size_um=um,
+        target_area_cm2=1.0,
+        max_candidates=2,
+    )
+    assert max([c.score for c in xhits], default=0.0) < 15.0
+
+    # 4. Rotated BCE-smoothed Greek letters retain high positive score >= 40
+    greek = np.zeros((1600, 1600), dtype=bool)
+    for row in range(6):
+        for col in range(6):
+            y0, x0 = 150 + row * 190, 150 + col * 190
+            greek[y0 : y0 + 110, x0 : x0 + 18] = True
+            greek[y0 : y0 + 18, x0 : x0 + 85] = True
+            greek[y0 + 46 : y0 + 64, x0 : x0 + 68] = True
+            greek[y0 + 92 : y0 + 110, x0 : x0 + 85] = True
+    rot_halo = ndimage.rotate(ndimage.gaussian_filter(greek.astype(np.float32), 6.0), 30.0, reshape=False)[
+        200 : 200 + h, 200 : 200 + w
+    ]
+    rot_fwd = np.clip(0.18 + 0.68 * rot_halo / max(float(rot_halo.max()), 1e-6), 0.0, 1.0).astype(np.float32)
+    rot_hits = hunter.rank_piece_candidates(
+        "rot30-greek",
+        "+n",
+        {"unet": rot_fwd},
+        {"unet": flat_18},
+        mask,
+        pixel_size_um=um,
+        target_area_cm2=1.0,
+        max_candidates=2,
+    )
+    assert rot_hits and rot_hits[0].score >= 40.0
