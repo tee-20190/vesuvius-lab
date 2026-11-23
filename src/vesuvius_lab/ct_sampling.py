@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import threading
 import time
@@ -34,6 +35,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any, Self
 
 import numpy as np
+from scipy.ndimage import map_coordinates
 
 ChunkIndex = tuple[int, int, int]
 ChunkFetcher = Callable[[ChunkIndex], "bytes | None"]
@@ -133,6 +135,7 @@ class ChunkedVolume:
         self._cache: OrderedDict[ChunkIndex, np.ndarray | None] = OrderedDict()
         self._seen: dict[ChunkIndex, tuple[int, str]] = {}
         self._lock = threading.Lock()
+        self._cache_lock = threading.RLock()
         self._chunk_bytes = int(np.prod(spec.chunks))
         self._grid = _spec_grid(spec)
         self._ram_hits = 0
@@ -247,7 +250,8 @@ class ChunkedVolume:
             ram_target = unique[: self._max]
             warm_disk = getattr(self._fetch, "warm_to_disk", None)
             if callable(warm_disk):
-                to_warm = [idx for idx in overflow if idx not in self._cache]
+                with self._cache_lock:
+                    to_warm = [idx for idx in overflow if idx not in self._cache]
                 if to_warm:
                     t0 = time.perf_counter()
                     if eff_workers == 1 or len(to_warm) == 1:
@@ -273,17 +277,26 @@ class ChunkedVolume:
                                     self._remote_bytes += nbytes
                     disk_warmed = len(to_warm)
 
-        hits = [index for index in ram_target if index in self._cache]
-        missing = [index for index in ram_target if index not in self._cache]
-        for index in hits:
-            self._cache.move_to_end(index)
+        with self._cache_lock:
+            hits = [index for index in ram_target if index in self._cache]
+            missing = [index for index in ram_target if index not in self._cache]
+            for index in hits:
+                self._cache.move_to_end(index)
         if missing:
             loaded = self._load_batch(missing, workers=eff_workers)
-            for index, chunk in zip(missing, loaded):
-                self._cache[index] = chunk
-                self._cache.move_to_end(index)
-        while len(self._cache) > self._max:
-            self._cache.popitem(last=False)
+            with self._cache_lock:
+                for index in hits:
+                    if index in self._cache:
+                        self._cache.move_to_end(index)
+                for index, chunk in zip(missing, loaded):
+                    self._cache[index] = chunk
+                    self._cache.move_to_end(index)
+                while len(self._cache) > self._max:
+                    self._cache.popitem(last=False)
+        else:
+            with self._cache_lock:
+                while len(self._cache) > self._max:
+                    self._cache.popitem(last=False)
         with self._lock:
             self._prefetch_ram_hits += len(hits)
             self._prefetch_misses += len(missing)
@@ -302,18 +315,19 @@ class ChunkedVolume:
                 f"one read needs {len(unique)} chunks but the cache holds {self._max}; "
                 "read a smaller box"
             )
-        hits = [index for index in unique if index in self._cache]
-        missing = [index for index in unique if index not in self._cache]
-        for index in hits:
-            self._cache.move_to_end(index)
-        if missing:
-            loaded = self._load_batch(missing, workers=self._workers)
-            for index, chunk in zip(missing, loaded):
-                self._cache[index] = chunk
-        for index in unique:
-            self._cache.move_to_end(index)
-        while len(self._cache) > self._max:
-            self._cache.popitem(last=False)
+        with self._cache_lock:
+            hits = [index for index in unique if index in self._cache]
+            missing = [index for index in unique if index not in self._cache]
+            for index in hits:
+                self._cache.move_to_end(index)
+            if missing:
+                loaded = self._load_batch(missing, workers=self._workers)
+                for index, chunk in zip(missing, loaded):
+                    self._cache[index] = chunk
+            for index in unique:
+                self._cache.move_to_end(index)
+            while len(self._cache) > self._max:
+                self._cache.popitem(last=False)
         if hits:
             with self._lock:
                 self._ram_hits += len(hits)
@@ -330,9 +344,10 @@ class ChunkedVolume:
         out = np.zeros(size, dtype=np.uint8)
         measured = np.zeros(size, dtype=bool) if with_support else None
         indices = self.box_chunk_indices(low, high)
-        self._ensure(indices)
-        for index in indices:
-            chunk = self._cache[index]
+        with self._cache_lock:
+            self._ensure(indices)
+            chunk_refs = [(index, self._cache[index]) for index in indices]
+        for index, chunk in chunk_refs:
             if chunk is None:
                 continue
             target, source = [], []
@@ -806,14 +821,199 @@ def open_s3_volume(
 
 
 # ------------------------------------------------------------------------------------------
-# Sampling
+# Sampling (Fast C/SciPy CPU + Optional Vectorized PyTorch CUDA GPU — Zero Top-Level Torch)
 # ------------------------------------------------------------------------------------------
 
 
+def _resolve_sampling_device(device: Any) -> Any | None:
+    """Return ``None`` for CPU sampling or a validated CUDA device specifier for PyTorch CUDA."""
+    if device is None:
+        return None
+    dev_str = str(device).strip().lower()
+    if dev_str == "cpu":
+        return None
+    if dev_str == "cuda" or dev_str.startswith("cuda:"):
+        return device
+    raise ValueError(f"Unsupported sampling device {device!r} (expected None, 'cpu', or 'cuda[:idx]')")
+
+
+def _support_from_local_coords_cpu(
+    measured: np.ndarray, rz: np.ndarray, ry: np.ndarray, rx: np.ndarray
+) -> np.ndarray:
+    """Exact trilinear support mask: True iff every positive-weight corner is measured."""
+    if measured.all():
+        return np.ones(rz.shape, dtype=bool)
+    _, ny, nx = measured.shape
+    stride_z = ny * nx
+    flat_m = measured.ravel()
+    iz = np.floor(rz).astype(np.int32)
+    iy = np.floor(ry).astype(np.int32)
+    ix = np.floor(rx).astype(np.int32)
+    hz = rz > iz
+    hy = ry > iy
+    hx = rx > ix
+    base = (iz * ny + iy) * nx + ix
+    support = flat_m[base].copy()
+    if hx.any():
+        support &= (~hx) | flat_m[base + 1]
+    if hy.any():
+        b01 = base + nx
+        support &= (~hy) | flat_m[b01]
+        hyx = hy & hx
+        if hyx.any():
+            support &= (~hyx) | flat_m[b01 + 1]
+    if hz.any():
+        b10 = base + stride_z
+        support &= (~hz) | flat_m[b10]
+        hzx = hz & hx
+        if hzx.any():
+            support &= (~hzx) | flat_m[b10 + 1]
+        hzy = hz & hy
+        if hzy.any():
+            b11 = b10 + nx
+            support &= (~hzy) | flat_m[b11]
+            hzyx = hzy & hx
+            if hzyx.any():
+                support &= (~hzyx) | flat_m[b11 + 1]
+    return support
+
+
+def _trilinear_from_box_cpu(
+    box: np.ndarray,
+    measured: np.ndarray | None,
+    coords_3_flat: np.ndarray,
+    out_shape: tuple[int, ...],
+    *,
+    with_support: bool,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Compiled C trilinear interpolation on raw uint8 box (exact float64 parity, GIL-free)."""
+    out = np.empty(coords_3_flat.shape[1], dtype=np.float32)
+    map_coordinates(box, coords_3_flat, output=out, order=1, mode="nearest", prefilter=False)
+    values = out.reshape(out_shape)
+    if not with_support:
+        return values
+    assert measured is not None
+    support = _support_from_local_coords_cpu(
+        measured,
+        coords_3_flat[0].reshape(out_shape),
+        coords_3_flat[1].reshape(out_shape),
+        coords_3_flat[2].reshape(out_shape),
+    )
+    return values, support
+
+
+def _trilinear_from_box_torch(
+    box: np.ndarray,
+    measured: np.ndarray | None,
+    device: Any,
+    *,
+    rz_np: np.ndarray | None = None,
+    ry_np: np.ndarray | None = None,
+    rx_np: np.ndarray | None = None,
+    ori_rel_zyx: np.ndarray | None = None,
+    dir_zyx: np.ndarray | None = None,
+    steps_np: np.ndarray | None = None,
+    with_support: bool = False,
+    as_uint8: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Optional PyTorch CUDA vectorized trilinear gather on uint8 box (lazy torch import).
+
+    Uses float64 local coordinates to compute exact integer corner indices ``(iz, iy, ix)`` and
+    full-precision ``[0, 1)`` float32 fractions ``(fz, fy, fx)``, then runs 7-lerp factored
+    trilinear directly against the ``uint8`` box on GPU (``max_abs_diff <= 1e-4`` vs float64).
+    """
+    import torch
+
+    dev = torch.device(device)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"Requested CUDA CT sampling on {dev}, but CUDA is unavailable")
+
+    _, ny, nx = box.shape
+    stride_z = ny * nx
+    with torch.inference_mode():
+        box_t = torch.as_tensor(box, device=dev)
+        flat = box_t.reshape(-1)
+        if ori_rel_zyx is not None and dir_zyx is not None and steps_np is not None:
+            ori_t = torch.as_tensor(ori_rel_zyx, dtype=torch.float64, device=dev)
+            dir_t = torch.as_tensor(dir_zyx, dtype=torch.float64, device=dev)
+            steps_t = torch.as_tensor(steps_np, dtype=torch.float64, device=dev)
+            rz = ori_t[0].unsqueeze(0) + steps_t.unsqueeze(1) * dir_t[0].unsqueeze(0)
+            ry = ori_t[1].unsqueeze(0) + steps_t.unsqueeze(1) * dir_t[1].unsqueeze(0)
+            rx = ori_t[2].unsqueeze(0) + steps_t.unsqueeze(1) * dir_t[2].unsqueeze(0)
+        else:
+            assert rz_np is not None and ry_np is not None and rx_np is not None
+            rz = torch.as_tensor(rz_np, dtype=torch.float64, device=dev)
+            ry = torch.as_tensor(ry_np, dtype=torch.float64, device=dev)
+            rx = torch.as_tensor(rx_np, dtype=torch.float64, device=dev)
+
+        out_shape = tuple(int(s) for s in rz.shape)
+        rz_f = rz.reshape(-1)
+        ry_f = ry.reshape(-1)
+        rx_f = rx.reshape(-1)
+
+        iz_f = torch.floor(rz_f)
+        iy_f = torch.floor(ry_f)
+        ix_f = torch.floor(rx_f)
+        fz = (rz_f - iz_f).to(torch.float32)
+        fy = (ry_f - iy_f).to(torch.float32)
+        fx = (rx_f - ix_f).to(torch.float32)
+
+        base = (iz_f.to(torch.int64) * ny + iy_f.to(torch.int64)) * nx + ix_f.to(torch.int64)
+
+        c00 = flat[base].to(torch.float32)
+        c00 = c00 + fx * (flat[base + 1].to(torch.float32) - c00)
+        b01 = base + nx
+        c01 = flat[b01].to(torch.float32)
+        c01 = c01 + fx * (flat[b01 + 1].to(torch.float32) - c01)
+        c0 = c00 + fy * (c01 - c00)
+
+        b10 = base + stride_z
+        c10 = flat[b10].to(torch.float32)
+        c10 = c10 + fx * (flat[b10 + 1].to(torch.float32) - c10)
+        b11 = b10 + nx
+        c11 = flat[b11].to(torch.float32)
+        c11 = c11 + fx * (flat[b11 + 1].to(torch.float32) - c11)
+        c1 = c10 + fy * (c11 - c10)
+
+        vals_t = c0 + fz * (c1 - c0)
+        if as_uint8:
+            values = torch.round(vals_t).clamp(0.0, 255.0).to(torch.uint8).cpu().numpy().reshape(out_shape)
+        else:
+            values = vals_t.to(torch.float32).cpu().numpy().reshape(out_shape)
+
+        if not with_support:
+            return values
+        assert measured is not None
+        if measured.all():
+            return values, np.ones(out_shape, dtype=bool)
+
+        flat_m = torch.as_tensor(measured, dtype=torch.bool, device=dev).reshape(-1)
+        hz = rz_f > iz_f
+        hy = ry_f > iy_f
+        hx = rx_f > ix_f
+        sup_t = flat_m[base].clone()
+        sup_t = sup_t & ((~hx) | flat_m[base + 1])
+        sup_t = sup_t & ((~hy) | flat_m[b01])
+        sup_t = sup_t & ((~(hy & hx)) | flat_m[b01 + 1])
+        sup_t = sup_t & ((~hz) | flat_m[b10])
+        sup_t = sup_t & ((~(hz & hx)) | flat_m[b10 + 1])
+        sup_t = sup_t & ((~(hz & hy)) | flat_m[b11])
+        sup_t = sup_t & ((~(hz & hy & hx)) | flat_m[b11 + 1])
+        support = sup_t.cpu().numpy().reshape(out_shape)
+        return values, support
+
+
 def sample_trilinear(
-    volume: ChunkedVolume, x: np.ndarray, y: np.ndarray, z: np.ndarray, *, with_support=False
+    volume: ChunkedVolume,
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    *,
+    with_support: bool = False,
+    device: Any = None,
 ):
     """CT at float voxel coordinates (any shape, one read box); float32 in ``[0, 255]``."""
+    cuda_dev = _resolve_sampling_device(device)
     x, y, z = (np.asarray(v, dtype=np.float64) for v in (x, y, z))
     if not (x.shape == y.shape == z.shape):
         raise ValueError(f"coordinate shapes differ: {x.shape}, {y.shape}, {z.shape}")
@@ -822,35 +1022,31 @@ def sample_trilinear(
         return (empty, empty.astype(bool)) if with_support else empty
     if not (np.isfinite(x).all() and np.isfinite(y).all() and np.isfinite(z).all()):
         raise ValueError("sample coordinates must be finite")
-    whole = [np.floor(v).astype(np.int64) for v in (z, y, x)]
-    part = [v - w for v, w in zip((z, y, x), whole)]
-    low = [int(w.min()) for w in whole]
-    high = [int(w.max()) + 2 for w in whole]
+    low = [int(np.floor(z.min())), int(np.floor(y.min())), int(np.floor(x.min()))]
+    high = [int(np.floor(z.max())) + 2, int(np.floor(y.max())) + 2, int(np.floor(x.max())) + 2]
     measured = None
     if with_support:
         box, measured = volume.read_box(low, high, with_support=True)
-        measured = measured.ravel()
     else:
         box = volume.read_box(low, high)
-    support = np.ones(x.shape, dtype=bool) if with_support else None
-    _, ny, nx = box.shape
-    flat = box.reshape(-1)
-    base = ((whole[0] - low[0]) * ny + (whole[1] - low[1])) * nx + (whole[2] - low[2])
-    out = np.zeros(x.shape, dtype=np.float64)
-    for dz in (0, 1):
-        for dy in (0, 1):
-            for dx in (0, 1):
-                weight = (
-                    (part[0] if dz else 1 - part[0])
-                    * (part[1] if dy else 1 - part[1])
-                    * (part[2] if dx else 1 - part[2])
-                )
-                corner = base + (dz * ny + dy) * nx + dx
-                out += weight * flat[corner]
-                if with_support:
-                    support &= (weight == 0) | measured[corner]
-    values = out.astype(np.float32)
-    return (values, support) if with_support else values
+
+    if cuda_dev is not None:
+        return _trilinear_from_box_torch(
+            box,
+            measured,
+            cuda_dev,
+            rz_np=z - low[0],
+            ry_np=y - low[1],
+            rx_np=x - low[2],
+            with_support=with_support,
+            as_uint8=False,
+        )
+
+    coords = np.empty((3, x.size), dtype=np.float64)
+    np.subtract(z.ravel(), low[0], out=coords[0])
+    np.subtract(y.ravel(), low[1], out=coords[1])
+    np.subtract(x.ravel(), low[2], out=coords[2])
+    return _trilinear_from_box_cpu(box, measured, coords, x.shape, with_support=with_support)
 
 
 def _plan_surface_blocks(
@@ -938,6 +1134,8 @@ def sample_layers(
     tile: int = 256,
     with_support: bool = False,
     prefetch_workers: int | None = None,
+    device: Any = None,
+    compute_workers: int | None = None,
 ):
     """``[L, h, w]`` uint8 stack: layer ``l`` is the CT at ``points + offsets[l] * normals``.
 
@@ -949,8 +1147,11 @@ def sample_layers(
 
     Before sampling each cache-bounded wave of blocks, all unique required CT chunks for the wave
     are prefetched concurrently using ``prefetch_workers`` (defaults to ``volume._workers``).
-    Output arrays and support masks are bit-identical regardless of ``prefetch_workers``.
+    CPU sampling runs compiled ``scipy.ndimage.map_coordinates`` in parallel across leaf blocks
+    (exact float64 parity); passing ``device="cuda"`` dispatches trilinear interpolation onto
+    PyTorch CUDA (lazy import, zero top-level torch dependency).
     """
+    cuda_dev = _resolve_sampling_device(device)
     if points.shape != normals.shape or points.shape[0] != 3 or points.shape[1:] != valid.shape:
         raise ValueError(
             f"expected points/normals [3, h, w] and valid [h, w], got {points.shape}, "
@@ -961,13 +1162,16 @@ def sample_layers(
         raise ValueError("offsets must be a non-empty list of finite numbers")
     if prefetch_workers is not None and int(prefetch_workers) < 1:
         raise ValueError("prefetch_workers must be >= 1")
+    if compute_workers is not None and int(compute_workers) < 1:
+        raise ValueError("compute_workers must be >= 1")
 
     height, width = valid.shape
-    stack = np.zeros((steps.size, height, width), dtype=np.uint8)
-    measured = np.zeros(stack.shape, dtype=bool) if with_support else None
+    n_layers = int(steps.size)
+    stack = np.zeros((n_layers, height, width), dtype=np.uint8)
+    measured_out = np.zeros(stack.shape, dtype=bool) if with_support else None
     blocks = _plan_surface_blocks(volume.spec, points, normals, valid, steps, tile)
     if not blocks:
-        return (stack, measured) if with_support else stack
+        return (stack, measured_out) if with_support else stack
 
     # Group leaf blocks into cache-bounded waves so every wave's unique chunk union fits in RAM.
     waves: list[tuple[list[ChunkIndex], list[tuple[int, int, int, int]]]] = []
@@ -991,22 +1195,97 @@ def sample_layers(
     if cur_blocks:
         waves.append((list(cur_chunks), cur_blocks))
 
+    extremes = np.array([steps.min(), steps.max()], dtype=np.float64)
+    default_cpu_threads = min(8, os.cpu_count() or 1)
+    eff_compute = default_cpu_threads if compute_workers is None else int(compute_workers)
+
+    def _sample_leaf_block(bounds: tuple[int, int, int, int]) -> None:
+        y0, y1, x0, x1 = bounds
+        window = (slice(y0, y1), slice(x0, x1))
+        keep = valid[window]
+        origin = points[(slice(None), *window)][:, keep].astype(np.float64)
+        direction = normals[(slice(None), *window)][:, keep].astype(np.float64)
+        ends = origin[:, None, :] + extremes[None, :, None] * direction[:, None, :]
+        low_zyx = [
+            int(np.floor(ends[2].min())),
+            int(np.floor(ends[1].min())),
+            int(np.floor(ends[0].min())),
+        ]
+        high_zyx = [
+            int(np.floor(ends[2].max())) + 2,
+            int(np.floor(ends[1].max())) + 2,
+            int(np.floor(ends[0].max())) + 2,
+        ]
+        if with_support:
+            box, box_measured = volume.read_box(low_zyx, high_zyx, with_support=True)
+        else:
+            box = volume.read_box(low_zyx, high_zyx)
+            box_measured = None
+
+        n_pix = int(origin.shape[1])
+        if cuda_dev is not None:
+            ori_rel_zyx = np.stack(
+                (origin[2] - low_zyx[0], origin[1] - low_zyx[1], origin[0] - low_zyx[2]),
+                axis=0,
+            )
+            dir_zyx = np.stack((direction[2], direction[1], direction[0]), axis=0)
+            res = _trilinear_from_box_torch(
+                box,
+                box_measured,
+                cuda_dev,
+                ori_rel_zyx=ori_rel_zyx,
+                dir_zyx=dir_zyx,
+                steps_np=steps,
+                with_support=with_support,
+                as_uint8=True,
+            )
+            if with_support:
+                vals_u8, support = res
+            else:
+                vals_u8, support = res, None
+        else:
+            coords = np.empty((3, n_layers, n_pix), dtype=np.float64)
+            np.multiply(steps[:, None], direction[2][None, :], out=coords[0])
+            coords[0] += origin[2][None, :] - low_zyx[0]
+            np.multiply(steps[:, None], direction[1][None, :], out=coords[1])
+            coords[1] += origin[1][None, :] - low_zyx[1]
+            np.multiply(steps[:, None], direction[0][None, :], out=coords[2])
+            coords[2] += origin[0][None, :] - low_zyx[2]
+            res = _trilinear_from_box_cpu(
+                box,
+                box_measured,
+                coords.reshape(3, -1),
+                (n_layers, n_pix),
+                with_support=with_support,
+            )
+            if with_support:
+                vals_f32, support = res
+            else:
+                vals_f32, support = res, None
+            vals_u8 = np.clip(np.rint(vals_f32), 0, 255).astype(np.uint8)
+
+        if keep.all():
+            bh, bw = y1 - y0, x1 - x0
+            stack[(slice(None), *window)] = vals_u8.reshape(n_layers, bh, bw)
+            if with_support:
+                assert measured_out is not None and support is not None
+                measured_out[(slice(None), *window)] = support.reshape(n_layers, bh, bw)
+        else:
+            sampled = np.zeros((n_layers, *keep.shape), dtype=np.uint8)
+            sampled[:, keep] = vals_u8
+            stack[(slice(None), *window)] = sampled
+            if with_support:
+                assert measured_out is not None and support is not None
+                measured_out[(slice(None), *window)][:, keep] = support
+
     for wave_chunks, wave_blocks in waves:
         if wave_chunks:
             volume.prefetch_chunks(wave_chunks, workers=prefetch_workers)
-        for y0, y1, x0, x1 in wave_blocks:
-            window = (slice(y0, y1), slice(x0, x1))
-            keep = valid[window]
-            origin = points[(slice(None), *window)][:, keep].astype(np.float64)
-            direction = normals[(slice(None), *window)][:, keep].astype(np.float64)
-            position = origin[:, None, :] + steps[None, :, None] * direction[:, None, :]
-            values = sample_trilinear(volume, *position, with_support=with_support)
-            if with_support:
-                values, support = values
-                assert measured is not None
-                measured[(slice(None), *window)][:, keep] = support
-            sampled = np.zeros((steps.size, *keep.shape), dtype=np.uint8)
-            sampled[:, keep] = np.clip(np.rint(values), 0, 255).astype(np.uint8)
-            stack[(slice(None), *window)] = sampled
+        if cuda_dev is not None or eff_compute == 1 or len(wave_blocks) == 1:
+            for bounds in wave_blocks:
+                _sample_leaf_block(bounds)
+        else:
+            with ThreadPoolExecutor(max_workers=min(eff_compute, len(wave_blocks))) as pool:
+                list(pool.map(_sample_leaf_block, wave_blocks))
 
-    return (stack, measured) if with_support else stack
+    return (stack, measured_out) if with_support else stack

@@ -440,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
             tile=256,
             with_support=True,
             prefetch_workers=args.prefetch_workers,
+            device=device,
         )
         io_auto = ct.stats_delta(io_before_auto)
         print(
@@ -518,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
             tile=256,
             with_support=True,
             prefetch_workers=args.prefetch_workers,
+            device=device,
         )
         io_band = ct.stats_delta(io_before_band)
         print(

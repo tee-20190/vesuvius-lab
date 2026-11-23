@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import httpx
 import numpy as np
@@ -517,3 +520,193 @@ def test_open_s3_volume_http_wires_prefetch_workers_and_validates_zarray(monkeyp
             workers=4,
             prefetch_workers=8,
         )
+
+
+def _reference_trilinear_f64(
+    volume: cs.ChunkedVolume, x: np.ndarray, y: np.ndarray, z: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Independent pure-NumPy float64 8-corner trilinear reference."""
+    x, y, z = (np.asarray(v, dtype=np.float64) for v in (x, y, z))
+    whole = [np.floor(v).astype(np.int64) for v in (z, y, x)]
+    part = [v - w for v, w in zip((z, y, x), whole)]
+    low = [int(w.min()) for w in whole]
+    high = [int(w.max()) + 2 for w in whole]
+    box, measured = volume.read_box(low, high, with_support=True)
+    measured_flat = measured.ravel()
+    support = np.ones(x.shape, dtype=bool)
+    _, ny, nx = box.shape
+    flat = box.reshape(-1)
+    base = ((whole[0] - low[0]) * ny + (whole[1] - low[1])) * nx + (whole[2] - low[2])
+    out = np.zeros(x.shape, dtype=np.float64)
+    for dz in (0, 1):
+        for dy in (0, 1):
+            for dx in (0, 1):
+                w = (
+                    (part[0] if dz else 1.0 - part[0])
+                    * (part[1] if dy else 1.0 - part[1])
+                    * (part[2] if dx else 1.0 - part[2])
+                )
+                corner = base + (dz * ny + dy) * nx + dx
+                out += w * flat[corner]
+                support &= (w == 0) | measured_flat[corner]
+    return out.astype(np.float32), support
+
+
+def test_fast_cpu_trilinear_and_sample_layers_match_float64_reference_exact():
+    rng = np.random.default_rng(2026)
+    array = rng.integers(0, 256, size=(96, 128, 128), dtype=np.uint8)
+    absent = {(0, 1, 2), (1, 2, 1), (2, 0, 3)}
+    vol_ref = array_volume(array, chunks=(32, 32, 32), absent=absent)
+    vol_fast = array_volume(array, chunks=(32, 32, 32), absent=absent)
+
+    # Fractional coords including exact integers, near-boundary epsilons, and out-of-bounds
+    x = np.concatenate([rng.uniform(-2.0, 129.0, size=5000), np.array([31.0, 31.000001, 31.999999, 64.0])])
+    y = np.concatenate([rng.uniform(-2.0, 129.0, size=5000), np.array([32.0, 32.0, 63.999999, 32.000001])])
+    z = np.concatenate([rng.uniform(-2.0, 97.0, size=5000), np.array([0.0, 31.5, 63.0, 32.0])])
+
+    ref_v, ref_s = _reference_trilinear_f64(vol_ref, x, y, z)
+    got_v, got_s = cs.sample_trilinear(vol_fast, x, y, z, with_support=True, device="cpu")
+    assert "torch" not in sys.modules
+    assert float(np.abs(got_v - ref_v).max()) <= 1e-6
+    assert np.array_equal(got_s, ref_s)
+    assert vol_fast.inventory_digest() == vol_ref.inventory_digest()
+
+    # Multi-threaded CPU sample_layers matches single-threaded bit-for-bit
+    mesh = cylinder_mesh(45.0, 8, 8, 10, centre=(64.0, 64.0), z0=16.0)
+    patch = tifxyz.pixel_surface(
+        mesh, (0, 56), (0, 72), normal_convention="row_cross_col", pixel_convention="node"
+    )
+    offsets = np.arange(-5, 6, dtype=np.float64)
+    v1 = array_volume(array, chunks=(32, 32, 32), absent=absent)
+    v4 = array_volume(array, chunks=(32, 32, 32), absent=absent)
+    s1, m1 = cs.sample_layers(v1, patch.points, patch.normals, patch.valid, offsets, tile=16, with_support=True, compute_workers=1)
+    s4, m4 = cs.sample_layers(v4, patch.points, patch.normals, patch.valid, offsets, tile=16, with_support=True, compute_workers=4)
+    assert np.array_equal(s1, s4) and np.array_equal(m1, m4)
+    assert v1.inventory_digest() == v4.inventory_digest()
+
+
+def _make_fake_torch_module(*, cuda_available: bool = True):
+    """Minimal NumPy-backed torch shim to test the optional CUDA trilinear code path on CPU."""
+
+    class _FakeDevice:
+        def __init__(self, spec):
+            text = str(spec).lower()
+            self.type = "cuda" if text.startswith("cuda") else text
+
+        def __str__(self) -> str:
+            return self.type
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray):
+            self._arr = np.asarray(arr)
+
+        @property
+        def shape(self):
+            return self._arr.shape
+
+        def reshape(self, *shape):
+            return _FakeTensor(self._arr.reshape(*shape))
+
+        def unsqueeze(self, dim: int):
+            return _FakeTensor(np.expand_dims(self._arr, axis=dim))
+
+        def to(self, dtype):
+            return _FakeTensor(self._arr.astype(dtype))
+
+        def clamp(self, lo: float, hi: float):
+            return _FakeTensor(np.clip(self._arr, lo, hi))
+
+        def clone(self):
+            return _FakeTensor(self._arr.copy())
+
+        def cpu(self):
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+        def _unwrap(self, other):
+            return other._arr if isinstance(other, _FakeTensor) else other
+
+        def __getitem__(self, key):
+            return _FakeTensor(self._arr[self._unwrap(key)])
+
+        def __add__(self, other):
+            return _FakeTensor(self._arr + self._unwrap(other))
+
+        def __sub__(self, other):
+            return _FakeTensor(self._arr - self._unwrap(other))
+
+        def __mul__(self, other):
+            return _FakeTensor(self._arr * self._unwrap(other))
+
+        def __gt__(self, other):
+            return _FakeTensor(self._arr > self._unwrap(other))
+
+        def __invert__(self):
+            return _FakeTensor(~self._arr)
+
+        def __and__(self, other):
+            return _FakeTensor(self._arr & self._unwrap(other))
+
+        def __or__(self, other):
+            return _FakeTensor(self._arr | self._unwrap(other))
+
+    return SimpleNamespace(
+        float32=np.float32,
+        float64=np.float64,
+        int64=np.int64,
+        uint8=np.uint8,
+        bool=np.bool_,
+        device=_FakeDevice,
+        cuda=SimpleNamespace(is_available=lambda: cuda_available),
+        inference_mode=lambda: nullcontext(),
+        as_tensor=lambda data, dtype=None, device=None: _FakeTensor(
+            np.asarray(data, dtype=dtype) if dtype is not None else np.asarray(data)
+        ),
+        floor=lambda t: _FakeTensor(np.floor(t._arr)),
+        round=lambda t: _FakeTensor(np.rint(t._arr)),
+    )
+
+
+def test_optional_cuda_trilinear_path_matches_float64_reference_and_validates_device(monkeypatch):
+    rng = np.random.default_rng(99)
+    array = rng.integers(0, 256, size=(96, 128, 128), dtype=np.uint8)
+    absent = {(0, 1, 2), (1, 0, 1)}
+    vol_cpu = array_volume(array, chunks=(32, 32, 32), absent=absent)
+    vol_gpu = array_volume(array, chunks=(32, 32, 32), absent=absent)
+
+    with pytest.raises(ValueError, match="Unsupported sampling device"):
+        cs.sample_trilinear(vol_cpu, np.array([1.0]), np.array([1.0]), np.array([1.0]), device="tpu")
+
+    monkeypatch.setitem(sys.modules, "torch", _make_fake_torch_module(cuda_available=False))
+    with pytest.raises(RuntimeError, match="CUDA is unavailable"):
+        cs.sample_trilinear(vol_gpu, np.array([1.0]), np.array([1.0]), np.array([1.0]), device="cuda")
+
+    monkeypatch.setitem(sys.modules, "torch", _make_fake_torch_module(cuda_available=True))
+
+    # 1. Direct sample_trilinear accuracy (<= 1e-4) and exact support parity
+    x = rng.uniform(0.0, 126.999, size=(12, 200))
+    y = rng.uniform(0.0, 126.999, size=(12, 200))
+    z = rng.uniform(0.0, 94.999, size=(12, 200))
+    ref_v, ref_s = _reference_trilinear_f64(vol_cpu, x, y, z)
+    gpu_v, gpu_s = cs.sample_trilinear(vol_gpu, x, y, z, with_support=True, device="cuda")
+    assert float(np.abs(gpu_v - ref_v).max()) <= 1e-4
+    assert np.array_equal(gpu_s, ref_s)
+    assert vol_gpu.inventory_digest() == vol_cpu.inventory_digest()
+
+    # 2. Full sample_layers on curved mesh (both with absent chunks and all-present fast path)
+    mesh = cylinder_mesh(45.0, 8, 8, 10, centre=(64.0, 64.0), z0=16.0)
+    patch = tifxyz.pixel_surface(
+        mesh, (0, 56), (0, 72), normal_convention="row_cross_col", pixel_convention="node"
+    )
+    offsets = np.arange(-5, 6, dtype=np.float64)
+    for abs_set in (absent, ()):
+        vc = array_volume(array, chunks=(32, 32, 32), absent=abs_set)
+        vg = array_volume(array, chunks=(32, 32, 32), absent=abs_set)
+        sc, mc = cs.sample_layers(vc, patch.points, patch.normals, patch.valid, offsets, tile=16, with_support=True, device="cpu")
+        sg, mg = cs.sample_layers(vg, patch.points, patch.normals, patch.valid, offsets, tile=16, with_support=True, device="cuda")
+        assert int(np.abs(sc.astype(np.int16) - sg.astype(np.int16)).max()) <= 1
+        assert float((sc == sg).mean()) > 0.999
+        assert np.array_equal(mc, mg)
+        assert vc.inventory_digest() == vg.inventory_digest()

@@ -313,6 +313,8 @@ class StageCheckpointStore:
 
 def find_system_nvrtc(
     search_dirs: Sequence[Path] = (
+        Path("/usr/local/cuda-13.0/targets/x86_64-linux/lib"),
+        Path("/usr/local/cuda/targets/x86_64-linux/lib"),
         Path("/usr/local/cuda/lib64"),
         Path("/usr/local/cuda-13.0/lib64"),
         Path("/usr/local/cuda-12.8/lib64"),
@@ -338,6 +340,18 @@ def find_system_nvrtc(
     return None
 
 
+def _nvrtc_sonames(target_name: str) -> list[str]:
+    """Return canonical symlink names (full filename + soname) for an NVRTC shared library."""
+    names = [target_name]
+    m_builtins = re.match(r"^(libnvrtc-builtins\.so\.\d+\.\d+)", target_name)
+    if m_builtins and m_builtins.group(1) not in names:
+        names.append(m_builtins.group(1))
+    m_nvrtc = re.match(r"^(libnvrtc\.so\.\d+)", target_name)
+    if m_nvrtc and m_nvrtc.group(1) not in names:
+        names.append(m_nvrtc.group(1))
+    return names
+
+
 def align_herculex_nvrtc_to_system(
     herculex_root: Path,
     *,
@@ -345,18 +359,28 @@ def align_herculex_nvrtc_to_system(
 ) -> dict[str, Any]:
     """Symlink HerculeX's venv wheel ``libnvrtc``/``builtins`` to the host CUDA driver's libraries.
 
-    On Colab L4 runtimes (Driver 580 / CUDA 13.0), HerculeX's locked ``nvidia-cuda-nvrtc 13.2``
-    wheel emits PTX newer than Driver 580 accepts (``CUDA_ERROR_UNSUPPORTED_PTX_VERSION``). Only
-    modifies files inside ``<herculex_root>/runtime/python/**/nvidia/cuda_nvrtc/lib/``, backing up
-    original wheel files as ``*.wheel.bak`` before symlinking to the matching system CUDA libs.
+    On Colab L4 runtimes (Driver 580 / CUDA 13.0), HerculeX's locked ``nvidia-cuda-nvrtc 13.2`` /
+    ``nvidia-cu13`` wheels emit PTX newer than Driver 580 accepts
+    (``CUDA_ERROR_UNSUPPORTED_PTX_VERSION`` / ``the CUDA driver refused the compiled kernel``).
+    Only modifies files inside ``<herculex_root>/runtime/python/**/nvidia/{cu13,cuda_nvrtc}/lib/``,
+    backing up original wheel files as ``*.wheel.bak`` before symlinking to matching system CUDA
+    libs and creating required soname symlinks (e.g. ``libnvrtc-builtins.so.13.0``).
     """
     hx_root = Path(herculex_root)
     venv_root = hx_root / "runtime" / "python"
     if not venv_root.is_dir():
         return {"applied": False, "reason": f"HerculeX venv not found at {venv_root}"}
-    lib_dirs = sorted(p for p in venv_root.rglob("nvidia/cuda_nvrtc/lib") if p.is_dir())
+    lib_dir_set: dict[Path, None] = {}
+    for rel_pattern in ("nvidia/cu13/lib", "nvidia/cuda_nvrtc/lib"):
+        for candidate in sorted(venv_root.rglob(rel_pattern)):
+            if candidate.is_dir():
+                lib_dir_set[candidate.resolve()] = None
+    lib_dirs = list(lib_dir_set)
     if not lib_dirs:
-        return {"applied": False, "reason": "No nvidia/cuda_nvrtc/lib wheel directory inside HerculeX venv"}
+        return {
+            "applied": False,
+            "reason": "No nvidia/cu13/lib or nvidia/cuda_nvrtc/lib directory inside HerculeX venv",
+        }
     sys_pair = (
         find_system_nvrtc(system_search_dirs)
         if system_search_dirs is not None
@@ -376,24 +400,25 @@ def align_herculex_nvrtc_to_system(
                 for p in sorted(lib_dir.glob(pattern))
                 if not p.name.endswith(".wheel.bak")
             ]
-            if not existing:
-                dest = lib_dir / target.name
-                dest.symlink_to(target)
-                linked.append({"link": str(dest), "target": str(target)})
-                continue
-            for item in existing:
+            # Replace every existing wheel library/symlink and ensure the system soname(s) exist
+            desired_paths: dict[Path, None] = {p: None for p in existing}
+            for sname in _nvrtc_sonames(target.name):
+                desired_paths[lib_dir / sname] = None
+            for item in desired_paths:
                 if item.is_symlink() and item.resolve() == target:
                     continue
                 backup = item.with_name(item.name + ".wheel.bak")
-                if not backup.exists() and not item.is_symlink():
-                    item.rename(backup)
-                elif item.exists() or item.is_symlink():
-                    item.unlink()
+                if item.exists() or item.is_symlink():
+                    if not backup.exists() and not item.is_symlink():
+                        item.rename(backup)
+                    else:
+                        item.unlink()
                 item.symlink_to(target)
                 linked.append({"link": str(item), "target": str(target)})
     return {
         "applied": bool(linked),
         "system_nvrtc": str(sys_nvrtc),
         "system_builtins": str(sys_builtins),
+        "lib_dirs": [str(d) for d in lib_dirs],
         "links": linked,
     }

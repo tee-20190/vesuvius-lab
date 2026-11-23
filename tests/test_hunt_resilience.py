@@ -150,26 +150,34 @@ def test_nvrtc_compat_discovery_and_missing_venv(tmp_path: Path):
     res = hunt_state.align_herculex_nvrtc_to_system(tmp_path / "no_hx")
     assert res["applied"] is False
 
-    # Finds system NVRTC pair in mock CUDA directory
+    # Finds system NVRTC pair in mock CUDA directory and computes exact sonames (#38)
     sys_cuda = tmp_path / "cuda" / "lib64"
     sys_cuda.mkdir(parents=True)
-    (sys_cuda / "libnvrtc.so.13.0").write_bytes(b"sys-nvrtc")
-    (sys_cuda / "libnvrtc-builtins.so.13.0").write_bytes(b"sys-builtins")
+    (sys_cuda / "libnvrtc.so.13.0.48").write_bytes(b"sys-nvrtc")
+    (sys_cuda / "libnvrtc-builtins.so.13.0.48").write_bytes(b"sys-builtins")
     found = hunt_state.find_system_nvrtc([sys_cuda])
     assert found is not None
-    assert found[0].name == "libnvrtc.so.13.0" and found[1].name == "libnvrtc-builtins.so.13.0"
+    assert found[0].name == "libnvrtc.so.13.0.48" and found[1].name == "libnvrtc-builtins.so.13.0.48"
+    assert hunt_state._nvrtc_sonames("libnvrtc.so.13.0.48") == ["libnvrtc.so.13.0.48", "libnvrtc.so.13"]
+    assert hunt_state._nvrtc_sonames("libnvrtc-builtins.so.13.0.48") == [
+        "libnvrtc-builtins.so.13.0.48",
+        "libnvrtc-builtins.so.13.0",
+    ]
 
-    # On POSIX (or Windows with Developer Mode symlinks), verify backup + symlink replacement
+    # On POSIX (or Windows with Developer Mode symlinks), verify backup + symlink in BOTH cu13 & cuda_nvrtc
     if os.name == "posix":
         hx = tmp_path / "HerculeX"
-        wlib = hx / "runtime" / "python" / "lib" / "python3.11" / "site-packages" / "nvidia" / "cuda_nvrtc" / "lib"
-        wlib.mkdir(parents=True)
-        (wlib / "libnvrtc.so.13").write_bytes(b"wheel-13.2")
-        (wlib / "libnvrtc-builtins.so.13.2").write_bytes(b"wheel-builtins")
+        for sub in ("nvidia/cu13/lib", "nvidia/cuda_nvrtc/lib"):
+            wlib = hx / "runtime" / "python" / "lib" / "python3.11" / "site-packages" / sub
+            wlib.mkdir(parents=True)
+            (wlib / "libnvrtc.so.13").write_bytes(b"wheel-13.2")
+            (wlib / "libnvrtc-builtins.so.13.2").write_bytes(b"wheel-builtins")
         out = hunt_state.align_herculex_nvrtc_to_system(hx, system_search_dirs=[sys_cuda])
-        assert out["applied"] is True
-        assert (wlib / "libnvrtc.so.13").is_symlink()
-        assert (wlib / "libnvrtc.so.13.wheel.bak").is_file()
+        assert out["applied"] is True and len(out["lib_dirs"]) == 2
+        cu13_dir = hx / "runtime" / "python" / "lib" / "python3.11" / "site-packages" / "nvidia" / "cu13" / "lib"
+        assert (cu13_dir / "libnvrtc.so.13").is_symlink()
+        assert (cu13_dir / "libnvrtc-builtins.so.13.0").is_symlink()
+        assert (cu13_dir / "libnvrtc.so.13.wheel.bak").is_file()
 
 
 def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
@@ -204,6 +212,7 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
         "opposite_mean",
     ]
     assert plan["resume"] is True
+    assert plan["stage_a_layers"] == 17 and plan["stage_b_layers"] == 28
     assert plan["prefetch_workers"] == 16
     assert plan["max_screen_pieces"] == 80
     assert "studio_softloss_20261023" not in plan["stage_b_deep_models"]
@@ -229,6 +238,7 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
     assert "torch" not in sys.modules
     plan_st = json.loads(capsys.readouterr().out)
     assert plan_st["prefetch_workers"] == 8 and plan_st["max_screen_pieces"] == 32
+    assert plan_st["stage_a_layers"] == 17 and plan_st["stage_b_layers"] == 24
     assert "studio_softloss_20261023" in plan_st["stage_b_deep_models"]
     assert plan_st["candidate_strip_panel_order"] == [
         "ct_mid",

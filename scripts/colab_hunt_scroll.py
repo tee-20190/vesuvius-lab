@@ -384,7 +384,17 @@ def _run_herculex_unit(
         print(proc.stdout, end="", flush=True)
     if proc.returncode != 0 and not args.no_auto_fix_nvrtc:
         err_text = (proc.stderr or "") + "\n" + (proc.stdout or "")
-        if any(tok in err_text.lower() for tok in ("unsupported_ptx", "ptx", "nvrtc", "error 222")):
+        if any(
+            tok in err_text.lower()
+            for tok in (
+                "unsupported_ptx",
+                "ptx",
+                "nvrtc",
+                "error 222",
+                "refused the compiled kernel",
+                "compiled kernel",
+            )
+        ):
             compat = hunt_state.align_herculex_nvrtc_to_system(hx_root)
             if compat.get("applied"):
                 print(
@@ -458,6 +468,7 @@ def build_hunt_plan(args: argparse.Namespace) -> dict[str, Any]:
         *(["v8in"] if args.include_v8in else []),
         *(["studio"] if args.include_studio else []),
     ]
+    max_shift = max(abs(s) for s in shifts)
     return {
         "mode": "step3_hunt_dry_run" if args.dry_run else "step3_hunt",
         "prize_validated": True,
@@ -467,6 +478,8 @@ def build_hunt_plan(args: argparse.Namespace) -> dict[str, Any]:
         "unit_rows": int(args.unit_rows),
         "normal_convention": args.normal_convention,
         "pixel_convention": "node",
+        "stage_a_layers": 17,
+        "stage_b_layers": int(24 + 2 * max_shift),
         "stage_a_screen_models": ["argus_v3", "argus_v3_ik_clean"],
         "stage_b_deep_models": [
             "argus_v3",
@@ -565,11 +578,14 @@ def main(argv: list[str] | None = None) -> int:
     div_reg = diverse_models.load_diverse_registry(args.diverse_registry)
     bench_manifest, _ = benchmark.load_frozen_manifest(args.benchmark_manifest)
     model_args = argparse.Namespace(patch_size=None, allow_unexpected_keys=False, amp="auto")
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    unet_base_batch = 16 if vram_gb >= 20.0 else 8
+    unet_workers = max(4, min(8, os.cpu_count() or 4))
     unet_models: dict[str, dict[str, Any]] = {}
     for name in ("argus_v3", "argus_v3_ik_clean"):
         ck = baseline.fetch_checkpoint(name, bench_manifest["checkpoints"][name], ckpt_dir)
         entry = baseline.load_model(name, ck, bench_manifest, model_args, device)
-        entry["batch_size"] = max(1, min(32, (8 * 384 * 384) // entry["patch_size"] ** 2))
+        entry["batch_size"] = max(1, min(32, (unet_base_batch * 384 * 384) // entry["patch_size"] ** 2))
         entry["predict"] = baseline.make_predict(entry, device, tta=1)
         unet_models[name] = entry
 
@@ -605,10 +621,55 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
-    def _run_unet_pair(stack_24: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        sub17 = diverse_models.select_central_layers(stack_24, 17, reverse=False)
+    unet_entries = list(unet_models.values())
+    shared_unet_grid = (
+        len({(e["patch_size"], e["stride"]) for e in unet_entries}) == 1
+        and len(unet_entries) > 1
+    )
+
+    def _predict_unet_ensemble(batch: np.ndarray) -> np.ndarray:
+        import torch.nn.functional as F
+
+        tensor = torch.from_numpy(batch).to(device, non_blocking=True)
+        total: Any = None
+        with torch.inference_mode():
+            for entry in unet_entries:
+                use_amp = bool(entry["info"]["autocast_enabled"])
+                with torch.autocast(device.type, dtype=entry["amp_dtype"], enabled=use_amp):
+                    logits = entry["model"](tensor).float()
+                    if not torch.isfinite(logits).all():
+                        raise RuntimeError(f"{entry['name']}: model produced non-finite logits")
+                    probs = logits.sigmoid_()
+                    if probs.shape[-2:] != tensor.shape[-2:]:
+                        probs = F.interpolate(
+                            probs, size=tensor.shape[-2:], mode="bilinear", align_corners=False
+                        )
+                    total = probs if total is None else total + probs
+        out = (total / float(len(unet_entries)))[:, 0].float().cpu().numpy()
+        if not np.isfinite(out).all():
+            raise RuntimeError("U-Net ensemble produced non-finite probabilities")
+        return out
+
+    def _run_unet_pair(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        sub17 = (
+            stack
+            if stack.shape[0] == 17
+            else diverse_models.select_central_layers(stack, 17, reverse=False)
+        )
+        if shared_unet_grid:
+            first = unet_entries[0]
+            maps, _ = fi.sliding_window_predict(
+                sub17,
+                _predict_unet_ensemble,
+                patch_size=first["patch_size"],
+                stride=first["stride"],
+                batch_size=min(e["batch_size"] for e in unet_entries),
+                reverse=True,
+                workers=unet_workers,
+            )
+            return maps["forward"], maps["reverse"]
         pos_list, neg_list = [], []
-        for entry in unet_models.values():
+        for entry in unet_entries:
             maps, _ = fi.sliding_window_predict(
                 sub17,
                 entry["predict"],
@@ -616,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
                 stride=entry["stride"],
                 batch_size=entry["batch_size"],
                 reverse=True,
-                workers=4,
+                workers=unet_workers,
             )
             pos_list.append(maps["forward"])
             neg_list.append(maps["reverse"])
@@ -626,6 +687,12 @@ def main(argv: list[str] | None = None) -> int:
     max_shift = max(abs(s) for s in shifts)
     total_depth = 24 + 2 * max_shift
     offsets_all = tuple(i - (total_depth - 1) / 2.0 for i in range(total_depth))
+    # Stage A only needs the exact 17 central layers fed to Family A U-Nets (center_24[4:21])
+    stage_a_start = max_shift + fi.center_window_start(24, 17)
+    offsets_stage_a = offsets_all[stage_a_start : stage_a_start + 17]
+    # Indices inside the 17-layer Stage A stack matching center_24[9:15] (central 6 papyrus layers)
+    papyrus_a_start = 9 - fi.center_window_start(24, 17)
+    papyrus_a_stop = 15 - fi.center_window_start(24, 17)
 
     stage_a_fp = hunt_state.compute_stage_fingerprint(
         {
@@ -657,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _sample_piece_stack(
         entry: dict[str, Any],
+        offsets: tuple[float, ...],
     ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]] | None:
         mesh = tifxyz.read_tifxyz(Path(entry["folder"]))
         h_px, w_px = mesh.pixel_shape
@@ -677,10 +745,11 @@ def main(argv: list[str] | None = None) -> int:
             patch.points,
             patch.normals,
             patch.valid,
-            offsets_all,
+            offsets,
             tile=256,
             with_support=True,
             prefetch_workers=args.prefetch_workers,
+            device=device,
         )
         sample_s = time.perf_counter() - t_io
         io_delta = ct.stats_delta(io_before)
@@ -752,13 +821,14 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     continue
 
-            sampled = _sample_piece_stack(entry)
+            sampled = _sample_piece_stack(entry, offsets_stage_a)
             if sampled is None:
                 store.save_stage_a(pname, mesh_sha, {"skipped": True, "reason": "low_valid_frac"})
                 continue
-            stack, valid, io_delta = sampled
-            center_24 = stack[max_shift : max_shift + 24]
-            papyrus = hunter.papyrus_continuity_mask(center_24[9:15], valid)
+            stack17, valid17, io_delta = sampled
+            papyrus = hunter.papyrus_continuity_mask(
+                stack17[papyrus_a_start:papyrus_a_stop], valid17
+            )
             if float(papyrus.mean()) < 0.10:
                 store.save_stage_a(
                     pname,
@@ -773,7 +843,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 continue
 
-            u_pos, u_neg = _run_unet_pair(center_24)
+            u_pos, u_neg = _run_unet_pair(stack17)
+            del stack17
             c_pos = hunter.rank_piece_candidates(
                 pname, "+n", {"unet": u_pos}, {"unet": u_neg}, papyrus,
                 pixel_size_um=um, target_area_cm2=1.0, max_candidates=2,
@@ -801,9 +872,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"{_format_io_telemetry(io_delta)}",
                 flush=True,
             )
+            # Retain only lightweight 2D U-Net maps (never 28-layer CT stacks) for Stage B shift=0 reuse
             cached_renders[pname] = {
-                "entry": entry, "stack": stack, "valid": valid,
-                "u_pos": u_pos, "u_neg": u_neg, "stage_a_score": best_a,
+                "valid17": valid17,
+                "u_pos": u_pos,
+                "u_neg": u_neg,
+                "stage_a_score": best_a,
             }
             if len(cached_renders) > args.top_k_deep + 4:
                 worst = min(cached_renders, key=lambda k: cached_renders[k]["stage_a_score"])
@@ -829,26 +903,23 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[hunt] [RESUME] Reused Stage B checkpoint for {pname} ({len(cached_b)} hits)", flush=True)
                     continue
 
+            sampled = _sample_piece_stack(entry, offsets_all)
+            if sampled is None:
+                store.save_stage_b(pname, mesh_sha, [])
+                continue
+            stack, valid, io_delta_b = sampled
             blob = cached_renders.get(pname)
-            if blob is None:
-                sampled = _sample_piece_stack(entry)
-                if sampled is None:
-                    store.save_stage_b(pname, mesh_sha, [])
-                    continue
-                stack, valid, io_delta_b = sampled
-                print(
-                    f"[hunt] [Stage B resample] {unit_name}/{pname} | "
-                    f"{_format_io_telemetry(io_delta_b)}",
-                    flush=True,
-                )
+            if blob is not None and np.array_equal(blob["valid17"], valid):
+                u_pos_0, u_neg_0 = blob["u_pos"], blob["u_neg"]
+                score_a = float(blob["stage_a_score"])
+            else:
                 u_pos_0, u_neg_0 = None, None
                 score_a = next((r["stage_a_score"] for r in screen_scores if r["piece"] == pname), 0.0)
-            else:
-                stack, valid = blob["stack"], blob["valid"]
-                u_pos_0, u_neg_0 = blob["u_pos"], blob["u_neg"]
-                score_a = blob["stage_a_score"]
-
-            print(f"\n[hunt] [Stage B Deep Multi-Family] {unit_name}/{pname} (screen={score_a:.1f})", flush=True)
+            print(
+                f"\n[hunt] [Stage B Deep Multi-Family] {unit_name}/{pname} (screen={score_a:.1f}) | "
+                f"{_format_io_telemetry(io_delta_b)}",
+                flush=True,
+            )
             piece_hits: list[dict[str, Any]] = []
 
             for shift in shifts:
@@ -974,6 +1045,9 @@ def main(argv: list[str] | None = None) -> int:
         "target": target,
         "normal_convention": args.normal_convention,
         "pixel_convention": "node",
+        "sampling_device": str(device),
+        "stage_a_layers": 17,
+        "stage_b_layers": int(total_depth),
         "prefetch_workers": int(args.prefetch_workers),
         "max_screen_pieces": int(args.max_screen_pieces),
         "ct_io_stats": ct_io_summary,
