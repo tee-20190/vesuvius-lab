@@ -1,0 +1,233 @@
+{
+  "study_id": "w040_sampling_study_v1",
+  "status": "EXPLORATORY. Development scroll (PHerc0139 w040): its labels and its published mesh have been seen, and the Reader lineage trained on it. Decides nothing that is frozen.",
+  "question": "On fitted HerculeX pieces, how much labelled ink does each way of placing the 17-layer model window recover, against the published mesh on the same pixels?",
+  "stage_dir": "configs/stage1/herculex_pherc0139_w040_v6",
+  "stage_dir_use": "Read as configuration only (reference pins, conventions, registration, face rule, models). No Stage 1 gate, bundle or verdict is produced.",
+  "pieces_source": {
+    "run": "step1-w040-live (2026-11-23), the eight pieces that contributed to its crop",
+    "caveat": "That run chose and registered these pieces with the published mesh, and its geometry audit saw 26 on-sheet pieces. Only these eight were archived, so coverage here can differ slightly from that run.",
+    "report_zip": "D:/vesuvius_data/outputs/step1-w040-live/step1-w040-live_report.zip",
+    "report_zip_sha256": "ab1cd7787dac4fd8dc0e62776b4ccad1dfd2870ceaea20719c7939050dfcf507",
+    "report_zip_bytes": 29563677
+  },
+  "pieces": {
+    "piece-0654": {
+      "fitted_sha256": {
+        "meta.json": "2a5cc67e7ec2eeed3993309660ccb07c39a3488f86b8740eec90d8f4a4f57b3d",
+        "quality.npy": "cca8f1b4e9f71756fcbcabeb40e1cdda3fc00e0912183bd15a91752d0efe46a1",
+        "x.tif": "9c2416da5325919a34e2d8443599ffcee88feeff6426635a242688d9287a76f0",
+        "y.tif": "6a53890138c71520d7fed1b0454a02902fb79d25320bbbef00f742456add8ed2",
+        "z.tif": "0c2577c40a7a0e63561ba81a417f52a011af7cf8b32fb363572c763f6922bde3"
+      },
+      "sampling_sha256": {
+        "meta.json": "ba8bffc85881d249a8b4589aa726f7aaff0b5ccd031f7236e16938bac9bc6811",
+        "quality.npy": "cca8f1b4e9f71756fcbcabeb40e1cdda3fc00e0912183bd15a91752d0efe46a1",
+        "valid.npy": "a47cfde49d7e79fca6bbc9713e3ec2689f77efd1498d3837919858d8cd446537",
+        "x.tif": "99e8fa6fbbdcba8186090d8175cf6933a4cef4c8a285eabce3e3aeba32ad2bf0",
+        "y.tif": "a61de54c3f4feafb24bb76684f0d3e9daf38f98c21e16a76792a1a60b1a4d6ab",
+        "z.tif": "78262263896f869b73d73c392f3eb6f2596c1d6789714c5c1e23bde14d74621d"
+      },
+      "sampling_content_sha256": "f2ec54fa4f67d7b7e6f0282710f5c650b010fb8c9cb8d5ef9bb5f196ac46d21c",
+      "cells": 268
+    },
+    "piece-216000000": {
+      "fitted_sha256": {
+        "meta.json": "398e919e639e0abc5c1f63ca4e24418d54d28158d9862172640c90a0fd5a6ac9",
+        "quality.npy": "b4fd3a65e4d8be1e1bb817411b42652510e0f89a50373c4e4139cdc1655fa694",
+        "x.tif": "e2f04fbcf7f55655cc98c85fa23f0d4051fcb7b9dd5cd7b3cc859e4e2d0a2140",
+        "y.tif": "e9a3acf0910f28faa3444c15abc11fbf8243a5b7257c4371c79f56425de462e3",
+        "z.tif": "b9c5e87f3ef661b11d22e5d4cdd9e47993e0d9ea34ad363cefaecb387f341b4b"
+      },
+      "sampling_sha256": {
+        "meta.json": "14760fa7f5abc11d6946339df353677c2854bd0519e696b8c3076ee3e244296b",
+        "quality.npy": "242da2befabe4d6d8df16fb949a55f5f4fe531a51a7d1b1601e697ea33eb9073",
+        "valid.npy": "dfa30d787e784d854add53948e0e42625f2bd798a1a1fe7ebb8363bab44d0fce",
+        "x.tif": "8a142991f7ba81a3cf6d6c14f176323e74a9de0c103ece895675d7b5c4618e4e",
+        "y.tif": "9319c1c97e953006da335a56c4ef152871c6af07dca4039d1938aed17bdde42b",
+        "z.tif": "afdd5a32c3ad8e54f86af2f9127bb94d1fce30a6cd1033cc260fe94c8ae8862d"
+      },
+      "sampling_content_sha256": "182f39da4a4182b9f7a9e37c02eab3100dc49f0b5d2571de4b8f49c8902c566a",
+      "cells": 8418
+    },
+    "piece-219000000": {
+      "fitted_sha256": {
+        "meta.json": "0df9ac74b51c89beef82579e5c74d5225e61251d3b56f76a667782cc6ebfe5b0",
+        "quality.npy": "9f4d7190b5bcbf4377f2214af89a2f194eab0f52cc9e96bf826c4923c21ca239",
+        "x.tif": "cb166cb564814fdc66d72889f947b6e35df128da8e2d264dd00651bb5c518a86",
+        "y.tif": "c5acd673b4307840b7849a88afa2673422f2703eec100953754e2a70b3e624e2",
+        "z.tif": "ead57642749768dadd3fc7969744dd4af77e4f268d3a376483791362d35eb9b2"
+      },
+      "sampling_sha256": {
+        "meta.json": "11983bd59754cf69b7c1c2eb2b646a21ac9297c83ff811bacf5733b2515554d2",
+        "quality.npy": "7707f61fb44cf9bff54c44a5c8240dca44881a8c0e2b76e81209f5635064afdc",
+        "valid.npy": "e7de378bcc5ccc96a7715ed0a78c51a59c27977b38080f8338b775185cafce47",
+        "x.tif": "360e14f4744dd5a04dbbf944c731552919a850119d5728e7691b36e9f9bff5cb",
+        "y.tif": "98b085b18f0fa6f74d0883c10b0fb45dca9815422143b40d8d4a6b3b641a6a0f",
+        "z.tif": "758552a5bf940befc06cfb3e188a3b4baddfc0799e2c853153365a3936f391eb"
+      },
+      "sampling_content_sha256": "522013e4608c1592688c3295d72910ea1ef983637756a47defebfdd160d3d9a3",
+      "cells": 9626
+    },
+    "piece-220000000": {
+      "fitted_sha256": {
+        "meta.json": "6be21671efb8891d87efa21631d900cc1085e9f7f609bc84bb3594c02d5856df",
+        "quality.npy": "46e0843fc26305ce03d42646d67861446eb330cb9dbd0e51520985e525b18d2e",
+        "x.tif": "e6ddd927af4ae5bf4d524992a02c25c27626d528cf47a9b892020e80d50f276c",
+        "y.tif": "9cca2cbb2022e3481de1d8257d97895a5c54e4b699aa5eb6d3de4e47016bb878",
+        "z.tif": "414093f7630f55e7b8c1b2c0284aa9c5e798a69d31bdc62a66bcaa4f008a67d9"
+      },
+      "sampling_sha256": {
+        "meta.json": "785c9bad0240994d586a2717c7c7cd5abeeeef4a9950441027c973a7eb8864bb",
+        "quality.npy": "87da6cd556394e6148ed4ebf9214a2bb08d0c886015c746794d379b9154636b8",
+        "valid.npy": "e27a879368cd965a749f5eccb29209e1825f90a6ee5bfd883000396fb958381f",
+        "x.tif": "54e0e78bd789282e512e01d4562b47ba0329ff695c1ead7ac5f549683649fd1e",
+        "y.tif": "decb24738f83856e0818ce58b7947613031fb565c7527ae80b9e206b4418c1fd",
+        "z.tif": "176d19bdfc29239da80fe570d062413cd2a30889dc40c339f0bf088d15b3bc42"
+      },
+      "sampling_content_sha256": "85367ad507ff50d44562ac82b45f84e87a458492fac3cac4764d0293b5dc2370",
+      "cells": 9583
+    },
+    "piece-221000000": {
+      "fitted_sha256": {
+        "meta.json": "8fcee255485661ff6a8e8e938936c33682dc97e34f838e3850cbd05f649034c0",
+        "quality.npy": "22ddb04a5859d0033f99896a151bd52948449c6bdc68a4d7ba49db9823ce9b68",
+        "x.tif": "5bf5828b12ada4c9ce9faeec12c296ce05a5b1142af017f51ee1976b317a755f",
+        "y.tif": "3bf8c0b4fe31d47f6a8ca45d3887eb533c427cc5fe09f91b29e309400fd21f27",
+        "z.tif": "9ce7a007f1b22f9145c46daddafb0673d13b34268a27ae1fb2d34228d1e27d09"
+      },
+      "sampling_sha256": {
+        "meta.json": "af881033b86a2e35456d86fd8ef3175e24ea0b6ae885759962792f174ddfc83d",
+        "quality.npy": "b2cb702798e2adeec04784786f98be9c6b69429d16de2c16a1a9d64954c62334",
+        "valid.npy": "26b703c5609890a9bcc7a4e18b91328affa7e18a7ca606843f4119ecc2b05195",
+        "x.tif": "1b29492d35401946b9ba2483858216594a44d12d4d98b79c24b3f003f06bc283",
+        "y.tif": "e4ff56a0ee61653852a1aaff3530297ac18c6bb6776f67a694d8614fc3ea3755",
+        "z.tif": "cc1f1ecc3939376708aa918e0acab4a8d09607df1b48bb69c6da18ad0d8c3c61"
+      },
+      "sampling_content_sha256": "c15c1c4552e292f8ea0b92732376c2d03cc1855ea5642eb2fd8c7c5996de462d",
+      "cells": 10120
+    },
+    "piece-97000000": {
+      "fitted_sha256": {
+        "meta.json": "50580d74cd2084926c8eb4bd9863225e9579d0982113ebeb842dd72bb3eaa406",
+        "quality.npy": "edd00687176f28d784e18fe1635242a227c62d8c3627dfa22d3284a3a9312c5d",
+        "x.tif": "5a91710a7c29248d7bfd5f51409ec861aeb9fc9c0a33d5767f11f0792ea233b6",
+        "y.tif": "e97da96c30ee2c8981939ae0e8206f4d348d2487d9b7cd3d3f57d3731b07b9e3",
+        "z.tif": "2239b7f722ae551248f5bb3240a9dcd7c1f1231118594781672541821e71e3c5"
+      },
+      "sampling_sha256": {
+        "meta.json": "921a37fa7a243bd915e1eee5ae1c992802025878f36b3d4eb12520030d358d2f",
+        "quality.npy": "ed168c7fbde00196cb850768af83019f5200a4062b4879585844c5e4997875bc",
+        "valid.npy": "8e65455fc99915499455bbb653b4caac44bae5912ddc0abdb881a792656af5bd",
+        "x.tif": "71d7d39297459cd2725fbcf092972561431895c61425cb49b114c4fa27bab89c",
+        "y.tif": "62ef6972bc6f9ba4a14234c1763e3df3900b38e8f6589fdb0a738417175385c2",
+        "z.tif": "d169ce3ddfe35a3e8194120ab26e63b8e6e66ad89833bffc474cc73043e78d87"
+      },
+      "sampling_content_sha256": "73944f3436105842bec902096d171363b2bcf4c902912ed47a1a37646fff460c",
+      "cells": 8513
+    },
+    "piece-98000000": {
+      "fitted_sha256": {
+        "meta.json": "648a3aae9daba20b7b8f07711f9be6f5eeba5651bff9debb9e38c9d78e29612a",
+        "quality.npy": "9daee904d05023a7b1cfc18c2231e895a031580aa4ac999e9ecf25cd3654781f",
+        "x.tif": "be2ab4d14bbca00a676ec0855721413157ff7d14699be2d3e04bc9f6abc483c6",
+        "y.tif": "f88be4b9551187b89cbf85ff8c57076491f9753004f0e6e4fba043ee37ec81d6",
+        "z.tif": "b7ec4c4fdad1b0553e7e07c9904dd07d580ac13c96ea63467b8fe4cf29323edc"
+      },
+      "sampling_sha256": {
+        "meta.json": "22e6abe74095202d5cf4d8bf8267dfbdb2cd290926e214d5f8c2beab8bd51f81",
+        "quality.npy": "8106f50af89cb8b948c05adeecf117f6b8fa62bb2f6af94649ef65ed86021d85",
+        "valid.npy": "97255645ee3b6c86c268e31b2ad7c07c1b028d393d7ddf1e3a56dbf1ea181700",
+        "x.tif": "924da471295ce10a10782e29df2f7cd5b60ad024e873ec18b754d52f255a8442",
+        "y.tif": "33f19821aa34b35f970751a1eab630b692c1a527efad7d1468aac647f4af3af3",
+        "z.tif": "2953291e62fae25836e1db0415fb3633de6b2fc6712b95d4896230d069e85017"
+      },
+      "sampling_content_sha256": "e9f40018c2c37fc931ed3ff3a69337aefd93b6d488cc2308334bd4ae22b42abe",
+      "cells": 9002
+    },
+    "piece-99000000": {
+      "fitted_sha256": {
+        "meta.json": "31b89225e744dd6fbb832b229d9bb44f44980d7617a711171f86af1cfb994078",
+        "quality.npy": "c429490351aab28cc0ab52aabfea5d16a9b755488a5df77b8a7a223d41104fe7",
+        "x.tif": "79bc5724e0e463d53e771c923cfe034064a1938e4f9f484461f73d6808d0b627",
+        "y.tif": "ec5bbb18f064e6bbaa8c6dbd234e676fa25e0c11133409cbc65ee1f23d70dc3e",
+        "z.tif": "dbd6c84859f17a349a5c8ff6d6212d6437569fea941fbf292cab47bedab9d386"
+      },
+      "sampling_sha256": {
+        "meta.json": "1c2f6f88795db1ed26eea34e3072c0fd9b17dc88fc89f1fcdf0439ff8755f8d2",
+        "quality.npy": "e828d3ee10d093f511a06ba9015009139956e4847470cace9d67677a1171691a",
+        "valid.npy": "d4a329dafca96486f18ee2fe8459e8ff80ccff67a955646a189eeb9bde56e04b",
+        "x.tif": "49b827e3da9bc17e9d9f861c3113c0fd6acc2a820431a59fd918dfa78a44d09f",
+        "y.tif": "2ee5f80a63b54ccc621a95212b2e9bdeee11e774d12a43d321d808186d6724f3",
+        "z.tif": "20e7f4cafba686ab9ccea137a6341ed4d9b9be10291f65e746b50b712415135c"
+      },
+      "sampling_content_sha256": "32e4e8ca52d04ad36a1431be202016e3082923ccb2e8ec2c15f886c6039cf0a8",
+      "cells": 8426
+    }
+  },
+  "placements": {
+    "per_piece_face": "One depth per piece from the face of its mean CT profile: the Stage 1 rule, unchanged.",
+    "shift": "The per-piece window moved by each whole-voxel shift below (0 is per_piece_face itself).",
+    "per_column_face": "The face found per column as HerculeX's sampling finds it, then the same face-to-window offset as the per-piece rule.",
+    "published_depth": "The published mesh's depth at every pixel. Uses the answer: an upper bound on what re-snapping a piece onto a surface prediction can recover without moving it sideways."
+  },
+  "sweep_shifts_vox": [
+    -12,
+    -10,
+    -8,
+    -6,
+    -4,
+    -2,
+    0,
+    2,
+    4,
+    6,
+    8,
+    10,
+    12
+  ],
+  "per_column_face": {
+    "search_layers": 8,
+    "smoothing_sigma_layers_rows_cols": [
+      0.7,
+      2.5,
+      2.5
+    ],
+    "source": "adambetka2/HerculeX@9f59e96 sampling/fibre_faces.py (FACE_SEARCH, searched) and sampling/fibre_kernels.c (hx_face_depth)"
+  },
+  "published_depth": {
+    "max_abs_offset_vox": 12.0
+  },
+  "models": {
+    "sweep": [
+      "argus_v3_ik_clean"
+    ],
+    "named_placements": [
+      "argus_v3_ik_clean",
+      "argus_v3",
+      "reader_v3"
+    ],
+    "note": "The sweep runs the primary model only; per_piece_face, per_column_face and published_depth run all three."
+  },
+  "measured_2026_11_23": {
+    "source": "step1-w040-live summary.json, argus_v3_ik_clean, 313,860 covered supervised pixels",
+    "published_mesh_on_covered": {
+      "recall@0.50": 0.886,
+      "auc": 0.96
+    },
+    "per_piece_face_on_covered": {
+      "recall@0.50": 0.613,
+      "auc": 0.86
+    },
+    "reproduction_tolerance": {
+      "auc": 0.02,
+      "recall@0.50": 0.04
+    }
+  },
+  "recovers_known_writing": {
+    "min_recall_at_0.50": 0.8,
+    "min_auc": 0.93,
+    "max_reverse_auc": 0.55,
+    "derivation": "Two thirds of the gap between the fitted and published scores above (recall 0.613 to 0.886, AUC 0.860 to 0.960), with the reversed layer order no better than chance plus 0.05. Stated on 2026-11-23 before any placement other than per_piece_face was run."
+  }
+}

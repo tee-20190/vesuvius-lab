@@ -49,6 +49,17 @@ uv run --with "zarr>=3" python scripts/u5_coverage_ceiling.py
 
 It also reports two diagnostics that never gate: how much coverage the evaluator's pixel rounding costs, and how far each reference grid node is from the nearest fitted surface.
 
+## Known-writing sampling study (exploratory)
+
+`scripts/colab_w040_sampling_study.py` reads the eight fitted pieces archived from the 2026-11-23 w040 run with the 17-layer model window placed four ways (one face depth per piece, that window swept in depth, the face per column as HerculeX finds it, and the published mesh's own depth) and scores each against the labels on the same pixels. The pieces' hashes, the settings and the reading stated in advance are in `configs/studies/w040_sampling_study/study.json`. It needs no HerculeX.
+
+```powershell
+# Workstation, CPU, no model: where each placement puts the window on the real pieces
+uv run python scripts/colab_w040_sampling_study.py --geometry-only --pieces-dir D:/vesuvius_data/outputs/step1-w040-live/step1-w040-live --reference-cache D:/vesuvius_data/cache/stage1_reference
+```
+
+On Colab (CUDA), the whole study: `python scripts/colab_w040_sampling_study.py --pieces-zip step1-w040-live_report.zip`.
+
 ## Sprint 3B Stage 1 runner (Colab only)
 
 `scripts/colab_stage1_herculex.py` validates the HerculeX-to-inference path on known writing (`PHerc0139` w040). Inputs, the one HerculeX work unit, sampling settings, every acceptance tolerance, the reader rules and the external anchor procedure are sealed in `configs/stage1/herculex_pherc0139_w040_v6` before any candidate output exists.
