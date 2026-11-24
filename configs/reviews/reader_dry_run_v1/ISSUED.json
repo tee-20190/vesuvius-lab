@@ -1,0 +1,24 @@
+{
+ "canary_key_sha256": "11739e0f8be5118a8e160f8c6f7d4ad843990586e05a5c9c2a6693f9e745fa24",
+ "canary_panels": 6,
+ "canary_sha256": "ec694835900921c995585f31242035c891b04eba9494346c192e9003eb005e78",
+ "key_sha256": "e1c8c30a1551cd8a0be62ad91cbbd85e1d52d50565faf1db83cb2f711fe54825",
+ "labels_sha256": "7a70b7b6c8a82be1fee2c2e0cb58e1f0ce2d6a25cd4dab7633e3e43704a1382f",
+ "pack_id": "reader_dry_run_v1",
+ "readers": {
+  "a": {
+   "canary_zip": "rp1-20261124_part1.zip",
+   "panels": 24,
+   "review_sha256": "fb206caa6bf3f4622e0a539b7f4277366f1a2af87c997ab0aa7ffaefd4bedb5e",
+   "review_zip": "rp1-20261124_part2_a.zip"
+  },
+  "b": {
+   "canary_zip": "rp1-20261124_part1.zip",
+   "panels": 24,
+   "review_sha256": "83c344e44e5d126ab49dc43f7077244461bc2c7a518c6ed520cdc77c47684773",
+   "review_zip": "rp1-20261124_part2_b.zip"
+  }
+ },
+ "run_id": "rp1-20261124",
+ "spec_sha256": "f5d8c52f4b17de08e53a99de64c4e86915b7c8c33c186d251125de31605b847c"
+}

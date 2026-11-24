@@ -60,6 +60,23 @@ uv run python scripts/colab_w040_sampling_study.py --geometry-only --pieces-dir 
 
 On Colab (CUDA), the whole study: `python scripts/colab_w040_sampling_study.py --pieces-zip step1-w040-live_report.zip`.
 
+## Blind reader pack (exploratory, no GPU)
+
+`scripts/reader_pack.py` cuts blinded panels from renders that already exist and scores what fresh readers say about them. Sources, the selection rule and the scoring rule are in `configs/reviews/reader_dry_run_v1/pack.json`; every source file is pinned by SHA-256 and every mesh by content digest. Each reader gets two ZIPs in the `blind_review` bundle format: a synthetic canary, then the review. A reader is qualified when it passes the canary and scores known writing above its depth-reversed control often enough (exact sign test). The pack decides nothing about prizes.
+
+```powershell
+# What each reader would get; writes nothing
+uv run python scripts/reader_pack.py build --plan
+# Issue: reader folders under issue/, the sealed key under sealed/, and ISSUED.json
+uv run python scripts/reader_pack.py build --run-id <run_id>
+# Check a response against its ZIP (and grade it, for the canary). Does not open the key.
+uv run python scripts/reader_pack.py check --run-dir D:/vesuvius_data/outputs/<run_id> --reader a --canary a_part1.json --verdict a_part2.json
+# After every response is committed: open the key and score
+uv run python scripts/reader_pack.py score --run-dir D:/vesuvius_data/outputs/<run_id> --verdict a=a_part2.json --verdict b=b_part2.json --canary a=a_part1.json --canary b=b_part1.json
+```
+
+Readers are fresh sessions that open only their own folder (`issue/reader_<name>/`, copied somewhere outside the repo and the data root). The first issue is recorded in `configs/reviews/reader_dry_run_v1/ISSUED.json`.
+
 ## Sprint 3B Stage 1 runner (Colab only)
 
 `scripts/colab_stage1_herculex.py` validates the HerculeX-to-inference path on known writing (`PHerc0139` w040). Inputs, the one HerculeX work unit, sampling settings, every acceptance tolerance, the reader rules and the external anchor procedure are sealed in `configs/stage1/herculex_pherc0139_w040_v6` before any candidate output exists.
