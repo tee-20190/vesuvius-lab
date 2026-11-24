@@ -529,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         "gpu": live_gpu,
         "platform": platform.platform(),
         "started_utc": started_utc,
-        "pieces_registered": [pieces[i]["name"] for i in keep],
+        "pieces_registered": [pieces[i]["name"] for i in keep],  # the owner map numbers them in this order
         "piece_notes": piece_notes,
         "reference_inputs": ref.get("verified"),
     }
@@ -565,6 +565,16 @@ def main(argv: list[str] | None = None) -> int:
             model: score_row(ref_maps[model]["forward"], ref_maps[model]["reverse"], labels, common)
             for model in models
         }
+        by_piece: dict[str, Any] = {}
+        for slot, index in enumerate(keep):
+            mine = common & (mapping.owner == slot)
+            by_piece[pieces[index]["name"]] = {
+                "published_mesh": score_row(ref_maps[primary]["forward"], ref_maps[primary]["reverse"], labels, mine),
+                **{
+                    name: score_row(probability[name][primary]["forward"], probability[name][primary]["reverse"], labels, mine)
+                    for name in NAMED
+                },
+            }
         swept = [sampling_study.shift_name(s) for s in study["sweep_shifts_vox"]]
         scored = [name for name in swept if rows[name][primary].get("auc") is not None]
         home = swept.index(PER_PIECE)
@@ -586,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 "published_mesh_on_common_pixels": reference_rows,
                 "placements_on_common_pixels": rows,
+                "primary_model_by_piece_on_common_pixels": by_piece,
                 "best_single_shift": best,
                 "reproduces_2026_11_23": {
                     "then": then["per_piece_face_on_covered"],
@@ -607,7 +618,9 @@ def main(argv: list[str] | None = None) -> int:
     tick = lap("scoring", tick)
 
     (run_dir / "depth").mkdir()
-    masks = {"compared": on} if geometry_only else {"compared": on, "common": common}
+    masks = {"compared": on, "owner": mapping.owner.astype(np.int16)}
+    if not geometry_only:
+        masks["common"] = common
     np.savez_compressed(
         run_dir / "depth" / "window_centres.npz",
         **masks, **{name: values.astype(np.float16) for name, values in centre.items()},

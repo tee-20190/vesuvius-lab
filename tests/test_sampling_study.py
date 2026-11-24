@@ -312,6 +312,10 @@ def test_main_shows_that_a_depth_per_pixel_recovers_what_a_depth_per_piece_loses
     with np.load(run_dir / "depth" / "window_centres.npz") as saved:
         assert saved["common"].sum() == pixels["scored_common"] and saved[ss.PUBLISHED].shape == (100, 180)
         assert saved["compared"].sum() == pixels["covered_by_placement"][ss.PER_PIECE]
+        assert set(np.unique(saved["owner"])) == {0}  # every crop pixel belongs to the one registered piece
+    by_piece = summary["primary_model_by_piece_on_common_pixels"]
+    assert set(by_piece) == {"piece-0001"} and set(by_piece["piece-0001"]) == {"published_mesh", *study_runner.NAMED}
+    assert by_piece["piece-0001"][ss.PUBLISHED]["recall@0.50"] == rows[ss.PUBLISHED]["recall@0.50"]
     with zipfile.ZipFile(tmp_path / "out" / "study-standin_report.zip") as report:
         assert "study-standin/summary.json" in report.namelist()
     assert "EXPLORATORY" in printed and "recovers known writing" in printed
@@ -369,7 +373,7 @@ def test_geometry_only_measures_the_window_depths_without_torch_or_a_model(study
     note = summary["piece_notes"]["piece-0001"]
     assert note["per_column_face_found_share"] > 0.95 and note["registered_px"] == 100 * 180
     with np.load(run_dir / "depth" / "window_centres.npz") as saved:
-        assert set(saved.files) == {"compared", ss.PER_PIECE, ss.PER_COLUMN, ss.PUBLISHED, "offset_from_published"}
+        assert set(saved.files) == {"compared", "owner", ss.PER_PIECE, ss.PER_COLUMN, ss.PUBLISHED, "offset_from_published"}
 
 
 def test_the_workstation_reference_cache_is_checked_against_the_sealed_pins(study_runner, monkeypatch, tmp_path, wide) -> None:
