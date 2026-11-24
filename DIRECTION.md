@@ -97,6 +97,7 @@ The inference-free half ran on the workstation on `2026-11-24` (`D:\vesuvius_dat
 - **One depth per piece is often the wrong depth.** On the 313,860 covered labelled pixels the per-piece window sat within 1 voxel of the published mesh's depth on `56%`, within 2 on `74%` and within 3 on `84%`.
 - **Depth costs ink, and the right depth alone does not close the gap.** Where the window was within 1 voxel, the fitted pieces recovered `67%` of the labelled ink against `91%` on the published mesh at those same pixels. Where it was more than 2 voxels off they recovered `37-59%`.
 - **The face found per column does not track the published depth on real CT** (Pearson `r = 0.41`; within 1 voxel of it on `31%` of pixels, where the single per-piece depth manages `55%`).
+- **Two pieces carry the result.** `piece-98000000` and `piece-220000000` hold `95%` of the covered labelled ink; at the right depth they recover `59%` and `75%` against `84%` and `96%` on the published mesh. A third, `piece-216000000`, lies mostly on another layer (median offset -13.7 voxels) and reads almost none of its share.
 - **Orientation and scale are not the cause.** All eight pieces sit within 5 degrees and 5% of the published raster, and none is mirrored.
 - Still open: what the best single shift and the published depth actually read (the GPU half, step 2), and whether HerculeX's own sampling reads these pixels better than ours (step 3).
 
