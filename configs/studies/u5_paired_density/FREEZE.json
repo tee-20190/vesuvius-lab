@@ -1,0 +1,22 @@
+{
+  "algorithm": "sha256",
+  "canonicalization": "json: sort_keys, separators=(',', ':'), ensure_ascii",
+  "eval_spec_id": "pherc0841_u5_paired_ct_density_v1",
+  "files": {
+    "spec.json": "04d450e3561fe5c82b87198972e959281540e5303d0da004c569041c551acba6"
+  },
+  "freeze_digest": "c7dd41d8ea3a65a6f7ace4b10d36467a6f09e32b530c1a1fda5e29d0efd1650a",
+  "freeze_format": 1,
+  "sealed": {
+    "approved_code_files": 8,
+    "archived_published_metrics_sha256": null,
+    "primary_models": [],
+    "target_scroll": "PHerc0841",
+    "target_unit": "rows-0055-0067",
+    "target_volume_id": "20250821151531",
+    "u5_z_range": [
+      14208,
+      17024
+    ]
+  }
+}

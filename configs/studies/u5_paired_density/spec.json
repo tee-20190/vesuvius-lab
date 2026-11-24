@@ -1,0 +1,277 @@
+{
+  "spec_id": "pherc0841_u5_paired_ct_density_v1",
+  "question": "Which published traces coincide with distinct local attenuation bands on matching transects of the 9.366 and 2.403 micrometre acquisitions?",
+  "target": {
+    "scroll_id": "PHerc0841",
+    "volume_id": "20250821151531",
+    "unit": "rows-0055-0067"
+  },
+  "u5_z_range": [
+    14208,
+    17024
+  ],
+  "prior_freezes": {
+    "configs/evals/pherc0841_u5_coverage_ceiling/FREEZE.json": "14fc7393b72ed565e7d0916a032ffa96e61ec67514126658c8f0ddbde533f199",
+    "configs/evals/pherc0841_u5_v3/FREEZE.json": "2b807c6b0f2c718c75fec5bfed2472b94f1e95182a0edcc3f6431d51f9c3d063",
+    "configs/benchmarks/cross_scroll_v2/FREEZE.json": "6d2b3e18d635c9fc62ff9a7899988e250acc98bee41041a9d6b8fc61ca2e16e4"
+  },
+  "scope": "Physical density only. No ink labels, predictions, reader outputs or training enter site selection or any density statistic. The registered U5 coverage decision stays separate.",
+  "profile": {
+    "step_vox": 0.5,
+    "margin_vox": 12,
+    "tangent_offsets_vox": [
+      -2,
+      0,
+      2
+    ],
+    "min_abs_normal_cosine": 0.95,
+    "min_separation_vox": 6,
+    "max_separation_vox": 14,
+    "endpoint_tolerance_vox": 2,
+    "min_drop_bytes": 3,
+    "min_relative_valley": 0.1,
+    "minimum_nonzero_fraction": 0.9,
+    "sigma_vox": [
+      1,
+      3
+    ],
+    "primary_sigma_vox": 3,
+    "pair_shifts_vox": [
+      -6,
+      0,
+      6
+    ]
+  },
+  "derivation": {
+    "reference": "Use the same native PHerc0139 w040 surface at known positions and displaced by positive or negative eight native voxels. Read real CT from both scans. These are false geometric traces, not ink-negative labels.",
+    "smoothing": "Use upstream HerculeX calibration.bench.ridge's half-voxel steps, smooth at sigma 3 to examine paper-scale bands, and repeat at sigma 1 for sensitivity. Its six-voxel displaced null motivates both common shifts.",
+    "separation": "Six to fourteen voxels spans the existing public inter-mesh measurements while keeping disjoint two-voxel matching windows around typical traces. Seventy-two fine voxels leave a physical margin wider than the planned native endpoint extension.",
+    "signal": "Median of a three-by-three tangent grid at a two-native-voxel pitch. Each ray uses trilinear CT. Require measured input for every interpolated sample and at least 90 percent positive signal to exclude blanked scans. A valley must drop at least three original integer CT levels and ten percent of that profile's 5th-to-95th-percentile smooth range.",
+    "decision": "Report raw counts. The primary scale is sigma 3. A two-band observation needs two separate near-endpoint peaks and a valley in both original native CT and the finer CT registered with r2. Corresponding peaks must agree to within two native voxels in the median profile and the same classification must hold on a strict majority of the nine paired rays. Report both shifted nulls, finer scan r1, sigma 1, support, and every site. Density alone cannot name a correct physical face or a character."
+  },
+  "cases": {
+    "control_plus": {
+      "scroll_id": "PHerc0139",
+      "native": {
+        "scan_id": "20250728140407",
+        "uri": "s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr/0",
+        "zarray_sha256": "562679cffc09a94b7342a38c37e49f433a4dfa6e3c93b7599dbeaec791186a35",
+        "shape_zyx": [
+          20974,
+          6621,
+          6621
+        ],
+        "chunks": [
+          128,
+          128,
+          128
+        ]
+      },
+      "fine": {
+        "scan_id": "20260102150214",
+        "uri": "s3://vesuvius-challenge-open-data/PHerc0139/volumes/20260102150214-2.399um-0.2m-78keV-masked.zarr/0",
+        "zarray_sha256": "f6c769e82435da8ff855923dcfbe7fd0fc0359b9468a7b8e3736f15b03ba661b",
+        "shape_zyx": [
+          76953,
+          26511,
+          26511
+        ],
+        "chunks": [
+          128,
+          128,
+          128
+        ]
+      },
+      "transforms": {
+        "r1": {
+          "path": "cache/pherc0841-surface-evidence/metadata/PHerc0139/transforms/20260102150214-to-20250728140407-r1/fit/transform.json",
+          "sha256": "572e69e08b37d7a92b29f78559e9de3d62c436a0fe52aee8e0cb56db9df5b161",
+          "source": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/transforms/20260102150214-to-20250728140407-r1/fit/transform.json"
+        },
+        "r2": {
+          "path": "cache/pherc0841-surface-evidence/metadata/PHerc0139/transforms/20260102150214-to-20250728140407-r2/fit/transform.json",
+          "sha256": "07879b588bd883d45722d11a1d7fabd291938eef9e7a96da45adba8e6d749db2",
+          "source": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/transforms/20260102150214-to-20250728140407-r2/fit/transform.json"
+        }
+      },
+      "first": {
+        "path": "cache/stage1_reference/w040_mesh",
+        "sha256": {
+          "x.tif": "4cc50b835663e35f00accd7e12b2e2eea2f1ac8c60c140601974752105128573",
+          "y.tif": "45ed92a905f13752fc027fe857b2cd8ce0505bf64a0f9ebd3d7ea7ab27f802a5",
+          "z.tif": "aafc0207e6713280e1dd50863976998225ab911a3c4a528ff3add21b10f9a755",
+          "meta.json": "477f6a6f120fd5c612a103d76d1a9b09a18d2121242f7324474eadd592bfcc56"
+        },
+        "source": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/mesh/20250831000000-on-20250728140407-9.362um.tifxyz"
+      },
+      "z_range": [
+        3200,
+        5250
+      ],
+      "grid_window": [
+        38,
+        141,
+        64,
+        167
+      ],
+      "displacement_vox": 8,
+      "z_bins": 3,
+      "across_bins": 3,
+      "seed": 841139,
+      "fine_bounds_margin_vox": 72
+    },
+    "control_minus": {
+      "scroll_id": "PHerc0139",
+      "native": {
+        "scan_id": "20250728140407",
+        "uri": "s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr/0",
+        "zarray_sha256": "562679cffc09a94b7342a38c37e49f433a4dfa6e3c93b7599dbeaec791186a35",
+        "shape_zyx": [
+          20974,
+          6621,
+          6621
+        ],
+        "chunks": [
+          128,
+          128,
+          128
+        ]
+      },
+      "fine": {
+        "scan_id": "20260102150214",
+        "uri": "s3://vesuvius-challenge-open-data/PHerc0139/volumes/20260102150214-2.399um-0.2m-78keV-masked.zarr/0",
+        "zarray_sha256": "f6c769e82435da8ff855923dcfbe7fd0fc0359b9468a7b8e3736f15b03ba661b",
+        "shape_zyx": [
+          76953,
+          26511,
+          26511
+        ],
+        "chunks": [
+          128,
+          128,
+          128
+        ]
+      },
+      "transforms": {
+        "r1": {
+          "path": "cache/pherc0841-surface-evidence/metadata/PHerc0139/transforms/20260102150214-to-20250728140407-r1/fit/transform.json",
+          "sha256": "572e69e08b37d7a92b29f78559e9de3d62c436a0fe52aee8e0cb56db9df5b161",
+          "source": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/transforms/20260102150214-to-20250728140407-r1/fit/transform.json"
+        },
+        "r2": {
+          "path": "cache/pherc0841-surface-evidence/metadata/PHerc0139/transforms/20260102150214-to-20250728140407-r2/fit/transform.json",
+          "sha256": "07879b588bd883d45722d11a1d7fabd291938eef9e7a96da45adba8e6d749db2",
+          "source": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/transforms/20260102150214-to-20250728140407-r2/fit/transform.json"
+        }
+      },
+      "first": {
+        "path": "cache/stage1_reference/w040_mesh",
+        "sha256": {
+          "x.tif": "4cc50b835663e35f00accd7e12b2e2eea2f1ac8c60c140601974752105128573",
+          "y.tif": "45ed92a905f13752fc027fe857b2cd8ce0505bf64a0f9ebd3d7ea7ab27f802a5",
+          "z.tif": "aafc0207e6713280e1dd50863976998225ab911a3c4a528ff3add21b10f9a755",
+          "meta.json": "477f6a6f120fd5c612a103d76d1a9b09a18d2121242f7324474eadd592bfcc56"
+        },
+        "source": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/mesh/20250831000000-on-20250728140407-9.362um.tifxyz"
+      },
+      "z_range": [
+        3200,
+        5250
+      ],
+      "grid_window": [
+        38,
+        141,
+        64,
+        167
+      ],
+      "displacement_vox": -8,
+      "z_bins": 3,
+      "across_bins": 3,
+      "seed": 841139,
+      "fine_bounds_margin_vox": 72
+    },
+    "target": {
+      "scroll_id": "PHerc0841",
+      "native": {
+        "scan_id": "20250821151531",
+        "uri": "s3://vesuvius-challenge-open-data/PHerc0841/volumes/20250821151531-9.366um-1.2m-113keV-masked.zarr/0",
+        "zarray_sha256": "85082292fa204f738d1bc452ab78fdf31a0ca12e9cb192e01b3b5e0e1a0c3a0f",
+        "shape_zyx": [
+          19400,
+          7703,
+          7703
+        ],
+        "chunks": [
+          128,
+          128,
+          128
+        ]
+      },
+      "fine": {
+        "scan_id": "20260319124803",
+        "uri": "s3://vesuvius-challenge-open-data/PHerc0841/volumes/20260319124803-2.403um-0.2m-77keV-masked.zarr/0",
+        "zarray_sha256": "56a8e639debe3b71be3fc7570f95360c93453c039ead892a4db4b94f0d194f4c",
+        "shape_zyx": [
+          15121,
+          30469,
+          30469
+        ],
+        "chunks": [
+          128,
+          128,
+          128
+        ]
+      },
+      "transforms": {
+        "r1": {
+          "path": "cache/pherc0841-surface-evidence/metadata/PHerc0841/transforms/20260319124803-to-20250821151531-r1/fit/transform.json",
+          "sha256": "f27ae324b432db3e3c486972bc94353dd43455b996c7c9996ce76b2cceed8a48",
+          "source": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0841/transforms/20260319124803-to-20250821151531-r1/fit/transform.json"
+        },
+        "r2": {
+          "path": "cache/pherc0841-surface-evidence/metadata/PHerc0841/transforms/20260319124803-to-20250821151531-r2/fit/transform.json",
+          "sha256": "61f199e32bb71b71d916aeb11e4281e347e9ea2a96e29bf8d89dd97ed0f1a323",
+          "source": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0841/transforms/20260319124803-to-20250821151531-r2/fit/transform.json"
+        }
+      },
+      "first": {
+        "path": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260220213127-w00/mesh",
+        "sha256": {
+          "meta.json": "cd1cb9722578a2fa2af59e3e32b0fdf1a6a9dc154d2169211e5884f9a2a43e5a",
+          "x.tif": "e9ecdbe1481d9d50303cefe51d83e65dfa129f32e9921a4d28adc5b689326b9e",
+          "y.tif": "ba2567e70adfa7a12b72448aa3b39f176a4156896085b429938e491507eff97f",
+          "z.tif": "14a84cadd3a2216b0a32b3d3cc3852877f17a73c3564041779b95d5496c50762"
+        },
+        "source": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220213127-w00/mesh/20260220213127-on-20250821151531-9.366um.tifxyz"
+      },
+      "second": {
+        "path": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260220214732-auto_grown_20260220144552896/mesh",
+        "sha256": {
+          "meta.json": "30d5863f2dac76c52ea32141f69dd4303e92324dd3de3d86c7588d9612e44e68",
+          "x.tif": "6da341cd503cc3ceaf96f6f559d7e3c7bc2ef23ddafce6fd60551fb9d070b942",
+          "y.tif": "44006942ed2c9529369a861c34ce2343be62d2743329ccee702a1b6db4e79d8b",
+          "z.tif": "35bcd9970826808800fefe0a62db0e49f0fa4a6f04a1272ca74ef3eae845dfee"
+        },
+        "source": "s3://vesuvius-challenge-open-data/PHerc0841/segments/20260220214732-auto_grown_20260220144552896/mesh/20260220214732-on-20250821151531-9.366um.tifxyz"
+      },
+      "z_range": [
+        14208,
+        17024
+      ],
+      "z_bins": 6,
+      "across_bins": 4,
+      "seed": 841139,
+      "fine_bounds_margin_vox": 72
+    }
+  },
+  "approved_code_sha256": {
+    "src/vesuvius_lab/benchmark.py": "f1d39916eb8751b88660a46f5675c9ff5b56beef01863d06a0f2acf91e34cfaa",
+    "src/vesuvius_lab/ct_sampling.py": "38aa33b1d51fc62d609a630ea2499b3af7ac436f303bdbe5143544219a71d2be",
+    "src/vesuvius_lab/paired_density.py": "3e07229421d678088216d0124e851c0d68561c31da9640cc56d00f3f9b1f2899",
+    "src/vesuvius_lab/registration.py": "c8719699841818b4bd4d83964e720a4e1b14ace0ea3701405deb76d381571451",
+    "src/vesuvius_lab/retrieval_eval.py": "aab8a0c494ef921af81fe0e30247264f6ed7973bd2b363e6f7308859418983fa",
+    "src/vesuvius_lab/storage.py": "0e6f70f42a744715c99553d0f71063a0fcdc2ad8d966f3a3cd91fc4f58c99e9c",
+    "src/vesuvius_lab/tifxyz.py": "e123c4c0f20575ddc34febc14cd99a0fb087312b1a248747c080160ddfeb832e",
+    "scripts/u5_paired_density.py": "aa51f70e1bb72c7bdf5c334c795d319c9bdb43642abc4166cd30bda7e2dece06"
+  }
+}
