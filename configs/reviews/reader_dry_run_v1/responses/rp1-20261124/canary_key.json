@@ -1,0 +1,32 @@
+{
+ "bundle_sha256": "ec694835900921c995585f31242035c891b04eba9494346c192e9003eb005e78",
+ "called_score_min": 2,
+ "pack_id": "reader_dry_run_v1",
+ "panels": [
+  {
+   "panel_id": "07e88be937041e98",
+   "role": "canary_text"
+  },
+  {
+   "panel_id": "0afd8cfa1aebe328",
+   "role": "canary_text"
+  },
+  {
+   "panel_id": "3d12684005dc7a1a",
+   "role": "canary_blank"
+  },
+  {
+   "panel_id": "40041bd1a3f89e23",
+   "role": "canary_blank"
+  },
+  {
+   "panel_id": "bd4b7d705fbb4a39",
+   "role": "canary_blank"
+  },
+  {
+   "panel_id": "e2805cbb07f5d746",
+   "role": "canary_text"
+  }
+ ],
+ "run_id": "rp1-20261124"
+}
