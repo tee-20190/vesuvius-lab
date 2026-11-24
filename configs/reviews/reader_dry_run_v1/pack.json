@@ -1,0 +1,302 @@
+{
+ "pack_id": "reader_dry_run_v1",
+ "created_utc": "2026-11-24",
+ "standing": "Exploratory. DIRECTION.md plan of record, step 4. It qualifies fresh blind readers and the pack format on renders that already exist, and it decides nothing about prizes. The scoring rule was written before any response existed. The selection rule changed twice while the pack was being built, after the builder (never a reader) looked at trial panels: squares now frame whole labelled letters instead of the most labelled ink, and pixels off the traced surface are hidden. No reader had seen a panel.",
+ "model": "argus_v3",
+ "model_note": "The one detector with a render in every source: this project's own renders of PHerc0841 and PHerc0139 w040, and the organizers' render of PHerc0800. On PHerc0841 this project's argus_v3 render matched the organizers' at r = 0.999995 (cross_scroll_v2).",
+ "panel_px": 1024,
+ "pixel_size_um": 9.366,
+ "scale_tolerance": 0.005,
+ "scale_note": "A source within 0.5% of 9.366 um per pixel is used as it is (PHerc0139 at 9.362 um). Any other is resampled with a box filter (PHerc0800 at 8.64 um, factor 0.9225).",
+ "display": {
+  "low": 0.0,
+  "high": 1.0,
+  "background_gray": 64
+ },
+ "display_note": "The Stage 1 v6 convention: one linear mapping of probability 0..1 to gray 0..255 for every panel, and gray 64 where nothing was rendered. Panels keep the orientation of their source raster.",
+ "readers": [
+  "a",
+  "b"
+ ],
+ "selection": {
+  "lattice_px": 128,
+  "min_labelled_ink_px": 20000,
+  "min_shown_fraction": 0.5,
+  "max_windows_per_known_source": 4,
+  "max_windows_per_unknown_source": 2,
+  "surface": "Every source pins the organizers' mesh of its raster. A render pixel counts only where all four nodes of its mesh cell are valid; elsewhere it is treated as never rendered and shows as background gray. Detectors write output off the surface wherever a tile reaches, and that output shows tile outlines, not papyrus.",
+  "known_writing": "Panel squares with corners on the lattice. Labelled ink is where ink and supervision are both set; a stroke is one 8-connected piece of it. A square scores the ink of the strokes wholly inside it minus the ink of the strokes its border cuts, and needs min_labelled_ink_px of whole strokes. Squares are taken greedily by score, ties to the smaller row then column, and may not overlap one taken before. At least min_shown_fraction of a square must be on the surface in every render of the source. No render's content plays a part.",
+  "unknown": "Panel squares with corners on the lattice, taken greedily by on-surface rendered area, ties to the smaller row then column, no overlap; a raster smaller than a panel is padded. A square is kept when at least min_shown_fraction of it is on the surface.",
+  "counterbalance": "A window that has a fitted render goes to reader a on the published surface when its selection order is even and to reader b when it is odd; the other reader gets it through the fitted pieces together with the fitted depth-reversed control. No reader sees both."
+ },
+ "sources": [
+  {
+   "name": "PHerc0841-20260220213127",
+   "kind": "known_writing",
+   "scroll": "PHerc0841",
+   "pixel_size_um": 9.366,
+   "surface": {
+    "mesh": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260220213127-w00/mesh",
+    "content_sha256": "9b34730e5a4f91071546ee8db10eb6c3f28f691454ec328059ecb33942de93f1"
+   },
+   "renders": {
+    "published_forward": {
+     "path": "outputs/cross_scroll_v2-20261122T044936Z/pred/PHerc0841_20260220213127_argus_v3_forward.tif",
+     "sha256": "95e9a83ec46642378b5baccab0b9f88e8fc0c0449ac1a6b3b42e77975f2a0f96"
+    },
+    "published_reverse": {
+     "path": "outputs/cross_scroll_v2-20261122T044936Z/pred/PHerc0841_20260220213127_argus_v3_reverse.tif",
+     "sha256": "a869fab5ff2ee4d32d30c4be0fc4debfc29678922d50e5e59996a85a2af5c7f6"
+    }
+   },
+   "labels": {
+    "ink": {
+     "path": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260220213127-w00/ink_L2.npy",
+     "sha256": "04350f18af24d9b69ec4c0c5d7bb6ef288311708e4ee18eb121a9de726bee254"
+    },
+    "supervision": {
+     "path": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260220213127-w00/sup_L2.npy",
+     "sha256": "cea3d229624f277c1090436e0ae1d5f79b2a2aa9971f661aed31b77f6507fceb"
+    }
+   }
+  },
+  {
+   "name": "PHerc0841-20260220214732",
+   "kind": "known_writing",
+   "scroll": "PHerc0841",
+   "pixel_size_um": 9.366,
+   "surface": {
+    "mesh": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260220214732-auto_grown_20260220144552896/mesh",
+    "content_sha256": "63dbe9458decb551a5b66372905136cf8b42771842e5382716946b52aef054a2"
+   },
+   "renders": {
+    "published_forward": {
+     "path": "outputs/cross_scroll_v2-20261122T044936Z/pred/PHerc0841_20260220214732_argus_v3_forward.tif",
+     "sha256": "831f4e655424164d56226b7b252a6dd9baae0bcb17a88dc6ff9228bfe2aa4223"
+    },
+    "published_reverse": {
+     "path": "outputs/cross_scroll_v2-20261122T044936Z/pred/PHerc0841_20260220214732_argus_v3_reverse.tif",
+     "sha256": "42ee849acdf253f9b00ac84f4a066f14775f87e81bb5b84af0aad3a7665d93b2"
+    }
+   },
+   "labels": {
+    "ink": {
+     "path": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260220214732-auto_grown_20260220144552896/ink_L2.npy",
+     "sha256": "720271ca41b572a07a994f3038389b774ef7972f3acec75955548c4855127354"
+    },
+    "supervision": {
+     "path": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260220214732-auto_grown_20260220144552896/sup_L2.npy",
+     "sha256": "482ac6961a7dcc4ecc71703d387a0e3bcb9d04be166a8cdb57a42ac5256cdcc8"
+    }
+   }
+  },
+  {
+   "name": "PHerc0841-20260221022814",
+   "kind": "known_writing",
+   "scroll": "PHerc0841",
+   "pixel_size_um": 9.366,
+   "surface": {
+    "mesh": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260221022814-auto_grown_20260220174252405/mesh",
+    "content_sha256": "4737c567bbb7383632cf4de1e92033658eb8af7c58e75f4fbf53468572c10277"
+   },
+   "renders": {
+    "published_forward": {
+     "path": "outputs/cross_scroll_v2-20261122T044936Z/pred/PHerc0841_20260221022814_argus_v3_forward.tif",
+     "sha256": "f4df2120b96f4e5265e71cf642f86ac2512a369e40ee7f583dc3033e0644d189"
+    },
+    "published_reverse": {
+     "path": "outputs/cross_scroll_v2-20261122T044936Z/pred/PHerc0841_20260221022814_argus_v3_reverse.tif",
+     "sha256": "ddb5da37533dcc16845bea7963c3c44e0f6733def79413609f3a746b1d37544e"
+    }
+   },
+   "labels": {
+    "ink": {
+     "path": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260221022814-auto_grown_20260220174252405/ink_L2.npy",
+     "sha256": "7a3255831ccc92e045540057f9d73d7888568e05255b7278d0edc1739035a358"
+    },
+    "supervision": {
+     "path": "outputs/u5_coverage_ceiling-20261124-registered/refs/20260221022814-auto_grown_20260220174252405/sup_L2.npy",
+     "sha256": "34591ff3189a2a8d6ad9c8459fcccbea8430d3c12a591da86689ebaeef06265d"
+    }
+   }
+  },
+  {
+   "name": "PHerc0139-w040",
+   "kind": "known_writing",
+   "scroll": "PHerc0139",
+   "pixel_size_um": 9.362,
+   "surface": {
+    "mesh": "cache/stage1_reference/w040_mesh",
+    "content_sha256": "387c6ff7428775c899bbaaa50d409f7195adb80a3a9934c4dfb63b7ee8100878",
+    "crop": {
+     "rows": [
+      768,
+      2816
+     ],
+     "cols": [
+      1280,
+      3328
+     ]
+    }
+   },
+   "note": "The scoring crop of Stage 1 v6, as archived by the exploratory run step1-w040-live on 2026-11-23. The fitted renders are the eight HerculeX pieces read with one face depth per piece. No published-surface reversed render of this crop was archived.",
+   "renders": {
+    "published_forward": {
+     "path": "outputs/step1-w040-live/step1-w040-live/pred/ref_argus_v3_forward.tif",
+     "sha256": "02940b3d88a588697d7d6d7f35a827dba61f10d250be55529fd02556a7d981f1"
+    },
+    "fitted_forward": {
+     "path": "outputs/step1-w040-live/step1-w040-live/pred/fitted_argus_v3_forward.tif",
+     "sha256": "c99a24e0429b5ee6ab2a55067efe31014aa31a99f1cf00dfaf02f454b85e49a1"
+    },
+    "fitted_reverse": {
+     "path": "outputs/step1-w040-live/step1-w040-live/pred/fitted_argus_v3_reverse.tif",
+     "sha256": "1243cf84181b815079734a176a3f632f92c9458405fa59a255dba90439db0a10"
+    }
+   },
+   "labels": {
+    "ink": {
+     "path": "cache/stage1_reference/w040_inklabels_L0.npy",
+     "sha256": "0a6a6d117bdcfcb51f6b6e07838e0c61f1ce5e7f029b3d0a3901340bb9590683"
+    },
+    "supervision": {
+     "path": "cache/stage1_reference/w040_supervision_L0.npy",
+     "sha256": "69cd3850abb99e5a4373872b2944747595f18880d3ffa68d2a93997af2075eb5"
+    },
+    "crop": {
+     "rows": [
+      768,
+      2816
+     ],
+     "cols": [
+      1280,
+      3328
+     ]
+    }
+   }
+  },
+  {
+   "name": "PHerc0800-20251028213516",
+   "kind": "unknown",
+   "scroll": "PHerc0800",
+   "pixel_size_um": 8.64,
+   "surface": {
+    "mesh": "cache/published_renders/PHerc0800/20251028213516-auto_grown_20251028213516907/mesh",
+    "content_sha256": "83e56f9d6c62be39d40b3f77dda6f62f251cc9c4cc1b8b3181864a624258fe20"
+   },
+   "renders": {
+    "unknown": {
+     "path": "cache/published_renders/PHerc0800/20251028213516-auto_grown_20251028213516907/PHerc0800-20251028213516-8.64um-1.2m-116keV-volume-20250521135224-20261117205746-argus-v3-tile384-stride192.tif",
+     "sha256": "80a533c2f6e8295eb34f37fb43fc44c739c37b3ea05fde0470bd8bc39a069546"
+    }
+   }
+  },
+  {
+   "name": "PHerc0800-20251028220042",
+   "kind": "unknown",
+   "scroll": "PHerc0800",
+   "pixel_size_um": 8.64,
+   "surface": {
+    "mesh": "cache/published_renders/PHerc0800/20251028220042-auto_grown_20251028220042762/mesh",
+    "content_sha256": "58f884d4583803b8b6343c00af99c3e296e6d276cb13b049acf80450b1d04952"
+   },
+   "renders": {
+    "unknown": {
+     "path": "cache/published_renders/PHerc0800/20251028220042-auto_grown_20251028220042762/PHerc0800-20251028220042-8.64um-1.2m-116keV-volume-20250521135224-20261117205746-argus-v3-tile384-stride192.tif",
+     "sha256": "17756aa6b87362939555c7c33969e480cc17b776577e3b08ab7f2be0235ab371"
+    }
+   }
+  },
+  {
+   "name": "PHerc0800-20251028220955",
+   "kind": "unknown",
+   "scroll": "PHerc0800",
+   "pixel_size_um": 8.64,
+   "surface": {
+    "mesh": "cache/published_renders/PHerc0800/20251028220955-auto_grown_20251028220955262/mesh",
+    "content_sha256": "08a13838d14396b9bee036721c85d75512ba6533df4866e3262a1284efb52938"
+   },
+   "renders": {
+    "unknown": {
+     "path": "cache/published_renders/PHerc0800/20251028220955-auto_grown_20251028220955262/PHerc0800-20251028220955-8.64um-1.2m-116keV-volume-20250521135224-20261117205746-argus-v3-tile384-stride192.tif",
+     "sha256": "8a24f9fe3ca13b55cef3f209c33bc83a3b8867a039c2a36b0e37fc0a6ecfec29"
+    }
+   }
+  },
+  {
+   "name": "PHerc0800-20251028222030",
+   "kind": "unknown",
+   "scroll": "PHerc0800",
+   "pixel_size_um": 8.64,
+   "surface": {
+    "mesh": "cache/published_renders/PHerc0800/20251028222030-auto_grown_20251028222030940/mesh",
+    "content_sha256": "26d2478cfcba59049bc5c16c7e2954ea93697118c4269cd1049d200c703b90db"
+   },
+   "renders": {
+    "unknown": {
+     "path": "cache/published_renders/PHerc0800/20251028222030-auto_grown_20251028222030940/PHerc0800-20251028222030-8.64um-1.2m-116keV-volume-20250521135224-20261117205746-argus-v3-tile384-stride192.tif",
+     "sha256": "9e230f7f53bbdabf0cbd2a86d09b1413bbed2d848be0e2d4484acc568b982a32"
+    }
+   }
+  },
+  {
+   "name": "PHerc0800-20251028225813",
+   "kind": "unknown",
+   "scroll": "PHerc0800",
+   "pixel_size_um": 8.64,
+   "surface": {
+    "mesh": "cache/published_renders/PHerc0800/20251028225813-auto_grown_20251028225813045/mesh",
+    "content_sha256": "e45bce1ed439311ffeeb223b17ea8292dbca292a5875ae2ffa4b5932f46a0cef"
+   },
+   "renders": {
+    "unknown": {
+     "path": "cache/published_renders/PHerc0800/20251028225813-auto_grown_20251028225813045/PHerc0800-20251028225813-8.64um-1.2m-116keV-volume-20250521135224-20261117205746-argus-v3-tile384-stride192.tif",
+     "sha256": "fb939dc4eb12959e56374ef22deb63e6a7fcff7c92f96256ce91eeae17b0306d"
+    }
+   }
+  },
+  {
+   "name": "PHerc0800-20251029010146",
+   "kind": "unknown",
+   "scroll": "PHerc0800",
+   "pixel_size_um": 8.64,
+   "surface": {
+    "mesh": "cache/published_renders/PHerc0800/20251029010146-auto_grown_20251029010146642/mesh",
+    "content_sha256": "e65bd0e7281b0c473d3231d898a0581244150174a4e66f8373daee4360524ee7"
+   },
+   "renders": {
+    "unknown": {
+     "path": "cache/published_renders/PHerc0800/20251029010146-auto_grown_20251029010146642/PHerc0800-20251029010146-8.64um-1.2m-116keV-volume-20250521135224-20261117205746-argus-v3-tile384-stride192.tif",
+     "sha256": "8e406ec24f58b56b97e7554623ce1ee1f9b95419fd7d53b402459a4abfdfc6f2"
+    }
+   }
+  }
+ ],
+ "canary": {
+  "text_panels": 3,
+  "blank_panels": 3,
+  "seed": 20261124,
+  "note": "Six synthetic panels in the pack's own format: two lines of drawn block letters on blank-looking texture, or soft blobs on the same texture. Every reader session answers the canary before it is given the review ZIP."
+ },
+ "scoring": {
+  "called_score_min": 2,
+  "canary": "A reader passes the canary when its verdict validates against the canary ZIP, scores every synthetic text panel 2 or 3, and scores every synthetic blank panel 0 or 1. A reader that fails is reported as failed and is not qualified.",
+  "separation": {
+   "statistic": "Over the windows a reader saw both forward and depth-reversed on a published surface: the number it scored higher forward and the number it scored higher reversed. Ties are dropped.",
+   "null": "A reader who cannot tell the two renders of a window apart scores them exchangeably, so each untied window is a fair coin.",
+   "max_p": 0.05,
+   "passes_when": "The one-sided exact sign test gives p <= 0.05."
+  },
+  "brightness_null": "The build records what ordering each pair by mean gray, and by the share of pixels at gray 128 or above, would score on the same test. If brightness alone orders the pairs, separation shows the reader tells forward from reversed renders; it does not show the reader read letters. For that the report gives the share of scores of 3 and how much labelled ink lies inside the reader's boxes.",
+  "qualified_when": "A reader is qualified when it passes the canary and separation. The pack format is qualified when both readers are.",
+  "fitted_surface": "Descriptive. Each PHerc0139 w040 window is scored on the published surface by one reader and through the fitted pieces by the other. The report is a table with one row per window; it is not a test, and with this few windows it cannot be one.",
+  "unknown": "The number of PHerc0800 panels a reader calls is reported beside the number of depth-reversed controls the same reader calls. A called PHerc0800 panel is a lead that needs its own depth controls. It is not a finding."
+ },
+ "limits": [
+  "PHerc0139 is a development scroll: the detector was trained on it. PHerc0841 was not used in training.",
+  "PHerc0841 carries about 18 labelled letters across the three segments, and two of the segments are adjacent layers about 8 voxels apart.",
+  "Readers run as fresh sessions on the machine that holds the key. They are told to read only their own folder; nothing enforces it.",
+  "The same letters appear forward and reversed in one ZIP. That is how candidates will be issued with their depth controls, so it is kept.",
+  "One PHerc0800 segment (20251029010146, 0.37 cm^2 of surface) gives no panel: no square is half on its surface."
+ ]
+}
