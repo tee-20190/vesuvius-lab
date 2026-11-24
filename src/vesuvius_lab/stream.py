@@ -10,14 +10,8 @@ import s3fs
 import zarr
 from PIL import Image
 
-from .catalog import (
-    HIGHER_RES_NON_PRIZE_VOLUMES,
-    PrizeTrack,
-    ScrollSummary,
-    VolumeEntry,
-    eligible_volume_id,
-    validate_prize_uri,
-)
+from .catalog import HIGHER_RES_NON_PRIZE_VOLUMES, PrizeTrack, ScrollSummary, VolumeEntry
+from .prizes import eligible_volume_id, validate_prize_uri
 from .storage import StorageConfig, ensure_data_dirs, sha256_file, write_receipt
 
 

@@ -244,7 +244,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--scroll",
         required=True,
-        help="Prize-eligible scroll ID, e.g. PHerc0175A, PHerc0800, PHerc0813, PHerc1203",
+        help="Prize-eligible scroll ID, e.g. PHerc0846A, PHerc0175A, PHerc0800, PHerc0813, PHerc1203",
     )
     p.add_argument("--track", choices=("first_letters", "grand_prize"), default="first_letters")
     p.add_argument(

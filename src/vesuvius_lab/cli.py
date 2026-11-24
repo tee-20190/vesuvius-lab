@@ -15,10 +15,10 @@ from .benchmark import (
     load_frozen_manifest,
     write_freeze,
 )
-from .catalog import (
+from .catalog import fetch_live_metadata
+from .prizes import (
     PRIZE_LISTS_SOURCE,
     PRIZE_LISTS_VERIFIED,
-    fetch_live_metadata,
     load_or_fetch_catalog,
     parse_catalog,
     save_catalog,

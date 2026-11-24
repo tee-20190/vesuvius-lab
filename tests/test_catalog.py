@@ -1,25 +1,25 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from vesuvius_lab.catalog import (
+from vesuvius_lab import cli
+from vesuvius_lab.catalog import HIGHER_RES_NON_PRIZE_VOLUMES, ScrollSummary, VolumeEntry
+from vesuvius_lab.prizes import (
     CLAIMED_RECENT_FIRST_LETTERS,
     FIRST_LETTERS_ELIGIBLE_VOLUMES,
     GRAND_PRIZE_ELIGIBLE_VOLUMES,
-    HIGHER_RES_NON_PRIZE_VOLUMES,
     PRIZE_ELIGIBLE_OME_ZARR_URLS,
-    ScrollSummary,
-    VolumeEntry,
     eligible_volume_id,
     load_or_fetch_catalog,
     parse_catalog,
     validate_prize_uri,
     validate_prize_volume,
 )
-from vesuvius_lab.storage import StorageConfig
+from vesuvius_lab.storage import StorageConfig, load_storage_config
 from vesuvius_lab.stream import _pick_aws_volume
 
 
@@ -226,6 +226,24 @@ def test_cached_catalog_prize_flags_are_recomputed(tmp_path: Path) -> None:
     assert by_id["PHerc0175A"].grand_prize_candidate is False
     assert by_id["PHerc0846A"].first_letters_candidate is False
     assert by_id["PHerc0846A"].grand_prize_candidate is False
+
+
+def test_cli_uses_current_prize_list_for_checks_and_saved_catalog(tmp_path, monkeypatch, capsys):
+    cfg = replace(load_storage_config(), data_root=tmp_path, min_c_drive_free_gb=0, min_data_drive_free_gb=0)
+    raw = {"samples": {"PHerc0813": {}, "PHerc0846A": {}, "PHerc0846B": {}}}
+    monkeypatch.setattr(cli, "load_storage_config", lambda: cfg)
+    monkeypatch.setattr(cli, "fetch_live_metadata", lambda config: raw)
+    assert cli.main(["catalog", "--save", "--first-letters-only"]) == 0
+    shown = capsys.readouterr().out
+    assert "PHerc0813" in shown and "PHerc0846" not in shown
+    receipt = json.loads((tmp_path / "catalog/aws_catalog.receipt.json").read_bytes())
+    assert receipt["prize_lists_verified"] == "2026-11-24"
+    assert receipt["num_first_letters_candidates"] == 1
+    assert cli.main(["inspect", "PHerc0846B"]) == 0
+    assert json.loads(capsys.readouterr().out)["first_letters_candidate"] is False
+    assert cli.main(["prize-check", "PHerc0846A", "20250728152254", "--track", "first_letters"]) == 2
+    assert "already been found" in capsys.readouterr().err
+    assert cli.main(["prize-check", "PHerc0813", "20250821151723", "--track", "first_letters"]) == 0
 
 
 def test_preview_volume_selection_enforces_prize_track_and_avoids_rescan() -> None:

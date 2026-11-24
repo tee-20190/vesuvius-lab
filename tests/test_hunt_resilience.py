@@ -202,7 +202,7 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
     code = hunt_runner.main(
         [
             "--scroll",
-            "PHerc0813",
+            "PHerc0846A",
             "--track",
             "first_letters",
             "--z-centers",
@@ -267,11 +267,11 @@ def test_colab_hunt_scroll_dry_run_multi_z_and_conventions(
 
     # Invalid --prefetch-workers is rejected
     with pytest.raises(ValueError, match="--prefetch-workers"):
-        hunt_runner.main(["--scroll", "PHerc0813", "--prefetch-workers", "0", "--dry-run"])
+        hunt_runner.main(["--scroll", "PHerc0846A", "--prefetch-workers", "0", "--dry-run"])
 
     # Supplying both --z-center and --z-centers is rejected
     with pytest.raises(ValueError, match="not both"):
-        hunt_runner.main(["--scroll", "PHerc0813", "--z-center", "4350", "--z-centers", "4350,7500", "--dry-run"])
+        hunt_runner.main(["--scroll", "PHerc0846A", "--z-center", "4350", "--z-centers", "4350,7500", "--dry-run"])
 
     # Claimed scroll is hard-blocked on first_letters track
     with pytest.raises(ValueError):

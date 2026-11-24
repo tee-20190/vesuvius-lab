@@ -4,7 +4,7 @@ Zero labels required. Runs two strict parity checks on a real synchrotron CT cro
 
 1. **CT Trilinear Sampling Parity (`device="cuda"` vs `device="cpu"`):**
    Samples a curved, non-axis-aligned 24-layer patch on a real prize CT volume (default
-   ``PHerc1203`` `20250820131727`) through both `ct_sampling.sample_layers(..., device="cpu")`
+   ``PHerc0846A`` `20250728152254`) through both `ct_sampling.sample_layers(..., device="cpu")`
    and `device="cuda"` with `with_support=True`, verifying `max_abs_diff <= 1`,
    `mismatches_per_million`, zero systematic truncation bias (`|mean_signed_diff| <= 0.005`),
    and bit-exact support-mask parity.
@@ -211,7 +211,7 @@ def _load_py_module(name: str, path: Path) -> ModuleType:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--scroll", default="PHerc1203", help="Real CT scroll for label-free parity crop")
+    p.add_argument("--scroll", default="PHerc0846A", help="Real CT scroll for label-free parity crop")
     p.add_argument("--track", choices=("first_letters", "grand_prize"), default="first_letters")
     p.add_argument("--crop-px", type=int, default=192, help="Square crop size in pixels (default 192)")
     p.add_argument("--z-center", type=int, default=4350, help="Native Z center for real CT crop")

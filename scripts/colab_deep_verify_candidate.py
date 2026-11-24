@@ -85,7 +85,7 @@ def _normalize_dash_value_args(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--scroll", required=True, help="Prize-eligible scroll ID (e.g. PHerc0813, PHerc0175A)")
+    p.add_argument("--scroll", required=True, help="Prize-eligible scroll ID (e.g. PHerc0846A, PHerc0175A)")
     p.add_argument("--track", choices=("first_letters", "grand_prize"), default="first_letters")
     p.add_argument("--tifxyz-dir", type=Path, required=True, help="Exported HerculeX tifxyz piece folder")
     p.add_argument("--face", choices=("+n", "-n"), required=True, help="Candidate normal polarity to verify")

@@ -36,6 +36,8 @@ uv run pytest
 
 ## Baseline runner (Colab only)
 
+Before starting a prize hunt, run `uv run vesuvius-lab prize-check` with the sample, volume and track. The older Colab runners carry eligibility rules from their recorded experiments. PHerc0846A and PHerc0846B received First Letters awards on November 24, 2026. [Official prize list](https://scrollprize.org/prizes)
+
 1. `scripts/colab_villa_parity_check.py` loads all pinned checkpoints on Colab GPU and verifies FP32 + deployment FP16 activation parity (depth-fusion and logits) against pinned `ScrollPrize/villa@c8f3ba45`, plus exact deterministic replay on fixed synthetic inputs, before touching held-out data.
 2. `scripts/colab_blackwell_baseline.py` runs the public `ink_9um` / `reader-v3` / `argus-v3` / `argus-v3-ik-clean` checkpoints over `configs/benchmarks/cross_scroll_v2` on Colab GPU, streaming surface volumes from S3 after verifying frozen S3 content inventories, clean git state, and `--parity-receipt`. It refuses to run on Windows; `--dry-run` verifies the freeze and prints the plan locally without PyTorch.
 
