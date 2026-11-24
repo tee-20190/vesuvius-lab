@@ -60,6 +60,12 @@ uv run python scripts/colab_w040_sampling_study.py --geometry-only --pieces-dir 
 
 On Colab (CUDA), the whole study: `python scripts/colab_w040_sampling_study.py --pieces-zip step1-w040-live_report.zip`.
 
+## Gap study (exploratory)
+
+`scripts/colab_w040_gap_study.py` tests one fault in the Stage 1 read. That read zeroes a fitted piece's layer stack wherever another piece also covers the area (a mask meant for counting area once), and the detectors then normalize each tile on all of its voxels, blanks included. The study reads the same eight w040 pieces blanked and whole, with upstream normalization and with statistics over the sampled voxels only (`sampling_study.measured_normalize`), and reads the published surface under the pieces' own blanks as the control. What it expects is written in `configs/studies/w040_gap_study/study.json` before the run.
+
+On Colab (CUDA): `python scripts/colab_w040_gap_study.py --pieces-zip step1-w040-live_report.zip`. `--dry-run` prints the plan anywhere.
+
 ## Blind reader pack (exploratory, no GPU)
 
 `scripts/reader_pack.py` cuts blinded panels from renders that already exist and scores what fresh readers say about them. Sources, the selection rule and the scoring rule are in `configs/reviews/reader_dry_run_v1/pack.json`; every source file is pinned by SHA-256 and every mesh by content digest. Each reader gets two ZIPs in the `blind_review` bundle format: a synthetic canary, then the review. A reader is qualified when it passes the canary and scores known writing above its depth-reversed control often enough (exact sign test). The pack decides nothing about prizes.

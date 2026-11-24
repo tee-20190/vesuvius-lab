@@ -19,12 +19,15 @@ runs the models.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import itertools
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
 from scipy import ndimage
 
+from . import flat_inference as fi
 from . import registration, tifxyz
 
 FACE_SEARCH_LAYERS = 8  # HerculeX sampling/fibre_faces.py: FACE_SEARCH
@@ -183,3 +186,126 @@ def recovers_known_writing(row: dict[str, Any], rule: dict[str, float]) -> bool:
         and auc >= rule["min_auc"]
         and reverse <= rule["max_reverse_auc"]
     )
+
+
+# ------------------------------------------------------------------------------------------
+# Reading beside the blank parts of a piece (the gap study)
+# ------------------------------------------------------------------------------------------
+#
+# A fitted piece fills only part of its raster, and the Stage 1 read blanks more of it: cells its
+# mesh lacks, columns CT did not reach, and cells the once-counted union gives to another piece.
+# The detectors normalize each tile by order statistics over every voxel of the tile, blanks
+# included (``flat_inference.robust_mad_normalize``, as upstream does). On a published segment
+# blanks are rare. On a fitted piece a tile can be a third blank, and its statistics no longer
+# describe the papyrus in it.
+
+
+def measured_normalize(patch: np.ndarray, shown: np.ndarray) -> np.ndarray:
+    """Upstream's tile normalization with its statistics taken over the sampled voxels only.
+
+    ``patch`` is the raw ``[Z, H, W]`` tile and ``shown`` its ``[H, W]`` mask of sampled columns.
+    The sampled voxels are normalized by ``flat_inference.robust_mad_normalize`` among themselves;
+    every other voxel becomes 0, which is where that normalization puts the median. A tile with
+    nothing blank comes out exactly as upstream normalizes it.
+    """
+    if patch.shape[1:] != shown.shape:
+        raise ValueError(f"tile {patch.shape} and its mask {shown.shape} differ in size")
+    out = np.zeros(patch.shape, dtype=np.float32)
+    if shown.any():
+        out[:, shown] = fi.robust_mad_normalize(patch[:, shown])
+    return out
+
+
+def predict_tiles(
+    window: np.ndarray,
+    shown: np.ndarray,
+    predict: Callable[[np.ndarray], np.ndarray],
+    *,
+    patch_size: int,
+    stride: int,
+    batch_size: int = 8,
+    workers: int = 1,
+    normalize: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+    parent_hw: tuple[int, int] | None = None,
+    roi_bounds: tuple[int, int, int, int] | None = None,
+    fetch_origin: tuple[int, int] = (0, 0),
+) -> dict[str, np.ndarray]:
+    """Forward and reversed-depth maps of a ``[Z, H, W]`` window, tile by tile.
+
+    The schedule, the batches, the skipping of all-zero tiles and the Hann blend are those of
+    ``flat_inference.sliding_window_predict``; with ``normalize`` left out so is every value.
+    ``normalize(raw_tile, shown_tile)`` replaces the normalization, and a tile with nothing shown
+    is then skipped as well. ``workers`` threads prepare the tiles; the result does not depend on it.
+    """
+    patch_size, stride, batch_size = int(patch_size), int(stride), int(batch_size)
+    _, slab_h, slab_w = window.shape
+    if shown.shape != (slab_h, slab_w):
+        raise ValueError(f"window {window.shape} and its mask {shown.shape} differ in size")
+    full_h, full_w = (int(v) for v in (parent_hw if parent_hw is not None else (slab_h, slab_w)))
+    fetch_y0, fetch_x0 = (int(v) for v in fetch_origin)
+    roi = fi.validate_roi_bounds((full_h, full_w), roi_bounds) if roi_bounds is not None else (0, full_h, 0, full_w)
+    weights = (
+        fi.hann_importance_map(patch_size) if stride < patch_size else np.ones((patch_size, patch_size), np.float32)
+    )
+    blends = {name: fi.BlendAccumulator((roi[1] - roi[0], roi[3] - roi[2]), weights) for name in ("forward", "reverse")}
+    mask_layer = shown[None].astype(np.uint8)
+
+    def prepare(origin: tuple[int, int]) -> np.ndarray | None:
+        y0, x0 = origin
+        extent = {"valid_h": min(patch_size, full_h - y0), "valid_w": min(patch_size, full_w - x0)}
+        raw = fi.read_padded_patch(window, y0 - fetch_y0, x0 - fetch_x0, patch_size, **extent)
+        if not raw.any():
+            return None
+        if normalize is None:
+            return fi.robust_mad_normalize(raw)
+        seen = fi.read_padded_patch(mask_layer, y0 - fetch_y0, x0 - fetch_x0, patch_size, **extent)[0] > 0
+        return normalize(raw, seen) if seen.any() else None
+
+    origins = fi.intersecting_tile_origins((full_h, full_w), patch_size, stride, roi)
+    pool = ThreadPoolExecutor(max_workers=max(1, int(workers)))
+    for first in range(0, len(origins), batch_size):
+        chunk = origins[first : first + batch_size]
+        kept = [(origin, patch) for origin, patch in zip(chunk, pool.map(prepare, chunk), strict=True) if patch is not None]
+        if not kept:
+            continue
+        batch = np.stack([patch for _, patch in kept])[:, None]
+        for name, blend in blends.items():
+            oriented = batch if name == "forward" else np.ascontiguousarray(batch[:, :, ::-1])
+            tiles = np.asarray(predict(oriented))
+            if tiles.shape != (len(kept), patch_size, patch_size) or not np.isfinite(tiles).all():
+                raise ValueError(f"predict returned {tiles.shape} or non-finite values for {name}")
+            for ((y0, x0), _), tile in zip(kept, tiles, strict=True):
+                blend.add_clipped(
+                    y0, x0, tile,
+                    valid_h=min(patch_size, full_h - y0), valid_w=min(patch_size, full_w - x0), roi_bounds=roi,
+                )
+    pool.shutdown()
+    return {name: blend.finalize() for name, blend in blends.items()}
+
+
+def blank_distance(fed: np.ndarray) -> np.ndarray:
+    """Pixels from each fed pixel of a raster to the nearest blank one; past the raster is blank."""
+    return ndimage.distance_transform_edt(np.pad(fed, 1, constant_values=False))[1:-1, 1:-1].astype(np.float32)
+
+
+def recall_by_distance(
+    probability: np.ndarray, ink: np.ndarray, distance: np.ndarray, edges: Sequence[float], threshold: float = 0.5
+) -> list[dict[str, Any]]:
+    """Share of the labelled ink ``ink`` called at ``threshold``, in bands of ``distance``.
+
+    ``edges`` are ascending band limits; a band holds ``low < distance <= high`` and the last is open.
+    """
+    rows = []
+    limits = [*map(float, edges), float("inf")]
+    for low, high in itertools.pairwise(limits):
+        band = ink & (distance > low) & (distance <= high)
+        count = int(band.sum())
+        rows.append(
+            {
+                "from_px": low,
+                "to_px": high if np.isfinite(high) else None,
+                "ink_px": count,
+                "recall": round(float((probability[band] >= threshold).mean()), 4) if count else None,
+            }
+        )
+    return rows

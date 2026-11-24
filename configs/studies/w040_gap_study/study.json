@@ -1,0 +1,39 @@
+{
+ "study_id": "w040_gap_study_v1",
+ "created_utc": "2026-11-24",
+ "status": "EXPLORATORY. Development scroll (PHerc0139 w040): its labels and its published mesh have been seen, and the Reader lineage trained on it. Decides nothing that is frozen.",
+ "question": "The Stage 1 read blanks a fitted piece wherever the once-counted union of pieces gives the area to another piece, before the detector runs. Is that what loses the labelled ink beside those blanks, and does reading the piece whole, or normalizing each tile on its sampled voxels only, get the ink back?",
+ "base_study": "configs/studies/w040_sampling_study/study.json",
+ "base_study_use": "The eight archived pieces and their hashes, the stage configuration, the 2026-11-23 figures and the bar for recovering known writing come from it unchanged.",
+ "model": "argus_v3_ik_clean",
+ "reads": {
+  "fitted": "The Stage 1 read of 2026-11-23: one face depth per piece, the stack zeroed wherever the union does not count the cell for this piece, upstream tile normalization.",
+  "fitted_measured": "The same stack and the same blanks. Each tile is normalized on its sampled voxels only; blank voxels take the normalized median.",
+  "fitted_unblanked": "Everything the piece's mesh and CT give is fed to the detector. Upstream tile normalization. The union still decides which piece's output is shown at a crop pixel.",
+  "fitted_unblanked_measured": "Both changes.",
+  "published_mesh": "The reference read, by the frozen path.",
+  "published_mesh_blanked": "The published stack read once per piece with everything blank except the crop pixels that piece owns, upstream tile normalization, assembled by ownership. The pieces' blanks on a perfect surface.",
+  "published_mesh_blanked_measured": "The same, with each tile normalized on the pixels left."
+ },
+ "distance_bands_px": [
+  0,
+  8,
+  16,
+  32,
+  64
+ ],
+ "measured_before_the_run": {
+  "source": "D:/vesuvius_data/outputs/step3_same_pixel_20261124 (input_zeros.py, holes_by_size.py, displacement.py; CPU, no model), which joins the maps of w040-sampling-study-20261124T032817Z and step3_herculex_baseline_20261124 with each piece's own masks.",
+  "share_of_each_piece_mesh_that_the_union_blanks": "0.39 to 0.46 for the seven large pieces, 0.20 for piece-0654. Between 0.40 and 0.50 of a piece's raster reaches the detector.",
+  "piece-220000000": "Every labelled ink pixel is more than 64 px from a cell the mesh lacks, so the blanks beside its ink are the union's. Recall of the Stage 1 read by px to the nearest blanked pixel in the piece's raster: 0.42 (0-8), 0.51 (8-16), 0.56 (16-32), 0.78 (32-64), 0.95 (over 64). The published mesh on those pixels: 0.90 to 0.99. HerculeX's own reader: 0.72 to 0.92.",
+  "piece-98000000": "0.57 to 0.68 in every band; the published mesh 0.80 to 0.86. Not depth (0.62 at the published depth) and not a sideways shift.",
+  "normalization": "flat_inference.robust_mad_normalize takes its percentiles, median and MAD over every voxel of a tile, zeros included, as upstream does. On a synthetic tile a 50% blank share moves the papyrus more than 1.5 robust deviations off centre (tests/test_sampling_study.py), and a 40% share leaves it 41% of its contrast."
+ },
+ "stated_before_the_run": {
+  "mechanism": "published_mesh_blanked loses most of what the fitted read loses: its recall on the common pixels is at most 0.75 (published_mesh: 0.886; fitted: 0.615), and published_mesh_blanked_measured is back to at least 0.83. If published_mesh_blanked stays above 0.80, blanking the input is not the main cause.",
+  "fix": "On piece-220000000, fitted_unblanked_measured recalls at least 0.80 of the labelled ink within 32 px of a blank in the piece's raster (the Stage 1 read: about 0.5). On the whole crop its recall is at least 0.72 (the Stage 1 read: 0.615) with reversed-depth AUC at most 0.55.",
+  "which_change_matters": "No prediction between fitted_measured and fitted_unblanked. The run says which carries the gain.",
+  "piece-98000000": "No prediction. Nothing measured so far explains its read. If its recall rises with the others, its tiles were blank-ridden too; if it does not, its cause is elsewhere.",
+  "bar": "The bar for recovering known writing is the base study's, unchanged: recall at 0.50 of at least 0.80, AUC of at least 0.93, reversed-depth AUC of at most 0.55."
+ }
+}

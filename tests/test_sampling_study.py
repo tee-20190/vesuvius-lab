@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 import test_stage1_runner as stage1_tests
 from PIL import Image
+from scipy import ndimage
 from synthetic import CENTRE, cylinder_mesh, make_mesh
 from test_stage1_runner import (
     FIT_STRIDE,
@@ -195,14 +196,20 @@ def undulating_piece():
     return make_mesh(xyz, FIT_STRIDE)
 
 
-def stand_in_study(study_runner, monkeypatch, tmp_path, wide, *, as_zip=False, network=depth_strict_network):
-    """A study file over two synthetic pieces and main() wired to stand-ins. Returns argv and the study."""
+def stand_in_study(study_runner, monkeypatch, tmp_path, wide, *, as_zip=False, network=depth_strict_network, meshes=None):
+    """A study file over synthetic pieces and main() wired to stand-ins. Returns argv and the study.
+
+    Left to itself it writes two pieces: one that undulates through the published mesh, and one on
+    another winding that registers nothing.
+    """
     small = wide["manifest"]
     archive = tmp_path / "step1-run"
-    other_winding = cylinder_mesh(170.0, FIT_STRIDE, 11, 18, z0=FIT_Z0, theta0=FIT_THETA0)
+    if meshes is None:
+        other_winding = cylinder_mesh(170.0, FIT_STRIDE, 11, 18, z0=FIT_Z0, theta0=FIT_THETA0)
+        meshes = (("piece-0001", undulating_piece()), ("piece-0002", other_winding))
     exported = [
         write_exported(archive / "meshes" / "fitted", archive / "meshes" / "sampling", name, mesh)
-        for name, mesh in (("piece-0001", undulating_piece()), ("piece-0002", other_winding))
+        for name, mesh in meshes
     ]
     study = copy.deepcopy(benchmark.load_json_strict(STUDY))
     study["pieces"] = {
@@ -408,3 +415,115 @@ def test_the_workstation_reference_cache_is_checked_against_the_sealed_pins(stud
     np.save(cache / "w040_inklabels_L0.npy", np.zeros_like(reference["ink"], dtype=np.uint8))
     with pytest.raises(SystemExit, match="does not match the pin"):
         study_runner.open_cached_reference(small, cache, 64)
+
+
+# ---------------------------------------------------------------- reading beside blanks
+
+
+def _mean_of_layers(batch):
+    """A stand-in that answers from the normalized values alone, so normalization is what it tests."""
+    return (1.0 / (1.0 + np.exp(-batch[:, 0].mean(axis=1)))).astype(np.float32)
+
+
+def _blotchy_window(seed: int = 5):
+    rng = np.random.default_rng(seed)
+    window = rng.integers(60, 200, size=(17, 90, 130)).astype(np.uint8)
+    shown = np.ones(window.shape[1:], dtype=bool)
+    shown[20:50, 30:70] = False
+    shown[:, 110:] = False
+    window[:, ~shown] = 0
+    return window, shown
+
+
+@pytest.mark.parametrize("stride", [16, 32])
+def test_predict_tiles_is_the_frozen_predictor_when_nothing_is_changed(stride) -> None:
+    window, shown = _blotchy_window()
+    frozen, counts = ss.fi.sliding_window_predict(
+        window, _mean_of_layers, patch_size=32, stride=stride, batch_size=5, reverse=True
+    )
+    ours = ss.predict_tiles(window, shown, _mean_of_layers, patch_size=32, stride=stride, batch_size=5, workers=3)
+    assert counts["tiles_skipped_empty"] == 0 and set(ours) == {"forward", "reverse"}
+    for name in ours:
+        assert np.array_equal(ours[name], frozen[name]), name
+
+
+def test_predict_tiles_follows_the_parent_grid_schedule_too() -> None:
+    parent, roi = (200, 300), (48, 112, 64, 160)
+    y0, y1, x0, x1 = ss.fi.roi_fetch_bounds(parent, 32, 16, roi)
+    rng = np.random.default_rng(11)
+    window = rng.integers(60, 200, size=(17, y1 - y0, x1 - x0)).astype(np.uint8)
+    shown = np.ones(window.shape[1:], dtype=bool)
+    shown[10:40, 20:60] = False
+    window[:, ~shown] = 0
+    schedule = {"parent_hw": parent, "roi_bounds": roi, "fetch_origin": (y0, x0)}
+    frozen, _ = ss.fi.sliding_window_predict(
+        window, _mean_of_layers, patch_size=32, stride=16, batch_size=4, reverse=True, **schedule
+    )
+    ours = ss.predict_tiles(window, shown, _mean_of_layers, patch_size=32, stride=16, batch_size=4, **schedule)
+    assert ours["forward"].shape == (64, 96)
+    assert np.array_equal(ours["forward"], frozen["forward"]) and np.array_equal(ours["reverse"], frozen["reverse"])
+
+
+def test_measured_normalization_ignores_how_much_of_a_tile_is_blank() -> None:
+    rng = np.random.default_rng(2)
+    tile = rng.integers(60, 200, size=(17, 32, 32)).astype(np.uint8)
+    everything = np.ones((32, 32), dtype=bool)
+    whole = ss.measured_normalize(tile, everything)
+    assert np.allclose(whole, ss.fi.robust_mad_normalize(tile), atol=1e-6)
+
+    half = everything.copy()
+    half[:, 16:] = False
+    blanked = tile.copy()
+    blanked[:, ~half] = 0
+    measured = ss.measured_normalize(blanked, half)
+    # The sampled half is normalized as if the blank half were not there; the blank half is the median.
+    assert np.allclose(measured[:, half], ss.fi.robust_mad_normalize(tile[:, half]), atol=1e-6)
+    assert not measured[:, ~half].any()
+    # Upstream's statistics take the zeros in: the median lands between blank and papyrus, and the
+    # same papyrus comes out two robust deviations high instead of centred.
+    upstream = ss.fi.robust_mad_normalize(blanked)
+    assert abs(float(measured[:, half].mean())) < 0.2 and float(upstream[:, half].mean()) > 1.5
+    with pytest.raises(ValueError):
+        ss.measured_normalize(tile, everything[:16])
+    assert not ss.measured_normalize(blanked, np.zeros_like(half)).any()
+
+
+def test_a_normalization_bound_reader_loses_ink_beside_blanks_and_measured_statistics_restore_it() -> None:
+    # Papyrus at 120 with texture; ink strokes 30 grey levels brighter in the middle layers.
+    rng = np.random.default_rng(9)
+    window = (120 + 6 * rng.standard_normal((17, 128, 192))).astype(np.float32)
+    ink = np.zeros((128, 192), dtype=bool)
+    ink[::8, :] = True
+    ink[:, ::16] = True
+    window[6:11, ink] += 30
+    window = np.clip(window, 1, 255).astype(np.uint8)
+    shown = np.ones((128, 192), dtype=bool)
+    shown[:, 64:128] = False  # a third of the raster is blank, as beside a gap in a piece
+    blanked = window.copy()
+    blanked[:, ~shown] = 0
+
+    def reader(batch):
+        """Ink where the middle layers stand more than two robust deviations above the tile's median."""
+        return (batch[:, 0, 6:11].mean(axis=1) > 2.0).astype(np.float32)
+
+    kwargs = {"patch_size": 64, "stride": 32, "batch_size": 4}
+    clean = ss.predict_tiles(window, np.ones_like(shown), reader, **kwargs)["forward"]
+    upstream = ss.predict_tiles(blanked, shown, reader, **kwargs)["forward"]
+    measured = ss.predict_tiles(blanked, shown, reader, normalize=ss.measured_normalize, **kwargs)["forward"]
+    on = ink & shown
+    assert (clean[on] >= 0.5).mean() > 0.95
+    distance = ndimage.distance_transform_edt(shown)
+    rows = {name: ss.recall_by_distance(image, on, distance, [0, 16, 48]) for name, image in (("upstream", upstream), ("measured", measured))}
+    # Within a tile's reach of the blank the upstream statistics lose the ink; away from it they do not.
+    assert rows["upstream"][0]["recall"] < 0.2 and rows["upstream"][2]["recall"] > 0.95
+    assert all(row["recall"] > 0.95 for row in rows["measured"])
+    assert [row["ink_px"] for row in rows["upstream"]] == [row["ink_px"] for row in rows["measured"]]
+    assert rows["upstream"][2]["to_px"] is None and rows["upstream"][0]["from_px"] == 0.0
+
+
+def test_blank_distance_counts_the_raster_border_as_blank() -> None:
+    fed = np.ones((5, 7), dtype=bool)
+    fed[2, 3] = False
+    distance = ss.blank_distance(fed)
+    assert distance[2, 3] == 0 and distance[2, 4] == 1 and distance[0, 0] == 1 and distance[2, 0] == 1
+    assert distance.dtype == np.float32
