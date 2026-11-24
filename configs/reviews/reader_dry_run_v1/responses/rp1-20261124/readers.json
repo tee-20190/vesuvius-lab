@@ -1,0 +1,44 @@
+{
+ "run_id": "rp1-20261124",
+ "note": "Both readers were fresh Codex Desktop sessions of one model, opened by the user on a folder holding only that reader's two ZIPs. The plan asked for two model families; these are one. Read from the session headers and tool calls on the workstation after the responses were returned: memory mode disabled, the reader folder as the only workspace root, every image viewed, and no tool argument naming a path outside the reader folder.",
+ "readers": {
+  "a": {
+   "reviewer": "reader-a",
+   "app": "Codex Desktop",
+   "model": "gpt-6.2-astra",
+   "effort": "max",
+   "model_family": "OpenAI GPT",
+   "started_utc": "2026-11-24T03:29:38Z",
+   "last_row_utc": "2026-11-24T03:44:38Z",
+   "files": {
+    "canary": {
+     "file": "reader_a_part1_verdict.json",
+     "sha256": "395d2dcf9414868df74b2b5e99b4e03f9540ccd90d4aa5006fe0daca16da2acd"
+    },
+    "review": {
+     "file": "reader_a_part2_verdict.json",
+     "sha256": "9f23164a4e6fc69f76bce6bff1c6ab5e15239f08f13e4aad625a8c7d683c795a"
+    }
+   }
+  },
+  "b": {
+   "reviewer": "reader-b",
+   "app": "Codex Desktop",
+   "model": "gpt-6.2-astra",
+   "effort": "max",
+   "model_family": "OpenAI GPT",
+   "started_utc": "2026-11-24T03:30:14Z",
+   "last_row_utc": "2026-11-24T03:44:41Z",
+   "files": {
+    "canary": {
+     "file": "reader_b_part1_verdict.json",
+     "sha256": "b3b824d902925ae69b1407d29a617a5eb9fe46d5de0bfd4027720b90af701ee8"
+    },
+    "review": {
+     "file": "reader_b_part2_verdict.json",
+     "sha256": "b12b5d0be1ac71b7f46f02f2bb59d17b01c3fc7b4bd33530cf84acd4a8e00d95"
+    }
+   }
+  }
+ }
+}

@@ -3,3 +3,5 @@
 configs/benchmarks/** text eol=lf
 # Stage configs are sealed the same way.
 configs/stage1/** text eol=lf
+# Reader responses are committed byte for byte, exactly as the reader wrote them.
+configs/reviews/**/responses/** -text

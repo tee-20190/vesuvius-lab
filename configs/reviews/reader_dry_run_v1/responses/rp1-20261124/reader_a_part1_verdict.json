@@ -1,0 +1,53 @@
+{
+  "bundle_sha256": "ec694835900921c995585f31242035c891b04eba9494346c192e9003eb005e78",
+  "stage_binding_sha256": "eaf549e7cb258e69ec6c8baefbbb71408806da751b4dd7e846559f148289bab1",
+  "reviewer": "reader-a",
+  "independent": true,
+  "panels": [
+    {
+      "panel_id": "07e88be937041e98",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.0547, 0.1309, 0.9014, 0.3955],
+        [0.0576, 0.5479, 0.9092, 0.8037]
+      ],
+      "notes": "Four bright glyphs line up in each of two rows. A forked K shape starts the upper row and a closed oval ends it."
+    },
+    {
+      "panel_id": "0afd8cfa1aebe328",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.0713, 0.1250, 0.8926, 0.3984],
+        [0.0518, 0.5566, 0.9063, 0.8184]
+      ],
+      "notes": "An oval, an E and two K shapes form the upper row. Two peaked shapes, a K and an X form the lower row."
+    },
+    {
+      "panel_id": "3d12684005dc7a1a",
+      "score": 0,
+      "stroke_regions_norm_xyxy": [],
+      "notes": "The spots in the upper-left group and across the middle have diffuse, rounded edges. I read them as mottling."
+    },
+    {
+      "panel_id": "40041bd1a3f89e23",
+      "score": 0,
+      "stroke_regions_norm_xyxy": [],
+      "notes": "Two nearby spots just left of center are round like the scattered spots elsewhere. I read the pattern as noise."
+    },
+    {
+      "panel_id": "bd4b7d705fbb4a39",
+      "score": 0,
+      "stroke_regions_norm_xyxy": [],
+      "notes": "A diffuse spot above and right of center is the most prominent of several scattered patches. Their soft edges blend into the surrounding texture."
+    },
+    {
+      "panel_id": "e2805cbb07f5d746",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.0479, 0.1279, 0.9180, 0.3994],
+        [0.0625, 0.5693, 0.9063, 0.8271]
+      ],
+      "notes": "Two rows each contain four letters with consistent stroke widths. The upper row starts with N and T shapes, and two peaked shapes sit between squared arches below."
+    }
+  ]
+}

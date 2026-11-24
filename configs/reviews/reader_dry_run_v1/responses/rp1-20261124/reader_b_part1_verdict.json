@@ -1,0 +1,53 @@
+{
+  "bundle_sha256": "ec694835900921c995585f31242035c891b04eba9494346c192e9003eb005e78",
+  "stage_binding_sha256": "eaf549e7cb258e69ec6c8baefbbb71408806da751b4dd7e846559f148289bab1",
+  "reviewer": "reader-b",
+  "independent": true,
+  "panels": [
+    {
+      "panel_id": "07e88be937041e98",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.0547, 0.1309, 0.9014, 0.3955],
+        [0.0576, 0.5479, 0.9092, 0.8037]
+      ],
+      "notes": "Four glyphs share each of two horizontal lines. The upper line ends in an oval and the lower line ends in an M shape."
+    },
+    {
+      "panel_id": "0afd8cfa1aebe328",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.0713, 0.1250, 0.8926, 0.3984],
+        [0.0518, 0.5566, 0.9053, 0.8184]
+      ],
+      "notes": "The upper line ends with two K shapes. The lower line begins with two peaked forms and ends with a K and an X."
+    },
+    {
+      "panel_id": "3d12684005dc7a1a",
+      "score": 0,
+      "stroke_regions_norm_xyxy": [],
+      "notes": "The round spots near the upper left resemble the scattered spots elsewhere in the panel. I scored them as noise."
+    },
+    {
+      "panel_id": "40041bd1a3f89e23",
+      "score": 0,
+      "stroke_regions_norm_xyxy": [],
+      "notes": "Two bright dots sit close together left of center. Their round profiles match the other scattered flecks, so I scored them as noise."
+    },
+    {
+      "panel_id": "bd4b7d705fbb4a39",
+      "score": 0,
+      "stroke_regions_norm_xyxy": [],
+      "notes": "The brighter patch right of center and the flecks around it have diffuse edges and irregular spacing. I scored them as noise."
+    },
+    {
+      "panel_id": "e2805cbb07f5d746",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.0479, 0.1279, 0.9180, 0.3994],
+        [0.0625, 0.5693, 0.9063, 0.8271]
+      ],
+      "notes": "Two lines each contain four glyphs. In the lower line, two peaked forms sit between matching squared arches."
+    }
+  ]
+}

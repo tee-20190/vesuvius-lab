@@ -1,0 +1,255 @@
+{
+  "bundle_sha256": "83c344e44e5d126ab49dc43f7077244461bc2c7a518c6ed520cdc77c47684773",
+  "stage_binding_sha256": "eaf549e7cb258e69ec6c8baefbbb71408806da751b4dd7e846559f148289bab1",
+  "reviewer": "reader-b",
+  "independent": true,
+  "panels": [
+    {
+      "panel_id": "0a6129f1d23a1c4f",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.0000, 0.3877, 0.3145, 0.6885],
+        [0.4063, 0.3350, 0.6904, 0.5430],
+        [0.2979, 0.5322, 0.7588, 0.7939],
+        [0.0947, 0.7178, 0.3369, 0.8652]
+      ],
+      "notes": "A forked mark faces a bend on the left. An arch with two descending ends lies below the fork. The small lower-left foot is less distinct."
+    },
+    {
+      "panel_id": "277df215694c1e30",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.2168, 0.0000, 0.7178, 0.3467],
+        [0.4893, 0.1865, 0.8945, 0.5859],
+        [0.1299, 0.4980, 0.4785, 0.9473],
+        [0.4863, 0.5840, 1.0000, 0.9932]
+      ],
+      "notes": "A crossbar with a descending stem and a fork share a sloping line. Two shorter slants and a squared form follow the same tilt below. Cropping obscures the ends."
+    },
+    {
+      "panel_id": "2e898723728f7bca",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.1260, 0.0000, 0.4375, 0.4707],
+        [0.3467, 0.5273, 0.5156, 0.6738],
+        [0.6650, 0.3320, 0.8320, 0.5840]
+      ],
+      "notes": "The upper-left crossbar meets a descending stroke with a short side spur. A separate bend appears on the right. The small mark below the crossbar is ambiguous."
+    },
+    {
+      "panel_id": "369212fd5bf27f4d",
+      "score": 1,
+      "stroke_regions_norm_xyxy": [
+        [0.0000, 0.5225, 0.1094, 0.9736],
+        [0.5947, 0.3926, 0.7188, 0.5459],
+        [0.7041, 0.3145, 0.9180, 0.4111]
+      ],
+      "notes": "A long bright fragment follows the left edge. A short bar and a separate slant stand out at upper right. Their relationship is unclear."
+    },
+    {
+      "panel_id": "388c70215ad9e307",
+      "score": 1,
+      "stroke_regions_norm_xyxy": [
+        [0.2432, 0.3770, 0.4561, 0.4678],
+        [0.0000, 0.7402, 0.3516, 1.0000]
+      ],
+      "notes": "A broad mark turns down at the lower-left edge. A much fainter bent dash near mid-left is a second possible stroke."
+    },
+    {
+      "panel_id": "6422eeab083bd8cb",
+      "score": 1,
+      "stroke_regions_norm_xyxy": [
+        [0.7959, 0.1582, 0.9473, 0.2939],
+        [0.6963, 0.7178, 0.8076, 0.9072]
+      ],
+      "notes": "Two isolated marks on the right have curved, tapering ends. The dark gap between them spans much of the panel."
+    },
+    {
+      "panel_id": "6c8846cf85708ddf",
+      "score": 1,
+      "stroke_regions_norm_xyxy": [
+        [0.7471, 0.1035, 1.0000, 0.3730]
+      ],
+      "notes": "A broad patch in the upper right narrows into a bent tail at the edge. Its outline is ambiguous."
+    },
+    {
+      "panel_id": "7227c690ef000773",
+      "score": 0,
+      "stroke_regions_norm_xyxy": [],
+      "notes": "The soft patches below the stepped gray area are scattered. Even the brighter fleck at lower right has the same diffuse outline, so I scored the panel as noise."
+    },
+    {
+      "panel_id": "8067c7e86eb8b896",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.0000, 0.6396, 0.2666, 1.0000],
+        [0.2676, 0.5303, 0.9238, 0.9219]
+      ],
+      "notes": "The broad lower stroke changes direction twice and turns up at the right. A separate curve with a short interior mark runs through the lower-left edge."
+    },
+    {
+      "panel_id": "9a1fbbd7d20c23b5",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.0000, 0.5615, 0.2500, 0.7549],
+        [0.2744, 0.4932, 0.5439, 0.7959],
+        [0.5527, 0.5674, 1.0000, 1.0000]
+      ],
+      "notes": "Three letter-like forms follow a descending line across the lower half. The middle form is open on the right and the last has a small enclosed opening. Both ends of the line are cropped."
+    },
+    {
+      "panel_id": "a05de0f35d2fb4e0",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.0332, 0.0000, 0.3291, 0.2100],
+        [0.6689, 0.0117, 1.0000, 0.3203],
+        [0.2051, 0.4307, 0.4521, 0.5293],
+        [0.4834, 0.3447, 0.6504, 0.5391],
+        [0.0596, 0.5918, 0.3057, 1.0000],
+        [0.4277, 0.6406, 0.9072, 0.9902],
+        [0.9238, 0.7852, 1.0000, 0.9219]
+      ],
+      "notes": "A crescent and a U-shaped form lie above two shorter marks. The lower group contains a fork, a broad arch and a cropped upright. The spacing leaves the line structure uncertain."
+    },
+    {
+      "panel_id": "a513df59fc2bf01b",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.0830, 0.0762, 0.5244, 0.2432],
+        [0.1904, 0.4932, 0.4404, 0.6328],
+        [0.5498, 0.4248, 0.9336, 0.6699]
+      ],
+      "notes": "A wavy stroke survives at upper left. Lower down, a broken crossbar, a squared bend and a rounded bowl share a band interrupted by flat gray areas."
+    },
+    {
+      "panel_id": "ab45bc4bfbe07931",
+      "score": 1,
+      "stroke_regions_norm_xyxy": [
+        [0.6221, 0.2334, 0.8379, 0.4346]
+      ],
+      "notes": "One bright oblong right of center has a faint upward spur and a tapered right end. I scored it as an isolated mark."
+    },
+    {
+      "panel_id": "b030814a055f3506",
+      "score": 1,
+      "stroke_regions_norm_xyxy": [
+        [0.3887, 0.4629, 0.4893, 0.5684],
+        [0.5449, 0.5322, 0.5928, 0.6055],
+        [0.3555, 0.7471, 0.4561, 0.8496]
+      ],
+      "notes": "A short diagonal and a narrow upright sit near the middle. A separate rounded block lies below them. Their spacing leaves the relationship uncertain."
+    },
+    {
+      "panel_id": "b2dd5d9fabb6171d",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.2959, 0.1367, 0.4570, 0.2627],
+        [0.4697, 0.1973, 0.7422, 0.3848],
+        [0.0000, 0.2910, 0.3096, 0.6904],
+        [0.7979, 0.3398, 0.9570, 0.5068],
+        [0.4336, 0.3887, 1.0000, 0.8311],
+        [0.6465, 0.8438, 0.9443, 1.0000]
+      ],
+      "notes": "A hooked stroke follows the lower edge of the gray area. Farther down, a fork on the left and several linked uprights and bends on the right form distinct groups. The bottom edge clips another short bar."
+    },
+    {
+      "panel_id": "c05a28627f6cdf0f",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.0391, 0.4561, 0.1826, 0.6592],
+        [0.0000, 0.6699, 0.6396, 0.9053],
+        [0.5566, 0.7188, 0.8848, 1.0000]
+      ],
+      "notes": "A short elbow sits above a broad band of merging strokes at lower left. Farther right, a horizontal foot turns upward beside the stepped edge. Blur obscures the individual forms in the band."
+    },
+    {
+      "panel_id": "c3eb18f0046f4b66",
+      "score": 1,
+      "stroke_regions_norm_xyxy": [
+        [0.9014, 0.3242, 1.0000, 0.5273],
+        [0.6094, 0.7715, 0.8281, 1.0000]
+      ],
+      "notes": "A three-pronged bright patch meets the bottom edge. A smaller mark bends along the right edge. Both are isolated."
+    },
+    {
+      "panel_id": "cc86e88aacc09b29",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.4697, 0.0000, 0.6924, 0.2109],
+        [0.0176, 0.3643, 0.1992, 0.6348],
+        [0.1563, 0.4570, 0.5293, 0.8125],
+        [0.6563, 0.4521, 1.0000, 0.9766]
+      ],
+      "notes": "A bent stroke enters at the top. Below, a slant sits left of an angular form with a base stroke. Farther right, a crossbar meets a long descending stroke. The gaps make the sequence uncertain."
+    },
+    {
+      "panel_id": "d161a02603845e6c",
+      "score": 1,
+      "stroke_regions_norm_xyxy": [
+        [0.0000, 0.3906, 0.0684, 0.5576]
+      ],
+      "notes": "A bright oval enters from the left edge. Cropping leaves too little of its outline to judge its shape."
+    },
+    {
+      "panel_id": "d2df89ae22fd607f",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.0000, 0.0000, 0.3418, 0.1543],
+        [0.3760, 0.1777, 0.5664, 0.3340],
+        [0.6748, 0.0283, 1.0000, 0.2393],
+        [0.0410, 0.6143, 0.2725, 0.8135],
+        [0.3545, 0.6563, 0.6113, 0.9424],
+        [0.8047, 0.6953, 0.9824, 0.9902]
+      ],
+      "notes": "Cropped strokes enter at the upper left and right, with a smaller hook between them. Below, a short horizontal group, a fork with a foot and a separate downstroke are unevenly aligned."
+    },
+    {
+      "panel_id": "e00709d0aec7a5ce",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.4463, 0.1348, 0.7813, 0.3447],
+        [0.3613, 0.3428, 0.7402, 0.5732],
+        [0.8047, 0.1230, 1.0000, 0.2178],
+        [0.8857, 0.2227, 1.0000, 0.3154],
+        [0.6133, 0.4834, 1.0000, 0.7520],
+        [0.5957, 0.8555, 0.8320, 1.0000]
+      ],
+      "notes": "Several crossbars join uprights on the right half. The repeated bends suggest a multi-stroke group. Short stacked strokes reach the bottom edge."
+    },
+    {
+      "panel_id": "e7023cfcfbc6434f",
+      "score": 3,
+      "stroke_regions_norm_xyxy": [
+        [0.0000, 0.0000, 0.9316, 0.4414],
+        [0.0000, 0.5771, 1.0000, 1.0000]
+      ],
+      "notes": "The upper line has a loop, a two-legged form with a crossbar, and a curved final mark. A second line follows the same slant into the bottom edge."
+    },
+    {
+      "panel_id": "ec41866014437358",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.0127, 0.1855, 0.1816, 0.5996],
+        [0.8047, 0.1387, 1.0000, 0.4063],
+        [0.0000, 0.6895, 0.2188, 0.9297],
+        [0.1875, 0.6348, 0.7363, 0.8691],
+        [0.7002, 0.6592, 0.8271, 1.0000]
+      ],
+      "notes": "The lower band has a hook at the left, several joined strokes with short legs, and a broken upright at the right. The upper marks are more widely spaced. The joined strokes are hard to separate into letters."
+    },
+    {
+      "panel_id": "fdb3364f0ee71afd",
+      "score": 2,
+      "stroke_regions_norm_xyxy": [
+        [0.0684, 0.0000, 0.3311, 0.2236],
+        [0.0000, 0.0547, 0.2109, 0.3926],
+        [0.2861, 0.3281, 0.6064, 0.5742],
+        [0.7305, 0.4980, 0.9385, 0.6572],
+        [0.0000, 0.5596, 0.1777, 0.7471],
+        [0.0615, 0.6094, 0.4561, 1.0000],
+        [0.3691, 0.7471, 0.6455, 0.9453]
+      ],
+      "notes": "A capped upright enters at upper left. A broad open curve lies near the middle, beside a shorter slant. Several strokes meet near the lower-left edge, where cropping and blur obscure their ends."
+    }
+  ]
+}
