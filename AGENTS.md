@@ -12,6 +12,12 @@ Simplicity is king. Keep this repository clean, modular, and verification-first.
 - **No append-only `work/<dated_folder>/` sprawl.** Put reusable code in `src/vesuvius_lab/`, declarative run configs in `configs/`, tests in `tests/`, and throwaway experiment outputs strictly in `D:\vesuvius_data\outputs\<run_id>\`.
 - **No `sys.path.insert` hacks and no vendored third-party packages.** Manage dependencies cleanly in `pyproject.toml` via `uv`.
 
+## 2a. Branches
+- **`main` is the trunk.** It always holds the current plan (`DIRECTION.md`), this contract and the current code. Start every session on `main`.
+- **Never switch the shared checkout's branch.** Do your work on a short-lived branch in your own worktree (the tool's "new worktree" option, or `git worktree add -b <agent>/<topic> .git/<agent>-worktrees/<topic> main`).
+- **Only the lead fast-forwards `main`,** after the full test suite passes on the branch. No merge commits and no history rewrites on `main`.
+- `lead/v1-herculex-and-hunt` is a second name for the same commit, kept only until the Colab scripts that name it are retired.
+
 ## 3. Multi-Model Division of Labor
 - **Claude Code (`Opus` / `Fable`):** Direction and primary builder (user decision 2026-11-23) — owns the plan of record in `DIRECTION.md` and assigns its steps; clean Python/PyTorch modules, CPU benchmarks, Colab pipelines, VC3D/surface-unwrapping integration, and automated unit tests on branches.
 - **Codex (`GPT-6.2 Astra` / `critic`):** Adversarial auditor — enforces cross-scroll holdout integrity, checks SHA-256 `FREEZE.json` before evaluating held-out scrolls, hunts data leakage / memorized letter hallucinations, verifies prize-rule compliance.
