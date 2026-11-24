@@ -13,11 +13,19 @@ Simplicity is king. Keep this repository clean, modular, and verification-first.
 - **No `sys.path.insert` hacks and no vendored third-party packages.** Manage dependencies cleanly in `pyproject.toml` via `uv`.
 
 ## 3. Multi-Model Division of Labor
-- **Claude Code (`Opus` / `Fable`):** Primary builder — clean Python/PyTorch modules, Colab Blackwell training pipelines, VC3D/surface-unwrapping integration, and automated unit tests on branches.
+- **Claude Code (`Opus` / `Fable`):** Direction and primary builder (user decision 2026-11-23) — owns the plan of record in `DIRECTION.md` and assigns its steps; clean Python/PyTorch modules, CPU benchmarks, Colab pipelines, VC3D/surface-unwrapping integration, and automated unit tests on branches.
 - **Codex (`GPT-6.2 Astra` / `critic`):** Adversarial auditor — enforces cross-scroll holdout integrity, checks SHA-256 `FREEZE.json` before evaluating held-out scrolls, hunts data leakage / memorized letter hallucinations, verifies prize-rule compliance.
-- **Antigravity (`Gemini 4 Neon` / `Carbon`):** Web/ecosystem reconnaissance (`ScrollPrize/villa`, `scrollprize.org`, Discord/blog breakthroughs), 3D/slice visual inspection, canary-tested blind visual review of candidate ink renders, and interactive web viewer builds.
+- **Antigravity (`Gemini 4 Neon` / `Carbon`):** Reconnaissance and GPU execution — web/ecosystem reconnaissance (`ScrollPrize/villa`, `scrollprize.org`, Discord/blog breakthroughs), the Colab runs that `DIRECTION.md` specifies, 3D/slice visual inspection, and interactive web viewer builds. It sees labels and predictions, so it is never a blind reader (user decision 2026-11-23).
 - **ChatGPT Web (`GPT-6 Pro`):** Repo-blind outside reviewer for experimental design and papyrological sanity checks.
+- **Blind readers:** fresh isolated sessions, one per model family, that receive only the issued review ZIP and pass a canary bundle first. No working session above is ever blind.
 
 ## 4. Scientific & Prize Honesty Rules
 - **Never overclaim ink or letters.** Carbonized papyrus fiber noise and crackle routinely fool eyes and models (pareidolia). Candidate letters must pass **blind cross-model visual review** + **cross-scroll generalization validation** + **prize-rule provenance** (100% programmatic from CT volume, zero manual painting/interpolation).
 - Every held-out scroll benchmark requires a SHA-256 `FREEZE.json` committed *before* scoring.
+
+## 5. Measure Before You Freeze
+- **Use the upstream tool as designed before rebuilding it.** Read what a dependency already ships (HerculeX: written-face detection, published-mesh bench, spot rebuild and depth sweep) and measure against it before writing a replacement.
+- **Nothing is frozen until it has run.** A runner is sealed only after its entry point has finished one end-to-end run on a synthetic fixture, through to the final verdict, inside the test suite.
+- **Every gate carries its derivation:** what the reference itself scores, and what a label-only or geometry-only null scores.
+- **No GPU run that cannot pass.** Before a registered run, compute every bound that needs no inference (`scripts/u5_coverage_ceiling.py` is the pattern) and do not launch a run whose outcome geometry already decides.
+- **Freeze claims, not exploration.** Exploratory work is labelled exploratory, lives in `D:\vesuvius_data\outputs\`, and never moves a frozen threshold.

@@ -39,6 +39,16 @@ uv run pytest
 1. `scripts/colab_villa_parity_check.py` loads all pinned checkpoints on Colab GPU and verifies FP32 + deployment FP16 activation parity (depth-fusion and logits) against pinned `ScrollPrize/villa@c8f3ba45`, plus exact deterministic replay on fixed synthetic inputs, before touching held-out data.
 2. `scripts/colab_blackwell_baseline.py` runs the public `ink_9um` / `reader-v3` / `argus-v3` / `argus-v3-ik-clean` checkpoints over `configs/benchmarks/cross_scroll_v2` on Colab GPU, streaming surface volumes from S3 after verifying frozen S3 content inventories, clean git state, and `--parity-receipt`. It refuses to run on Windows; `--dry-run` verifies the freeze and prints the plan locally without PyTorch.
 
+## Coverage ceiling (CPU, before any registered GPU run)
+
+`scripts/u5_coverage_ceiling.py` runs the frozen retrieval evaluator's own projection and canvases with model support set to its maximum. Its coverage figures therefore bound what a registered GPU run can report, without reading CT, weights or predictions. The inputs and the three-way decision rule are sealed in `configs/evals/pherc0841_u5_coverage_ceiling/`; the script refuses to run unless that registration and the code are committed and every pinned digest matches.
+
+```powershell
+uv run --with "zarr>=3" python scripts/u5_coverage_ceiling.py
+```
+
+It also reports two diagnostics that never gate: how much coverage the evaluator's pixel rounding costs, and how far each reference grid node is from the nearest fitted surface.
+
 ## Sprint 3B Stage 1 runner (Colab only)
 
 `scripts/colab_stage1_herculex.py` validates the HerculeX-to-inference path on known writing (`PHerc0139` w040). Inputs, the one HerculeX work unit, sampling settings, every acceptance tolerance, the reader rules and the external anchor procedure are sealed in `configs/stage1/herculex_pherc0139_w040_v6` before any candidate output exists.

@@ -62,25 +62,55 @@ This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DIS
 
 ---
 
-## Disciplined Execution Phases (Status: `2026-11-23`)
+## Status and plan of record (`2026-11-24`)
 
-### Phase 0 — Day-1 Cloud-First Verification (Hours 0–48)
-- [x] Initialize clean git repo (`C:\dev\projects\active\vesuvius`) + heavy data root (`D:\vesuvius_data`).
-- [x] Fetch & index live 45-sample AWS Open Data catalog (`s3://vesuvius-challenge-open-data`, CC BY-NC 4.0).
-- [x] Stream real OME-Zarr multiscale cross-section slices from an eligible unread scroll (`PHerc0125`) directly to `D:\vesuvius_data\slices\` without downloading the full volume.
-- [x] Review official `ScrollPrize/villa` codebase (`vesuvius/ink_detection` + `VC3D` + Hugging Face `scrollprize` & community SOTA checkpoints: `argus-v3`, `argus-v3-ik-clean`, `reader-v3`) and verify exact unclaimed First Letters scroll statuses on `scrollprize.org/prizes` & `/winners` (`2026-11-21`).
+Direction: Claude Code, by the user's instruction of `2026-11-23`. This section is the plan every model works from. It replaces the execution phases that stood here; what they completed is listed under History.
 
-### Phase 1 — Baseline Reproduction, Parity & Pre-Registered End-to-End Validation (Active)
-- [x] Freeze & run sealed **`cross_scroll_v2`** on Google Colab (`PHerc0841` 3 segments; `argus_v3`, `argus_v3_ik_clean`, `reader_v3`, `ink_9um` — verified `r = 0.999995` parity against official AWS S3 `argus-v3` renders; zero-exposure Family A U-Net reaches `0.85–0.92` aligned AUC vs `0.52–0.56` reversed).
-- [x] Run Step 1 live HerculeX surface-fitting & air-gap control benchmark on `PHerc0139 w040`, plus pooled direct-HTTPS S3 chunk prefetching (`36–40 ch/s` / `~80 MB/s`) and vectorized CUDA trilinear sampling (`10x` speedup on L4).
-- [x] Independent audit & scientific reset (`2026-11-23`): closed ranker symmetric-noise & delamination/recto-fiber cloud false positives (`hunter.py` now scores random two-face blobs `< 15/100` and single-sided `120–300 px` clouds `< 15/100`), fixed `v8-in` 3-px border erosion & dropped coverage masks across all runners, hardened `ct_sampling.py` disk cache with SHA-256 integrity & `.absent` TTL, and built a 5-min real-GPU parity suite (`scripts/colab_gpu_parity_check.py`).
-- [x] Run the 5-min real-GPU parity suite (`scripts/colab_gpu_parity_check.py`) on Colab L4 verifying CUDA vs CPU CT sampling and upstream vs port parity for `hecate_9_6um`, `ink_8um_v8in`, and `studio_softloss_20261023` (passed on clean `65c2f48`; identical CT support, max 1-level rounding diff in 1 of 884,736 voxels).
-- [ ] Run pre-registered **`PHerc0841 U5` dense HerculeX-vs-published + 5-patch sparse label + blind shortlist + dual committed blind-reader validation** (`configs/evals/pherc0841_u5_v3/spec.json`, zero-exposure Family A U-Net primary, reusing independently SHA-256-verified `3,374`-piece HerculeX `U5` export) BEFORE prospectively scoring `PHerc1447` (`cross_scroll_v3`) or scaling unread-scroll hunts.
-- [x] Inspect existing precomputed `surface-prediction-zarr` layers (`surface-m7-L0-th0.2.zarr`) across all 19 eligible unread scrolls (`D:\vesuvius_data\slices\unclaimed_19_first_letters_contact_sheet.png`) to rank scroll scan quality, wrap separation, and crush severity (`#1 PHerc1203` jackpot band `z0 = 9,000–14,500`, `#2 PHerc0813`, `#3 PHerc0358`, `#4 PHerc0191`).
+### What is established
 
-### Phase 2 — First Monthly Prize / First Letters Push (Gated on Phase 1 Decision Rule)
-- [ ] Execute the pre-registered Phase 1 branching decision:
-  - **PASS:** Freeze `cross_scroll_v3` on `PHerc1447 U4` (explicitly disclosing prior recon metadata exposure: three level-3 CT cross-sections, `w058`/`w060` label counts, and published Argus/Reader model-card numbers, preserving the first prospective score seal on the frozen HerculeX-plus-ranker pipeline) and scale verified zero-exposure hunting across unclaimed First Letters scrolls (`PHerc0846A`, `PHerc0175A`, `PHerc1203`, etc.).
-  - **FAIL on dense surface recovery:** Halt unread-scroll hunting and pivot directly to `surface-prediction-zarr` / surface-aware fine-tuning (fixing the true bottleneck first).
-  - **PASS dense/P1, FAIL ranker:** Iterate candidate ranking on `PHerc0841 U5` and confirm prospectively on frozen `PHerc1447` before scaling.
-- [ ] Require blind multi-model visual verification (and zero papyrological hallucination) before submitting any Monthly Progress, Title, or First Letters entry.
+| Question | Result | Standing |
+|---|---|---|
+| Do published detectors work on an unseen scroll when the surface is good? | `PHerc0841`, three published segments: `argus_v3_ik_clean` AUC `0.875` forward, `0.543` with depth reversed. | Registered (`cross_scroll_v2`, `2026-11-22`). Rests on `3.4 cm^2` of labels, about 18 letters. |
+| Does a HerculeX surface carry the same ink on known writing? | `PHerc0139 w040`: `42%` of labelled ink recovered, against `91%` on the published mesh; AUC `0.86` against `0.96` on the same pixels. | Exploratory (`step1-w040-live`). The pieces were chosen with the published mesh. |
+| Can the HerculeX `PHerc0841 U5` export reach the coverage floors of the U5 evaluation? | No. At most `44.8%` of the published sheet is covered within the frozen 8-voxel tolerance (`47.9%` with the metric's rounding holes closed); the floor is `50%`. Labelled areas: `69.8%` pooled, `59-86%` per named patch. | Registered CPU ceiling `u5_coverage_ceiling-20261124-registered`; rule sealed at `0eb31c3` before any output existed. |
+| Is there legible text on an unread scroll? | No. `PHerc1203`: 132 blind panels, none read as text. The `PHerc0846A` and `PHerc0175A` hunts stopped partway and were never read blind. | Exploratory. |
+
+### What the ceiling run showed
+
+Outputs: `D:\vesuvius_data\outputs\u5_coverage_ceiling-20261124-registered\` (registered) and `D:\vesuvius_data\outputs\u5_surface_diagnosis_20261124\` (exploratory).
+
+- **Verdict `FLOORS_UNREACHABLE`.** By the pre-registered rule the U5 evaluation's outcome on this export is `SURFACE_BOTTLENECK` without a GPU run. `configs/evals/pherc0841_u5_v3` stays in history, on hold.
+- **The fitted surface is close to the published one on a minority of the sheet.** Share of published-sheet grid nodes with any fitted surface within 3 / 5 / 8 / 16 voxels: `28% / 44% / 62% / 82%` (labelled nodes: `48% / 69% / 84% / 94%`). 99 of the 3,374 exported pieces contribute, and ten of them carry half the matched area.
+- **Two of the three published segments are adjacent layers about 8 voxels apart.** For `...213127` and `...214732`, `52%` of one lies within 8 voxels of the other and `12.5%` within 3. An 8-voxel tolerance cannot say which of the two sheets a fitted piece is on, so every figure at 8 voxels or more mixes them. This is a fault in the design of the U5 evaluation, not a bug in its code.
+- **The evaluator undercounts coverage by about 3 points** because it rounds each piece pixel onto one reference pixel (`44.8%` against `47.9%`). It did not change the verdict. Any successor must count without the holes.
+
+### What else changed the plan
+
+- **We use HerculeX for meshes only.** The pinned checkout (`adambetka2/HerculeX@9f59e96`) also ships per-column written-face detection (`sampling/fibre_faces.py`), a route that rebuilds candidate spots on the organizers' m7 surface prediction and reads them from -15 to +15 layers with several readers (`spots/`), and a bench that scores fits against published meshes, with `PHerc0841` and `PHerc1447` as its own holdouts (`calibration/bench/`). This project calls detection, the level fit and the `readable_mesh` export, then places the layer stack on that mesh with its own code (the U5 runner tries -2 / 0 / +2 voxels).
+- **`PHerc0800` is not a shortcut.** Its six organizer-made segments are small (`0.7-4.2 cm^2`, `17.3 cm^2` in all) and already carry organizer renders from three models. `argus-v3` marks `3.6-15.5%` of their pixels as ink, the same range as on `PHerc0841` (`12.4-12.9%`), so the rate alone says nothing. An unblinded look at downsampled renders showed streaks and blobs and nothing letter-shaped; that look is not evidence (`D:\vesuvius_data\outputs\pherc0800_published_triage_20261124\`).
+
+### Plan of record
+
+| # | Step | Owner | Done when |
+|---|---|---|---|
+| 1 | **Audit the ceiling.** Reproduce the registered result from the archive, try to make the v3 evaluator report more coverage than the ceiling, and confirm or refute the rounding undercount and the adjacent-layer finding. | Codex | A written confirm-or-dispute, with reproductions, under `D:\vesuvius_data\outputs\`. |
+| 2 | **Known-writing sampling study on `PHerc0139 w040`** (development scroll, exploratory). On the eight archived fitted pieces, measure labelled-ink recall and AUC for four ways of placing the layer stack: as now; a depth sweep from -12 to +12 voxels; HerculeX's own written-face detection; pieces rebuilt on the m7 surface prediction. Reference on the same pixels: recall `0.886`, AUC `0.960` on the published mesh; today `0.613` / `0.860`. A placement recovers known writing when it closes two thirds of that gap (recall `>= 0.80`, AUC `>= 0.93`) with reversed-depth AUC `<= 0.55`. | Claude writes the runner and its tests; Neon runs it on Colab | One table: the four placements beside the reference. |
+| 3 | **Upstream-native baseline.** Run HerculeX's own bench and its own ink stage on the w040 control. Report coverage on the right winding, the wrong-winding share, and the ink map's recall against the labels. Establish whether upstream publishes per-scroll outputs and how its author validates First Letters candidates. | Neon | A one-page note: every number with the command that produced it, every claim with its source. |
+| 4 | **Blind-reader dry run on renders that already exist** (no GPU). `PHerc0800` organizer renders as unknowns, published-surface renders of known writing as positives, reversed-depth renders as controls, all at one physical scale and unmarked. It qualifies fresh readers and the pack format. It decides nothing about prizes. | Claude builds the pack; the user opens two fresh reader sessions of different model families; Codex scores | Two committed response files and a scored key. |
+| 5 | **Rerun the ceiling on any new surface export, then one registered known-writing evaluation on `PHerc0841 U5`,** only for an export that clears the floors and with the placement step 2 selects. The 8-voxel tolerance and the `0.50 / 0.50 / 0.35` floors carry over unchanged. The evaluation adds sheet identity by winding, counts coverage without rounding holes, closes the four release blockers of the Codex review at `00ec30a`, and finishes an end-to-end synthetic run in the test suite before it is frozen. | Claude builds; Codex audits; Neon runs once | A single registered run with a verdict. |
+| 6 | **Resume unread-scroll work** only after step 5 passes: whole-band reading with the placement that passed, candidates rebuilt and swept in depth, then blind reading by fresh sessions. `PHerc1447` stays sealed until then. | Claude plans; Neon runs; fresh sessions read | A candidate region that survives depth controls and two blind readers. |
+
+### Parked until step 5
+
+- Ranker changes. The ranker is on its fourth patch against synthetic textures, and no labelled scroll holds verified blank papyrus at window scale to settle it.
+- Reader-gate (B1) and custody changes, Stage 1 v6, and the deep-verify gate.
+- Unread-scroll hunts with the current 80-piece screen, which reached about `7%` of the published U5 sheet in recon's estimate.
+
+### History (through `2026-11-23`)
+
+- Repo and `D:\vesuvius_data` set up; the 45-sample open-data catalog indexed; `ScrollPrize/villa` and the public checkpoints reviewed; First Letters eligibility verified (`2026-11-21`).
+- `cross_scroll_v2` frozen and run on Colab, with `r = 0.999995` parity against the official `argus-v3` renders.
+- HerculeX fit and air-gap controls run on `PHerc0139 w040`; S3 prefetching (`~80 MB/s`) and CUDA trilinear sampling (`10x` on L4) added; the GPU parity suite passed on `65c2f48`.
+- Stage 1 (`PHerc0139 w040`) went through six versions. Its one formal run stopped at a blank-pixel gate that the published reference itself exceeded (`10.42%` against `10%`).
+- The U5 evaluation reached v3 (`00ec30a`) after two Codex holds and is superseded by the ceiling result above.
+- `surface-m7` predictions inspected across all 19 eligible scrolls to rank scan quality (`PHerc1203`, `PHerc0813`, `PHerc0358`, `PHerc0191` lead).
