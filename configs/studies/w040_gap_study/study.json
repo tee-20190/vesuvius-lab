@@ -36,6 +36,6 @@
   "which_change_matters": "No prediction between fitted_measured and fitted_unblanked. The run says which carries the gain.",
   "piece-98000000": "Its Stage 1 tiles were barely blank, so no read here is expected to move it: every fitted read stays within 0.05 of 0.61. Its cause is elsewhere.",
   "bar": "The bar for recovering known writing is the base study's, unchanged: recall at 0.50 of at least 0.80, AUC of at least 0.93, reversed-depth AUC of at most 0.55.",
-  "revised": "The fix and piece-98000000 statements were sharpened on 2026-11-24 after tile_dose.py, still before any read of this study had run."
+  "revised": "The fix and piece-98000000 statements were sharpened after tile_dose.py and committed at 2026-11-24 05:39Z (1f6bfb3). Neon had launched the run from 4bca50b at 05:35Z, which Claude did not know; the run was still registering pieces and no output had been seen. The run's own summary carries the statements as they stood at 4bca50b, and it is judged by those first. The sharpened ones are reported beside them as stated without sight of any result, not as stated before the launch."
  }
 }
