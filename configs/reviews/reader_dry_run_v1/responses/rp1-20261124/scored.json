@@ -1,0 +1,469 @@
+{
+ "agreement_on_shared_panels": {
+  "all_called": 12,
+  "none_called": 8,
+  "panels": 21,
+  "split": 1
+ },
+ "all_qualified": false,
+ "brightness_null": {
+  "a": {
+   "fitted_forward_vs_fitted_reverse": {
+    "bright_fraction": {
+     "forward_higher": 1,
+     "reversed_higher": 0,
+     "sign_test_p": 0.5
+    },
+    "mean_gray": {
+     "forward_higher": 1,
+     "reversed_higher": 0,
+     "sign_test_p": 0.5
+    },
+    "pairs": 1
+   },
+   "published_forward_vs_published_reverse": {
+    "bright_fraction": {
+     "forward_higher": 7,
+     "reversed_higher": 1,
+     "sign_test_p": 0.03515625
+    },
+    "mean_gray": {
+     "forward_higher": 7,
+     "reversed_higher": 1,
+     "sign_test_p": 0.03515625
+    },
+    "pairs": 8
+   }
+  },
+  "b": {
+   "fitted_forward_vs_fitted_reverse": {
+    "bright_fraction": {
+     "forward_higher": 1,
+     "reversed_higher": 0,
+     "sign_test_p": 0.5
+    },
+    "mean_gray": {
+     "forward_higher": 1,
+     "reversed_higher": 0,
+     "sign_test_p": 0.5
+    },
+    "pairs": 1
+   },
+   "published_forward_vs_published_reverse": {
+    "bright_fraction": {
+     "forward_higher": 7,
+     "reversed_higher": 1,
+     "sign_test_p": 0.03515625
+    },
+    "mean_gray": {
+     "forward_higher": 7,
+     "reversed_higher": 1,
+     "sign_test_p": 0.03515625
+    },
+    "pairs": 8
+   }
+  }
+ },
+ "called_score_min": 2,
+ "canary": {
+  "a": {
+   "panels": 6,
+   "passed": true,
+   "wrong": []
+  },
+  "b": {
+   "panels": 6,
+   "passed": true,
+   "wrong": []
+  }
+ },
+ "fitted_surface_table": [
+  {
+   "fitted_forward": {
+    "reader": "b",
+    "score": 2
+   },
+   "fitted_reverse": {
+    "reader": "b",
+    "score": 1
+   },
+   "labelled_ink_px": 94715,
+   "pair": "PHerc0139-w040#0",
+   "published_forward": {
+    "reader": "a",
+    "score": 3
+   }
+  },
+  {
+   "fitted_forward": {
+    "reader": "a",
+    "score": 2
+   },
+   "fitted_reverse": {
+    "reader": "a",
+    "score": 0
+   },
+   "labelled_ink_px": 82114,
+   "pair": "PHerc0139-w040#1",
+   "published_forward": {
+    "reader": "b",
+    "score": 2
+   }
+  }
+ ],
+ "pack_id": "reader_dry_run_v1",
+ "qualified": {
+  "a": false,
+  "b": true
+ },
+ "readers": {
+  "a": {
+   "boxes_on_called_known_writing": [
+    {
+     "box_area": 0.4754,
+     "labelled_ink_in_boxes": 1.0,
+     "pair": "PHerc0139-w040#0",
+     "role": "published_forward",
+     "score": 3
+    },
+    {
+     "box_area": 0.3184,
+     "labelled_ink_in_boxes": 0.8044,
+     "pair": "PHerc0139-w040#1",
+     "role": "fitted_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.8239,
+     "labelled_ink_in_boxes": 0.9844,
+     "pair": "PHerc0841-20260220213127#0",
+     "role": "published_forward",
+     "score": 3
+    },
+    {
+     "box_area": 0.4775,
+     "labelled_ink_in_boxes": 1.0,
+     "pair": "PHerc0841-20260220213127#2",
+     "role": "published_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.3568,
+     "labelled_ink_in_boxes": 0.9861,
+     "pair": "PHerc0841-20260220214732#0",
+     "role": "published_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.3675,
+     "labelled_ink_in_boxes": 0.9377,
+     "pair": "PHerc0841-20260220214732#1",
+     "role": "published_forward",
+     "score": 3
+    },
+    {
+     "box_area": 0.6689,
+     "labelled_ink_in_boxes": 1.0,
+     "pair": "PHerc0841-20260220214732#2",
+     "role": "published_forward",
+     "score": 3
+    },
+    {
+     "box_area": 0.3393,
+     "labelled_ink_in_boxes": 0.9112,
+     "pair": "PHerc0841-20260221022814#0",
+     "role": "published_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.4797,
+     "labelled_ink_in_boxes": 0.9487,
+     "pair": "PHerc0841-20260221022814#1",
+     "role": "published_forward",
+     "score": 2
+    }
+   ],
+   "by_role": {
+    "fitted_forward": {
+     "called": 1,
+     "panels": 1,
+     "scores": {
+      "0": 0,
+      "1": 0,
+      "2": 1,
+      "3": 0
+     }
+    },
+    "fitted_reverse": {
+     "called": 0,
+     "panels": 1,
+     "scores": {
+      "0": 1,
+      "1": 0,
+      "2": 0,
+      "3": 0
+     }
+    },
+    "published_forward": {
+     "called": 8,
+     "panels": 9,
+     "scores": {
+      "0": 0,
+      "1": 1,
+      "2": 4,
+      "3": 4
+     }
+    },
+    "published_reverse": {
+     "called": 2,
+     "panels": 8,
+     "scores": {
+      "0": 1,
+      "1": 5,
+      "2": 2,
+      "3": 0
+     }
+    },
+    "unknown": {
+     "called": 3,
+     "panels": 5,
+     "scores": {
+      "0": 1,
+      "1": 1,
+      "2": 3,
+      "3": 0
+     }
+    }
+   },
+   "fitted_vs_reversed": {
+    "forward_called": 1,
+    "forward_higher": 1,
+    "pairs": 1,
+    "reversed_called": 0,
+    "reversed_higher": 0,
+    "separates": false,
+    "sign_test_p": 0.5,
+    "tied": 0
+   },
+   "known_writing_vs_reversed": {
+    "forward_called": 7,
+    "forward_higher": 6,
+    "pairs": 8,
+    "reversed_called": 2,
+    "reversed_higher": 1,
+    "separates": false,
+    "sign_test_p": 0.0625,
+    "tied": 1
+   },
+   "panels": 24,
+   "reviewer": "reader-a",
+   "unknown": {
+    "called": [
+     {
+      "col": 384,
+      "row": 512,
+      "score": 2,
+      "source": "PHerc0800-20251028220955"
+     },
+     {
+      "col": 512,
+      "row": 512,
+      "score": 2,
+      "source": "PHerc0800-20251028213516"
+     },
+     {
+      "col": 384,
+      "row": 384,
+      "score": 2,
+      "source": "PHerc0800-20251028220042"
+     }
+    ],
+    "panels": 5
+   }
+  },
+  "b": {
+   "boxes_on_called_known_writing": [
+    {
+     "box_area": 0.2027,
+     "labelled_ink_in_boxes": 0.6009,
+     "pair": "PHerc0139-w040#0",
+     "role": "fitted_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.4013,
+     "labelled_ink_in_boxes": 0.8808,
+     "pair": "PHerc0139-w040#1",
+     "role": "published_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.8341,
+     "labelled_ink_in_boxes": 0.9851,
+     "pair": "PHerc0841-20260220213127#0",
+     "role": "published_forward",
+     "score": 3
+    },
+    {
+     "box_area": 0.3231,
+     "labelled_ink_in_boxes": 0.7626,
+     "pair": "PHerc0841-20260220213127#1",
+     "role": "published_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.4999,
+     "labelled_ink_in_boxes": 1.0,
+     "pair": "PHerc0841-20260220213127#2",
+     "role": "published_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.3531,
+     "labelled_ink_in_boxes": 0.9835,
+     "pair": "PHerc0841-20260220214732#0",
+     "role": "published_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.3234,
+     "labelled_ink_in_boxes": 0.9307,
+     "pair": "PHerc0841-20260220214732#1",
+     "role": "published_forward",
+     "score": 3
+    },
+    {
+     "box_area": 0.665,
+     "labelled_ink_in_boxes": 1.0,
+     "pair": "PHerc0841-20260220214732#2",
+     "role": "published_forward",
+     "score": 3
+    },
+    {
+     "box_area": 0.3014,
+     "labelled_ink_in_boxes": 0.9037,
+     "pair": "PHerc0841-20260221022814#0",
+     "role": "published_forward",
+     "score": 2
+    },
+    {
+     "box_area": 0.4996,
+     "labelled_ink_in_boxes": 0.9448,
+     "pair": "PHerc0841-20260221022814#1",
+     "role": "published_forward",
+     "score": 2
+    }
+   ],
+   "by_role": {
+    "fitted_forward": {
+     "called": 1,
+     "panels": 1,
+     "scores": {
+      "0": 0,
+      "1": 0,
+      "2": 1,
+      "3": 0
+     }
+    },
+    "fitted_reverse": {
+     "called": 0,
+     "panels": 1,
+     "scores": {
+      "0": 0,
+      "1": 1,
+      "2": 0,
+      "3": 0
+     }
+    },
+    "published_forward": {
+     "called": 9,
+     "panels": 9,
+     "scores": {
+      "0": 0,
+      "1": 0,
+      "2": 6,
+      "3": 3
+     }
+    },
+    "published_reverse": {
+     "called": 2,
+     "panels": 8,
+     "scores": {
+      "0": 1,
+      "1": 5,
+      "2": 2,
+      "3": 0
+     }
+    },
+    "unknown": {
+     "called": 3,
+     "panels": 5,
+     "scores": {
+      "0": 0,
+      "1": 2,
+      "2": 3,
+      "3": 0
+     }
+    }
+   },
+   "fitted_vs_reversed": {
+    "forward_called": 1,
+    "forward_higher": 1,
+    "pairs": 1,
+    "reversed_called": 0,
+    "reversed_higher": 0,
+    "separates": false,
+    "sign_test_p": 0.5,
+    "tied": 0
+   },
+   "known_writing_vs_reversed": {
+    "forward_called": 8,
+    "forward_higher": 6,
+    "pairs": 8,
+    "reversed_called": 2,
+    "reversed_higher": 0,
+    "separates": true,
+    "sign_test_p": 0.015625,
+    "tied": 2
+   },
+   "panels": 24,
+   "reviewer": "reader-b",
+   "unknown": {
+    "called": [
+     {
+      "col": 512,
+      "row": 512,
+      "score": 2,
+      "source": "PHerc0800-20251028213516"
+     },
+     {
+      "col": 384,
+      "row": 512,
+      "score": 2,
+      "source": "PHerc0800-20251028220955"
+     },
+     {
+      "col": 384,
+      "row": 384,
+      "score": 2,
+      "source": "PHerc0800-20251028220042"
+     }
+    ],
+    "panels": 5
+   }
+  }
+ },
+ "responses_sha256": {
+  "a": {
+   "canary": "395d2dcf9414868df74b2b5e99b4e03f9540ccd90d4aa5006fe0daca16da2acd",
+   "verdict": "9f23164a4e6fc69f76bce6bff1c6ab5e15239f08f13e4aad625a8c7d683c795a"
+  },
+  "b": {
+   "canary": "b3b824d902925ae69b1407d29a617a5eb9fe46d5de0bfd4027720b90af701ee8",
+   "verdict": "b12b5d0be1ac71b7f46f02f2bb59d17b01c3fc7b4bd33530cf84acd4a8e00d95"
+  }
+ },
+ "run_id": "rp1-20261124",
+ "spec_sha256": "f5d8c52f4b17de08e53a99de64c4e86915b7c8c33c186d251125de31605b847c",
+ "standing": "Exploratory dry run. It qualifies readers and the pack format and decides nothing about prizes."
+}
