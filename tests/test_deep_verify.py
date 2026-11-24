@@ -59,10 +59,10 @@ def _make_synthetic_tifxyz(folder: Path, *, gh: int = 12, gw: int = 14, stride: 
 
 
 def test_prize_resolution_and_pherc0841_model_guard():
-    t = dv.resolve_prize_scroll_target("PHerc0846A", track="first_letters")
-    assert t["volume_id"] == "20250728152254"
+    t = dv.resolve_prize_scroll_target("PHerc0813", track="first_letters")
+    assert t["volume_id"] == "20250821151723"
     assert t["pixel_size_um"] == pytest.approx(9.362)
-    assert t["uri"].startswith("s3://vesuvius-challenge-open-data/PHerc0846A/")
+    assert t["uri"].startswith("s3://vesuvius-challenge-open-data/PHerc0813/")
 
     t2 = dv.resolve_prize_scroll_target("PHerc0175A", track="first_letters")
     assert t2["pixel_size_um"] == pytest.approx(8.640)
@@ -80,7 +80,7 @@ def test_prize_resolution_and_pherc0841_model_guard():
     # studio_softloss_20261023 is strictly blocked on PHerc0841, allowed on unseen prize scrolls
     with pytest.raises(ValueError, match="trained on PHerc0841"):
         dv.validate_models_for_scroll(["argus_v3", "studio_softloss_20261023"], "PHerc0841")
-    ok = dv.validate_models_for_scroll(dv.ALL_VERIFICATION_MODELS, "PHerc0846A")
+    ok = dv.validate_models_for_scroll(dv.ALL_VERIFICATION_MODELS, "PHerc0813")
     assert len(ok) == 6 and "studio_softloss_20261023" in ok
 
 
@@ -379,7 +379,7 @@ def test_colab_deep_verify_dry_run_without_torch(
     code = verify_runner.main(
         [
             "--scroll",
-            "PHerc0846A",
+            "PHerc0813",
             "--track",
             "first_letters",
             "--tifxyz-dir",
@@ -397,7 +397,7 @@ def test_colab_deep_verify_dry_run_without_torch(
     assert "torch" not in sys.modules
     plan = json.loads(capsys.readouterr().out)
     assert plan["prize_validated"] is True
-    assert plan["target"]["volume_id"] == "20250728152254"
+    assert plan["target"]["volume_id"] == "20250821151723"
     assert plan["target_box"]["side_px"] == 2136
     assert plan["tifxyz"]["exists"] is True and len(plan["tifxyz"]["content_sha256"]) == 64
     assert plan["roi"] == [0, 200, 0, 220]
@@ -436,7 +436,7 @@ def test_colab_deep_verify_dry_run_without_torch(
         verify_runner.main(
             [
                 "--scroll",
-                "PHerc0846A",
+                "PHerc0813",
                 "--tifxyz-dir",
                 str(mesh_dir),
                 "--face",
@@ -533,15 +533,15 @@ def test_codex_bug_a_flat_signal_and_missing_air_counterexamples_rejected():
 def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
     verify_runner: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
-    """Exact Codex wrong-scroll dry-run counterexample (PHerc0846A mesh under --scroll PHerc0175A)."""
+    """Wrong-scroll dry-run counterexample (PHerc0813 mesh under --scroll PHerc0175A)."""
     pdir = _make_synthetic_tifxyz(tmp_path / "piece-9000028", gh=12, gw=14, stride=20)
     meta_path = pdir / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    meta.update({"sample": "PHerc0846A", "scan": "20250728152254", "voxel_um": 9.362, "source": 28})
+    meta.update({"sample": "PHerc0813", "scan": "20250821151723", "voxel_um": 9.362, "source": 28})
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     mesh_sha = tifxyz.load_verified(pdir, tifxyz.folder_sha256(pdir)).content_sha256
 
-    # 1. Passing PHerc0846A mesh under --scroll PHerc0175A MUST hard-fail before CT reads!
+    # 1. Passing PHerc0813 mesh under --scroll PHerc0175A MUST hard-fail before CT reads!
     with pytest.raises(ValueError, match="Mesh scroll mismatch"):
         verify_runner.main(
             [
@@ -562,11 +562,11 @@ def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
     # 2. Matching scroll with wrong scan/volume_id MUST hard-fail!
     bad_vol_dir = _make_synthetic_tifxyz(tmp_path / "piece-badvol")
     bm = json.loads((bad_vol_dir / "meta.json").read_text(encoding="utf-8"))
-    bm.update({"sample": "PHerc0846A", "scan": "99999999999999", "voxel_um": 9.362})
+    bm.update({"sample": "PHerc0813", "scan": "99999999999999", "voxel_um": 9.362})
     (bad_vol_dir / "meta.json").write_text(json.dumps(bm), encoding="utf-8")
     with pytest.raises(ValueError, match="Mesh volume/scan mismatch"):
         verify_runner.main(
-            ["--scroll", "PHerc0846A", "--tifxyz-dir", str(bad_vol_dir), "--face", "+n", "--dry-run"]
+            ["--scroll", "PHerc0813", "--tifxyz-dir", str(bad_vol_dir), "--face", "+n", "--dry-run"]
         )
 
     # 3. --require-locked-roi refuses auto-centering when no --roi or --hunt-summary is given
@@ -574,7 +574,7 @@ def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
         verify_runner.main(
             [
                 "--scroll",
-                "PHerc0846A",
+                "PHerc0813",
                 "--tifxyz-dir",
                 str(pdir),
                 "--face",
@@ -589,7 +589,7 @@ def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
         verify_runner.main(
             [
                 "--scroll",
-                "PHerc0846A",
+                "PHerc0813",
                 "--tifxyz-dir",
                 str(pdir),
                 "--face",
@@ -606,7 +606,7 @@ def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
         json.dumps(
             {
                 "run_id": "hunt1-test",
-                "target": {"sample_id": "PHerc0846A", "volume_id": "20250728152254"},
+                "target": {"sample_id": "PHerc0813", "volume_id": "20250821151723"},
                 "normal_convention": "col_cross_row",
                 "pixel_convention": "node",
                 "top_candidates": [
@@ -632,7 +632,7 @@ def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
     code = verify_runner.main(
         [
             "--scroll",
-            "PHerc0846A",
+            "PHerc0813",
             "--tifxyz-dir",
             str(pdir),
             "--face",
@@ -653,7 +653,7 @@ def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
     plan = json.loads(capsys.readouterr().out)
     assert plan["roi"] == [20, 148, 40, 168] and plan["roi_locked"] is True
     assert plan["custody_binding"]["mesh_sha256_checked"] is True
-    assert plan["tifxyz"]["provenance"]["mesh_sample"] == "PHerc0846A"
+    assert plan["tifxyz"]["provenance"]["mesh_sample"] == "PHerc0813"
     assert len(plan["external_blind_controls"]["positive_panels"]) == 1
     assert len(plan["external_blind_controls"]["blank_paper_panels"]) == 1
 
@@ -662,7 +662,7 @@ def test_codex_bug_b_wrong_scroll_mesh_custody_binding_and_external_controls(
         verify_runner.main(
             [
                 "--scroll",
-                "PHerc0846A",
+                "PHerc0813",
                 "--tifxyz-dir",
                 str(pdir),
                 "--face",

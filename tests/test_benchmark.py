@@ -472,9 +472,8 @@ def test_cross_scroll_v1_contents() -> None:
         ("PHerc0306B", "20261028110559-w074own_touchup_V5Rc", 8.64, 116.0),
     ]
     assert all("labels" not in s for s in qualitative)
-    # Qualitative anchors are exactly the claimed First Letters scrolls; the quantitative holdout
-    # is a validation scroll, not a prize target.
-    assert {s["sample_id"] for s in qualitative} == CLAIMED_RECENT_FIRST_LETTERS
+    # The exact three anchors above were frozen before subsequent awards.
+    assert {s["sample_id"] for s in qualitative} <= CLAIMED_RECENT_FIRST_LETTERS
     assert "PHerc0841" not in FIRST_LETTERS_ELIGIBLE_VOLUMES
 
     for _, seg in iter_segments(manifest):

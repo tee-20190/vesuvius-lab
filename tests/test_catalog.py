@@ -10,6 +10,7 @@ from vesuvius_lab.catalog import (
     FIRST_LETTERS_ELIGIBLE_VOLUMES,
     GRAND_PRIZE_ELIGIBLE_VOLUMES,
     HIGHER_RES_NON_PRIZE_VOLUMES,
+    PRIZE_ELIGIBLE_OME_ZARR_URLS,
     ScrollSummary,
     VolumeEntry,
     eligible_volume_id,
@@ -116,7 +117,7 @@ def test_parse_catalog_identifies_first_letters_and_aws_origins() -> None:
 
 
 def test_prize_lists_match_live_page_counts_and_relationships() -> None:
-    assert len(FIRST_LETTERS_ELIGIBLE_VOLUMES) == 19
+    assert len(FIRST_LETTERS_ELIGIBLE_VOLUMES) == 17
     assert len(GRAND_PRIZE_ELIGIBLE_VOLUMES) == 13
     grand_only = set(GRAND_PRIZE_ELIGIBLE_VOLUMES) - set(FIRST_LETTERS_ELIGIBLE_VOLUMES)
     assert grand_only == {"PHerc0211", "PHerc1447"}
@@ -129,7 +130,12 @@ def test_prize_lists_match_live_page_counts_and_relationships() -> None:
     assert FIRST_LETTERS_ELIGIBLE_VOLUMES["PHerc0483B"] == "20251124083638"
     assert GRAND_PRIZE_ELIGIBLE_VOLUMES["PHerc0211"] == "20250821151803"
     assert GRAND_PRIZE_ELIGIBLE_VOLUMES["PHerc1447"] == "20250521151220"
-    assert CLAIMED_RECENT_FIRST_LETTERS == {"PHerc0211", "PHerc0306B", "PHerc0343"}
+    assert CLAIMED_RECENT_FIRST_LETTERS == {
+        "PHerc0211", "PHerc0306B", "PHerc0343", "PHerc0846A", "PHerc0846B"
+    }
+    assert set(PRIZE_ELIGIBLE_OME_ZARR_URLS) == (
+        set(FIRST_LETTERS_ELIGIBLE_VOLUMES.items()) | set(GRAND_PRIZE_ELIGIBLE_VOLUMES.items())
+    )
     assert not CLAIMED_RECENT_FIRST_LETTERS & set(FIRST_LETTERS_ELIGIBLE_VOLUMES)
     for volume_id in (*FIRST_LETTERS_ELIGIBLE_VOLUMES.values(), *GRAND_PRIZE_ELIGIBLE_VOLUMES.values()):
         assert len(volume_id) == 14 and volume_id.isdigit()
@@ -152,13 +158,15 @@ def test_validate_prize_volume_accepts_every_listed_pair() -> None:
         # 2.403 um rescans are never prize volumes, on either track.
         ("PHerc1203", "20260319130212", "grand_prize", r"2\.403 um higher-resolution rescan"),
         ("PHerc1203", "20260319130212", "first_letters", r"use volume 20250820131727"),
-        ("PHerc0846A", "20260319102732", "first_letters", r"use volume 20250728152254"),
+        ("PHerc0846A", "20260319102732", "first_letters", r"PHerc0846A has no first letters volume"),
         ("PHerc0846A", "20260319102732", "grand_prize", r"PHerc0846A has no grand prize volume"),
         # PHerc1447 and PHerc0211 are Grand Prize only.
         ("PHerc1447", "20250521151220", "first_letters", "Grand Prize only"),
         ("PHerc0211", "20250821151803", "first_letters", "already been found"),
         ("PHerc0343", "20250521140437", "first_letters", "already been found"),
         ("PHerc0306B", "20250521133212", "first_letters", "already been found"),
+        ("PHerc0846A", "20250728152254", "first_letters", "already been found"),
+        ("PHerc0846B", "20250804142305", "first_letters", "already been found"),
         # First Letters only scrolls are not Grand Prize targets.
         ("PHerc0175A", "20250521115057", "grand_prize", "First Letters only"),
         # Right scroll, wrong volume.
@@ -208,13 +216,16 @@ def test_cached_catalog_prize_flags_are_recomputed(tmp_path: Path) -> None:
 
     (tmp_path / "catalog").mkdir()
     (tmp_path / "catalog" / "aws_catalog.json").write_text(
-        json.dumps([cached("PHerc1447", True), cached("PHerc0175A", False)]), encoding="utf-8"
+        json.dumps([cached("PHerc1447", True), cached("PHerc0175A", False), cached("PHerc0846A", True)]),
+        encoding="utf-8",
     )
     by_id = {s.sample_id: s for s in load_or_fetch_catalog(cfg)}
     assert by_id["PHerc1447"].first_letters_candidate is False
     assert by_id["PHerc1447"].grand_prize_candidate is True
     assert by_id["PHerc0175A"].first_letters_candidate is True
     assert by_id["PHerc0175A"].grand_prize_candidate is False
+    assert by_id["PHerc0846A"].first_letters_candidate is False
+    assert by_id["PHerc0846A"].grand_prize_candidate is False
 
 
 def test_preview_volume_selection_enforces_prize_track_and_avoids_rescan() -> None:

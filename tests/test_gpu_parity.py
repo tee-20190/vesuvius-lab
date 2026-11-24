@@ -40,13 +40,13 @@ def parity_runner() -> ModuleType:
 def test_gpu_parity_dry_run_validates_pins_without_torch(
     parity_runner: ModuleType, capsys: pytest.CaptureFixture[str]
 ):
-    code = parity_runner.main(["--scroll", "PHerc0846A", "--dry-run"])
+    code = parity_runner.main(["--dry-run"])
     assert code == 0
     assert "torch" not in sys.modules
     assert parity_runner.parse_args([]).min_free_gb >= 15.0
     plan = json.loads(capsys.readouterr().out)
     assert plan["zero_labels_used"] is True
-    assert plan["target"]["sample_id"] == "PHerc0846A"
+    assert plan["target"]["sample_id"] == "PHerc1203"
     assert plan["models"] == ["hecate_9_6um", "ink_8um_v8in", "studio_softloss_20261023"]
     assert plan["upstream_pins"]["hecate_9_6um"]["revision"].startswith("9cb86e50")
     assert plan["upstream_pins"]["ink_8um_v8in"]["revision"].startswith("d89166b4")

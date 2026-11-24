@@ -17,12 +17,12 @@ from .storage import StorageConfig, ensure_data_dirs, write_receipt
 # Each prize names ONE eligible scan volume per scroll: sample_id -> volume_id.
 # Re-verify against the live page before locking any submission; update the date when you do.
 # ---------------------------------------------------------------------------------------------
-PRIZE_LISTS_VERIFIED = "2026-11-21"
+PRIZE_LISTS_VERIFIED = "2026-11-24"
 PRIZE_LISTS_SOURCE = "https://scrollprize.org/prizes"
 
 PrizeTrack = Literal["first_letters", "grand_prize"]
 
-# "Eligible scroll volumes (19)": First Letters ($50,000 per scroll, 10 letters within 4 cm^2).
+# "Eligible scroll volumes (17)": First Letters ($50,000 per scroll, 10 letters within 4 cm^2).
 FIRST_LETTERS_ELIGIBLE_VOLUMES: dict[str, str] = {
     "PHerc0125": "20250821151825",
     "PHerc0175A": "20250521115057",
@@ -38,8 +38,6 @@ FIRST_LETTERS_ELIGIBLE_VOLUMES: dict[str, str] = {
     "PHerc0800": "20250521135224",
     "PHerc0813": "20250821151723",
     "PHerc0826": "20250821151701",
-    "PHerc0846A": "20250728152254",
-    "PHerc0846B": "20250804142305",
     "PHerc1203": "20250820131727",
     "PHerc1218": "20250521120456",
     "PHerc1545": "20250821151648",
@@ -62,9 +60,11 @@ GRAND_PRIZE_ELIGIBLE_VOLUMES: dict[str, str] = {
     "PHerc1545": "20250821151648",
 }
 
-# First Letters already found on these scrolls: no longer First Letters targets, but useful
-# blind-reproduction anchors for cross-scroll validation (configs/benchmarks/cross_scroll_v1).
-CLAIMED_RECENT_FIRST_LETTERS: frozenset[str] = frozenset({"PHerc0211", "PHerc0306B", "PHerc0343"})
+# The winners list includes the three original cross_scroll_v1 anchors and both halves of 846.
+# https://scrollprize.org/winners
+CLAIMED_RECENT_FIRST_LETTERS: frozenset[str] = frozenset(
+    {"PHerc0211", "PHerc0306B", "PHerc0343", "PHerc0846A", "PHerc0846B"}
+)
 
 # Higher-resolution rescans of prize scrolls that are on AWS Open Data but are NOT prize volumes:
 # (sample_id, volume_id) -> pixel size in micrometres. Grand Prize rule, quoted from the prizes
@@ -74,8 +74,7 @@ HIGHER_RES_NON_PRIZE_VOLUMES: dict[tuple[str, str], float] = {
     ("PHerc0846A", "20260319102732"): 2.403,
 }
 
-# Official AWS Open Data CT OME-Zarr URLs for all 21 eligible prize (sample_id, volume_id) pairs,
-# verified from live metadata_raw.json on PRIZE_LISTS_VERIFIED.
+# Official AWS Open Data CT OME-Zarr URLs for the union of the two current prize lists.
 PRIZE_ELIGIBLE_OME_ZARR_URLS: dict[tuple[str, str], str] = {
     ("PHerc0125", "20250821151825"): "s3://vesuvius-challenge-open-data/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr/",
     ("PHerc0175A", "20250521115057"): "s3://vesuvius-challenge-open-data/PHerc0175A/volumes/20250521115057-8.640um-1.2m-116keV-masked.zarr/",
@@ -92,8 +91,6 @@ PRIZE_ELIGIBLE_OME_ZARR_URLS: dict[tuple[str, str], str] = {
     ("PHerc0800", "20250521135224"): "s3://vesuvius-challenge-open-data/PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr/",
     ("PHerc0813", "20250821151723"): "s3://vesuvius-challenge-open-data/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/",
     ("PHerc0826", "20250821151701"): "s3://vesuvius-challenge-open-data/PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked.zarr/",
-    ("PHerc0846A", "20250728152254"): "s3://vesuvius-challenge-open-data/PHerc0846A/volumes/20250728152254-9.362um-1.2m-113keV-masked.zarr/",
-    ("PHerc0846B", "20250804142305"): "s3://vesuvius-challenge-open-data/PHerc0846B/volumes/20250804142305-9.362um-1.2m-113keV-masked.zarr/",
     ("PHerc1203", "20250820131727"): "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/",
     ("PHerc1218", "20250521120456"): "s3://vesuvius-challenge-open-data/PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked.zarr/",
     ("PHerc1447", "20250521151220"): "s3://vesuvius-challenge-open-data/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr/",
