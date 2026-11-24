@@ -1,0 +1,22 @@
+{
+  "algorithm": "sha256",
+  "canonicalization": "json: sort_keys, separators=(',', ':'), ensure_ascii",
+  "eval_spec_id": "pherc0841_u5_coverage_ceiling_v1",
+  "files": {
+    "prereg.json": "cc467c58b75e54e9d3dc01a74605351339449aab8d42cc7a6d2c949ae9b7b4e1"
+  },
+  "freeze_format": 1,
+  "sealed": {
+    "target_scroll": "PHerc0841",
+    "target_volume_id": "20250821151531",
+    "target_unit": "rows-0055-0067",
+    "u5_z_range": [
+      14208.0,
+      17024.0
+    ],
+    "primary_models": [],
+    "archived_published_metrics_sha256": null,
+    "approved_code_files": 0
+  },
+  "freeze_digest": "14fc7393b72ed565e7d0916a032ffa96e61ec67514126658c8f0ddbde533f199"
+}

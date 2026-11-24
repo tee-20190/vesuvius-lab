@@ -1,0 +1,79 @@
+{
+  "spec_id": "pherc0841_u5_coverage_ceiling_v1",
+  "created_utc": "2026-11-24T00:44:02Z",
+  "author": "Claude (builder session), on the user's instruction of 2026-11-23 to compute the ceiling before any fix or successor freeze",
+  "purpose": "Decide from geometry alone, before any GPU run, code fix or successor freeze, whether the archived HerculeX U5 export can reach the coverage floors frozen in pherc0841_u5_blind_retrieval_v3. Inference-free: no CT, no weights and no predictions are read.",
+  "target": {
+    "scroll_id": "PHerc0841",
+    "volume_id": "20250821151531",
+    "pixel_size_um": 9.366,
+    "unit": "rows-0055-0067",
+    "z_center": 15616,
+    "unit_rows": 12,
+    "u5_z_range": [
+      14208.0,
+      17024.0
+    ],
+    "sealed_holdout_next": "PHerc1447 (cross_scroll_v3 \u2014 strictly blocked by guard_sealed_holdout_scroll until a target-specific committed v3 manifest & spec are frozen after FULL_PASS_FREEZE_PHERC1447)"
+  },
+  "u5_z_range": [
+    14208.0,
+    17024.0
+  ],
+  "binds": {
+    "eval_spec_path": "configs/evals/pherc0841_u5_v3/spec.json",
+    "eval_spec_freeze_digest": "2b807c6b0f2c718c75fec5bfed2472b94f1e95182a0edcc3f6431d51f9c3d063",
+    "export_archive_path": "D:/vesuvius_data/cache/herculex_exports/PHerc0841_u5_rows-0055-0067_export.tar.gz",
+    "export_archive_sha256": "07baeedca19edb0efecffe205c9ea14a84e7e6a0a825c5d34a5bb48ed475e92a",
+    "export_marker_sha256": "95bca203446e0591c552b29cec234aac71977e1064197a3500696277a0f466fd",
+    "export_piece_count": 3374,
+    "ceiling_code_sha256": {
+      "src/vesuvius_lab/coverage_ceiling.py": "830d85e83b7eab672b7c4c0768d443c05a26b780a296c633660df7c9931648f7",
+      "scripts/u5_coverage_ceiling.py": "12b218b7002b3f74336f46d4bf6c8bad281f97c2c39088bcca6b408d82d4765d"
+    }
+  },
+  "method": {
+    "ceiling": "The frozen evaluator's own project_piece_to_reference_segments and StreamingReferenceEvaluator, at the commit and file digests approved in the v3 spec, run over every exported piece with model support set to all-true. Coverage can only fall when real model support replaces full support, so each coverage figure is an upper bound on the registered run.",
+    "parameters": "Read at run time from the sealed v3 spec and applied as its runner applies them: max_ref_distance_vox, max_cell_spread, normal_convention, pixel_convention, min_overlap_piece_area_cm2, min_matched_px_streaming_filter, u5_z_range, bbox pad max(16, max_ref_distance_vox). Nothing is tuned here.",
+    "hole_free_count": "closed_3px: the same covered canvases after a 3x3 morphological closing. The evaluator rounds each piece pixel onto one reference pixel, which leaves single-pixel holes where the rasters are rotated against each other (13.4% at 30 degrees on a synthetic sheet). This is the only alternative count the decision rule reads.",
+    "input_checks": "Refuses unless: this file and the code are committed in a clean checkout; the v3 seal and its 15 approved code digests match; the ceiling code digests match; the archive, marker and piece count match; every mesh matches its content_sha256 in the marker; the reference manifest freeze matches; the label arrays match their pinned S3 inventories before and after a fresh download."
+  },
+  "floors_from_v3": {
+    "D1.min_whole_u5_sheet_coverage": 0.5,
+    "P1.min_u5_supervised_coverage": 0.5,
+    "P1.min_per_patch_coverage": 0.35,
+    "P1.required_patches": [
+      "20260220213127_p2",
+      "20260220214732_p2",
+      "20260220214732_p3",
+      "20260221022814_p1",
+      "20260221022814_p2"
+    ]
+  },
+  "decision_rule": {
+    "FLOORS_REACHABLE": "Every ceiling, counted as the evaluator counts, is at or above its floor. Geometry does not decide the run. Close the four release blockers of the Codex review at 00ec30a, publish a successor freeze, and run the registered evaluation.",
+    "FLOORS_UNREACHABLE_AS_COUNTED": "Some ceiling is below its floor as the evaluator counts, and none is below once the rounding holes are closed (closed_3px). No run of the v3 evaluator on this export can pass, and what stops it is the coverage count, not the surface. The successor freeze must count coverage without those holes, alongside the four release blockers. The surface question stays open until that run.",
+    "FLOORS_UNREACHABLE": "Some ceiling is below its floor even with the rounding holes closed. The surface falls short by geometry: outcome SURFACE_BOTTLENECK without GPU. No registered U5 run is made on this export. Ranker (R1) and reader (B1) changes leave the critical path, and work moves to surface extraction, measured against the published surfaces with this tool."
+  },
+  "carried_into_any_successor_unchanged": {
+    "max_ref_distance_vox": 8.0,
+    "max_cell_spread": 4.0,
+    "min_whole_u5_sheet_coverage": 0.5,
+    "min_u5_supervised_coverage": 0.5,
+    "min_per_patch_coverage": 0.35
+  },
+  "reported_not_gating": [
+    "median and p90 sheet offset of covered pixels (not monotone under model support)",
+    "closed_5px coverage",
+    "node profile: share of reference grid nodes with a fitted surface within 2/3/5/8/12/16 voxels, and the signed offset along the reference normal",
+    "per-piece match records"
+  ],
+  "single_run": "The first registered run that writes result.json is the result. A rerun is allowed only if a run stops before writing it, and is disclosed.",
+  "prior_exposure": [
+    "Recon's nearest-node estimates for this export (pherc0841_u5_feasibility_audit.json): whole U5 40.61% within 8 voxels and 83.24% within 15; pooled supervision 58.5% within 8; named patches 51-71% within 8. Different method: node-to-node distance on 16- and 20-voxel grids.",
+    "The exploratory PHerc0139 w040 fit (step1-w040-live): 69.7% supervised coverage, all three winding checks failed.",
+    "Synthetic tests of this tool, and a smoke test of the reference loader that read labels and reference meshes only (U5 valid area 21.77 cm2, all five named patches present).",
+    "No output of this tool, or of the frozen projection, on the HerculeX export had been seen when this file was committed."
+  ],
+  "holdout": "PHerc1447 is not read or touched."
+}
