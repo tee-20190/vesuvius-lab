@@ -75,7 +75,7 @@ uv run python scripts/reader_pack.py check --run-dir D:/vesuvius_data/outputs/<r
 uv run python scripts/reader_pack.py score --run-dir D:/vesuvius_data/outputs/<run_id> --verdict a=a_part2.json --verdict b=b_part2.json --canary a=a_part1.json --canary b=b_part1.json
 ```
 
-Readers are fresh sessions that open only their own folder (`issue/reader_<name>/`, copied somewhere outside the repo and the data root). The first issue is recorded in `configs/reviews/reader_dry_run_v1/ISSUED.json`.
+Readers are fresh sessions that open only their own folder: a copy of `issue/reader_<name>/` outside the repo and the data root, on an NTFS drive (`C:\vesuvius_readers\<run_id>\reader_<name>`). `D:` is FAT32, which has no file permissions, so a reader app cannot sandbox a session there. The first issue is recorded in `configs/reviews/reader_dry_run_v1/ISSUED.json`.
 
 ## Sprint 3B Stage 1 runner (Colab only)
 
