@@ -75,6 +75,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--checkpoint-dir", type=Path, default=Path("/content/checkpoints"))
     p.add_argument("--ct-cache-dir", type=Path, default=Path("/content/ct_cache"))
     p.add_argument("--ct-cache-chunks", type=int, default=1024)
+    p.add_argument(
+        "--sampling-device", choices=("cpu", "cuda"), default="cpu",
+        help="where this study samples its own CT stacks; cpu repeats the 2026-11-23 sampling exactly, "
+        "cuda is about ten times faster and agrees to a grey level (scripts/colab_gpu_parity_check.py)",
+    )
     p.add_argument("--out-dir", type=Path, default=None, help="default: /content/outputs, or the data root's outputs with --geometry-only")
     p.add_argument("--run-id", default=None)
     p.add_argument("--batch-size", type=int, default=None)
@@ -224,7 +229,7 @@ def piece_surface(piece: dict[str, Any], mapping: reg.WindowMapping, slot: int, 
 
 
 def sweep_windows(
-    surface: dict[str, Any], ct, manifest: dict[str, Any], study: dict[str, Any]
+    surface: dict[str, Any], ct, manifest: dict[str, Any], study: dict[str, Any], device: str = "cpu"
 ) -> Iterator[tuple[str, np.ndarray, np.ndarray]]:
     """The per-piece window at every whole-voxel shift, cut from one stack sampled once.
 
@@ -236,7 +241,7 @@ def sweep_windows(
     offsets, starts = stage1.stack_offsets(surface["centre"], depth, shifts)
     stack, measured = cs.sample_layers(
         ct, surface["points"], surface["normals"], surface["valid"], offsets,
-        tile=sampling["render_tile_px"], with_support=True,
+        tile=sampling["render_tile_px"], with_support=True, device=device,
     )
     for shift, start in zip(shifts, starts, strict=True):
         valid = surface["valid"] & measured[start : start + depth].all(axis=0) & surface["face_ok"]
@@ -246,7 +251,8 @@ def sweep_windows(
 
 
 def per_pixel_centres(
-    surface: dict[str, Any], ref: dict[str, Any], ref_index: reg.ProjectionGrid, manifest: dict[str, Any], study: dict[str, Any]
+    surface: dict[str, Any], ref: dict[str, Any], ref_index: reg.ProjectionGrid, manifest: dict[str, Any], study: dict[str, Any],
+    device: str = "cpu",
 ) -> dict[str, np.ndarray]:
     """Window centre per pixel, in voxels along the oriented normal, for the two per-pixel placements."""
     sampling, conventions = manifest["sampling"], manifest["reference"]["conventions"]
@@ -255,7 +261,7 @@ def per_pixel_centres(
     survey = np.arange(alignment["survey_offsets_vox"][0], alignment["survey_offsets_vox"][1] + 1)
     block, measured = cs.sample_layers(
         ref["ct"], surface["points"], surface["normals"], surface["valid"], survey,
-        tile=sampling["render_tile_px"], with_support=True,
+        tile=sampling["render_tile_px"], with_support=True, device=device,
     )
     rule = study["per_column_face"]
     face = sampling_study.face_position_map(
@@ -280,14 +286,16 @@ def per_pixel_centres(
     }
 
 
-def centred_window(surface: dict[str, Any], centre: np.ndarray, ct, manifest: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+def centred_window(
+    surface: dict[str, Any], centre: np.ndarray, ct, manifest: dict[str, Any], device: str = "cpu"
+) -> tuple[np.ndarray, np.ndarray]:
     """A model window centred ``centre`` voxels along the normal at every pixel, sampled from CT."""
     sampling = manifest["sampling"]
     half = sampling["model_depth"] // 2
     points, defined = sampling_study.moved_surface(surface["points"], surface["normals"], surface["valid"], centre)
     stack, measured = cs.sample_layers(
         ct, points, surface["normals"], defined, list(range(-half, half + 1)),
-        tile=sampling["render_tile_px"], with_support=True,
+        tile=sampling["render_tile_px"], with_support=True, device=device,
     )
     valid = defined & measured.all(axis=0) & surface["face_ok"]
     stack[:, ~valid] = 0
@@ -348,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         "placements": names,
         "models": {} if geometry_only else {name: models_for(name, study) for name in names},
         "recovers_known_writing": study["recovers_known_writing"],
+        "sampling_device": args.sampling_device,
     }
     if args.dry_run:
         print(json.dumps(plan, indent=2))
@@ -356,6 +365,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("pass exactly one of --pieces-zip and --pieces-dir")
     if args.reference_cache is not None and not geometry_only:
         raise SystemExit("--reference-cache is the workstation path and needs --geometry-only")
+    if geometry_only and args.sampling_device != "cpu":
+        raise SystemExit("--geometry-only runs without torch, so it samples on the CPU")
 
     torch = None
     if not geometry_only:
@@ -488,12 +499,12 @@ def main(argv: list[str] | None = None) -> int:
             continue
         surface = piece_surface(piece, mapping, slot, manifest)
         if not geometry_only:
-            for name, stack, valid in sweep_windows(surface, ref["ct"], manifest, study):
+            for name, stack, valid in sweep_windows(surface, ref["ct"], manifest, study, args.sampling_device):
                 place(name, stack, valid, surface, slot, piece)
-        centres = per_pixel_centres(surface, ref, ref_index, manifest, study)
+        centres = per_pixel_centres(surface, ref, ref_index, manifest, study, args.sampling_device)
         if not geometry_only:
             for name in (PER_COLUMN, PUBLISHED):
-                stack, valid = centred_window(surface, centres[name], ref["ct"], manifest)
+                stack, valid = centred_window(surface, centres[name], ref["ct"], manifest, args.sampling_device)
                 place(name, stack, valid, surface, slot, piece)
         for name, image in centres.items():
             known = np.isfinite(image) & surface["valid"]
