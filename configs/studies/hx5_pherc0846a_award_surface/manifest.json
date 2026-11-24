@@ -1,0 +1,49 @@
+{
+  "name": "PHerc0846A awarded sheet and the public HerculeX HX5 winding mesh",
+  "scope": "Post-award public positive control for surface recovery. Only native CT-space coordinates are scored. The three previously fitted deep-hunt meshes and their disjoint z range were examined before this study.",
+  "reference": {
+    "sample": "PHerc0846A",
+    "release": "PRIZESHEET_11_16_tifxyz",
+    "source": "https://drive.google.com/drive/folders/1AeD-FJLR-amulNtTtAmCxhwHdeVaWB4w",
+    "sha256": {
+      "x.tif": "832520a7c54e61e38ad739a35dcdd2f5644f38317767cb5ac72e0b3ca3d3beb0",
+      "y.tif": "2cc13e165d32530b8cb85048bab3c8336da7cbe38bb06fa52a1afc34fa8fc4ff",
+      "z.tif": "c3c39bc53fd9c261bfc40f5883f25c8997846aa88ce905299e3ae2493069a070"
+    }
+  },
+  "candidate": {
+    "sample": "PHerc0846A",
+    "scan": "20250728152254",
+    "release": "PHerc0846A-hx5-20250728152254",
+    "revision": "06fe915fb2dc1e3826df665644ea3559f3bb5dfd",
+    "source": "https://huggingface.co/datasets/broekzak/herculex_sheets/tree/06fe915fb2dc1e3826df665644ea3559f3bb5dfd/PHerc0846A/PHerc0846A-hx5-20250728152254",
+    "sha256": {
+      "x.tif": "b79cba7c5e28c31d8e0fe573039889b2a2c20f32dfbbc6a71e22ea42a3a04284",
+      "y.tif": "ff0c4442b9324fd5b9b52adf1ccfbde41080efa4562ead82621301d257bae6a9",
+      "z.tif": "53b35b302caafb969d6404d5b64b06912c72d8331cf83e21dee8465cf2bd9fa9"
+    }
+  },
+  "upstream": "https://github.com/adambetka2/HerculeX/tree/9f59e9669a2273e3bed6bbc39b519604f2a675b3/calibration/bench",
+  "upstream_nearest_sha256_lf": "ffd5464f95ac3a395b61f95f5ba9f53bd1af2c7496b100cca993d102e0d9273e",
+  "geometry": {
+    "voxel_um": 9.362,
+    "depth_um": 40,
+    "lateral_step_fraction": 0.75,
+    "neighbors": 8,
+    "shifts_um": [
+      -160,
+      -80,
+      0,
+      80,
+      160
+    ],
+    "primary_nulls_um": [
+      -80,
+      80
+    ],
+    "max_native_spread": 4
+  },
+  "derivation": "Depth, lateral reach, neighbor count and the magnitude of the 80 micrometer displacement follow upstream surface_score.truth_recall. Both normal directions are measured using the same denominator. The 160 micrometer controls are a sensitivity analysis. Four native grid steps is the local continuity tolerance used in this study. Its geometric baseline is measured by matching the reference against itself and translating it along its normals.",
+  "primary_measure": "Largest four-connected reference-quad area with all four corners matched and at most four rows and four columns of spread in the candidate chart. Report its area and the areas for both 80 micrometer controls, along with the full reference area and raw node recall. Equality counts as a tie with a control.",
+  "interpretation": "Local geometric proximity can arise on nearby windings. This measurement does not assign the correct winding or establish writing, originality, blind reading or prize eligibility."
+}
