@@ -403,7 +403,12 @@ def assert_asset_admitted(
 
     asset_norm = asset_id.strip()
     seg_norm = segment.strip() if isinstance(segment, str) and segment.strip() else None
-    vol_norm = volume.strip() if isinstance(volume, str) and volume.strip() else None
+    if volume is not None:
+        if not isinstance(volume, str) or not volume.strip():
+            raise TrainingGuardError(f"Explicit volume must be a non-empty string when provided, got {volume!r}")
+        vol_norm: str | None = volume.strip()
+    else:
+        vol_norm = None
 
     if stage == "A":
         for probe in (asset_norm.lower(), seg_norm.lower() if seg_norm else None):
@@ -444,10 +449,14 @@ def assert_asset_admitted(
             if entry_segs and seg_norm not in entry_segs:
                 continue
         entry_vol = entry.get("volume")
-        if isinstance(entry_vol, str) and entry_vol.strip():
-            entry_uri = str(entry.get("label_uri") or "").strip()
-            if asset_norm != entry_uri and vol_norm != entry_vol.strip():
+        entry_vol_clean = entry_vol.strip() if isinstance(entry_vol, str) and entry_vol.strip() else None
+        entry_uri = str(entry.get("label_uri") or "").strip()
+        if vol_norm is not None:
+            # Always reject conflicting (or unverified) non-empty CT volume IDs, even on exact URI match.
+            if entry_vol_clean is None or vol_norm != entry_vol_clean:
                 continue
+        elif entry_vol_clean is not None and asset_norm != entry_uri:
+            continue
         return dict(entry)
 
     raise TrainingGuardError(

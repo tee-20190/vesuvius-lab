@@ -367,6 +367,121 @@ def test_signed_ed25519_verification_strict_bools_and_positive_asset_admission(t
         )
 
 
+def test_signed_positive_admission_rejects_contradictory_volume_even_on_exact_uri(tmp_path: Path) -> None:
+    """Regression: exact label_uri match MUST NOT override an explicitly contradictory non-empty CT volume."""
+    ctr = _import_runner()
+    label_uri = (
+        "s3://vesuvius-challenge-open-data/PHerc1667/segments/"
+        "20240304141531-w013_20240304141531_flatboi/ink-labels/2.399um-volume-20251217075048/20260918/"
+    )
+    mesh_id = "20240304141531-w013_20240304141531_flatboi"
+    good_vol = "20251217075048"
+    bad_vol = "20260323082859"
+
+    bundle = _write_signed_test_bundle(
+        tmp_path,
+        {
+            "training_enabled": True,
+            "verdict": "TEST_POSITIVE_URI_VOLUME_BINDING",
+            "admitted_training_assets": [
+                {
+                    "sample": "PHerc1667",
+                    "asset_id": mesh_id,
+                    "mesh": mesh_id,
+                    "label_uri": label_uri,
+                    "volume": good_vol,
+                    "stages": ["A"],
+                    "admitted": True,
+                },
+                {
+                    "sample": "PHerc0500P2",
+                    "asset_id": "20250825181859--1",
+                    "mesh": "20250825181859--1",
+                    "stages": ["A"],
+                    "admitted": True,
+                },
+            ],
+        },
+    )
+    verified = rp.verify_signed_corpus_ledger(
+        bundle["ledger_path"],
+        expected_key_spki_sha256=bundle["spki_sha"],
+        expected_ledger_sha256=bundle["ledger_sha"],
+        expected_release_sums_sha256=bundle["sums_sha"],
+        public_key_pem=bundle["pub_pem"],
+    )
+
+    # Exact URI with matching volume (or omitted volume) passes
+    rp.assert_asset_admitted(verified, scroll="PHerc1667", stage="A", asset_id=label_uri, volume=good_vol)
+    rp.assert_asset_admitted(verified, scroll="PHerc1667", stage="A", asset_id=label_uri, volume=None)
+
+    # Exact URI with contradictory non-empty volume MUST fail across direct admission, CLI gate, and PSF helper!
+    with pytest.raises(rp.TrainingGuardError):
+        rp.assert_asset_admitted(verified, scroll="PHerc1667", stage="A", asset_id=label_uri, volume=bad_vol)
+    with pytest.raises(rp.TrainingGuardError):
+        rp.assert_asset_admitted(verified, scroll="PHerc1667", stage="A", asset_id=label_uri, volume="   ")
+    # Explicit volume against an entry without a bound volume MUST also fail
+    with pytest.raises(rp.TrainingGuardError):
+        rp.assert_asset_admitted(
+            verified, scroll="PHerc0500P2", stage="A", asset_id="20250825181859--1", volume="20250526151718"
+        )
+
+    for mode in ("registered", "exploratory_ablation"):
+        # Positive control with exact URI + matching volume succeeds
+        gate_ok = ctr.check_corpus_ledger_gate(
+            bundle["ledger_path"],
+            mode=mode,
+            stage="A",
+            requested_assets=[{"scroll": "PHerc1667", "asset_id": label_uri, "segment": mesh_id, "volume": good_vol}],
+            expected_key_spki_sha256=bundle["spki_sha"],
+            expected_ledger_sha256=bundle["ledger_sha"],
+            expected_release_sums_sha256=bundle["sums_sha"],
+            public_key_pem=bundle["pub_pem"],
+        )
+        assert gate_ok["admitted_count"] == 1
+        # Exact URI + conflicting volume is refused
+        with pytest.raises(rp.TrainingGuardError):
+            ctr.check_corpus_ledger_gate(
+                bundle["ledger_path"],
+                mode=mode,
+                stage="A",
+                requested_assets=[{"scroll": "PHerc1667", "asset_id": label_uri, "segment": mesh_id, "volume": bad_vol}],
+                expected_key_spki_sha256=bundle["spki_sha"],
+                expected_ledger_sha256=bundle["ledger_sha"],
+                expected_release_sums_sha256=bundle["sums_sha"],
+                public_key_pem=bundle["pub_pem"],
+            )
+
+    # Direct PSF helper also refuses exact URI + conflicting volume before touching any voxel
+    rng = np.random.default_rng(19)
+    x = rng.normal(100.0, 15.0, size=(15, 24, 24)).astype(np.float32)
+    y = x + 2.0
+    with pytest.raises(rp.TrainingGuardError):
+        rt.fit_acquisition_transfer(
+            x,
+            y,
+            scroll="PHerc1667",
+            stage="A",
+            asset_id=label_uri,
+            segment=mesh_id,
+            volume=bad_vol,
+            verified_ledger=verified,
+            kernel_shape_zyx=(3, 3, 3),
+        )
+    ok_model = rt.fit_acquisition_transfer(
+        x,
+        y,
+        scroll="PHerc1667",
+        stage="A",
+        asset_id=label_uri,
+        segment=mesh_id,
+        volume=good_vol,
+        verified_ledger=verified,
+        kernel_shape_zyx=(3, 3, 3),
+    )
+    assert ok_model.synthetic is False
+
+
 def test_actual_signed_astra_ledger_enforces_hold_and_all_29_exclusions_if_present() -> None:
     """When Astra's signed D: audit package is present, verify pinned Ed25519 key, digests, and all 29 rows live."""
     real_ledger = Path(r"D:\vesuvius_data\outputs\phase1_corpus_and_bench_audit\CLEAN_TRAIN_CORPUS_v1.json")
