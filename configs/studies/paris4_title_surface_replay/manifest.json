@@ -1,0 +1,113 @@
+{
+  "description": "Exploratory paired-acquisition replay of the PHerc. Paris. 4 title search, 2026-11-25. Chart coordinates and masks come from the archived experiment. Each public JPEG is checked against its source digest. The gap used the published floating-point mesh scale. The two pre-fold windows used the historical sampler's nominal 20-voxel stride.",
+  "evidence_directory": "outputs/paris4-title-coverage-20261124",
+  "source_cache": "cache/paris4-title-coverage",
+  "evidence_sha256": {
+    "gap-atlas-reads.npz": "1ee0535ebb7c2f1b933345d8c4e594996fe4002f782027247db273067bc8a660",
+    "paired-acquisition-reader.npz": "3ade308aef0ce9dd8dc9caeed199943570c5b8e1a8e37ed40c7d7165f452f279",
+    "prefold-window-reads.npz": "4cf7a768ce940bc9a0661ae82d88bc0442d439945d5c34326dc491bbc909ae63",
+    "known-ink-control.npz": "9ad98c593a88cde01ae45c613af76afaf8a67ba4ebc52878c77140fd88fdd8f4"
+  },
+  "images": {
+    "body": {
+      "url": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHercParis4/segments/20231016151002/ink-detection/downsampled/PHercParis4-20231016151002-2.4um-0.22m-78keV-volume-20260411134726-20260417190342-new_canon_autoresearch_recipe-tile256-stride128-ds8.jpg",
+      "sha256": "028ed7778b73357562813abc3df73939c4db9d40bf140c26af672a21b3734337",
+      "bytes": 1717022,
+      "cache": "remote/408b32f8b7bf547e81eb25ea2c08/full.bin",
+      "size_xy": [
+        6495,
+        3995
+      ]
+    },
+    "20260411134726": {
+      "url": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHercParis4/segments/20260623141924-w010-027/ink-detection/downsampled/PHercParis4-20260623141924-2.4um-0.22m-78keV-volume-20260411134726-20260417190342-new_canon_autoresearch_recipe-tile256-stride128-ds8.jpg",
+      "sha256": "eef262bc44bf2d78395ea1714d5977a18dbeb71789ff9f75278e08e001646cc7",
+      "bytes": 8313666,
+      "cache": "remote/91b2aa87b969b404a4d29dca63fe/full.bin",
+      "size_xy": [
+        21270,
+        5620
+      ]
+    },
+    "20260608103018": {
+      "url": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHercParis4/segments/20260623141924-w010-027/ink-detection/downsampled/PHercParis4-20260623141924-1.129um-0.23m-78keV-volume-20260608103018-L1-20260709123958-mrg20736-1um-s1z2-tile256-stride128-ds8.jpg",
+      "sha256": "3f7df354db79df3acb40097b0276302ab9bea3e7d0ad57941076eb888669f47d",
+      "bytes": 8606179,
+      "cache": "remote/81126c4003058e96e1676c5b7be3/full.bin",
+      "size_xy": [
+        22588,
+        5969
+      ]
+    }
+  },
+  "body_control": {
+    "file": "known-ink-control.npz",
+    "image": "body",
+    "downsample": 8
+  },
+  "regions": [
+    {
+      "name": "gap",
+      "coordinates": "paired-acquisition-reader.npz",
+      "geometry": "gap-atlas-reads.npz",
+      "footprint_key": "20260623141924__valid",
+      "comparison_key": "gap_common",
+      "scans": [
+        {
+          "image": "20260411134726",
+          "uv": "20260411134726__uv",
+          "score": "20260411134726__score",
+          "jpeg_pixels_per_mesh_node": 2.4999999627470975
+        },
+        {
+          "image": "20260608103018",
+          "uv": "20260608103018__uv",
+          "score": "20260608103018__score",
+          "jpeg_pixels_per_mesh_node": 1.2499999813735487
+        }
+      ]
+    },
+    {
+      "name": "dense_geometry",
+      "coordinates": "prefold-window-reads.npz",
+      "geometry": "prefold-window-reads.npz",
+      "footprint_key": "dense_geometry__footprint",
+      "comparison_key": "dense_geometry__common",
+      "scans": [
+        {
+          "image": "20260411134726",
+          "uv": "dense_geometry__20260411134726_uv",
+          "score": "dense_geometry__20260411134726_score",
+          "jpeg_pixels_per_mesh_node": 2.5
+        },
+        {
+          "image": "20260608103018",
+          "uv": "dense_geometry__20260608103018_uv",
+          "score": "dense_geometry__20260608103018_score",
+          "jpeg_pixels_per_mesh_node": 1.25
+        }
+      ]
+    },
+    {
+      "name": "coarse_peak",
+      "coordinates": "prefold-window-reads.npz",
+      "geometry": "prefold-window-reads.npz",
+      "footprint_key": "coarse_peak__footprint",
+      "comparison_key": "coarse_peak__common",
+      "scans": [
+        {
+          "image": "20260411134726",
+          "uv": "coarse_peak__20260411134726_uv",
+          "score": "coarse_peak__20260411134726_score",
+          "jpeg_pixels_per_mesh_node": 2.5
+        },
+        {
+          "image": "20260608103018",
+          "uv": "coarse_peak__20260608103018_uv",
+          "score": "coarse_peak__20260608103018_score",
+          "jpeg_pixels_per_mesh_node": 1.25
+        }
+      ]
+    }
+  ]
+}
