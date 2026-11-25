@@ -41,12 +41,22 @@ def test_replays_original_image_bytes_through_the_entry_point(tmp_path, monkeypa
     }
     np.savez(archive, **contents)
     scan = {"image": "source", "uv": "uv", "score": "score", "jpeg_pixels_per_mesh_node": 2}
+    pair = tmp_path / "pair.npz"
+    np.savez(
+        pair,
+        common=np.array([True, True, False, True]),
+        supervised=np.ones(4, dtype=bool),
+        truth=np.array([False, True, False, True]),
+        uv=uv,
+        score=data[y, x],
+    )
     manifest = {
         "evidence_directory": ".",
         "source_cache": ".",
-        "evidence_sha256": {archive.name: sha256_file(archive)},
+        "evidence_sha256": {archive.name: sha256_file(archive), pair.name: sha256_file(pair)},
         "images": {"source": source_spec},
         "body_control": {"file": archive.name, "image": "source", "downsample": 1},
+        "labeled_pair": {"file": pair.name, "scans": [scan, scan]},
         "regions": [
             {
                 "name": "window",
@@ -69,6 +79,10 @@ def test_replays_original_image_bytes_through_the_entry_point(tmp_path, monkeypa
     assert result["regions"]["window"]["sites"] == 3
     assert result["regions"]["window"]["pearson"] == pytest.approx(1.0)
     assert result["regions"]["window"]["top_one_percent"]["shared"] == 1
+    assert result["labeled_pair"]["supervised_auc"] == [1.0, 1.0]
+    assert result["labeled_pair"]["supervised_ink"] == 2
+    assert result["labeled_pair"]["shared_top_percentile_labeled_ink"] == 1
+    assert result["labeled_pair"]["shared_strictly_above_both_cutoffs"] == 0
 
     scores[0, 0] += 1
     np.savez(archive, **contents)

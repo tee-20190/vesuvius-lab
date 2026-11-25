@@ -87,6 +87,55 @@ def compare(first: np.ndarray, second: np.ndarray) -> dict[str, Any]:
     }
 
 
+def verified_values(
+    image: Image.Image, coordinates: np.ndarray, archived: np.ndarray, description: str
+) -> np.ndarray:
+    values = image_values(image, coordinates)
+    if values.shape != archived.shape:
+        raise ValueError(f"archived score shape mismatch: {description}")
+    different = np.count_nonzero(values != archived)
+    if different:
+        raise ValueError(
+            f"source JPEG and archived score differ at {different} sites: {description}"
+        )
+    return values
+
+
+def labeled_pair(
+    config: dict[str, Any], data: Any, images: dict[str, Image.Image]
+) -> dict[str, Any]:
+    """Check the same two detectors on independently acquired scans of a labeled passage."""
+    common, supervised, truth = (data[k] for k in ("common", "supervised", "truth"))
+    if common.ndim != 1 or not all(
+        a.shape == common.shape and a.dtype == bool for a in (common, supervised, truth)
+    ):
+        raise ValueError("invalid labeled-pair masks")
+    scores = []
+    for scan in config["scans"]:
+        coordinates = data[scan["uv"]][common] * scan["jpeg_pixels_per_mesh_node"]
+        scores.append(
+            verified_values(
+                images[scan["image"]], coordinates, data[scan["score"]][common], scan["image"]
+            )
+        )
+    if len(scores) != 2 or not common.any():
+        raise ValueError("the labeled control needs two scans with common coverage")
+    comparison = compare(*scores)
+    ink, labeled = truth[common], supervised[common]
+    thresholds = comparison["top_one_percent"]["thresholds"]
+    a, b = scores
+    high_a, high_b = thresholds
+    shared = (a >= high_a) & (b >= high_b)
+    return {
+        **comparison,
+        "supervised_sites": int(labeled.sum()),
+        "supervised_ink": int(np.count_nonzero(labeled & ink)),
+        "supervised_auc": [roc_auc(s[labeled], ink[labeled]) for s in scores],
+        "shared_top_percentile_labeled_ink": int(np.count_nonzero(shared & labeled & ink)),
+        "shared_strictly_above_both_cutoffs": int(np.count_nonzero((a > high_a) & (b > high_b))),
+    }
+
+
 def replay(manifest: Path, data_root: Path) -> dict[str, Any]:
     spec = json.loads(manifest.read_text(encoding="utf-8"))
     evidence = data_root / spec["evidence_directory"]
@@ -123,18 +172,20 @@ def replay(manifest: Path, data_root: Path) -> dict[str, Any]:
                 if uv.shape != (np.count_nonzero(footprint), 2) or archived.shape != common.shape:
                     raise ValueError(f"coordinate or score shape mismatch: {region['name']}")
                 yx = uv[common[footprint]] * scan["jpeg_pixels_per_mesh_node"]
-                values = image_values(images[scan["image"]], yx)
-                different = np.count_nonzero(values != archived[common])
-                if different:
-                    raise ValueError(
-                        f"source JPEG and archived score differ at {different} sites: "
-                        f"{region['name']}, image {scan['image']}"
-                    )
-                measured.append(values)
+                measured.append(
+                    verified_values(images[scan["image"]], yx, archived[common], region["name"])
+                )
             if len(measured) != 2:
                 raise ValueError("each replay region needs two scans")
             regions[region["name"]] = compare(*measured)
-    return {"body_control_sites": len(known), "body_control_auc": body_auc, "regions": regions}
+        result = {
+            "body_control_sites": len(known),
+            "body_control_auc": body_auc,
+            "regions": regions,
+        }
+        if control_pair := spec.get("labeled_pair"):
+            result["labeled_pair"] = labeled_pair(control_pair, files[control_pair["file"]], images)
+    return result
 
 
 def main() -> None:
