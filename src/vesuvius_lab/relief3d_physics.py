@@ -1,26 +1,43 @@
 """First-principles CT physics, single-pass geometric augmentation, and audit harnesses for Relief3D.
 
-Pure NumPy/SciPy (zero PyTorch dependency so CPU tests run cleanly without CUDA wheels on C:).
+Pure NumPy/SciPy + cryptography (zero PyTorch dependency so CPU tests run cleanly without CUDA wheels on C:).
 Implements the physics and experimental safeguards reconciled from:
 - Direct PHerc0139 w040 CT micro-physics (even AUC 0.607 & odd roughness AUC 0.591, 16x filter-scale spread).
-- Astra's Phase 1 quarantine & synthetic counterexample audit (PHerc0841/1447/prize exclusion, IAAFT).
+- Astra's Phase 1 signed quarantine audit (Ed25519 pinned key + ledger/release digest, strict boolean validation,
+  positive exact asset/stage admission, all-29 w040 exclusions, PHerc0841/1447/prize exclusion, IAAFT).
 - Soul's (GPT-6 Pro) first-principles review (single-pass sampling, filter-specific noise floors,
   dual-face transformation consistency, neighboring-wrap ablation, context-intervention audit).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from scipy import ndimage
 
 from . import prizes
 
 _SCROLL_RE = re.compile(r"pherc[\s._-]*(paris[\s._-]*)?0*(\d+)([a-z]\d?)?(?![a-z0-9])", re.IGNORECASE)
+
+# Independently pinned Ed25519 audit public key and signed Phase 1 release digests (Astra 2026-11-25).
+PINNED_AUDIT_PUBLIC_KEY_PEM: bytes = (
+    b"-----BEGIN PUBLIC KEY-----\n"
+    b"MCowBQYDK2VwAyEAoNgojoh8RRYMfDXiNTX7FgoMB8RaBjM6Bd4PqXYoNVM=\n"
+    b"-----END PUBLIC KEY-----\n"
+)
+PINNED_AUDIT_KEY_SPKI_SHA256: str = "acef6000289d2986c6063ee0b8d37618da5b0d0997317151310c471c9f0852fa"
+PINNED_AUDIT_LEDGER_SHA256: str = "c155823c93c9a010a805ce1ad5c15a8dcc53ed574e647af42e69c288636703f3"
+PINNED_AUDIT_RELEASE_SUMS_SHA256: str = "93e3762bbc95b34eaf73f35125b765c21025e3c1c24b15fd6b6a0be3f7476afd"
 
 # Scrolls that may NEVER enter Relief3D training (Stage A or Stage B).
 PERMANENTLY_PROTECTED_SCROLLS: frozenset[str] = frozenset(
@@ -40,16 +57,65 @@ PERMANENTLY_PROTECTED_SCROLLS: frozenset[str] = frozenset(
 
 # Whole physical scrolls held out during Stage A ablations (only eligible in separately versioned Stage B refit).
 STAGE_A_DEV_HOLDOUT_SCROLLS: frozenset[str] = frozenset({"PHerc0009B", "PHerc0814"})
-STAGE_A_STRESS_SEGMENTS: frozenset[tuple[str, str]] = frozenset({("139", "w040"), ("139", "20250831000000")})
+
+# Signed Stage A w040 exclusion set on PHerc0139 (w040 stress mesh + all 13 neighboring meshes <= 60 native vox,
+# covering all 29 signed w040 exclusion rows across AWS [10], Reader v2 [9], and official HF ink_9um [10]).
+STAGE_A_W040_EXCLUDED_PHERC0139_MESHES: frozenset[str] = frozenset(
+    {
+        "20250831000000-w040_2025083102",  # 0.00 vox (stress mesh)
+        "20260108000000-w041_2026010816",  # 0.49 vox
+        "20260302000000-w039_2026030210",  # 1.33 vox
+        "20260206000000-w042_2026020613",  # 2.51 vox
+        "20260112000000-w043_2026011217",  # 3.81 vox
+        "20260115000000-w044_2026011522",  # 10.98 vox
+        "20260317000000-w035_2026031718",  # 23.06 vox
+        "20260126000000-w045_2026012619",  # 26.70 vox
+        "20260219000001-w048_2026021912",  # 27.49 vox
+        "20260219000000-w033_2026021913",  # 32.52 vox
+        "20260302000001-w050_2026030220",  # 39.43 vox
+        "20260203000000-w032_2026020303",  # 43.81 vox
+        "20260130000000-w031_2026013019",  # 51.12 vox
+        "20260227000000-w052_2026022705",  # 53.65 vox
+    }
+)
+STAGE_A_W040_EXCLUDED_PHERC0139_SEGMENT_IDS: frozenset[str] = frozenset(
+    m.split("-", 1)[0] for m in STAGE_A_W040_EXCLUDED_PHERC0139_MESHES
+)
+# Known HF ink/ & ink_9um aliases that map to excluded <= 60 vox PHerc0139 meshes (w045 -> w029_202601261946,
+# w031 -> w030_202601301912). Note: bare w029/w030 are NOT blanket-blocked because 20250108000004-w029 (72.95 vox)
+# and 20250108000005-w030 (60.85 vox) are distinct meshes; those still require positive signed-ledger admission.
+STAGE_A_W040_EXCLUDED_PHERC0139_ALIASES: frozenset[str] = frozenset(
+    {
+        "w029_202601261946",
+        "pherc0139-w029",
+        "w030_202601301912",
+    }
+)
+_STAGE_A_W040_WRAP_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])w0*(?:31|32|33|35|39|40|41|42|43|44|45|48|50|52)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
 
 
 class TrainingGuardError(ValueError):
-    """Raised when a protected, sealed, or Stage-A held-out scroll attempts to enter training."""
+    """Raised when a protected, sealed, unadmitted, tampered, or Stage-A excluded asset attempts to enter training."""
+
+
+def require_strict_bool(value: Any, *, field_name: str) -> bool:
+    """Require an exact Python bool (rejects strings like 'false', ints like 1/0, None)."""
+    if type(value) is not bool:
+        raise TrainingGuardError(
+            f"Field {field_name!r} must be an exact JSON boolean (True/False), "
+            f"got {type(value).__name__}: {value!r}"
+        )
+    return value
 
 
 def normalize_scroll_key(name: str) -> str:
     """Canonical scroll key without zero-padding or punctuation: PHerc0841 -> '841'."""
-    match = _SCROLL_RE.search(str(name))
+    if not isinstance(name, str) or not name.strip():
+        raise TrainingGuardError(f"Unrecognized scroll identifier (default deny): {name!r}")
+    match = _SCROLL_RE.search(name)
     if match is None:
         raise TrainingGuardError(f"Unrecognized scroll identifier (default deny): {name!r}")
     prefix = "PARIS" if match.group(1) else ""
@@ -61,13 +127,33 @@ _PROTECTED_KEYS: frozenset[str] = frozenset(normalize_scroll_key(s) for s in PER
 _STAGE_A_DEV_KEYS: frozenset[str] = frozenset(normalize_scroll_key(s) for s in STAGE_A_DEV_HOLDOUT_SCROLLS)
 
 
+def is_stage_a_w040_excluded_pherc0139_segment(segment: str) -> bool:
+    """Return True if ``segment`` identifies PHerc0139 w040 or any of its 13 signed <= 60 vox neighbors."""
+    seg_low = str(segment).strip().lower()
+    if not seg_low:
+        return True
+    if seg_low in {m.lower() for m in STAGE_A_W040_EXCLUDED_PHERC0139_MESHES}:
+        return True
+    for seg_id in STAGE_A_W040_EXCLUDED_PHERC0139_SEGMENT_IDS:
+        if seg_id in seg_low:
+            return True
+    for alias in STAGE_A_W040_EXCLUDED_PHERC0139_ALIASES:
+        if alias in seg_low:
+            return True
+    return _STAGE_A_W040_WRAP_TOKEN_RE.search(seg_low) is not None
+
+
 def assert_scroll_allowed_for_training(
     scroll: str,
     *,
     stage: str = "A",
     segment: str | None = None,
 ) -> None:
-    """Enforce zero-leakage quarantine before any training sample or preprocessing fit."""
+    """Enforce zero-leakage deny rules (protected scrolls, Stage A dev holdouts, all 29 w040 exclusions).
+
+    Note: passing this deny check NEVER admits a real asset by itself; real data loading and fitted
+    transforms MUST also pass positive exact-asset admission via ``assert_asset_admitted``.
+    """
     if stage not in ("A", "B"):
         raise TrainingGuardError(f"stage must be 'A' or 'B', got {stage!r}")
     key = normalize_scroll_key(scroll)
@@ -80,13 +166,295 @@ def assert_scroll_allowed_for_training(
             raise TrainingGuardError(
                 f"Scroll {scroll!r} is a Stage A held-out dev scroll; excluded from training and transfer fitting."
             )
-        if segment is not None:
-            seg_low = str(segment).lower()
-            for s_key, marker in STAGE_A_STRESS_SEGMENTS:
-                if key == s_key and marker in seg_low:
-                    raise TrainingGuardError(
-                        f"Segment {segment!r} on {scroll!r} is reserved for w040 stress diagnostics in Stage A."
-                    )
+        if key == "139":
+            if segment is None or not str(segment).strip():
+                raise TrainingGuardError(
+                    "PHerc0139 requires an explicit segment/mesh identifier in Stage A (w040 buffer enforcement)."
+                )
+            if is_stage_a_w040_excluded_pherc0139_segment(segment):
+                raise TrainingGuardError(
+                    f"Segment {segment!r} on {scroll!r} is excluded under the signed Stage A w040 <= 60 vox buffer."
+                )
+
+
+# ------------------------------------------------------------------------------------------
+# Signed Ed25519 corpus ledger verification & positive exact asset/stage admission
+# ------------------------------------------------------------------------------------------
+
+
+def _ed25519_spki_sha256(public_key: Ed25519PublicKey) -> str:
+    der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return hashlib.sha256(der).hexdigest()
+
+
+def _load_json_strict_bytes(raw: bytes, *, source: str) -> Any:
+    def _reject_constant(token: str) -> Any:
+        raise TrainingGuardError(f"Non-standard JSON constant {token!r} in {source}")
+
+    try:
+        return json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise TrainingGuardError(f"Invalid JSON in {source}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class VerifiedCorpusLedger:
+    """Cryptographically verified corpus ledger receipt produced exclusively by ``verify_signed_corpus_ledger``."""
+
+    ledger_path: Path
+    ledger_sha256: str
+    key_spki_sha256: str
+    release_sums_sha256: str | None
+    verdict: str
+    training_enabled: bool
+    admitted_training_assets: tuple[dict[str, Any], ...]
+    stage_a_excluded_meshes: frozenset[tuple[str, str]]
+    clean_release_blockers: tuple[str, ...]
+
+
+def verify_signed_corpus_ledger(
+    ledger_path: Path | str,
+    *,
+    expected_key_spki_sha256: str = PINNED_AUDIT_KEY_SPKI_SHA256,
+    expected_ledger_sha256: str = PINNED_AUDIT_LEDGER_SHA256,
+    expected_release_sums_sha256: str | None = PINNED_AUDIT_RELEASE_SUMS_SHA256,
+    public_key_pem: bytes | None = None,
+    require_release_manifest: bool = True,
+) -> VerifiedCorpusLedger:
+    """Verify Ed25519 signatures, independently pinned key/ledger/release digests, and strict boolean fields."""
+    req_manifest = require_strict_bool(require_release_manifest, field_name="require_release_manifest")
+    path = Path(ledger_path)
+    if not path.is_file():
+        raise TrainingGuardError(f"Signed corpus ledger not found: {path}")
+    sig_path = Path(f"{path}.sig")
+    if not sig_path.is_file():
+        raise TrainingGuardError(f"Detached Ed25519 ledger signature missing: {sig_path}")
+
+    key_bytes = PINNED_AUDIT_PUBLIC_KEY_PEM if public_key_pem is None else bytes(public_key_pem)
+    try:
+        pub = serialization.load_pem_public_key(key_bytes)
+    except Exception as exc:
+        raise TrainingGuardError(f"Failed to parse pinned Ed25519 public key: {exc}") from exc
+    if not isinstance(pub, Ed25519PublicKey):
+        raise TrainingGuardError("Pinned audit public key must be Ed25519.")
+
+    spki_sha = _ed25519_spki_sha256(pub)
+    if not isinstance(expected_key_spki_sha256, str) or spki_sha != expected_key_spki_sha256.strip().lower():
+        raise TrainingGuardError(
+            f"Ed25519 public key SPKI SHA-256 mismatch: got {spki_sha}, expected {expected_key_spki_sha256!r}"
+        )
+
+    # If a sibling AUDIT_PUBLIC_KEY.pem exists, confirm it also matches the independently pinned key.
+    sibling_key = path.parent / "AUDIT_PUBLIC_KEY.pem"
+    if sibling_key.is_file():
+        try:
+            sib_pub = serialization.load_pem_public_key(sibling_key.read_bytes())
+        except Exception as exc:
+            raise TrainingGuardError(f"Invalid sibling AUDIT_PUBLIC_KEY.pem: {exc}") from exc
+        if not isinstance(sib_pub, Ed25519PublicKey) or _ed25519_spki_sha256(sib_pub) != spki_sha:
+            raise TrainingGuardError("Sibling AUDIT_PUBLIC_KEY.pem does not match independently pinned Ed25519 key.")
+
+    ledger_bytes = path.read_bytes()
+    ledger_sha = hashlib.sha256(ledger_bytes).hexdigest()
+    if not isinstance(expected_ledger_sha256, str) or ledger_sha != expected_ledger_sha256.strip().lower():
+        raise TrainingGuardError(
+            f"Ledger SHA-256 mismatch: got {ledger_sha}, expected {expected_ledger_sha256!r}"
+        )
+
+    sig_bytes = sig_path.read_bytes()
+    if len(sig_bytes) != 64:
+        raise TrainingGuardError(f"Ed25519 signature must be 64 bytes, got {len(sig_bytes)}")
+    try:
+        pub.verify(sig_bytes, ledger_bytes)
+    except InvalidSignature as exc:
+        raise TrainingGuardError(f"Invalid Ed25519 signature for {path.name}") from exc
+
+    sums_sha: str | None = None
+    if req_manifest:
+        if not isinstance(expected_release_sums_sha256, str) or len(expected_release_sums_sha256.strip()) != 64:
+            raise TrainingGuardError("Pinned release SHA256SUMS digest is required when require_release_manifest=True.")
+        sums_path = path.parent / "SHA256SUMS"
+        sums_sig_path = path.parent / "SHA256SUMS.sig"
+        if not sums_path.is_file() or not sums_sig_path.is_file():
+            raise TrainingGuardError(f"Signed release manifest SHA256SUMS(.sig) missing beside {path}")
+        sums_bytes = sums_path.read_bytes()
+        sums_sha = hashlib.sha256(sums_bytes).hexdigest()
+        if sums_sha != expected_release_sums_sha256.strip().lower():
+            raise TrainingGuardError(
+                f"Release SHA256SUMS digest mismatch: got {sums_sha}, expected {expected_release_sums_sha256!r}"
+            )
+        sums_sig_bytes = sums_sig_path.read_bytes()
+        if len(sums_sig_bytes) != 64:
+            raise TrainingGuardError(f"SHA256SUMS.sig must be 64 bytes, got {len(sums_sig_bytes)}")
+        try:
+            pub.verify(sums_sig_bytes, sums_bytes)
+        except InvalidSignature as exc:
+            raise TrainingGuardError("Invalid Ed25519 signature for release SHA256SUMS") from exc
+        indexed_ledger_digest = None
+        for line in sums_bytes.decode("utf-8").splitlines():
+            m = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+            if m and m.group(2) == path.name:
+                indexed_ledger_digest = m.group(1)
+                break
+        if indexed_ledger_digest != ledger_sha:
+            raise TrainingGuardError(
+                f"Release SHA256SUMS does not certify {path.name} with verified ledger digest {ledger_sha}"
+            )
+
+    data = _load_json_strict_bytes(ledger_bytes, source=str(path))
+    if not isinstance(data, dict):
+        raise TrainingGuardError("Signed corpus ledger JSON root must be an object.")
+
+    training_enabled = require_strict_bool(data.get("training_enabled"), field_name="training_enabled")
+    admitted_raw = data.get("admitted_training_assets")
+    if not isinstance(admitted_raw, list):
+        raise TrainingGuardError("Signed corpus ledger must contain list field 'admitted_training_assets'.")
+    if not training_enabled and len(admitted_raw) > 0:
+        raise TrainingGuardError(
+            "Inconsistent signed ledger: training_enabled is False but admitted_training_assets is non-empty."
+        )
+
+    admitted_clean: list[dict[str, Any]] = []
+    for idx, entry in enumerate(admitted_raw):
+        if not isinstance(entry, dict):
+            raise TrainingGuardError(f"admitted_training_assets[{idx}] must be an object.")
+        if "admitted" in entry:
+            admitted_flag = require_strict_bool(entry["admitted"], field_name=f"admitted_training_assets[{idx}].admitted")
+            if not admitted_flag:
+                raise TrainingGuardError(f"admitted_training_assets[{idx}] has admitted=False.")
+        admitted_clean.append(dict(entry))
+
+    # Validate candidate_rows strict booleans and extract all signed Stage A w040 exclusions.
+    stage_a_excluded: set[tuple[str, str]] = set()
+    cand_groups = data.get("candidate_rows")
+    if isinstance(cand_groups, dict):
+        for src_name, rows in cand_groups.items():
+            if not isinstance(rows, list):
+                continue
+            for r_idx, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    continue
+                if "admitted" in row:
+                    require_strict_bool(row["admitted"], field_name=f"candidate_rows.{src_name}[{r_idx}].admitted")
+                if row.get("w040_screen") == "SAMPLED_PAIR_WITHIN_60" or row.get("stage_A_disposition") == "EXCLUDE_W040_BUFFER":
+                    sample_raw = row.get("sample")
+                    if isinstance(sample_raw, str):
+                        skey = normalize_scroll_key(sample_raw)
+                        for id_field in ("mesh", "segment", "label_uri", "surface_key"):
+                            val = row.get(id_field)
+                            if isinstance(val, str) and val.strip():
+                                stage_a_excluded.add((skey, val.strip().lower()))
+
+    blockers_raw = data.get("clean_release_blockers") or []
+    blockers = tuple(str(b) for b in blockers_raw) if isinstance(blockers_raw, list) else ()
+    verdict = str(data.get("verdict", "UNKNOWN"))
+
+    return VerifiedCorpusLedger(
+        ledger_path=path,
+        ledger_sha256=ledger_sha,
+        key_spki_sha256=spki_sha,
+        release_sums_sha256=sums_sha,
+        verdict=verdict,
+        training_enabled=training_enabled,
+        admitted_training_assets=tuple(admitted_clean),
+        stage_a_excluded_meshes=frozenset(stage_a_excluded),
+        clean_release_blockers=blockers,
+    )
+
+
+def assert_asset_admitted(
+    ledger: VerifiedCorpusLedger | None,
+    *,
+    scroll: str,
+    stage: str,
+    asset_id: str,
+    segment: str | None = None,
+    volume: str | None = None,
+    mode: str = "registered",
+) -> dict[str, Any]:
+    """Fail-closed positive asset & stage admission gate for ALL real-data training and fitted transforms.
+
+    Enforces:
+    1. Permanent scroll quarantine, Stage A dev holdouts (PHerc0009B/PHerc0814), and all 29 signed w040 exclusions.
+    2. Verified Ed25519-signed corpus ledger (no raw dict or unverified path).
+    3. Exact ``training_enabled is True`` boolean for BOTH ``registered`` and ``exploratory_ablation`` real runs.
+    4. Exact positive match on (scroll, stage, asset_id[, segment][, volume]) in ``admitted_training_assets``.
+    """
+    if mode not in ("registered", "exploratory_ablation"):
+        raise TrainingGuardError(f"Unsupported real-data admission mode: {mode!r}")
+    if stage not in ("A", "B"):
+        raise TrainingGuardError(f"stage must be 'A' or 'B', got {stage!r}")
+    if not isinstance(asset_id, str) or not asset_id.strip():
+        raise TrainingGuardError("Exact non-empty asset_id is required for positive real-data admission.")
+
+    seg_check = segment if (isinstance(segment, str) and segment.strip()) else asset_id
+    assert_scroll_allowed_for_training(scroll, stage=stage, segment=seg_check)
+    scroll_key = normalize_scroll_key(scroll)
+
+    if not isinstance(ledger, VerifiedCorpusLedger):
+        raise TrainingGuardError(
+            "Positive asset admission requires a VerifiedCorpusLedger verified via verify_signed_corpus_ledger()."
+        )
+    if require_strict_bool(ledger.training_enabled, field_name="training_enabled") is not True:
+        raise TrainingGuardError(
+            f"REFUSED ({mode}): Verified ledger {ledger.ledger_path} has training_enabled=False "
+            f"(verdict={ledger.verdict}, blockers={list(ledger.clean_release_blockers)})."
+        )
+
+    asset_norm = asset_id.strip()
+    seg_norm = segment.strip() if isinstance(segment, str) and segment.strip() else None
+    vol_norm = volume.strip() if isinstance(volume, str) and volume.strip() else None
+
+    if stage == "A":
+        for probe in (asset_norm.lower(), seg_norm.lower() if seg_norm else None):
+            if probe and (scroll_key, probe) in ledger.stage_a_excluded_meshes:
+                raise TrainingGuardError(
+                    f"REFUSED: ({scroll!r}, {probe!r}) is in the signed ledger's Stage A w040 exclusion set."
+                )
+
+    for entry in ledger.admitted_training_assets:
+        entry_admitted = require_strict_bool(entry.get("admitted", True), field_name="admitted_training_assets.admitted")
+        if entry_admitted is not True:
+            continue
+        entry_sample = entry.get("sample") or entry.get("scroll")
+        if not isinstance(entry_sample, str):
+            continue
+        if normalize_scroll_key(entry_sample) != scroll_key:
+            continue
+        stages = entry.get("stages")
+        if not isinstance(stages, (list, tuple)) or stage not in stages:
+            continue
+        allowed_modes = entry.get("allowed_modes", ("registered", "exploratory_ablation"))
+        if not isinstance(allowed_modes, (list, tuple)) or mode not in allowed_modes:
+            continue
+
+        entry_ids = {
+            str(entry[k]).strip()
+            for k in ("asset_id", "mesh", "label_uri")
+            if isinstance(entry.get(k), str) and str(entry[k]).strip()
+        }
+        if asset_norm not in entry_ids:
+            continue
+        if seg_norm is not None:
+            entry_segs = {
+                str(entry[k]).strip()
+                for k in ("mesh", "segment", "asset_id")
+                if isinstance(entry.get(k), str) and str(entry[k]).strip()
+            }
+            if entry_segs and seg_norm not in entry_segs:
+                continue
+        entry_vol = entry.get("volume")
+        if isinstance(entry_vol, str) and entry_vol.strip():
+            entry_uri = str(entry.get("label_uri") or "").strip()
+            if asset_norm != entry_uri and vol_norm != entry_vol.strip():
+                continue
+        return dict(entry)
+
+    raise TrainingGuardError(
+        f"REFUSED ({mode}): Asset scroll={scroll!r}, stage={stage!r}, asset_id={asset_id!r}, "
+        f"segment={segment!r}, volume={volume!r} is NOT positively admitted in verified ledger "
+        f"{ledger.ledger_path} (sha256={ledger.ledger_sha256[:12]})."
+    )
 
 
 # ------------------------------------------------------------------------------------------
@@ -217,13 +585,9 @@ def smooth_z_drift_field(
         grid = np.asarray(z_warp_grid, dtype=np.float32)
         if grid.ndim != 2 or min(grid.shape) < 2:
             raise ValueError(f"z_warp_grid must be 2D with shape >= (2, 2), got {grid.shape}")
-        zoom_y = (h - 1) / float(grid.shape[0] - 1) if h > 1 else 1.0
-        zoom_x = (w - 1) / float(grid.shape[1] - 1) if w > 1 else 1.0
-        # Evaluate smooth bicubic surface over [0, gh-1] x [0, gw-1]
         gy = np.linspace(0.0, grid.shape[0] - 1, h, dtype=np.float32)
         gx = np.linspace(0.0, grid.shape[1] - 1, w, dtype=np.float32)
         yy, xx = np.meshgrid(gy, gx, indexing="ij")
-        del zoom_y, zoom_x
         field = field + ndimage.map_coordinates(grid, [yy, xx], order=3, mode="nearest").astype(np.float32)
     return field
 
@@ -547,4 +911,3 @@ def conservative_context_clearance(
             "registration_uncertainty": round(float(registration_uncertainty_vox), 3),
         },
     }
-
