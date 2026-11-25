@@ -1,5 +1,7 @@
 # AGENTS.md — Operating Contract (`vesuvius-lab`)
 
+Our mission is to decipher every Herculaneum scroll and share reliable readings openly, so people everywhere can study the texts and use the recovered knowledge to benefit humanity. Show the evidence for each reading and mark uncertain letters.
+
 Simplicity is king. Keep this repository clean, modular, and verification-first.
 
 ## 1. Storage & Hardware Rules (Non-Negotiable)
