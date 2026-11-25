@@ -1,0 +1,134 @@
+{
+ "pack_id": "reader_pack_v2",
+ "rule_version": 1,
+ "created_utc": "2026-11-25",
+ "standing": "Exploratory. Plan of record step 4b and Tier 5 of the Phase 1 charter. This file is the rule only: it names no source, no panel and no reader. It is NOT frozen. It is written for Astra's pre-freeze audit; when the audit clears it, FREEZE.json is written beside it once (scripts/reader_pack_v2.py freeze), and a pack can be issued only on a frozen rule. A frozen rule is not edited: it is superseded by a new rule folder. Qualifying readers decides nothing about prizes.",
+ "why_v1_was_replaced": {
+  "rp1_audit": "D:/vesuvius_data/outputs/rp1-20261124-codex-audit/AUDIT.md: a made-up reader scoring each ZIP by mean gray passed both canaries and qualified in both reader slots (p = 0.035); mean gray, the share of bright pixels and PNG file length each ordered 7 of 8 forward/reversed pairs; the canary answer was not bound to the review answer; a per-window table committed with the result gave away every panel's class.",
+  "falsification_attack": "D:/vesuvius_data/outputs/codex-reader-control-falsification-20261124/results.json: a scorer giving 1 to every forward panel and 0 to every control passes the v1 sign test over 20 pairs at p = 9.5e-7 with no call at all; the standard deviation over 32 x 32 blocks of the share of pixels at gray 128 or above separates histogram-matched controls from their forward panels in 8 of 8 phase-scrambled pairs and 4 of 4 depth-reversed pairs; the third absolute moment of the Laplacian of those controls is 12 to 100 times that of the forward panel.",
+  "consequence": "No rule that ranks panels against controls survives: some image statistic always tells a control from the panel it was made from. Qualification therefore rests on reading keyed letters, and controls only bound the false-call rate."
+ },
+ "panel_px": 1024,
+ "pixel_size_um": 9.366,
+ "scale_tolerance": 0.005,
+ "scale_note": "As v1: a source within 0.5% of 9.366 um per pixel is used as it is; any other is resampled with a box filter, and a pixel counts as shown only where every source pixel under it was.",
+ "display": {
+  "low": 0.0,
+  "high": 1.0,
+  "background_gray": 64
+ },
+ "display_note": "As v1: one linear mapping of probability 0..1 to gray 0..255 for every panel, gray 64 where nothing is shown, panels in the orientation of their source raster. Every panel of an issue comes from one detector, named in the issue.",
+ "bundle": {
+  "review_png_compress_level": 0,
+  "context_png_compress_level": 6,
+  "note": "Bundles are blind_review bundles with the pinned README, unchanged, so verdicts validate with the existing validator. The canary and review PNGs are stored uncompressed, so every panel of a bundle has the same file length and file length says nothing. Context panels are 4271 pixels square and are compressed; they qualify nobody."
+ },
+ "selection": {
+  "lattice_px": 128,
+  "min_keyed_glyphs": 3,
+  "min_shown_fraction": 0.9,
+  "max_windows_per_source": 6,
+  "min_pairs": 20,
+  "max_pairs": 24,
+  "surface": "A qualifying source pins the mesh of its raster and is shown exactly where all four nodes of a mesh cell are valid. Detectors write output off the surface wherever a tile reaches; that output is not papyrus and is never shown.",
+  "windows": "Panel squares with corners on the lattice. A square scores the certain keyed letters of the groups wholly inside it minus those of the groups its border cuts, needs min_keyed_glyphs whole, and must lie on the surface over min_shown_fraction of its area. Squares are taken greedily by score and may not overlap one taken before; among equal scores the square that best centres the letters it frames wins, then the smaller row, then column. No render's content plays a part.",
+  "across_sources": "Each qualifying source offers up to max_windows_per_source windows in its own rank order. Windows are taken one per source in turn, in the order the issue lists its sources, until max_pairs are taken. Fewer than min_pairs is refused.",
+  "census_2026_11_25": "D:/vesuvius_data/outputs/reader-pack-v2-window-census-20261125/window_census.json, counted with the v1 rule on labelled ink (20,000 px of whole strokes per square), before glyph keys existed: PHerc0139 gives at most 4, 3, 10, 3 and 3 squares on w035, w039, w040, w041 and w044 (23, an upper bound: four of the five meshes were not cached, so nothing was taken off the surface). With glyph keys the counts will differ and must be redone before an issue is drawn."
+ },
+ "glyph_keys": {
+  "what": "A qualifying or fitted-surface source pins a glyph key by SHA-256: its letters as words or runs with a box each on the grid of the source's renders, and optionally which letters are certain. A letter the key does not call certain is never counted, for or against a reader.",
+  "who": "Where a transcription has been published or announced (a prize announcement, an edition), the key is that transcription with its citation, registered to the raster. Where only ink labels exist, two keyholders transcribe the label mask independently, never a detector render, and the key keeps only the letters on which both agree. Keyholders are unblinded sessions and are never readers.",
+  "custody": "A glyph key says what the positives are. It lives under the data root and never enters git before the issue is closed for every reader. Only its SHA-256 is public, in the issue's sources file.",
+  "status": "No glyph key exists yet. Until keys are made no issue can be drawn; this is the first thing an issue needs."
+ },
+ "controls": {
+  "scramble": {
+   "tile_px": 128,
+   "min_movable_tiles": 48,
+   "note": "The forward panel is cut into 128-pixel tiles (1.2 mm; a letter is 3 to 4 mm). Every tile wholly on the surface goes to the place of another, turned or mirrored at random, along one cycle through all of them. The same strokes and the same gray values remain; no letter does. A 128-pixel tile is four 32-pixel blocks on a side, so the shuffle also leaves Codex's block statistic exactly unchanged."
+  },
+  "reversed_matched": "The depth-reversed render of the same window, given the forward panel's gray values in its own rank order (ties broken by seeded noise). Nothing written, the forward panel's brightness. Codex measured that such a panel is far grainier than the forward one: it is an easy negative, and it bounds false calls on bright speckle, not on plausible strokes. The shuffled forward panel is the harder negative.",
+  "reversed_matched_scrambled": "The reversed_matched panel under the same shuffle as the forward panel: the shuffle with nothing to destroy.",
+  "one_histogram": "The four panels of a window hold exactly the same gray values. The builder checks it and refuses otherwise.",
+  "seeds": "Every random choice is seeded from the issue's digest and the window's name, so anyone holding the pinned sources reproduces every control pixel for pixel."
+ },
+ "context": {
+  "side_mm": 40.0,
+  "note": "Proposed windows of a search are shown as 40 mm squares at the pack's pixel size, in their own ZIP, and qualify nobody. Derivation: on the awarded PHerc0846B surface upstream's 19.92 mm windows enclosed none of the five published letter groups whole, 30 mm views enclosed three, 40 mm views all five; the longest group is 22.5 mm (D:/vesuvius_data/outputs/pherc0846b-prize-reading-control-20261124/REPORT.md)."
+ },
+ "canary": {
+  "text_panels": 3,
+  "blank_panels": 3,
+  "seed": 20261125,
+  "min_glyphs_read": 6,
+  "note": "Each reader gets its own canary: three panels of two lines of four drawn Greek capitals, those three panels shuffled, and three blank-looking panels. A reader passes when it calls every text panel, reads at least 6 of its 8 letters with boxes on them, and calls no shuffled and no blank panel. A text panel and its shuffle hold the same gray values, so a reader that follows brightness fails here already."
+ },
+ "readers": {
+  "min_qualified": 2,
+  "min_families": 2,
+  "note": "The format is qualified when at least two readers qualify and they come from at least two model families. A family is declared when the reader's canary answer is recorded and cannot be changed afterwards. Readers are fresh isolated sessions that see only their own folder; no working session is ever a reader."
+ },
+ "custody": {
+  "staged_release": "A reader folder starts with that reader's own canary ZIP and a brief naming its reader id, nothing else. The review ZIP is handed over only after that reader's canary answer has been recorded and has passed. A canary is answered once; a slot whose canary failed stays closed.",
+  "binding": "The reader id issued in the brief must come back as the reviewer of the canary answer and of every later verdict. The canary answer is stored when it is recorded, and its hash is checked again at scoring.",
+  "key": "The key is read in full only by the scorer, and only when every released reader has answered. Recording a canary answer reads that canary's own panels and no review panel.",
+  "git": "An issued pack and a scored result are refused inside a git work tree. Nothing derived from a key (a key, a scored result, a glyph key, any table of scores) goes into the repository before CLOSED.json names every reader of the issue; tests/test_reader_pack_v2.py checks the repository for it."
+ },
+ "scoring": {
+  "called_score_min": 3,
+  "max_p": 0.05,
+  "reading": {
+   "min_letters": 3,
+   "min_key_share": 0.6,
+   "min_reading_share": 0.6,
+   "length_class_edges": [
+    5,
+    7,
+    10
+   ],
+   "min_windows_read": 5,
+   "min_glyphs_read": 10,
+   "min_key_cover": 0.5,
+   "min_box_precision": 0.2,
+   "permutations": 20000
+  },
+  "false_calls": {
+   "max_rate": 0.0
+  },
+  "call": "Only a score of 3 is a call. In v1 a score of 2 went to 19 of 20 readings of forward known writing, to 4 of 18 depth-reversed controls and to 6 of 10 readings of an unread scroll, and followed brightness; a score of 3 went to 7 of 20 readings of forward known writing and to none of the 28 others.",
+  "how_a_reader_writes_letters": "The verdict format is unchanged. For every panel scored 3 the reader writes the letters it can identify in that panel's notes, one line of writing per line, each starting with READ:. Greek capitals; a Latin letter typed for the capital of the same shape counts as it; every form of sigma is one letter; marks are ignored. The convention is given in the reader brief, outside the ZIP, because the bundle README is pinned by sealed stages.",
+  "reading_gate": "Over the forward panels. A window is answered when it is called and localized: the reader's boxes cover at least min_key_cover of the keyed boxes, and at least min_box_precision of what the reader boxed lies on keyed boxes. An answered window is read when the letters common, in order, to what the reader wrote and the window's certain keyed letters number at least min_letters, at least min_key_share of the key, and at least min_reading_share of what the reader wrote; those common letters are then the letters read, otherwise none are. The gate needs min_windows_read windows read, min_glyphs_read letters read in them, and a re-pairing test at max_p: the keys of all forward windows are re-paired within their length class (under 5 letters, 5 to 6, 7 to 9, 10 or more; every re-pairing when there are at most 5,040, otherwise 20,000 seeded ones), and p is the share of re-pairings under which the reader's answers read at least as many letters as with the windows' own keys.",
+  "false_call_gate": "Counted by window. The three controls of a window are made from the same two renders, so they are not three independent trials: a window with any control called is one false call. The gate allows floor(max_rate x windows) such windows, which at max_rate = 0 is none.",
+  "qualified_when": "A reader is qualified when it passes its canary, the reading gate and the false-call gate.",
+  "reported_not_gated": "Per reader, for the record: how many windows had the forward panel called and no control called (with its sign test), whether scrambling cost the forward panel more score than the reversed one, letters read per scroll with whether the detector trained on that scroll, letters read through fitted pieces, and every called context panel."
+ },
+ "derivations": {
+  "made_up_readers": "Before a pack is issued the builder plays readers that cannot read through this whole rule and refuses to issue if one qualifies. One per image statistic and direction (mean gray, share of bright pixels, PNG length, the 32-pixel block statistic, the third absolute Laplacian moment, seam energy along the shuffle's lattice, largest bright component, number of bright components), scoring by quartile and writing the pack's most common keyed letters on everything it calls; the scorer that gives 1 to every forward panel and 0 to every control; one that calls everything and one that calls nothing. And two that call exactly the forward panels, as a perfect caller would, and write without reading: the pack's likeliest letters at each window's own length, and the letters of another window of the same length class. Each is handed boxes exactly on the keyed letters.",
+  "what_the_reading_gate_is_proof_against": "A reader that writes one string everywhere reads its own windows no better than re-paired ones: p is exactly 1 when it answers every window, and stays large when it answers some (0.67 for the brightness-led reader on the synthetic pack of the tests). A reader that writes many likely letters fails min_reading_share: letters it wrote that are not in the key cost it the window. A reader that writes plausible Greek of the right length, knowing how much is written but not what, is the re-pairing test's own null hypothesis: the keys it is compared with under re-pairing are real writing of the same length class. tests/test_reader_pack_v2.py simulates that reader on 300 packs of 20 windows, keys of 3 to 8 letters drawn at Greek letter frequencies and answers of the same length drawn the same way: it qualified on none, read 27 of the 6,000 windows by chance (0.45%), and never more than one window of a pack. The simulated keys are independent letters, not Greek words; chance agreement between a fluent guess and a real word (a guessed KAI on a window that reads KAI) is higher, and is what the re-pairing test is for.",
+  "re_pairing_floor": "The smallest p the re-pairing test can give is 1 over the number of re-pairings there are: the product, over length classes, of the factorial of the number of forward windows in the class. Twenty windows in classes of 8, 6, 4 and 2 give over a billion; a pack whose windows all differ in length class has one, and nobody can pass it. The plan command prints the number for the pack at hand before it is issued.",
+  "ten_letters": "min_glyphs_read = 10 is the First Letters criterion's own number: a reader that cannot name ten keyed letters across a whole pack of known writing cannot support a reading of ten letters on an unread scroll.",
+  "shares": "min_key_share = min_reading_share = 0.6 with min_letters = 3. In the simulation above one window in about 220 is read by chance, so one read window is unremarkable and five are not. The shares have no measurement on real readers behind them: whether an honest reader of a worn render gets 60% of a window's letters is not known.",
+  "false_calls": {
+   "windows": 20,
+   "windows_with_a_called_control_allowed": 0,
+   "false_call_rate_upper_95_with_none": 0.1391,
+   "false_call_rate_upper_95_with_one": 0.2161,
+   "note": "One-sided 95% Clopper-Pearson bounds on the rate of windows in which a qualified reader calls something with nothing written. Twenty windows with no false call bound that rate at 13.9%, and no reader can do better on twenty windows; 24 windows give 11.7%. Sixty control panels are not sixty trials (Astra, phase1_corpus_and_bench_audit/REPORT.md). This is why a call on an unread scroll stays a lead: the pack cannot show a false-call rate below about one window in eight. In v1 no reader scored 3 on any of 28 panels without forward known writing."
+  },
+  "reference": "What real readers score on this rule is not known: no reader has been asked to write letters. v1 readers called 7 of 20 forward readings on four of ten windows; whether those calls came with letters that match a key is the first thing a pack will show. If no reader passes the reading gate the format is not qualified, and no unread scroll is read blind on it."
+ },
+ "forbidden_scrolls": [
+  "PHerc1447",
+  "PHerc0841"
+ ],
+ "forbidden_note": "PHerc1447 is sealed. PHerc0841 is the held-out quantitative scroll, reserved for one scored evaluation after training (Astra and Neon, 2026-11-24); v1 showed its renders to readers, v2 does not. Beyond this list the builder refuses every scroll still eligible for First Letters (prizes.FIRST_LETTERS_ELIGIBLE_VOLUMES): nothing from an unread scroll goes into a qualification pack, whatever class it is filed under.",
+ "open_for_the_pre_freeze_audit": [
+  "No glyph key exists, so the rule has run end to end only on the synthetic fixture of tests/test_reader_pack_v2.py. Whether two keyholders agree on enough letters of the labelled windows is not known.",
+  "min_key_cover = 0.5 and min_box_precision = 0.2 have no measurement behind them. The v1 readers' boxes on rp1-20261124 could be scored against label boxes to place them; that has not been done. Two earlier localization gates in this project (Stage 1 v2 and v4) failed honest readers.",
+  "A reader sees 80 to 96 review panels of 1024 pixels in one ZIP, three and a half times v1. Whether a model session reads that many with care is untested.",
+  "The reversed_matched control is trivially told from a forward panel by its grain. It still counts toward the false-call bound. A natural-looking panel with nothing written, at window scale and at a forward panel's brightness, does not exist in any labelled segment. The rule does not claim its controls are indistinguishable from forward panels and does not need them to be: no made-up reader can write the right letters in the right windows.",
+  "max_rate = 0 fails a reader on a single called control. Allowing one window in twenty would let a reader qualify with a false-call bound of 21.6%. Zero is the stricter reading of a bounded false-call rate; the audit may prefer the other.",
+  "Every scroll with enough labelled or published writing is one the public detectors trained on, or a First Letters find. Letters read on renders of a trained scroll overstate what a reader will read on an unseen one; the scored result reports letters per scroll with that flag, and the rule does not weight them.",
+  "The rule does not name the detector. An issue does, and every panel of an issue comes from it."
+ ]
+}
