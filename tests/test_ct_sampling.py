@@ -505,7 +505,13 @@ def test_open_s3_volume_http_wires_prefetch_workers_and_validates_zarray(monkeyp
         assert (box[:, :, :8] == 99).all() and not box[:, :, 8:].any()
         st = vol.stats()
         assert st["remote_fetches"] == 2 and st["remote_absent"] == 1 and st["remote_bytes"] == 8**3
-        assert st["remote_chunks_per_sec"] > 0 and st["remote_mb_per_sec"] > 0
+        # Rates are rounded to 0.001. The mock chunk is 512 bytes, so its MB/s reads 0.0 once the
+        # fetch takes a second, as it can with the chunk cache on a slow scratch disk. Check the
+        # rate against the wall time it was computed from, not against the speed of the disk.
+        assert st["remote_chunks_per_sec"] > 0 and st["fetch_wall_seconds"] > 0
+        assert st["remote_mb_per_sec"] == round(8**3 / 1e6 / st["fetch_wall_seconds"], 3)
+    slow = cs._derive_io_rates({**st, "fetch_wall_seconds": 1.1})
+    assert slow["remote_mb_per_sec"] == 0.0 and slow["remote_chunks_per_sec"] == round(2 / 1.1, 3)
 
     with pytest.raises(ValueError, match="prefetch_workers"):
         cs.open_s3_volume(
