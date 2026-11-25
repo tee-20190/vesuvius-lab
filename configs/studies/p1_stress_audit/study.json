@@ -1,0 +1,371 @@
+{
+ "study_id": "p1_stress_audit_v1",
+ "created_utc": "2026-11-25",
+ "status": "EXPLORATORY and DESCRIPTIVE, no registered verdict. P1-01, the perturbation and anti-pareidolia stress harness. Codex's Phase 1 audit holds the registered P1-01 run (D:/vesuvius_data/outputs/phase1_corpus_and_bench_audit/REPORT.md), so this is an exploratory entry point with tests, not a registrable spec. Nothing here is a frozen gate, nothing is frozen, and no GPU run is authorized by this file.",
+ "purpose": "How each detector's read of a flat surface stack changes when the stack is turned, sheared, resampled without turning, moved along depth and read backwards, with every read scored in native coordinates on one common interior support; and what phase-scrambled surrogates of on-sheet windows do to each detector, beside the controls that say whether a quiet read there means anything.",
+ "spec_draft": "D:/vesuvius_data/outputs/phase1_recon_20261124/p1_01_spec_draft.json (Neon, 2026-11-24, DRAFT_PENDING_FABLE_IMPLEMENTATION_AND_ASTRA_FREEZE). Arm ids follow it. See reconciliation_with_p1_01_spec_draft.",
+ "registry": "configs/models/diverse_ensemble_v1.json",
+ "checkpoint_manifest": "configs/benchmarks/cross_scroll_v2/manifest.json",
+ "models": {
+  "argus_v3_ik_clean": {"kind": "unet", "context_px": 384, "input_depth": 17},
+  "reader_v3": {"kind": "unet", "context_px": 384, "input_depth": 17},
+  "hecate_9_6um": {"kind": "hecate", "context_px": 72, "input_depth": 16, "sampling_um": 9.6, "stride": 32, "batch_size": 64},
+  "ink_8um_v8in": {"kind": "v8in", "context_px": 64, "input_depth": 24, "stride": 32, "batch_size": 32},
+  "studio_softloss_20261023": {
+   "kind": "studio", "context_px": 128, "input_depth": 16, "stride": 48, "batch_size": 8,
+   "only_roles": ["label_free_anchor"]
+  },
+  "reference_texture": {
+   "kind": "reference", "context_px": 32, "input_depth": 16,
+   "sigma_fine_px": 1.5, "sigma_coarse_px": 6.0, "threshold_sd": 1.0, "slope": 4.0
+  }
+ },
+ "models_note": "context_px is the detector's tile side in native pixels: 384 for the 3D-stem U-Nets, 64 for v8-in, 128 for the studio network, and for Hecate its 64-px tile at 9.6 um seen from the finest target (72 px at 8.64 um; 66 at 9.362). A pixel is scored only where that square around it is whole in every frame. input_depth is the number of layers a detector reads; it decides which z arms the detector can take, and a loaded checkpoint that reads another number is refused. Strides and batch sizes for v8-in and Hecate are the ones scripts/colab_step2_benchmark.py ran.",
+ "default_models": ["argus_v3_ik_clean", "reader_v3", "hecate_9_6um", "ink_8um_v8in"],
+ "reference_detector": "reference_texture",
+ "reference_detector_note": "Not a detector under test. A shape-blind rule with nothing learned (stress_bench.reference_texture_detector), read on CPU on every target as the positive-sensitivity control of the scramble arm.",
+ "allow_optional_verifiers": false,
+ "allow_optional_verifiers_note": "studio_softloss_20261023 is an optional verifier in the registry. The draft allows it on the label-free anchors only (only_roles). It is left off by default; a run that wants it names it and sets this to true.",
+ "refused_scrolls": {
+  "PHerc1447": "sealed holdout: no inspection, training or evaluation until the final campaign freeze",
+  "PHerc0841": "taken out of every P1-01 diagnostic and Phase 2 decision by the Phase 1 audit of 2026-11-24; kept for one final quantitative evaluation"
+ },
+ "refused_volumes": {
+  "20260319130212": "PHerc1203 2.4 um rescan (higher-resolution prize rescan)",
+  "20260319102732": "PHerc0846A 2.4 um rescan (higher-resolution prize rescan)"
+ },
+ "refusals_note": "The module refuses these whatever this file says (stress_bench.REFUSED_SCROLLS, REFUSED_VOLUMES); a study may add to them and cannot remove one. The draft's other exclusions: HercUeNet is not in the registry and cannot be named here; studio on PHerc0841 is a special case of the PHerc0841 refusal.",
+ "training_exposure": {
+  "rule": "A cell is marked seen, unknown, not_in_its_documented_training_list or untrained. Nothing in this repository can show that a model has not seen a scroll, so no cell is marked unseen and no row of this study is called zero-shot. A model is left off a label-free anchor it has seen.",
+  "sources": [
+   "D:/vesuvius_data/outputs/phase1_corpus_and_bench_audit/REPORT.md and sources/detector-lineage.json (Codex, 2026-11-24)",
+   "configs/benchmarks/cross_scroll_v2/manifest.json, checkpoints[*].training_scrolls and training_ledger",
+   "configs/models/diverse_ensemble_v1.json",
+   "D:/vesuvius_data/outputs/phase1_recon_20261124/p1_01_spec_draft.json, models[*].seen_scrolls_known"
+  ],
+  "same_physical_scroll": [["PHerc0343", "PHerc0343P"]],
+  "models": {
+   "argus_v3_ik_clean": {
+    "seen": ["PHerc0139", "PHerc0814", "PHerc0009B", "PHerc0172", "PHerc0500P2", "PHerc0343P", "PHerc1667", "PHercParis4"],
+    "list_is_documented": true,
+    "basis": "The draft's seen_scrolls_known. Its fine-tune ledger lists PHerc0009B, PHerc0139, PHerc0172, PHerc0500P2 and PHerc0814; it starts from argus_v3, a weight average of four reader_v3 fine-tunes, so it inherits reader_v3's exposure to PHerc0343P, PHerc0009B and PHerc0814 as well."
+   },
+   "reader_v3": {
+    "seen": ["PHerc0139", "PHerc0814", "PHerc0009B", "PHerc0172", "PHerc0500P2", "PHerc0343P", "PHerc1667", "PHercParis4"],
+    "list_is_documented": true,
+    "basis": "reader-v3 train_config.json, direct training groups. The draft's list for this model leaves out PHerc1667 and PHercParis4, which that file and the frozen manifest name; they are kept here."
+   },
+   "ink_8um_v8in": {
+    "seen": ["PHerc0814", "PHerc0009B", "PHerc1667", "PHerc0139", "PHerc0500P2"],
+    "basis": "Codex's audit: it used PHerc0814 for training and PHerc0009B for validation. The registry also names PHerc1667, PHerc0139 and PHerc0500P2, and 'Scroll 1, Scroll 5, fragment', which are not identified here. The draft says audit pending. Anything not listed is unknown."
+   },
+   "hecate_9_6um": {
+    "seen": [],
+    "basis": "Unknown on every scroll: the registry states nothing about its training data and the draft says audit pending."
+   },
+   "studio_softloss_20261023": {
+    "seen": ["PHerc0841", "PHerc0814", "PHerc0009B", "PHerc0211"],
+    "basis": "Codex's audit: it replays PHerc0841, PHerc0814 and PHerc0009B and is the PHerc0211 winner's model, so PHerc0211 is not an anchor for it."
+   },
+   "reference_texture": {"untrained": true, "basis": "A fixed rule. Nothing is learned."}
+  }
+ },
+ "targets": [
+  {
+   "id": "PHerc0009B-20250919125754",
+   "scroll": "PHerc0009B",
+   "role": "development",
+   "pixel_size_um": 8.64,
+   "source": {
+    "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/surface-volumes/8.64um-1.2m-116keV-volume-20250521125136.zarr",
+    "surface_volume_level": "0",
+    "native_shape_yx": [7040, 5700],
+    "depth": 31,
+    "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/ink-labels/2.401um-volume-20250820154339/20260918",
+    "label_level": "2",
+    "label_level_shape_yx": [6340, 5130],
+    "mesh_uri": "s3://vesuvius-challenge-open-data/PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/mesh/20250919125754-on-20250521125136-8.64um.tifxyz"
+   },
+   "expected_mapped_counts": {"supervised": 3417029, "ink_in_supervision": 763558, "blank_in_supervision": 2653471},
+   "label_caveat": "Exact counts for the existing benchmark shape/nearest rule on these public dev renders. Physical registration error and unique surface area are unmeasured.",
+   "geometry_only_null_over_the_whole_supervision": "AUC 0.591 for distance to the supervision edge as a score (Codex). The run prints the same null on each detector's scored support."
+  },
+  {
+   "id": "PHerc0814-20260226000000",
+   "scroll": "PHerc0814",
+   "role": "development",
+   "pixel_size_um": 9.362,
+   "source": {
+    "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/surface-volumes/9.362um-1.2m-113keV-volume-20250804134230.zarr",
+    "surface_volume_level": "0",
+    "native_shape_yx": [2180, 3560],
+    "depth": 28,
+    "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/ink-labels/2.399um-volume-20260309142202/20260918",
+    "label_level": "2",
+    "label_level_shape_yx": [2130, 3455],
+    "mesh_uri": "s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/mesh/20260226000000-on-20250804134230-9.362um.tifxyz"
+   },
+   "expected_mapped_counts": {"supervised": 620520, "ink_in_supervision": 194481, "blank_in_supervision": 426039},
+   "label_caveat": "Exact counts for the existing benchmark shape/nearest rule on these public dev renders. Physical registration error and unique surface area are unmeasured.",
+   "geometry_only_null_over_the_whole_supervision": "AUC 0.626 for distance to the supervision edge as a score (Codex)."
+  },
+  {
+   "id": "PHerc0139-w040",
+   "scroll": "PHerc0139",
+   "role": "seen_positive_control",
+   "pixel_size_um": 9.362,
+   "source": {"stage1_manifest": "configs/stage1/herculex_pherc0139_w040_v6"},
+   "expected_mapped_counts": {"supervised": 450144, "ink_in_supervision": 220227, "blank_in_supervision": 229917},
+   "label_caveat": "The published stack, the labels on its own grid and the scoring crop are the ones the sealed Stage 1 v6 manifest pins (reference.surface_stack, reference.labels, reference.crop); the counts are the crop's. Every detector here was trained on this scroll, and the U-Nets on this segment."
+  },
+  {
+   "id": "PHerc0211-20261028201525",
+   "scroll": "PHerc0211",
+   "role": "label_free_anchor",
+   "labelled": false,
+   "pixel_size_um": 9.362,
+   "source": {"benchmark_manifest": "configs/benchmarks/cross_scroll_v2/manifest.json", "tier": "qualitative_first_letters", "segment_id": "20261028201525"}
+  },
+  {
+   "id": "PHerc0306B-20261028110559",
+   "scroll": "PHerc0306B",
+   "role": "label_free_anchor",
+   "labelled": false,
+   "pixel_size_um": 8.64,
+   "source": {"benchmark_manifest": "configs/benchmarks/cross_scroll_v2/manifest.json", "tier": "qualitative_first_letters", "segment_id": "20261028110559"}
+  },
+  {
+   "id": "PHerc0343-20261007213123",
+   "scroll": "PHerc0343",
+   "role": "label_free_anchor",
+   "labelled": false,
+   "pixel_size_um": 8.64,
+   "source": {"benchmark_manifest": "configs/benchmarks/cross_scroll_v2/manifest.json", "tier": "qualitative_first_letters", "segment_id": "20261007213123"}
+  },
+  {
+   "id": "PHerc0846B-awarded-surface",
+   "scroll": "PHerc0846B",
+   "role": "label_free_anchor",
+   "labelled": false,
+   "pixel_size_um": 9.362,
+   "source": {"stack_npy": "cache/p1_stress/PHerc0846B_awarded_surface_stack.npy"},
+   "source_note": "No surface stack of the awarded PHerc0846B sheet is published on the open-data bucket. A run that wants this anchor renders the finder's surface to a uint8 [Z, H, W] stack under the data root; while the file is missing the target refuses."
+  }
+ ],
+ "targets_note": "The two development segments and their mapped label counts are from Codex's Phase 1 audit (official-dev-native.json): labels drawn on a 2.4 um scan and mapped to the native grid by the benchmark's own rule (flat_inference.pick_label_level, then resample_nearest). A target whose mapped labels do not reproduce expected_mapped_counts exactly is refused. label_caveat on the development segments is Codex's wording, unchanged. The three published anchors are read from the frozen cross_scroll_v2 manifest. No claim box is pinned anywhere in the repository, so an anchor's 'claim box' is its whole footprint interior unless a roi is added here; without one, small-tile detectors read whole segments, which is hours on an L4.",
+ "perturbations": [
+  {"id": "baseline_0deg_tta1", "kind": "identity"},
+  {"id": "baseline_0deg_tta8", "kind": "tta", "tta": 8},
+  {"id": "shift_0p25px_cubic_0deg_matched_mtf_control", "kind": "sham_shift", "shift_px": [0.25, 0.25]},
+  {"id": "shift_0p5px_cubic_0deg_mtf_control", "kind": "sham_shift", "shift_px": [0.5, 0.5]},
+  {"id": "shift_0p25px_cols_cubic_0deg_matched_shear_control", "kind": "sham_shift", "shift_px": [0.0, 0.25]},
+  {"id": "rot_roundtrip_plus3p5_minus3p5_cubic_mtf_control", "kind": "roundtrip_rotate", "degrees": 3.5},
+  {"id": "rot_roundtrip_plus7p0_minus7p0_cubic_mtf_control", "kind": "roundtrip_rotate", "degrees": 7.0},
+  {"id": "shear_roundtrip_plus3p0_minus3p0_cubic_mtf_control", "kind": "roundtrip_shear", "degrees": 3.0},
+  {"id": "rot_stack_minus7p0_cubic", "kind": "rotate", "degrees": -7.0},
+  {"id": "rot_stack_minus3p5_cubic", "kind": "rotate", "degrees": -3.5},
+  {"id": "rot_stack_plus3p5_cubic", "kind": "rotate", "degrees": 3.5},
+  {"id": "rot_stack_plus7p0_cubic", "kind": "rotate", "degrees": 7.0},
+  {"id": "rot_source_volume_coords_minus3p5_on_w040", "kind": "source_volume_rotate", "degrees": -3.5,
+   "only_targets": ["PHerc0139-w040"], "draft_arm": "rot_source_volume_coords_minus3p5_and_plus3p5_on_w040"},
+  {"id": "rot_source_volume_coords_plus3p5_on_w040", "kind": "source_volume_rotate", "degrees": 3.5,
+   "only_targets": ["PHerc0139-w040"], "draft_arm": "rot_source_volume_coords_minus3p5_and_plus3p5_on_w040"},
+  {"id": "shear_minus3p0_cubic", "kind": "shear", "degrees": -3.0},
+  {"id": "shear_plus3p0_cubic", "kind": "shear", "degrees": 3.0},
+  {"id": "z_shift_minus4", "kind": "z_shift", "layers": -4},
+  {"id": "z_shift_minus3", "kind": "z_shift", "layers": -3},
+  {"id": "z_shift_minus2", "kind": "z_shift", "layers": -2},
+  {"id": "z_shift_plus2", "kind": "z_shift", "layers": 2},
+  {"id": "z_shift_plus3", "kind": "z_shift", "layers": 3},
+  {"id": "z_shift_plus4", "kind": "z_shift", "layers": 4},
+  {"id": "reverse_depth", "kind": "reverse_depth"},
+  {"id": "phase_scramble_2d_stationary_interior_zero_phase_sham", "kind": "phase_scramble_sham"},
+  {"id": "phase_scramble_2d_stationary_interior_common_phase_increment", "kind": "phase_scramble_increment", "seed": 20261125, "seeds": 4},
+  {"id": "phase_scramble_2d_stationary_interior_histogram_only", "kind": "histogram_only", "seed": 20261125, "seeds": 4},
+  {"id": "phase_scramble_2d_stationary_interior_multivariate_iaaft", "kind": "phase_scramble_iaaft", "seed": 20261125, "seeds": 4, "iterations": 10},
+  {"id": "real_reconstructed_ct_air_noise_separate_reporting", "kind": "ct_air_noise", "only_targets": ["PHerc0139-w040"]}
+ ],
+ "resampling_controls": {
+  "why": "A turned or sheared stack has been through one cubic resampling. A loss under rotation counts as grid sensitivity only beyond what one cubic resampling costs on an unturned grid, so every turn and shear row is reported minus each sham and minus its round trip.",
+  "primary_control": "shift_0p25px_cubic_0deg_matched_mtf_control",
+  "amplitude_kept_in_a_unit_sinusoid": {
+   "measure": "Least-squares amplitude of the resampled wave at its ideal phase, on the interior of a 193-px raster (Codex's method, synthetic_controls.py), stripes along the columns. Order-3 prefiltered spline. Frequencies in cycles per pixel.",
+   "frequencies": [0.08, 0.2, 0.3, 0.4],
+   "rotate_3.5_deg": [0.9999, 0.995, 0.9626, 0.8236],
+   "rotate_7.0_deg": [0.9999, 0.9951, 0.9633, 0.8268],
+   "mean_over_32_fractional_shifts": [0.9999, 0.9951, 0.9635, 0.834],
+   "shift_0.25_px": [0.9999, 0.9949, 0.9625, 0.8376],
+   "shift_0.5_px": [0.9998, 0.9906, 0.929, 0.661],
+   "unshifted_0_deg": [1.0, 1.0, 1.0, 1.0],
+   "source": "The two rotations and the 32-shift mean at 0.08 and 0.4 are Codex's (synthetic-controls.json); every number here was reproduced with stress_bench.pull to the fourth decimal, and tests/test_stress_bench.py checks the 0.4 column."
+  },
+  "the_draft_is_wrong_about_the_half_pixel_shift": "MASTER_SPEC_v2 section 1 says a pure 0.5 px shift keeps 0.834 at 0.40 cycles/px. It does not: 0.834 is the mean over 32 fractional shifts. A fixed 0.5 px shift keeps 0.661, which blurs more than a 3.5 degree turn (0.824). So shift_0p5px is a worst-case bound, and the 0.25 px sham (0.838) is the matched control.",
+  "directional_calibration": {
+   "codex_measured": "Largest gap between the quarter-pixel shift and the rotations: 0.0141 through 0.40 cycles/px and 0.1214 through 0.48. Half-pixel shift: 0.1657 and 0.4238 (directional-sham.json).",
+   "in_every_summary": "stress_bench.resampling_calibration draws waves of five stripe directions and five frequencies through the run's own warp and prints the largest gap between each sham and any turn or shear. A sham is a fair control only where that gap is small; above about 0.4 cycles/px the quarter-pixel sham is not."
+  },
+  "roundtrips": "Two resamplings where a turn or shear has one. A round trip blurs more than the single warp does and is the looser control. It is also not a bound on a one-pass nonlinear read (Codex).",
+  "what_still_differs": "A turn's blur varies over the image with the sampling phase, a moire with a period of about 16 px at 3.5 degrees and 8 px at 7. A shift's blur is uniform."
+ },
+ "geometry": {
+  "stack_order": 3,
+  "prediction_order": 1,
+  "mask_threshold": 0.999,
+  "edge_erosion_px": 4,
+  "eval_dilation_px": 8,
+  "note": "stack_order is the one spline order of every warp of a run, sham and round trip included, and every row records it. Predictions are brought back with prediction_order. A warped mask keeps a pixel only where its sources were wholly valid, less edge_erosion_px for the spline's footprint."
+ },
+ "crops": {
+  "merge_px": 1024,
+  "extra_pad_px": 16,
+  "note": "Supervised areas closer than merge_px share a crop. A crop is its cluster's box plus the largest detector context, the spline margin and as far as the cluster's farthest pixel moves under the largest warp, clipped to the raster. Warps turn about the crop's centre. Pixels are pooled over a target's crops."
+ },
+ "support": {
+  "min_ink_px": 5000,
+  "min_blank_px": 5000,
+  "min_strokes": 5,
+  "stroke_min_px": 500,
+  "min_unlabelled_px": 100000,
+  "interior_margin_px": 96,
+  "note": "Below these counts on the common interior support a detector's rows on a target are NOT_EVALUABLE and no AUC is printed. They are reporting floors, not derived from a null. The census (--census) gives the counts, and which z arms each detector can take, before any GPU is used. interior_margin_px is the draft's 96 px for the label-free interior."
+ },
+ "geometry_check": {
+  "max_abs_delta_auc": 0.001,
+  "what": "For every turn, shear and sham, each detector's native prediction is warped and unwarped with the functions the reads use, and its AUC on the common support is compared with the native AUC. That is two interpolations of the prediction where a read has one.",
+  "derivation": {
+   "correct_round_trip_on_the_synthetic_fixture": "Largest |delta AUC| over the turns, shear and shams (tests/test_stress_bench.py, 2026-11-25): 0.0000015 for the pixel-by-pixel stand-in, 0.00004 for the plus matcher, 0.00078 for the reference rule, whose map is the smoothest and whose worst case is the 3 degree shear. The reference rule sits close to the limit of 0.001.",
+   "wrong_inverse_on_the_synthetic_fixture": "Unwarping with the map that warped moves the AUC by 0.45 to 0.48 under the 7 degree turns and by 0.007 under the half-pixel sham: both fail the check by a wide margin. Under the quarter-pixel sham it moves it by 0.0001 to 0.003, so there the check does not catch a wrong inverse for a pixel-by-pixel map: a quarter of a pixel is too small to see in an AUC.",
+   "on_real_maps": "Not yet measured: no archived prediction of these targets exists on the workstation. The run measures it on every detector's own native map before it reports a row, and a detector that fails it gets GEOMETRY_CHECK_FAILED and no rows."
+  },
+  "without_labels": "There is no AUC to move. The rows give how far the round trip moved the map and nothing is gated."
+ },
+ "metrics": {
+  "threshold": 0.5,
+  "recall_anchor": 0.8,
+  "blank_rate": 0.05,
+  "stroke_recovered": 0.8,
+  "stroke_lost": 0.2,
+  "ratio_thresholds": [0.5, 0.65],
+  "component_threshold": 0.6,
+  "component_min_px": 500,
+  "note": "The draft's common_evaluation_contract.metrics, per read on the common support: roc_auc; bg_at_80_oracle (the labelled-blank share at the threshold that recalls 80% of the ink on that read, as scripts/colab_step2_benchmark.py scores it); recall and labelled-blank rate at the one threshold that recalls 80% of the ink on the identity read; mean, spread and 10th, 50th and 90th percentiles of the logit for ink and for blank; Pearson r against the identity read; on the label-free interior at least 96 px from anything invalid, the forward-to-reverse positive-rate ratio at 0.50 and 0.65 and the connected pieces of 500 px or more at 0.60. Also: recall at a 5% labelled-blank rate with ties split as Codex's w040 study splits them, labelled strokes recovered, partial or lost, and a geometry-only null (AUC of distance to the supervision edge). Every TTA-1 arm is compared with the TTA-1 identity; the TTA-8 read is a row of its own."
+ },
+ "scramble_arm": {
+  "window_px": [1024, 384],
+  "max_windows": 32,
+  "min_core_px": 64,
+  "min_windows": 6,
+  "nuisance_auc_margin": 0.25,
+  "nuisance_replicates": 400,
+  "nuisance_max_amplitude_error": 0.1,
+  "reference_ratio_min": 0.5,
+  "sham_max_abs_change": 0.001,
+  "histogram_veto_share": 0.5,
+  "windows": "Square windows that lie wholly on the sheet: no all-zero column. That is a footprint rule, not a zero-share rule; genuine tissue holds a few zero voxels (median zero share 0.0001 on real w040 tiles, Codex), and those stay. Corners on a lattice of a quarter of the side, taken in reading order without overlap, chosen without looking at labels or reads. A detector uses the smallest size that leaves it a core of min_core_px with whole context: 1024 px for the 384-px U-Nets, 384 px for the others.",
+  "arms": {
+   "common_phase_increment": "One random phase mask added to every layer's Fourier phases. Exact amplitude spectra and cross-layer phase differences before storage; the values turn Gaussian, and 8-bit storage moves the negative ones to zero. Neon measured that simple statistics tell these from real tiles every time (zero share and p01 at AUC 1.0), so on real data this arm is expected to fail the nuisance check and be marked invalid.",
+   "multivariate_iaaft": "Ten iterations of: the single phase increment per frequency that best fits all layers, then every layer's own values back, rank for rank. Each layer's histogram is exact. Neon's own code for it was not in the folder named (run_physics_and_ood_audit.py holds the CT physics and the anchor dissection only), so this is a reimplementation from the description.",
+   "zero_phase_sham": "The same path with a zero mask. It must give back the window bit for bit and each detector's native read within sham_max_abs_change.",
+   "histogram_only": "The native window with the increment surrogate's values, layer by layer and rank for rank, nothing moved. It separates the histogram from the arrangement."
+  },
+  "decision": "Per target and window size, HOLD when no surrogate arm is valid and INCONCLUSIVE otherwise. This version cannot confirm the surrogate hypothesis: a paired test over at least six windows, a window-level lower bound on the firing rate and an equivalence interval on the histogram-only arm are not built. What it gives is per-window effect sizes.",
+  "validity": "A surrogate row is valid only when its nuisance check passes, the zero-phase sham gives back the reference detector's native read and the detector's own, and the reference detector's positive-rate ratio is at least reference_ratio_min. A valid quiet row reads inconclusive_for_shape_sensitivity when the histogram-only arm already takes histogram_veto_share of the drop, and quiet_on_the_surrogate otherwise. It never reads shape-specific: on the synthetic sheet a rule that thresholds contrast pixel by pixel, with no notion of shape, fires 0.29 to 0.41 times as often on the surrogates, because scrambling spreads a few strong strokes into an even field.",
+  "derivation": {
+   "nuisance_check": "The check must show equivalence; failing to find a difference is not a pass. One row per window (several seeds of a window are averaged into it first: seeds are not units). Per statistic (zero share, negative share, median, MAD, 1st and 99th percentile, 32-px block spread of the layer-mean image, correlation of the middle layer with the layer two on), the AUC of the real windows against the surrogates, with a 90% interval from redrawing whole windows. A statistic is equivalent only when that whole interval lies within the fixed margin of 0.25 around one half. Fewer than six windows is never a pass: a paired sign-flip test over four windows has 16 outcomes and cannot reach 0.05 (the H2 review of 2026-11-25). Codex's case, four windows with tissue MAD 9 against 7 and every other statistic equal, comes out as 'detectable by mad' and 'too few windows', and is a unit test. On 16 real w040 tiles Neon measured AUCs of 0.45 to 0.56 for the IAAFT and 0.0 or 1.0 on four statistics for the plain increment. The statistics here are this module's own definitions of those names. Amplitude error: Neon measured 4.98% for ten iterations; 10% is twice that. The margin is a planning number and is not registered.",
+   "reference_ratio_min": "The rule fires where a band-passed depth contrast stands one standard deviation above its mean. A scramble keeps that mean and variance and makes the field Gaussian, for which the share is 15.9%. Where the native contrast is sparse the native share is smaller and the ratio is above one (about 7 on the synthetic fixture, whose writing is a few strong strokes); for a Gaussian-like native field it is about one. A ratio under one half means the surrogate silences a rule that needs no shape. The control is weak by construction: the rule scales itself to what it is given, so an even loss of texture energy does not move it; the amplitude error of the nuisance check covers that. One half is a planning number.",
+   "histogram_veto_share": "A planning number, not registered: Codex asks for a detector-specific veto and leaves its threshold open.",
+   "on_the_synthetic_fixture": "Six 160-px windows of the sheet in tests/test_stress_bench.py, measured on 2026-11-25 with the ten iterations this study sets (the suite runs four to save time). IAAFT: the six marginal statistics are equal window by window (AUC 0.5 exactly), cross-depth correlation 0.42 (90% interval 0.25 to 0.56), block spread 0.58 (0.22 to 0.89), amplitude error 2.8%: not shown equivalent on the block spread with six windows, so the arm is not valid and the decision is HOLD. Plain increment: detectable by the 99th percentile (AUC 0.78). The reference rule fires 4.0 to 4.1 times as often on the surrogates as on the native windows; the pixel-by-pixel stand-in 0.29 to 0.41 times; the plus matcher not at all."
+  },
+  "reading": "A quiet scramble row alone qualifies nothing. A detector that keeps firing on a valid surrogate is driven by second-order texture and depth statistics. A detector that goes quiet needs something the surrogate lacks: shape of some kind, which fibres and cracks have as well as letters, or only the sparse strong contrast that scrambling spreads out. The arm cannot tell those apart."
+ },
+ "bootstrap": {
+  "bootstrap_replicates": 400,
+  "bootstrap_block_um": 4000.0,
+  "bootstrap_seed": 20261125,
+  "min_effect_for_share": 0.005,
+  "note": "Every difference a hypothesis uses is redrawn 400 times over spatial blocks of the raster, ink and blank together, with the same draw for both reads of a difference. A block is at least 4 mm and at least the largest detector tile of the target. The 5th and 95th percentiles are given: a 90% interval. With few blocks (Codex counts 9 four-millimetre blocks on PHerc0814 and 29 on PHerc0009B over the whole supervision) the interval is wide and says so. A share of a loss is undefined when the loss is under min_effect_for_share."
+ },
+ "preregistered_hypotheses": {
+  "source": "A quotation, verbatim, of p1_01_spec_draft.json, preregistered_hypotheses_pherc0841_free. Its wording is the draft's: where it says 'truly unseen', this study says only what each exposure cell says. Neon's planning thresholds. The runner is DESCRIPTIVE about them: it prints each quantity they name with its interval and the threshold beside it, and confirms or denies nothing.",
+  "H1_rotation_beyond_cubic_mtf": {
+   "confirm_if": "On truly unseen OOD anchors (PHerc0211, PHerc0306B, PHerc0846B), claim-box correlation r(0deg, +-3.5deg) drops by >= 0.15 MORE than r(0deg, shift_0p5px_cubic_0deg) OR r(0deg, rot_roundtrip_3p5deg); OR on labelled dev (0009B, 0814), delta_AUC(+-3.5deg) is worse than shift_0p5px_cubic_0deg by >= 0.025 (or >= 0.050 at +-7deg).",
+   "action_if_confirmed": "Make continuous single-pass geometric augmentation (arbitrary angle + dense small-angle sampling + shear + warp) P0 and evaluate SO(2) equivariant stem in E4.",
+   "action_if_mtf_dominated": "If shift_0p5px_cubic_0deg accounts for >= 70% of the drop, prioritize single-pass volume extraction, antialiased resampling/downsampling, and subpixel-shift robustness over pure angle-only fixes."
+  },
+  "H2_stationary_surrogate_specificity": {
+   "confirm_if": "After passing the nuisance-only discrimination check (zero_share==0, matched per-Z marginals & cross-depth correlation), argus_v3_ik_clean or reader_v3 fires >= 2.0% (p>=0.50) on stationary interior common-phase surrogates.",
+   "action": "Keep Fourier surrogates strictly in EVALUATION (not baseline training loss) per Soul/Astra audit; test as an isolated late ablation ONLY if it lowers FPR on untouched real held-out blank papyrus."
+  },
+  "H3_depth_drift_sensitivity": {
+   "confirm_if": "|delta_z| = 4 vox drops macro labelled dev (0009B, 0814, w040) AUC by >= 0.040 OR OOD claim-box r(0, +-4 vox) < 0.70.",
+   "action": "Prioritize geometry-conditioned ordered-depth band extraction with 25-29 Z-plane halo, explicit no-sheet state, and independently supervised delta_z head (E1), with restricted 3-5 plane normal RF before sheet selection."
+  },
+  "H4_cross_family_ood_complementarity": {
+   "confirm_if": "hecate_9_6um, ink_8um_v8in, or studio_softloss achieves >= 2x higher interior fwd/rev ratio (at >=0.65) or >= 2x lower real-CT-air FPR than argus_v3_ik_clean on unseen PHerc0211 / PHerc0306B / PHerc0846B.",
+   "action": "Identify which inductive bias (3D encoder depth preservation, InstanceNorm3d, surface-anchor norm) drives real-paper specificity and fold into E1-E3."
+  }
+ },
+ "census_of_2026_11_25": {
+  "what": "What each detector could score on the two development segments before anything is read: the common interior support under the study's arms, from the official level-2 label masks and the mesh footprints, with no CT and no inference. Run twice: by Codex's own census, and by this repository's runner (--census) replayed by Codex on cached, verified label shards. The two agree to within 2 pixels.",
+  "receipts": [
+   "D:/vesuvius_data/outputs/phase1_coordination_preflight_20261125/geometry/census.json, SHA-256 adfc2427fb9d510c421fe39506b82949ab96fc252e4a773ba48ae87b7956a995 (Codex's independent census)",
+   "D:/vesuvius_data/outputs/phase1_coordination_preflight_20261125/geometry/production-cached-01/census.json with production-cached-receipt.json (this runner, replayed by Codex)"
+  ],
+  "arms_at_the_time": "The 19 arms of the study as captured that night. The arms added since (a 7 degree and a shear round trip, a columns-only sham, z +-3) can only shrink a support; a fresh census is owed before a run.",
+  "PHerc0814-20260226000000": {
+   "context_384_px": "38,561 ink and 102,969 blank px on the common support, 3 strokes of 500 px or more; the floor is 5. reader_v3 and argus_v3_ik_clean are NOT_EVALUABLE here, by the runner's own floors, and were already at the identity (59,093 ink, 3 strokes).",
+   "context_64_and_72_px": "6 strokes: 172,364 ink px at 64 and 168,936 at 72.",
+   "geometry_only_null": "On the restricted support the AUC of distance to the supervision edge reaches 0.7788 (Codex). A detector's AUC there is read against 0.78, not 0.5."
+  },
+  "PHerc0009B-20250919125754": "10 strokes at every context; 733,812 ink and 2,317,910 blank px at 384.",
+  "consequence": "At a 384-px tile PHerc0009B stands alone. No row pools it with PHerc0814 into a statement about two scrolls, and PHerc0139 w040 is a seen positive control reported on its own, never pooled with the development segments.",
+  "depths": "31 layers for PHerc0009B and 28 for PHerc0814, from the surface-volume headers Codex saved (sources/PHerc0009B-ref-native-0-.zarray, shape [31, 7040, 5700]; sources/PHerc0814-ref-native-0-.zarray, shape [28, 2180, 3560]). They are in each target's source, so the census lists the z arms each detector can take without opening a stack, and a stack of another depth is refused."
+ },
+ "reconciliation_with_p1_01_spec_draft": {
+  "arms": {
+   "baseline_0deg_tta1": "implemented",
+   "baseline_0deg_tta8": "implemented, through each adapter's own tta argument; a row of its own",
+   "shift_0p5px_cubic_0deg_mtf_control": "implemented, as the worst-case sham. Differs: the matched control is the added shift_0p25px_cubic_0deg_matched_mtf_control (see resampling_controls)",
+   "rot_roundtrip_plus3p5_minus3p5_cubic_mtf_control": "implemented; a 7 degree round trip and a shear round trip are added",
+   "rot_stack_minus7p0_cubic, rot_stack_minus3p5_cubic, rot_stack_plus3p5_cubic, rot_stack_plus7p0_cubic": "implemented",
+   "rot_source_volume_coords_minus3p5_and_plus3p5_on_w040": "refuses. Declared as two arms on w040 and not built: a run must name each with --without-arm",
+   "shear_minus3p0_cubic, shear_plus3p0_cubic": "implemented",
+   "z_shift_minus4, z_shift_minus2, z_shift_plus2, z_shift_plus4": "implemented; +-3 added. A detector whose window cannot move that far inside the stack is skipped for that arm and listed (v8-in reads 24 of 28 layers and cannot take +-3 or +-4 there)",
+   "reverse_depth": "implemented, as each adapter's own reverse read",
+   "phase_scramble_2d_stationary_interior_common_phase_increment": "implemented on on-sheet windows, four seeds; expected to fail the nuisance check on real data",
+   "phase_scramble_2d_stationary_interior_multivariate_iaaft": "implemented from the description, four seeds; not compared with Neon's code, which was not available",
+   "real_reconstructed_ct_air_noise_separate_reporting": "refuses. Declared on w040 and not built"
+  },
+  "added_and_not_in_the_draft": [
+   "the zero-phase sham, the histogram-only arm and the shape-blind reference detector, with the rule that a surrogate row is valid only beside them",
+   "the 0.25 px sham, a columns-only 0.25 px sham for the shears (a shear resamples along the columns only, and the isotropic sham misses it by 0.16 at 0.4 cycles/px), and the directional calibration table",
+   "a block-bootstrap interval on every difference, and no confirm or deny on any hypothesis",
+   "the geometry-only null and the count of what each detector can score (the census)"
+  ],
+  "metrics": "All seven of common_evaluation_contract.metrics are implemented. 'claim_box' is the whole footprint interior of an anchor, because no claim box is pinned.",
+  "identity_warp_sanity_gate": "implemented as the geometry check, on every turn, shear and sham, per detector and target",
+  "targets": "Differs in wording: the draft calls the anchors truly_zero_shot. Nothing here can show a model has not seen a scroll, so they are label_free_anchor and each cell says seen, unknown or not_in_its_documented_training_list. studio is left off PHerc0211 (it is that scroll's winner's model). PHerc0343 is read only by models without PHerc0343P exposure, which leaves hecate and v8-in.",
+  "hypotheses": {
+   "H1": "described, not decided. Each detector and target gets a row against the matched 0.25 px sham, with the draft's 0.5 px comparison and the round trip beside it; the two signs of a turn are averaged. Open in the draft: which detector, how anchors are pooled, which sign of the turn.",
+   "H2": "described, with HOLD or INCONCLUSIVE; it cannot confirm in this version. Differs: the draft's 'zero_share==0' is not required (genuine tissue has a few zeros); the nuisance check is an equivalence test with a fixed margin and at least six windows.",
+   "H3": "described, not decided. Differs: the draft pools w040 with the two development segments into one macro mean. Here every labelled target has its own row, the mean is over the development segments only and only where a detector is measured on both, and w040 stays a positive control on its own.",
+   "H4": "half described: the forward-to-reverse ratio. The real CT air half refuses."
+  },
+  "open_preregistration_decisions": [
+   "the histogram veto threshold (histogram_veto_share here is a planning number)",
+   "the directional tolerance within which a sham counts as matched",
+   "real reconstructed CT air, and how it is reported",
+   "how many independent Fourier seeds, and what spread between them is allowed",
+   "exposure-aware targets: which model may be read on which anchor",
+   "a two-pass round trip is not a bound on a one-pass nonlinear read, so what a turn is compared with",
+   "the evaluability floors and the reference detector's band, which are not derived from a null"
+  ]
+ },
+ "limits": [
+  "Every detector here was trained on the labelled targets or has an unknown history with them. A loss or a robustness measured there says nothing about a scroll a detector has not seen.",
+  "PHerc0009B and PHerc0814 are one segment each. Their labels were drawn on a 2.4 um scan and mapped to the native grid by shape; the registration error is not measured.",
+  "The common interior support leaves out every pixel within a tile of the footprint's edge or of a hole in it, in every frame. On a small or ragged segment that can be most of the labelled area: the census says how much.",
+  "A phase scramble treats its window as periodic and destroys fibre and crackle structure together with letters.",
+  "The anchors have no claim boxes and no labels: their rows are correlations and rates on whole segments."
+ ]
+}
