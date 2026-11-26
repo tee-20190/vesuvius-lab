@@ -28,9 +28,33 @@ from .storage import check_disk_guards, ensure_data_dirs, load_storage_config
 from .stream import render_scroll_preview
 
 
+def _unreachable_data_root(data_root: Path) -> str | None:
+    """Why the drive that holds the data root cannot be reached, or ``None`` when it can.
+
+    The data root lives on an external disk that can be absent after a restart. The disk guard
+    then has no disk to measure, and ``doctor`` should say so rather than end in a traceback.
+    """
+    anchor = data_root.anchor
+    if anchor and not Path(anchor).exists():
+        return f"the drive {anchor} that holds the data root {data_root} is not attached"
+    return None
+
+
 def _cmd_doctor(_args: argparse.Namespace) -> int:
     cfg = load_storage_config()
-    status = check_disk_guards(cfg)
+    try:
+        status = check_disk_guards(cfg)
+    except OSError as error:
+        why = _unreachable_data_root(cfg.data_root) or f"the disk guards could not measure free space ({error})"
+        report = {
+            "disk_guards": {"ok": False, "data_root": str(cfg.data_root), "error": why},
+            "data_dirs": {"root": str(cfg.data_root)},
+            "dirs_created": False,
+            "metadata_url": cfg.metadata_url,
+        }
+        print(json.dumps(report, indent=2, allow_nan=False))
+        print(f"doctor: {why}. Reconnect or power on the data drive and run doctor again; nothing was created.", file=sys.stderr)
+        return 2
     if status["ok"]:
         dirs = {k: str(v) for k, v in ensure_data_dirs(cfg, enforce_guards=True).items()}
     else:

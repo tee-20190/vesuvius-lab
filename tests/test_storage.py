@@ -91,6 +91,56 @@ def test_doctor_and_freeze_write_obey_disk_guards(
     assert not (bench / "FREEZE.json").exists()
 
 
+def test_doctor_reports_an_unreachable_data_drive_instead_of_crashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from vesuvius_lab import cli
+
+    data_root = tmp_path / "detached_drive" / "vesuvius_data"
+    cfg = StorageConfig(
+        data_root=data_root,
+        min_c_drive_free_gb=15.0,
+        min_data_drive_free_gb=50.0,
+        aws_open_data_bucket="vesuvius-challenge-open-data",
+        aws_open_data_http_base="https://vesuvius-challenge-open-data.s3.amazonaws.com",
+        aws_region="us-east-1",
+        metadata_url="https://example.invalid/metadata.min.json",
+    )
+    monkeypatch.setattr(cli, "load_storage_config", lambda: cfg)
+
+    def no_disk(_cfg: StorageConfig) -> dict:
+        # What shutil.disk_usage raises when the external data disk is not attached.
+        raise FileNotFoundError(2, "The system cannot find the path specified", "D:\\")
+
+    monkeypatch.setattr(cli, "check_disk_guards", no_disk)
+
+    assert cli.main(["doctor"]) == 2
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["disk_guards"]["ok"] is False
+    assert report["dirs_created"] is False
+    assert "could not measure free space" in report["disk_guards"]["error"]
+    assert "Reconnect or power on the data drive" in captured.err
+    assert not data_root.exists()
+
+
+def test_unreachable_data_root_names_a_missing_drive_letter() -> None:
+    import os
+    import string
+
+    from vesuvius_lab import cli
+
+    assert cli._unreachable_data_root(Path.cwd()) is None
+    if os.name != "nt":
+        return
+    free = next((f"{letter}:\\" for letter in reversed(string.ascii_uppercase) if not Path(f"{letter}:\\").exists()), None)
+    assert free is not None, "every drive letter is in use"
+    why = cli._unreachable_data_root(Path(free) / "vesuvius_data")
+    assert why is not None and "is not attached" in why and free in why
+
+
 def test_storage_rejects_c_drive_repo_root_and_nan_thresholds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
