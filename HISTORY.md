@@ -46,6 +46,8 @@ The chronological record of `vesuvius-lab` from its first day (2026-11-21) to 20
 | What remains of that gap is how the fitted CT is laid out for the detector (its pixel grid), not the surface's depth or shape | The same fitted CT reads 58.2 / 63.2 on the published mesh's grid and 23.0 / 7.5 on its own (recall at a 5% blank rate, argus / reader; `w040-affine-controls-codex-20261124`). No correction that avoids the published mesh exists | Narrowed, not solved; untested off w040 |
 | HerculeX's public whole-scroll sheets do not follow a known sheet | PHerc0846A: largest connected match 0.244 cm^2 of 8.338; a copy displaced 80 um scores 0.356 (`hx5-pherc0846a-awarded-surface-20261124`) | Sealed control, exploratory |
 | Upstream HerculeX's screen would miss a prize-winning passage | PHerc0846B: its 20 mm windows enclose 0 of the 5 letter groups (40 mm views: 5 of 5); its written-face probes read 1.7% and 3.5% against a 10% pass mark | Exploratory |
+| This project's renderer reproduces the winning pipeline's surface sampling | Its render of the awarded PHerc0846B surface matches the winner's own centre-layer image on 99.85% of 20.1 M pixels, all within one grey level (`surface-volumes-20261126`) | Exploratory, measured 11-26 |
+| The 22 unread organizer-grown PHerc1203 surfaces ride papyrus as well as the winning one | By CT measures that need no model, a median 48.3% / 30.7% against the winner's 47.7% / 29.4% (`surface-volumes-20261126`) | Exploratory; says nothing about ink or winding |
 | No legible text has been found on any unread scroll | PHerc1203 wraps at z 12,160-14,208: 132 panels, nothing, and detectors fire as much reversed as forward. PHerc0846A and PHerc0175A hunts stopped unread. PHerc0800's six organizer segments: nothing letter-shaped in an unblinded look | Weak exploratory negatives |
 | No blind reader is qualified | Reader pack v1: one model family, and brightness alone qualifies. Reader pack v2 is built, but no letter key exists | Open |
 | Nothing may be trained on yet | The signed corpus admits zero assets (29 + 19 rows excluded); the trainer ends in `NotImplementedError` | Codex's hold |
@@ -56,7 +58,7 @@ The chronological record of `vesuvius-lab` from its first day (2026-11-21) to 20
 |---|---|
 | A tifxyz mesh of the surface region containing the letters, on one of the 17 eligible volumes | The project has never produced a surface on an eligible scroll that holds a sheet together. The 22 organizer-grown meshes on PHerc1203 (about 129 cm^2, z 5,402-10,150, on the prize volume) have never been read here. 15 of the 17 eligible scrolls have no public surface at all |
 | An image "programmatically generated from the CT volume and the submitted mesh" showing 10 legible letters in one 4 cm^2 area, with a scale bar and letter dimensions | Rendering and stock-detector inference exist: this project's runners, and the PHerc0846B finder's own script, cached and needing only a GPU. No letters yet |
-| "Ink model outputs of this region should not overlap with any training data used"; no manual annotation, memorized training labels included | The records show no eligible scroll in the public detectors' training lists, so stock `reader-v3` is admissible as far as is known. Check per scroll before a claim |
+| "Ink model outputs of this region should not overlap with any training data used"; no manual annotation, memorized training labels included | Stock `reader-v3` is admissible: its published training config (13 datasets from PHerc0139, 1667, Paris4, 0814, 0009B, 0500P2, 0343P and 0172; checked 11-26) holds none of the 17 eligible scrolls. Check the Argus fine-tunes' data before using them for a claim |
 | Verification that survives the organizers' papyrological review | Depth-reversed controls and a second detector exist. Blind readers do not: no key and no qualified pair |
 | A Docker image, or written instructions plus a video; code, data and weights open-sourced after winning | `main` is open-source-ready (MIT, 738 tests); no submission package |
 | Registration on the Vesuvius Challenge Discord at the time of submission; nothing public until the award is announced | Not recorded anywhere in the project; the user's to check |
@@ -71,21 +73,30 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
 
 **What to do, in order.** These are Claude's recommendations. Items 1, 2 and 6 are judgment calls; the strongest case on each side is given.
 
-1. **Read the 22 organizer-grown PHerc1203 meshes the way PHerc0846B was won.** Use the finder's pinned script unchanged (`infer_letters.py`; villa `b29f310`; `reader-v3@39f626e5`): 17 layers at 9.362 um, normals toward the organizers' umbilicus. Then read every mesh again with `flip_normals` as the reversed control. Inputs for both passes, the plan, and the triage screen and claim gates are all written before any read: `D:\vesuvius_data\outputs\pherc1203-grown-read-plan-20261126\PLAN.md`. It is a GPU run, so Codex must release it and Neon would run it. The cost is about an hour on an L4 and tens of GB of CT.
-   - *For.* It is the cheapest direct shot at a First Letters prize anywhere in the record. The recipe is the one that just won. The meshes lie on the top-ranked eligible scan, in a z range nobody here has searched, and 12 of 22 sit on a CT density ridge. A negative result says something too.
+1. **Read the 22 organizer-grown PHerc1203 meshes the way PHerc0846B was won.** Use the finder's pinned script unchanged (`infer_letters.py`; villa `b29f310`; `reader-v3@39f626e5`): 17 layers at 9.362 um, normals toward the organizers' umbilicus. Then read every mesh again with `flip_normals` as the reversed control. Inputs for both passes, the plan, and the triage screen and claim gates are all written before any read: `D:\vesuvius_data\outputs\pherc1203-grown-read-plan-20261126\PLAN.md`. It is a GPU run, so Codex must release it and Neon would run it. The cost is about an hour on an L4 and tens of GB of CT. Everything short of the GPU is done (11-26):
+   - **Exposure:** PHerc1203 is not in `reader-v3`'s training data.
+   - **Renderer:** this project's renderer reproduces the winning pipeline. Its render of the awarded PHerc0846B surface matches the winner's own centre-layer image on 99.85% of 20 million pixels.
+   - **Surface quality:** by CT measures that need no model, all 22 meshes sit on papyrus as well as that winning surface.
+   - *For.* It is the cheapest direct shot at a First Letters prize anywhere in the record. The recipe is the one that just won. The meshes lie on the top-ranked eligible scan, in a z range nobody here has searched, and they ride papyrus as well as a surface known to carry letters. A negative result says something too.
    - *Against.* All GPU time is on hold. PHerc1203's earlier wraps showed nothing, though in another z range. The organizers made these meshes in 2025 and may have looked already. Grown patches can sit on the wrong winding. Any lead brings the risk of seeing letters in noise (pareidolia), and only the claim gates control that.
    - *Recommendation:* run it as exploratory search. Nothing found there is a candidate until it survives a depth sweep in both directions, a second detector, and two blind model families.
 2. **Start Track B of Neon's own spec: grow surfaces.** Run VC3D's `vc_grow_seg_from_seed` on the organizers' surface predictions, which exist for all 17 eligible volumes. Codex's native-grid continuity check and the awarded PHerc0846A/B surfaces give a known-answer test. The project has never grown a surface.
    - *For.* It removes the binding constraint, and it is the only road to the Grand Prize.
    - *Against.* It is engineering-heavy: VC3D builds on Linux, and its grower needs normal fields the organizers have computed for some scrolls only. Grown patches can switch sheets.
+   - *What exists (checked 11-26):* every eligible scroll checked has the organizers' `lasagna` and `surfaces` predictions on S3, and all but PHerc0191 have an umbilicus. Those are the raw inputs the grower's normal fields are made from. The build itself does not belong on this workstation, because its only Linux is WSL, whose disk is on C: (21.8 GB free against a 15 GB floor). It belongs on Colab or a Linux machine.
    - *Recommendation:* start on PHerc0846B, where the answer is known, then the eligible scrolls.
 3. **Make a claim possible.** Without a letter key no reader can qualify, and no lead can become a candidate.
    - Have fresh keyholder sessions register a published passage to render pixels and key its certain letters: Paris 4 body text, or the awarded First Letters passages.
    - Decide the same-sheet guard. The record keeper and Codex favour counting by sheet.
    - Then qualify two fresh model families on pack v2.
-4. **Keep Relief3D behind the search, not in front of it.** Its Phase 1 instruments are useful, and w040's grid sensitivity is a fair question for a new detector. But it has no admitted training data and no trainer. Nothing shows the detector is the bottleneck for First Letters. The one test of rotation sensitivity off w040, the label-free PHerc0846B arm, now has its claim boxes (11-26).
-5. **Clear the owed P1-01 items** (builder's handoff of 11-25). The census is done, and the geometry check passes on the one real map (11-26). Still owed:
-   - a local layer stack for PHerc0846B;
+4. **Keep Relief3D behind the search, not in front of it.** Its Phase 1 instruments are useful, and w040's grid sensitivity is a fair question for a new detector. But it has no admitted training data and no trainer. Nothing shows the detector is the bottleneck for First Letters. The one test of rotation sensitivity off w040, the label-free PHerc0846B arm, now has its layer stack and claim boxes, and the bench accepts it (11-26). It needs only a GPU.
+5. **Clear the owed P1-01 items** (builder's handoff of 11-25). Done on 11-26:
+   - the census;
+   - the geometry check on the one real map;
+   - the PHerc0846B local layer stack, with claim boxes pinned beside it.
+
+   Still owed:
+   - wiring those claim boxes into the bench (a small change for Codex to audit);
    - a path that can confirm H2;
    - noise estimates for the thresholds;
    - the two unbuilt arms, or their removal.
@@ -441,6 +452,20 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
   - None of them has ever been read.
 - **16:55, Claude: the read plan for those meshes** (`pherc1203-grown-read-plan-20261126\PLAN.md`). The PHerc0846B finder's script, unchanged, gets forward and reversed inputs for all 22 meshes, and the triage screen and claim gates are written before any read. It waits on Codex's GPU release.
 - **Code: `doctor` reports a missing data drive instead of crashing.** `cli.py` gets a guard, with two tests. `storage.py` is pinned by frozen protocols and stays unchanged.
+- **17:05-17:10, Claude: training exposure of PHerc1203.** `reader-v3`'s published training config (`train_config.json`, `4a9f1c6`) holds 13 datasets from PHerc0139, PHerc1667, PHercParis4, PHerc0814, PHerc0009B, PHerc0500P2, PHerc0343P and PHerc0172. None of them is one of the 17 eligible scrolls, so a stock `reader-v3` read of PHerc1203 meets the prize's no-overlap rule as far as the records show.
+- **17:15-17:36, Claude: the awarded PHerc0846B surface rendered, and the bench's anchor built** (`surface-volumes-20261126\README.md`).
+  - *What:* the finder's tifxyz rendered with the project's pinned sampler: 25 layers, -12..+12 voxels, normals toward the axis. 6.8 GB of CT.
+  - *Parity:* the centre layer equals the winner's published image on **99.85% of 20.1 million pixels, every pixel within one grey level (r = 0.999999)**. This project's renderer reproduces the winning pipeline.
+  - *The anchor:* the stack is the file the P1-01 bench names for its PHerc0846B anchor, which refused until now. The bench's own census accepts it: every detector is scorable, and `reader_v3` takes every depth shift of +-2 to +-4 (`p1-stress-census-anchor-pherc0846b-20261126`).
+  - *Claim boxes:* the five registered letter groups are pinned beside the stack.
+- **17:27-17:48, Claude: do the 22 PHerc1203 grown surfaces sit on papyrus as well as the winning one?** The same render ran on a lattice of 25% of each mesh (17.2 GB of CT, 30.8 cm^2 sampled). Two measures: the share of pixels brighter at the surface than 10-12 voxels off it, and the share whose brightest layer lies within +-2 of it.
+
+  | Surface | Brighter at the surface | Peak within +-2 |
+  |---|---|---|
+  | The 22 PHerc1203 meshes, median | **48.3%** (range 44.1-57.1) | **30.7%** (27.2-39.0) |
+  | The winning PHerc0846B surface | 47.7% | 29.4% |
+
+  14 and 15 of the 22 match or beat the winner on the two measures. **No mesh is ruled out by geometry.** The measures say nothing about ink or winding: the winning surface scoring the same shows they cannot tell a written sheet from an unwritten one.
 - **This record.** It also lists the corrections to `DIRECTION.md` found while it was written (next section).
 
 ---
@@ -488,6 +513,9 @@ Every experiment that produced a result, in order. *Standing:* R = registered, E
 | 11-26 16:30 | Census (21 arms, committed code) | Owed item 1 | reproduces exactly; depth arms reported | E, closed | `p1-stress-census-20261126-c14ea4c` |
 | 11-26 16:35 | Real-map geometry check | Owed item 2 (one map) | stand-in \|delta AUC\| <= 0.0001 | E, pass | `p1-geometry-check-real-map-pherc0846b-20261126` |
 | 11-26 16:36-16:52 | Prize-scroll surfaces | What surfaces exist to read? | 22 grown meshes on PHerc1203, 129 cm^2, unread; 12/22 on a ridge | E, the lead | `pherc1203-grown-surface-survey-20261126` |
+| 11-26 17:15 | PHerc0846B render with parity | Does our renderer reproduce the winning pipeline? | centre layer 99.85% identical, all within 1 grey level | E, worked; anchor stack built | `surface-volumes-20261126` |
+| 11-26 17:27 | Census of the PHerc0846B anchor | Can the bench use the new stack? | every detector scorable; +-2..+-4 shifts | E, works | `p1-stress-census-anchor-pherc0846b-20261126` |
+| 11-26 17:27-17:48 | PHerc1203 surfaces on papyrus? | Do the grown meshes ride papyrus as well as the winner? | median 48.3% / 30.7% vs the winner's 47.7% / 29.4% | E, none ruled out | `surface-volumes-20261126` |
 
 ---
 
@@ -570,7 +598,8 @@ All under `D:\vesuvius_data\outputs\` (mirrored to `G:\My Drive\vesuvius_data\ou
 - **Registered results:** `cross_scroll_v2-20261122T044936Z\`; `u5_coverage_ceiling-20261124-registered\`; seals under `configs/benchmarks/`, `configs/evals/` and `configs/stage1/`.
 - **Known writing (w040):** `step1-w040-live\`, `w040-sampling-study-*`, `step3_*`, `w040-gap-study-20261124T053535Z_report.zip`, `w040_gap_study_join_20261124\`, `unknowns-20261124\`, `w040-affine-controls-codex-20261124\`.
 - **Prize-scroll known answers:** `hx5-pherc0846a-awarded-surface-20261124\`, `pherc0846b-prize-reading-control-20261124\`, `p1-geometry-check-real-map-pherc0846b-20261126\`; the winner's files in `D:\vesuvius_data\cache\pherc0846b-awarded-20261124\`.
-- **Searches:** `pherc1203_sprint3-20261122T054701Z\`, `hunt1-PHerc0846A-z4350-r3-partial\`, `hunt2-PHerc0175A-z7168\`, `pherc1203-polar-geometry-audit-20261124\`, `pherc1203-grown-surface-survey-20261126\`, `pherc1203-grown-read-plan-20261126\`.
+- **Searches:** `pherc1203_sprint3-20261122T054701Z\`, `hunt1-PHerc0846A-z4350-r3-partial\`, `hunt2-PHerc0175A-z7168\`, `pherc1203-polar-geometry-audit-20261124\`, `pherc1203-grown-surface-survey-20261126\`, `pherc1203-grown-read-plan-20261126\` (plan and paste-ready brief), `surface-volumes-20261126\`.
+- **The PHerc0846B anchor:** `D:\vesuvius_data\cache\p1_stress\PHerc0846B_awarded_surface_stack.npy` and `PHerc0846B_awarded_claim_boxes.json`; census `p1-stress-census-anchor-pherc0846b-20261126\`.
 - **Readers:** `rp1-20261124\`, `rp1-20261124-codex-audit\`, `codex-reader-control-falsification-20261124\`, `reader-pack-v2-*`; the rules under `configs/reviews/`.
 - **Relief3D campaign:** `phase1_recon_20261124\` (the spec), `phase1_corpus_and_bench_audit\` (signed), `phase1_coordination_preflight_20261125\`, `p1-stress-pack-v2-handoff-20261125\`, `p1-stress-census-20261126-c14ea4c\`, `phase2_donor_provenance_20261125\`, `pherc0500p2*`.
 - **Title Prize:** `paris4-title-coverage-20261124\`, `paris4-prefold-paired-survey-20261125\`, `paris4-archive-title-map-20261125\` (unfinished).
