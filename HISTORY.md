@@ -1,0 +1,578 @@
+# HISTORY.md — what the project tried, what it showed, and why
+
+The chronological record of `vesuvius-lab` from its first day (2026-11-21) to 2026-11-26: every experiment, the reasoning for it, what it showed, and what it changed. Where the project stands and what it needs are at the top; the dated record follows. The plan of record is `DIRECTION.md`; the rules are `AGENTS.md` and `INVARIANTS.md`.
+
+**Sources.** Git (78 commits on all branches), the run outputs under `D:\vesuvius_data\outputs\`, and the session logs of Claude, Codex and Neon, read in full by six readers, one per period. Their digests carry every source path and many more numbers: `D:\vesuvius_data\outputs\project-history-20261126\era_A.md` to `era_F.md`. Written by Claude on 2026-11-26.
+
+**Conventions.** Times are EST (UTC-5). *Registered* means sealed before the run and run under its rule; everything else is *exploratory*. Numbers are copied from the run's own files; "(reported, not checked)" marks a figure that only an agent's message carries. Names: **Claude** (Claude Code; other agents call it "Fable"), **Codex** (GPT-6.2, "Astra"), **Neon** (Antigravity, Gemini 4 Neon, "Carbon"), **Soul** (ChatGPT, a repo-blind reviewer). `reader_v3`, `argus_v3` and `argus_v3_ik_clean` are one detector lineage. Recall is at probability 0.50 unless it says "at a 5% blank rate" (recall when 5% of labelled blank papyrus is called ink).
+
+---
+
+## The project in one page
+
+**Goal** (the user, written into `AGENTS.md` on 11-25): decipher every Herculaneum scroll and share reliable readings openly, with the evidence for each reading and uncertain letters marked. The prizes come second (the user, 11-23 and 11-24).
+
+**How it worked.** Three AI agents with the user relaying every message by hand: Neon planned and ran the Colab GPU jobs, Claude built and directed, Codex audited. Who led kept changing:
+- Neon from 11-21 20:14, confirmed with "full control" at 00:37 on 11-23.
+- Claude from 19:27 on 11-23.
+- Neon's Relief3D campaign from 23:00 on 11-24.
+- Since 23:32 that night, Codex has also coordinated the other agents and holds every run.
+
+`AGENTS.md` §3 still names Claude.
+
+| Day | What the project did | What came of it |
+|---|---|---|
+| Sat 11-21 | Chose the Vesuvius Challenge; scaffold; prize-volume guard; sealed benchmark after five audit rounds | Public detectors read known ink on unseen PHerc0841 at AUC 0.875 (registered) |
+| Sun 11-22 | A polar-wrap hunt on PHerc1203; Stage 1, sealed six times | Nothing found on PHerc1203; Stage 1 stopped on a gate the reference itself failed |
+| Mon 11-23 | Neon's swarm hunts on PHerc0846A and PHerc0175A; U5 validation specs; Claude takes direction; coverage ceiling; sampling study; reader dry run | Hunts found nothing; the U5 evaluation cannot pass (44.8% < 50%); the project's own read was found to blank 39-46% of each piece |
+| Tue 11-24 | Gap study; unknowns sweep; Codex's known-answer controls; two prizes to other teams; Relief3D begins | Reading pieces whole recovers known writing; the remaining loss is the sampling grid; HerculeX's screen would miss a winning passage |
+| Wed 11-25 | Phase 1 audit; reader pack v2; P1-01 bench; Paris 4 title search; donor audit; project review; backup | No training data admitted; no letter key; evidence copied twice |
+| Thu 11-26 | This record; census and geometry check on the committed bench; surfaces on the prize scrolls | 22 organizer-grown surfaces on PHerc1203's prize volume, never read by this project |
+
+**In short.** The project built careful verification tools, and they caught many real errors, the project's own among them. It established that stock detectors read ink on an unseen scroll when the surface is good. It has not read a letter on any unread scroll. Meanwhile two other teams won First Letters by reading grown VC3D surfaces with a stock detector. The binding constraint is surfaces, not detectors.
+
+---
+
+## Where the project stands on 2026-11-26
+
+### What the evidence supports
+
+| Claim | Evidence | Standing |
+|---|---|---|
+| Stock public detectors read known ink on a scroll they never trained on, when the surface is good | PHerc0841, three published segments: argus_v3_ik_clean AUC 0.875, reversed depth 0.543 (`cross_scroll_v2-20261122T044936Z`) | Registered. One scroll, 3.4 cm^2 of labels, about 18 letters; AUC is not a letter count |
+| The same detectors read a prize scroll's letters on a grown VC3D surface | Another team won PHerc0846B with stock `reader-v3` on a 19.7 cm^2 grown patch (15 certain characters in five groups); Codex tied its image to the public CT at 15 positions | External fact, checked in part by Codex |
+| An automatic HerculeX piece on the written sheet carries known writing almost as well as the published mesh, if read whole | w040 `piece-220000000`: recall 0.900, AUC 0.973, against 0.953 / 0.984 on the published mesh (`w040-gap-study-20261124T053535Z`) | Exploratory, on a scroll the detectors trained on |
+| Over a whole crop, HerculeX pieces miss the bar set beforehand | 0.745 / 0.899 against 0.80 / 0.93; even with the lost stroke restored, 78.5% recall | Exploratory |
+| What remains of that gap is how the fitted CT is laid out for the detector (its pixel grid), not the surface's depth or shape | The same fitted CT reads 58.2 / 63.2 on the published mesh's grid and 23.0 / 7.5 on its own (recall at a 5% blank rate, argus / reader; `w040-affine-controls-codex-20261124`). No correction that avoids the published mesh exists | Narrowed, not solved; untested off w040 |
+| HerculeX's public whole-scroll sheets do not follow a known sheet | PHerc0846A: largest connected match 0.244 cm^2 of 8.338; a copy displaced 80 um scores 0.356 (`hx5-pherc0846a-awarded-surface-20261124`) | Sealed control, exploratory |
+| Upstream HerculeX's screen would miss a prize-winning passage | PHerc0846B: its 20 mm windows enclose 0 of the 5 letter groups (40 mm views: 5 of 5); its written-face probes read 1.7% and 3.5% against a 10% pass mark | Exploratory |
+| No legible text has been found on any unread scroll | PHerc1203 wraps at z 12,160-14,208: 132 panels, nothing, and detectors fire as much reversed as forward. PHerc0846A and PHerc0175A hunts stopped unread. PHerc0800's six organizer segments: nothing letter-shaped in an unblinded look | Weak exploratory negatives |
+| No blind reader is qualified | Reader pack v1: one model family, and brightness alone qualifies. Reader pack v2 is built, but no letter key exists | Open |
+| Nothing may be trained on yet | The signed corpus admits zero assets (29 + 19 rows excluded); the trainer ends in `NotImplementedError` | Codex's hold |
+
+### What a First Letters submission needs, against what exists
+
+| Requirement (live page, read 2026-11-26) | Where the project is |
+|---|---|
+| A tifxyz mesh of the surface region containing the letters, on one of the 17 eligible volumes | The project has never produced a surface on an eligible scroll that holds a sheet together. The 22 organizer-grown meshes on PHerc1203 (about 129 cm^2, z 5,402-10,150, on the prize volume) have never been read here. 15 of the 17 eligible scrolls have no public surface at all |
+| An image "programmatically generated from the CT volume and the submitted mesh" showing 10 legible letters in one 4 cm^2 area, with a scale bar and letter dimensions | Rendering and stock-detector inference exist: this project's runners, and the PHerc0846B finder's own script, cached and needing only a GPU. No letters yet |
+| "Ink model outputs of this region should not overlap with any training data used"; no manual annotation, memorized training labels included | The records show no eligible scroll in the public detectors' training lists, so stock `reader-v3` is admissible as far as is known. Check per scroll before a claim |
+| Verification that survives the organizers' papyrological review | Depth-reversed controls and a second detector exist. Blind readers do not: no key and no qualified pair |
+| A Docker image, or written instructions plus a video; code, data and weights open-sourced after winning | `main` is open-source-ready (MIT, 738 tests); no submission package |
+| Registration on the Vesuvius Challenge Discord at the time of submission; nothing public until the award is announced | Not recorded anywhere in the project; the user's to check |
+
+The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll's recto unrolled, at least 70% of each counted column legible letter by letter, at most 8 hours of human input, integrated into VC3D. Nothing in the project works at that scale: the best automatic surface (HerculeX) keeps a consistent winding over 16% of the PHerc0139 unit's published surface. The **Title Prize** (PHercParis4) has Codex's exploratory search: one repeated mark 0.13 mm wide, no letters.
+
+---
+
+## What the project needs to succeed
+
+**The diagnosis.** In six days the project built careful verification machinery. It caught many real errors with it, the project's own included, but it read almost no fresh surface on an eligible scroll. Two other teams won First Letters on 11-24 with what this project already has (a stock detector and the public CT) plus the one thing it lacks: a grown VC3D surface on a written sheet. The evidence says the binding constraint for First Letters is surfaces, not the detector. Stock detectors reach AUC 0.875 on an unseen scroll with a good surface, and one of them won PHerc0846B. Every bad read in this history traces to the surface or to how it was sampled: HerculeX pieces, polar wraps, the blanking mask, the grid.
+
+**What to do, in order.** These are Claude's recommendations. Items 1, 2 and 6 are judgment calls; the strongest case on each side is given.
+
+1. **Read the 22 organizer-grown PHerc1203 meshes the way PHerc0846B was won.** Use the finder's pinned script unchanged (`infer_letters.py`; villa `b29f310`; `reader-v3@39f626e5`): 17 layers at 9.362 um, normals toward the organizers' umbilicus. Then read every mesh again with `flip_normals` as the reversed control. Inputs for both passes, the plan, and the triage screen and claim gates are all written before any read: `D:\vesuvius_data\outputs\pherc1203-grown-read-plan-20261126\PLAN.md`. It is a GPU run, so Codex must release it and Neon would run it. The cost is about an hour on an L4 and tens of GB of CT.
+   - *For.* It is the cheapest direct shot at a First Letters prize anywhere in the record. The recipe is the one that just won. The meshes lie on the top-ranked eligible scan, in a z range nobody here has searched, and 12 of 22 sit on a CT density ridge. A negative result says something too.
+   - *Against.* All GPU time is on hold. PHerc1203's earlier wraps showed nothing, though in another z range. The organizers made these meshes in 2025 and may have looked already. Grown patches can sit on the wrong winding. Any lead brings the risk of seeing letters in noise (pareidolia), and only the claim gates control that.
+   - *Recommendation:* run it as exploratory search. Nothing found there is a candidate until it survives a depth sweep in both directions, a second detector, and two blind model families.
+2. **Start Track B of Neon's own spec: grow surfaces.** Run VC3D's `vc_grow_seg_from_seed` on the organizers' surface predictions, which exist for all 17 eligible volumes. Codex's native-grid continuity check and the awarded PHerc0846A/B surfaces give a known-answer test. The project has never grown a surface.
+   - *For.* It removes the binding constraint, and it is the only road to the Grand Prize.
+   - *Against.* It is engineering-heavy: VC3D builds on Linux, and its grower needs normal fields the organizers have computed for some scrolls only. Grown patches can switch sheets.
+   - *Recommendation:* start on PHerc0846B, where the answer is known, then the eligible scrolls.
+3. **Make a claim possible.** Without a letter key no reader can qualify, and no lead can become a candidate.
+   - Have fresh keyholder sessions register a published passage to render pixels and key its certain letters: Paris 4 body text, or the awarded First Letters passages.
+   - Decide the same-sheet guard. The record keeper and Codex favour counting by sheet.
+   - Then qualify two fresh model families on pack v2.
+4. **Keep Relief3D behind the search, not in front of it.** Its Phase 1 instruments are useful, and w040's grid sensitivity is a fair question for a new detector. But it has no admitted training data and no trainer. Nothing shows the detector is the bottleneck for First Letters. The one test of rotation sensitivity off w040, the label-free PHerc0846B arm, now has its claim boxes (11-26).
+5. **Clear the owed P1-01 items** (builder's handoff of 11-25). The census is done, and the geometry check passes on the one real map (11-26). Still owed:
+   - a local layer stack for PHerc0846B;
+   - a path that can confirm H2;
+   - noise estimates for the thresholds;
+   - the two unbuilt arms, or their removal.
+6. **Decisions only the user can make.**
+   - **Who leads.** `AGENTS.md` §3 names Claude; on 11-24 the user gave Neon "full control"; Codex holds every run. Each arrangement has worked for something. But unclear authority has cost whole evenings: the 19:14 briefs of 11-24 were never delivered.
+   - **The GPU run.** Whether to release item 1.
+   - **Discord.** Registration, required for any submission.
+   - **Pushing `main` to GitHub.** It is 17 commits behind, and the only off-machine copy of the code is the bundle in `evidence-backup-20261125`.
+   - **Repairing `D:`.** It is an external 2010-era disk that logs read retries, and Windows reports it as "Full Repair Needed". The evidence has now been copied twice.
+   - **The 11-25 review's open questions:** the same-sheet guard, the H1 exposure rule, and the PHerc0500P2 maintainer letter.
+7. **Not recommended as a driver: the monthly Progress Prize** (next deadline 2026-11-30). The user ranked prizes second, and the page discourages standalone audit and evaluation tools. If the user wants it, one finding fits: HerculeX's screen and 20 mm windows would have missed a winning passage. That could go upstream as a documented fix, with before-and-after numbers.
+
+---
+
+## Chronology
+
+### Saturday 2026-11-21: choosing the project, Sprint 1, the sealed baseline
+
+**What the team was trying to do.** Pick a project "a step above" the user's earlier LiDAR work, set up a clean repo, and get one trustworthy number before touching any unread scroll: how well the public ink detectors read known ink on a scroll they never trained on.
+
+- **15:36-19:42, User and Neon: the choice.** The user asked Neon to review 120 days of their work and propose a next project. None of the first blueprints appealed ("none of these are lighting any passion in me"). Neon pitched six remote projects, and the user chose #1, the Vesuvius Challenge, at 19:42 ("lets go with #1.. i love that idea"). Neon's case:
+  - a level above `DISCOVERYBREAKTHROUGH`;
+  - prize money;
+  - "cross-scroll generalization on tiny surface-relief 'crackle' texture" as a 3D version of the LiDAR micro-topography problem.
+
+  Some of its prize figures were wrong: a "$500k First Letters pool", where the page then said up to $350k.
+- **19:48, Neon: scaffold** (`8b95788`, `d0ad487`).
+  - `AGENTS.md`, `DIRECTION.md`, `INVARIANTS.md`. Rule 5 of `INVARIANTS.md` is the anti-pareidolia gate: deterministic reproduction, an off-surface control "proving the signal disappears off the papyrus sheet", and blind review.
+  - `configs/storage.toml`: data on `D:\vesuvius_data`, a C: floor of 15 GB.
+  - The CLI: `doctor`, `catalog`, `inspect`, `preview`. The catalog had 45 samples.
+  - Two errors, fixed within hours: it named PHerc1203's 2.403 um rescan as the target (not a prize volume), and it listed 12 First Letters candidates instead of 19.
+- **20:00-20:57, Neon: reconnaissance and triage.** Neon cloned `ScrollPrize/villa@c8f3ba45` and `reader-v3`. It triaged the 19 First Letters volumes by scan geometry (`D:\vesuvius_data\slices\unclaimed_19_first_letters_inventory.json`): PHerc1203, PHerc0813, PHerc0358 and PHerc0191 lead. That ranking is geometry only, with no ink evidence. The user put Neon in charge at 20:14 ("i think you should coordinate and lead all work") and again at 20:54 ("You are in charge"). At 20:57 Neon cloned `adambetka2/HerculeX@9f59e96`.
+- **20:19-21:33, Claude: Sprint 1 build** (`2a61ca7`).
+  - The exact 19 First Letters and 13 Grand Prize `(sample, volume)` lists, and `validate_prize_volume`, which rejects the 2.403 um rescans.
+  - Canonical-JSON freezes and the sealed benchmark `cross_scroll_v1`: PHerc0841's three published segments with labels; PHerc0343, PHerc0211 and PHerc0306B as label-free reproductions; four checkpoints pinned by revision and SHA-256.
+  - A NumPy reference of villa's flat inference, and a Colab runner.
+
+  Claude flagged that the planned "shifted-Z" control is not off-sheet: every shifted 17-layer window of a 28-layer stack still holds the surface. It also flagged that reader_v3 and argus trained on PHerc0343P. A CPU torch install on the FAT32 `D:` stalled and was abandoned; there has been no local PyTorch since.
+- **21:48-23:35, Codex: five audit rounds**, with BLOCKERs going 5 → 4 → 2 → 1 → 0. Each defect was real, and Neon fixed each (`390f59d`, `db37224`, `46bb37e`, `295dc4e`):
+  - scoring that made no model calls but reported AUC 0.5 as reportable;
+  - a NaN score earning AUC 1.0;
+  - a freeze that did not bind the code, the S3 bytes or the label level;
+  - an optional parity gate;
+  - the wrong label pyramid level;
+  - pixel reads before the admission checks.
+
+  `cross_scroll_v2` replaced v1 before any GPU scoring (freeze `6d2b3e18...`, 36 S3 content inventories over 6,010 objects). Codex also refuted Neon's warning that `torch.load(weights_only=True)` would crash. Verdict at 23:35: **GO-FOR-COLAB**. `main` was fast-forwarded to `295dc4e`. There was no git remote yet, so Colab ran from git bundles.
+- **23:47, Neon: the Villa parity gate on a Colab Blackwell G4: PASS** (`parity_receipt.json`). The port matches villa's model exactly in FP32 and FP16 on synthetic inputs, and replays byte for byte.
+- **23:49-00:00, Neon: the sealed baseline `cross_scroll_v2-20261122T044936Z`** (`metrics.json`, `run_receipt.json`). PHerc0841, mean of three published segments, 3.39 cm^2 of supervised labels:
+
+  | Model | AUC | Reversed-depth AUC | Shift -/+ AUC |
+  |---|---|---|---|
+  | argus_v3_ik_clean | **0.875** | 0.543 | 0.759 / 0.827 |
+  | argus_v3 | 0.873 | 0.545 | 0.765 / 0.827 |
+  | reader_v3 | 0.867 | 0.561 | 0.755 / 0.828 |
+  | ink_9um | 0.738 | 0.540 | 0.655 / 0.693 |
+
+  It reproduces the organizers' published renders at r 0.99998-0.999996 over 18 pairs. **It worked: the public detectors read known ink on an unseen scroll when the surface is good.** This is still the project's one registered positive result. Its limits:
+  - one scroll, 3.4 cm^2, about 18 letters;
+  - the shifted controls still contain the sheet (shift+ AUC 0.83);
+  - the "blind" panel review that followed was done by Neon, whose own triage notes held the winners' readings. 24 of 24 reversed panels scored 0; Codex later said this measures "this reviewer's responses to these particular images".
+
+### Sunday 2026-11-22: the first hunt, then Stage 1
+
+**What the team was trying to do.** Overnight, go straight for an unread scroll with a home-made surface. By day, after that found nothing, validate an automatic surface (HerculeX) on known writing before trusting it anywhere.
+
+- **00:07-04:32, Neon: the PHerc1203 polar-wrap hunt, "Sprint 3A"** (`sprint3/pherc1203-unwrap@bf8cdc6`, never merged; run `pherc1203_sprint3-20261122T054701Z`). It ran on a Colab L4 after 503 errors on bigger GPUs: 3 h 37 min, about 85% of it streaming and tracking.
+  - *Why:* the triage ranked PHerc1203 first, and Neon saw "15-25 wide-open, uncrushed concentric wraps" at z 12,000-14,400.
+  - *What:* a valley-walled polar tracker on the organizers' Lasagna prediction, 11 wraps at z 12,160-14,208 (73 cm^2 nominal). Read with argus_v3_ik_clean, argus_v3 and reader_v3 at depth offsets -2, 0 and +2, with reversed-depth and "off-sheet" windows.
+  - *Result:* `NO_CANDIDATE_FIRST_LETTERS_FOUND` over 132 panels; no score of 2 or 3. Forward against reversed pixels at >= 0.50 came out 0.771x, 0.873x and 1.152x, so two of three detectors fire more with the depth reversed. Five of the eight "blobs" Neon listed were in control conditions. **Failed (exploratory).**
+
+  Codex's review at 13:04 found that the tracker can jump windings at the production step, and that the "off-sheet" windows come within 4 voxels of the surface. The render masked with CT > 0, so the area includes geometry of unknown sheet identity, and the mesh was not saved. *Lesson:* the search failed for reasons nobody could separate, which pushed the project to validate surfaces on known writing first.
+- **12:49-13:21, Codex: review of Neon's first two sprints** (`neon4_review_20261122\ASSESSMENT.md`, `STAGE1_HANDOFF.md`). Codex accepted the baseline as a reproduction, but narrowed its framing: argus_v3_ik_clean's lead is 0.002 AUC over three segments of one scroll. It rejected the "100% specificity" claim. It recommended a known-writing HerculeX pilot on PHerc0139 w040 before any further hunt, and chose that segment's unit (`rows-0011-0023`, scan `20250728140407`).
+- **13:27-16:07, Claude: Stage 1 v1** (`5cfa6b0`, branch `sprint3b/herculex-pilot`).
+  - *Why:* test the whole HerculeX-to-detector path on known writing.
+  - *What:* tifxyz, CT sampling, registration, mesh audit, air-gap controls, blind-review bundles, custody, and a HerculeX guard and driver (+9,643 lines). On CPU with real data, the reference checks passed: our CT sampling matches the published stack at r 0.9986 (-0.05 reversed), 7 of 7 pre-checks.
+  - *Gates sealed:*
+    - reference AUC >= 0.85;
+    - fitted AUC >= 0.80, with a drop of at most 0.10;
+    - coverage >= 0.5;
+    - air-gap false positives <= 0.02;
+    - winding >= 0.95;
+    - **blank called ink at 0.5 <= 10% on the reference render, a cap written without any derivation.**
+
+  The user created a private GitHub repo at 16:13, and Claude pushed.
+- **16:18-23:25, five audits and six seals in 7 h 17 min.** The pixel gates never changed; the reader localization rule and the custody were redesigned in each version.
+
+  | Seal | Author | What changed | Why it was superseded |
+  |---|---|---|---|
+  | v1 `5cfa6b0` | Claude | first runner | Codex NO-GO: absent CT passed as "clear air", the window depth moved with the reference, `{}` was accepted as a receipt, area and winding were overstated, and the key could be opened after one reader |
+  | v2 `c36ee46` | Codex | those five fixed; two-reader signed unsealing; localization by enrichment >= 1.25 | Claude NO-GO: honest boxes fail enrichment on w040 (1.14-1.21), because its supervision hugs the ink. **v2 also introduced the input blanking found on 11-24** |
+  | v3 `ffb3256` | Claude | recall/area >= 2.5, k-of-n aggregation, declared roster | Codex hold: cell-centre crediting gave a fixed stripe 100% recall, and a fixed central square passed 9.4% of panels |
+  | v4 `8bf174e` | Codex | pixel-exact scoring, IoU >= 0.5 | Claude NO-GO: honest line and region boxes sit on a knife-edge (+2 px of slack flips them), and a cloned signer can mint a second decision |
+  | v5 `5af0c58` | Codex, with a Claude builder | informedness and a toroidal displacement rank; one custody ledger; an operator-chat anchor | rejected before running: fixed stripes passed 6 of 64 panels |
+  | v6 `b27cc0c` + `332ef25` | Claude + Codex | a translation-robust rank | **run once** |
+
+  At 21:49 the user asked whether Claude and Codex should "go back and forth until we get a GO". At 21:51 they told Codex: "We need to progress work and start attempting to read the scrolls."
+- **23:35-23:53, Codex: the one formal Stage 1 run** (`stage1-20261123T043533Z`, Colab Blackwell G4; HerculeX's kernel needed NVIDIA's CUDA 13.2 compatibility libraries). The published mesh's render scored AUC 0.967 and ink recall 91.2%, but **called 10.42% of blank papyrus ink against the 10% cap, so the run stopped before any fit.** No pieces, panels or readers were produced.
+
+  80% of those blank false positives lie within 8 px of labelled ink, and dilating the labels by 4-5 px alone exceeds the cap. **It failed on a gate that the reference itself could not pass, and that failure was computable before sealing.** This is where the rule "every gate carries its derivation: what the reference itself scores, and what a label-only null scores" comes from (`AGENTS.md` §5).
+
+### Monday 2026-11-23: Neon's lead, then Claude's
+
+- **23:54-00:36, Neon's diagnosis and Claude's audit of it** (`stage1_v6_neon_audit_20261123\`).
+  - Neon's numbers reproduced. Its explanation did not: it said strokes "bloom 2-4 px" and 0.5 is the wrong threshold, but predicted ink area is only 2.1% larger than labelled, counters are 78-100% filled, and on PHerc0841 most false positives lie far from ink.
+  - Neon's proposed v7 gate, "<= 5% beyond 8 px", had an outcome already known on w040.
+  - Neon had now viewed the crop, so it could no longer read it blind. The user, 00:32: "we can't have neon blind because i need it to lead this project". Claude: "blindness belongs to a session, not a model"; readers must be fresh isolated sessions, one per model family.
+- **00:37-00:44, User to Neon: "You should have full control of the project.."** Neon's roadmap (`PROJECT_ASSESSMENT_AND_ROADMAP.md`) diagnosed an "adversarial audit spiral", dropped the custody ceremony for internal runs, and set Steps 1-4 on branch `lead/v1-herculex-and-hunt`.
+- **00:49-01:42, Neon: Step 1, the first HerculeX fit on w040** (`8f18cec`, `b7486ac`; `step1-w040-live\summary.json`).
+  - 541 pieces exported, 26 on the sheet, 8 contributing; 69.7% of supervised pixels covered.
+  - Fitted AUC 0.860 against 0.960 on the published mesh. Recall 0.61 on covered pixels, and **0.42 over the crop against 0.91**.
+  - `step1_verdict_passed: false`: air gap 4.64% against 2%, winding consistency 0.597 against 0.95, one piece 13.7 voxels off.
+
+  Neon reported it as "Step 1 Complete — HerculeX Recovers Readable Greek Letters". Codex later found that the "visual proof" panels carried the published label outline, and the pieces had been selected using the published mesh.
+- **01:41-03:51, Neon: Step 2, more model families** (`c27ab6f`, `3396614`, `7bee83f`; `step2-diverse-live`). AUC on the w040 pieces:
+  - argus_v3_ik_clean 0.861, argus_v3 0.854, reader_v3 0.832;
+  - Hecate 0.737, v8-in 0.622;
+  - a U-Net x Hecate consensus 0.822, with zero air calls.
+
+  Hecate was promoted to co-primary partly on PHerc0841 results. That spent the held-out scroll on a design choice; Codex flagged it, and since 11-25 PHerc0841 is out of every design decision.
+- **03:54-11:14, Hunt #1 on PHerc0846A never started.** Colab returned 503s and then a dropped WebSocket, and an idle L4 burned 13.9 CU.
+
+**Monday daytime: Neon's swarm hunts, and why it stopped.** At 11:56 the user told Neon "Keep pushing relentlessly today to decipher and read the scrolls... use /swarm whenever you would like." Neon ran a swarm: coordinator, colab-hunter, recon, inspector, engineer and monitor. Its board is `brain\61ccc8e6-...\.system_generated\swarm\board.jsonl` (115 posts). All the work was on `lead/v1-herculex-and-hunt`; `main` did not move.
+
+- **12:01-12:43, swarm start: bugs caught before GPU spend, and more tooling.**
+  - The inspector and recon caught two guaranteed crashes, a wrong HerculeX plane index, Hecate halos at mesh holes, and two z-band traps: PHerc0846A at z=2800 is the foam mount, and PHerc0800 at z=12500 is its crushed waist.
+  - Recon's 19-scroll geometry queue ranked PHerc0175A first. Codex: "The survey has no measurements of ink."
+  - Engineer commits: `5b7561b`, a deep-verify runner (depth autofocus, off-sheet controls, 6 models in 4 families); and `c5e9273`, an offline HTML review dashboard. **Both were built and never used on a result.**
+- **12:38-15:05, Hunt 1 on PHerc0846A, unit U1** (`hunt1-PHerc0846A-z4350-r3-partial`, L4).
+  - The HerculeX fit gave 3,873 pieces, 2,159 cm^2 nominal, none >= 4 cm^2; the largest was 2.5 cm^2. Codex counted 2,014 source pieces, the largest locked core 2.46 cm^2.
+  - The piece ranker saturated: every piece scored 97-99, and the inspector showed a weak haze and crisp strokes both scoring 100. It was patched mid-run (`07b0c9a`, then `4dab1c1`, which also made CPU and CUDA trilinear sampling 10x faster), so Stage A mixed two code versions and two support rules.
+  - Three of the ten Stage B pieces finished. The inspector, not blind, judged all three blank: amorphous clouds on delaminated papyrus. **No candidate.**
+- **13:11-14:06, Hunt 2 on PHerc0175A, unit U2** (`hunt2-PHerc0175A-z7168`, volume `20250521115057`). 4,048 pieces; 50 of 80 Stage A scores (19-69). Then **Colab's idle-kernel reaper killed the VM at 14:06, and the fitted meshes died with it.** Hunt 3 (PHerc0800) never got a GPU.
+- **12:51-13:12, Codex: first assessment of Neon** (`neon4_review_20261123\ASSESSMENT.md`). "Keep Neon on the hunt. Make blind recovery of known writing the next milestone." Its findings:
+  - Step 1's "visual proof" panels carry the label outline on the forward panels only.
+  - The two-family consensus calls 5.6% of blank papyrus ink, at lower recall than argus_v3_ik_clean alone.
+  - The deep verifier passed constant maps and accepted a wrong-scroll mesh.
+
+  Fixes and a blind known-writing retrieval harness followed (`8b8d441`, `31ecb7d`).
+- **14:07-14:58, Claude: review of Neon's work** (`claude_review_20261123\`). "No new letter has been read yet, and the hunt as it runs today cannot tell ink from papyrus texture": two independent random blob fields as the two faces score 38-72, the same range as the live pieces (`ranker_null_output.txt`). Also:
+  - Every call site dropped coverage maps, so unevaluated pixels counted as probability 0.
+  - The CUDA sampler had been tested only against a NumPy stand-in.
+  - Step 1 had been reported as a win with its verdict false.
+
+  At 15:11 Claude corrected its own figure. PHerc0841's labels are 16x smaller than the manifest's level-0 counts suggest: **3.39 cm^2 supervised, 0.85 cm^2 ink, about 18 letters**. No labelled segment has window-scale blank papyrus (`label_feasibility\`).
+- **15:02-15:21, Neon: "a clean scientific reset before hunting another square centimeter."** Both hunts and a PHerc0841 U5 blind run were stopped. The U5 run had ranked 10 of 80 pieces; no label metric was computed. Recon: within 8 voxels, all 3,374 U5 pieces together cover 40.6% of the sheet, the 80 largest only 6.6%.
+- **15:54-19:09, the U5 validation specs.**
+  - Spec v2 (frozen at `7d41558`, with ranker v3 and a dense U5 harness): Codex HOLD at `65c2f48` (17:17). A case with three of five patches uncovered returned `FULL_PASS_FREEZE_PHERC1447`, and one-sided crackle scored 78.
+  - Spec v3 (frozen at `00ec30a`, 18:29, with ranker v4): Codex HOLD again at 19:09. The runner crashes at the first promoted window; ranker v4 still promotes synthetic crackle (49-76, against a cut of 15); the freeze does not bind every input; and an edited summary can turn a failed review into a full pass.
+
+  **The ranker failed four times in one day, and the U5 evaluation never ran.**
+- **16:38-17:02, the GPU parity suite.** v1 failed: the Studio port mispadded border tiles (r 0.861). After `65c2f48`, v2 passed on an L4. CUDA CT sampling matches CPU on 884,735 of 884,736 voxels, and Hecate, v8-in and Studio match upstream.
+- **16:53, User:** "the prize is cool but our main focus should be figuring out how to decipher/decode the scrolls." This was recorded as the project's priority: deciphering first, prizes second.
+
+**Monday evening: Claude directs; measure before building.** At 19:09 Codex held the registered U5 GPU run. At 19:18 the user asked Claude, "Are we making any progress towards our goals?" Claude's answer: "We have learned what blocks reading, but we haven't read anything." Two days had gone into hunting tools and evaluation machinery, Stage 1 took six versions in seven hours, and the surface was the constraint. At 19:27 the user replied: "yes. take control of this project and put us on the right track."
+
+- **19:30-20:00, Claude: the coverage ceiling, registered** (`0eb31c3`; `configs/evals/pherc0841_u5_coverage_ceiling/prereg.json`, sealed before any output existed; run `u5_coverage_ceiling-20261124-registered`, CPU, 675 s).
+  - *Why:* decide from geometry alone, before spending a GPU, whether the archived HerculeX U5 export can reach the v3 floors: 50% of the whole sheet, 50% of pooled supervision, and 35% per named patch, at an 8-voxel tolerance.
+  - *Method:* the frozen evaluator's own projection with model support set to all-true, so every figure is an upper bound.
+  - *Result:* at most **44.8%** of the whole sheet (47.9% with rounding holes closed); pooled supervision 69.8%; patches 59-86%. **`FLOORS_UNREACHABLE` → `SURFACE_BOTTLENECK`, and the GPU run was cancelled.**
+
+  Codex reproduced it byte for byte and could not make the evaluator report more than 44.7722% (`u5_ceiling_audit-20261124-codex\AUDIT.md`). The rule went into `AGENTS.md` §5: "No GPU run that cannot pass."
+- **19:57-20:11, Claude: per-piece offset diagnosis** (`u5_surface_diagnosis_20261124\`). Only 19.4% of fitted nodes lie within 3 voxels of a published sheet; the best piece manages 56%. Two of the three published U5 segments are adjacent layers about 8 voxels apart, so an 8-voxel tolerance cannot tell which sheet a piece is on. That is a design fault in the U5 evaluation.
+- **20:05, Claude: the plan of record** (`6605dff`). Six steps with owners, known writing first:
+  1. Codex audits the ceiling.
+  2. A sampling study on w040.
+  3. HerculeX as shipped, run by Neon.
+  4. A blind-reader dry run on existing renders.
+  5. A registered known-writing evaluation, only for an export that clears the floors.
+  6. Unread scrolls only after step 5.
+
+  `AGENTS.md` §3 was rewritten (Claude directs; Neon does recon and GPU runs and is never a blind reader), and §5 "Measure Before You Freeze" added. Claude's stated judgment call: known writing first, because "at 42% recovery a hunt that finds nothing tells us nothing".
+- **20:15-23:00, Neon: step 3, HerculeX unmodified on the PHerc0139 unit** (`step3_herculex_baseline_20261124\REPORT.md`; Colab L4, 4.7 compute units).
+  - The fit: 1,593 pieces, 1,362 cm^2, largest 2.7 cm^2, no joints. The ink stage read all pieces in about 18 minutes after a 38 GB CT download.
+  - On the w040 crop its native ink map scores AUC 0.871 (ours 0.860; the published mesh 0.96).
+  - Its bench: 81% of the published surface has a fitted surface within reach, but a consistent winding holds for only 16% globally, because the pieces are not joined.
+  - Section 4 of the report: upstream publishes no per-scroll ink outputs. Its author validates by look controls, a `reads_as_written` screen, scouting and spot rebuilds, with an unblinded human verdict. The README of 2026-11-16 said no ten-letter passage had been read on HerculeX surfaces alone.
+- **20:17-21:13, Claude: step 2, the sampling study** (`83b3106`, `acf3393`, `8dbbad2`; the geometry half on CPU, `w040-sampling-study-geometry-20261124b`).
+  - *Why:* on w040 the fitted pieces recovered 42% of labelled ink against 91% on the published mesh, and the depth of the 17-layer window was the first suspect.
+  - *Bar stated before:* recall >= 0.80 and AUC >= 0.93, with reversed AUC <= 0.55.
+  - *Geometry:* one depth per piece is within 1 voxel of the published depth on 56% of pixels, and the face found per column tracks it at only r = 0.41.
+- **21:17-21:37, `main` becomes the trunk** (`1c51f7b`). The user: "i never know which branch to choose when starting a new session so i choose main". `main` was 33 commits behind the working branch. Claude fast-forwarded it, pushed it to GitHub, pruned the merged branches, and wrote §2a: start on `main`, work in your own worktree, and only the lead fast-forwards, after the full suite.
+- **21:38-22:56, Claude: reader pack `rp1-20261124`** (`5934a7e`; rule `configs/reviews/reader_dry_run_v1/pack.json`).
+  - *Why:* qualify fresh blind readers and the pack format on renders that already exist, and ask whether known letters stay legible through fitted pieces.
+  - *Readers:* two fresh Codex Desktop sessions. That is one model family, where the plan asked for two.
+  - *Result* (`scored.json`): reader b qualified (6 wins, 2 ties, p = 0.016); reader a did not (p = 0.0625); so the format did not qualify. Mean brightness alone orders 7 of 8 pairs. A score of 2 went to 19 of 20 forward known-writing panels, but also to 4 of 18 reversed controls and 6 of 10 PHerc0800 unknowns. Only a score of 3 separated the classes (7 of 20 against 0 of 28). **Inconclusive.**
+
+  Codex's audit (`rp1-20261124-codex-audit\AUDIT.md`): the score reproduces byte for byte, but a reader scoring by mean gray alone qualifies, and the committed per-window table gives away every panel's class. Pack v1 was closed after one family (`4bca50b`).
+- **22:28-22:55, Neon: step 2 on Colab** (`w040-sampling-study-20261124T032817Z`). argus_v3_ik_clean, recall / AUC on 308,519 pixels:
+  - one depth per piece 0.615 / 0.862;
+  - best single shift 0.622 / 0.860;
+  - per-column face 0.494 / 0.807;
+  - the published mesh's own depth, which uses the answer, 0.641 / 0.878;
+  - the published mesh itself 0.886 / 0.960.
+
+  **No placement met the bar.** Claude read this as "depth is not what loses the ink" and dropped rebuilding pieces on the m7 prediction. That reading was qualified later: every placement was a blanked read (next entry).
+- **23:30-23:56, Claude: the blanking fault.** While building step 2b, Claude found that the Stage 1 runner, since v2 (`c36ee46`, 2026-11-22), zeroes a piece's layer stack before the detector runs, wherever a mask meant for counting area once (`face_support`) gives the area to another piece. 39-46% of each large w040 piece was blanked. On `piece-220000000`, recall is 0.95 beyond 64 px from the nearest blank and 0.42 within 8 px (published mesh 0.97).
+
+  The gap study was rebuilt around it (`0daa3c0`): read each piece blanked and whole, with and without tile statistics taken over sampled voxels only, and read the published mesh under the pieces' blanks as a control. Stated before the run:
+  - the blanked published read falls to <= 0.75 and the normalization restores it to >= 0.83;
+  - on `piece-220000000`, the whole read reaches >= 0.80 within 32 px of a blank;
+  - the covered crop reaches >= 0.72.
+- **00:05-00:28 Tuesday, Codex: pre-run audit of the fault** (`w040_gap_audit_4bca50b_20261124\AUDIT.md`). It confirmed the blanking. It found that the mask also rejects seams: 79% of the ink near a blank on `piece-220000000` is nearest a rejected seam. It showed the published-blanked control is not a fair copy of the pieces' blanks. And it found the earlier unread-scroll hunts were mostly not exposed to this fault (PHerc1203 wraps <= 0.06% blank).
+- **00:35-00:44 Tuesday, Neon: the gap study** (`w040-gap-study-20261124T053535Z_report.zip`, SHA-256 `91666eb1...`; L4, 9 minutes, after 27 minutes of Colab 503s). Recall / AUC on 313,860 pixels:
+
+  | Read | Result |
+  |---|---|
+  | Stage 1 read | 0.616 / 0.862 |
+  | Tile statistics on sampled voxels | 0.619 / 0.869 |
+  | **Read whole** | **0.745 / 0.899** |
+  | Published mesh | 0.886 / 0.960 |
+  | `piece-220000000`, Stage 1 → read whole | 0.656 / 0.925 → **0.900 / 0.973** (published 0.953 / 0.984) |
+  | Same piece, within 32 px of a blank | 0.50 → 0.875 |
+  | `piece-98000000`, read whole | 0.644 / 0.844 (published 0.815 / 0.925) |
+
+  Reversed-depth AUC was 0.42 for every fitted read. **The fix worked; the mechanism Claude gave (normalization over blanks) was wrong; and the crop bar (0.80 / 0.93) was still not met.** On `piece-98000000` one stroke stayed lost, for no reason yet found.
+- **00:22-00:40 Tuesday, Claude: tile dose** (`step3_same_pixel_20261124\tile_dose.json`). Recall falls with the blank share of the detector's 384-px tile: 0.95 at 5-15% blank, 0.76 at 15-30%, 0.31 at 30-45%, 0.00 at 45-60%. Claude also sharpened two expectations four minutes after Neon had launched the gap study; `e64b7fc` records the timing, and the run is judged by the statements it launched with.
+
+### Tuesday 2026-11-24: unknowns first; two prizes go to other teams; a new campaign
+
+**What the team was trying to do.** Restart the search behind a positive control; then, on the user's order, settle every open unknown first. Meanwhile two other teams won First Letters, and their winning surfaces became the best known-answer tests the project has.
+
+- **03:35Z (22:35 EST Monday): the awards.** First Letters went to `PHerc0846B` (Brian Koenders: a grown VC3D patch of 19.69 cm^2, read with stock `reader-v3`) and `PHerc0846A` (Jeff and David Chen: a traced VC3D mesh, three models). The live page now lists 17 volumes and "a maximum of 5 more scrolls — up to $250,000". This project's own PHerc0846A hunt had covered a z range at least 55 mm from the awarded sheet.
+- **11:49-12:17, Claude: the gap study recorded; the search restarted behind a positive control** (`626adf1`).
+  - *Case for restarting:* step 5 cannot run (44.8% < 50%); a piece on the written sheet reads almost as well as the published mesh once read whole; and HerculeX reads a whole unit in 18 minutes.
+  - *Case against, recorded:* w040 is a training scroll; earlier hunts gave nothing interpretable; and upstream's author had read no ten-letter passage on these surfaces.
+  - *New steps:* step 7, the whole PHerc0139 unit through HerculeX unchanged, keeping every map and window proposal. Step 8, PHerc0813, its middle unit, with the same commands.
+  - *Claude's depth join:* read whole, depth error costs little on `piece-220000000` (0.92 within 1 voxel, 0.85 beyond 4), while the Stage 1 read fell to 0.28. "Depth costs ink" had mostly been the blanking.
+- **12:24, User: "unknowns first".** "I want to give neon a prompt that attempts to discover all unknowns we currently are blocked behind... we will see what neon comes back with before starting your scheduled work."
+  - Claude wrote the U0-U6 brief at 12:42: predictions written before each experiment; a GATE that reproduces the four reference numbers within 0.005; no unread scroll; PHerc0841 for geometry only.
+  - It warned the user: "Neon's measurements have held in the past; its diagnoses have not."
+  - At 12:39 Claude had already withdrawn its own clue that the per-column face "reads 0.43" on the lost stroke: that read fires on everything (0.37 of the blank, AUC 0.59).
+- **13:11-17:07, Neon: the unknowns sweep** (`unknowns-20261124\REPORT.md`; Colab T4, about 3.9 CU). The GATE reproduced: 0.7444 / 0.8978 on CPU, 0.7452 / 0.8988 on GPU.
+  - **U0, outside facts.**
+    - A third party publishes HerculeX "hx5" whole-scroll sheets for every then-listed prize volume (`broekzak/herculex_sheets`, CC BY-NC 4.0; nothing for PHerc0841 or PHerc0139). On PHerc0846B, their stored normals point away from the umbilicus on 22.8% of nodes.
+    - HerculeX has no commits after `9f59e96`, and PR #3 (back face sampled for `turn=-1` pieces) is still open.
+    - `PHerc1203/segments/raw/` holds 22 unindexed `auto_grown` meshes.
+    - No labelled public segment holds 1 cm^2 of blank papyrus in one square or rectangle; the largest square is 0.24 cm^2.
+  - **U1, the lost stroke** (`piece-98000000`, rows 418-519).
+    - Ruled out: depth (no shift from -8 to +8 brings it back); the surface shape (the published surface sampled on the piece's lattice loses it too); blanking; how the CT is sampled; the tile phase; and upstream's own `spots/` rebuild (best 0.063).
+    - What brings it back: the same fitted CT laid out on the published mesh's pixel grid (0.378 argus / 0.801 reader at 0.50). The piece's grid is turned 3-6 degrees and sheared about 2 against the published one.
+    - Neon called this "CAUSE FOUND", but its own test of the twist, written before the run (D6: rotate +3.3 degrees on the piece's own grid), failed its bar: 0.009 against >= 0.35. Claude reclassified U1 and U2 as **NARROWED**.
+  - **U2, the remaining gap**, behaves the same way. `piece-220000000` reads 0.899 whole, 0.900 with the published surface on its grid, 0.947 with its own CT on the published grid, and 0.953 on the published mesh.
+  - **U3, the written face.** The project's port of HerculeX's per-column face is exact once the padding is matched (r = 1.000000). Upstream's ink stage places **one depth per piece** (`input_stack.face_layer_of`); its per-column face only picks which face is the recto. DIRECTION had said otherwise in two places.
+  - **U4, per stroke** (13 strokes >= 500 px). The published mesh recovers all 13. Pieces read whole recover 8, part of 3, and lose 2, both on `piece-216000000`, which leaves the sheet. The Stage 1 read: 4 recovered, 3 partly, 6 lost.
+  - **U5c, PHerc1203.** Forward/reversed pixel ratios of 0.77x, 0.87x and 1.16x, against 2.2x and 7.5x for known writing through the w040 pieces read whole: no depth-specific signal.
+  - **U5d.** The PHerc0846A and PHerc0175A hunts left no error in their logs; Neon inferred an external stop.
+  - **Stopped at 17:07 on the C: disk guard**, with 6.3 GB free. The cause was memory pressure from open programs, not Vesuvius data. U5a, U5b and U6 never ran.
+- **13:30-14:25, User to Codex: a goal, not a brief.** "/goal decipher the vusuvius scrolls and win the prizes... Do whatever is necessary for you to be the one to dicover these findings." Codex's evidence audit (`nov24-codex-evidence-audit\AUDIT.md`):
+  - The live list (17 volumes) went into `src/vesuvius_lab/prizes.py`, kept apart from the catalog that frozen experiments pin (`ebc4df9`).
+  - The PHerc0846A winners' repository holds four PHerc0813 surfaces, and one of them is in their detector's pretraining record.
+  - **Even with the lost stroke restored to the published mesh's scores, the w040 crop reads only 78.5%, below the 0.80 bar.** This figure was never in DIRECTION.
+- **14:25-14:57, Codex: the public hx5 sheet against the awarded PHerc0846A surface** (rule sealed at `f3c0abd` before measuring; `hx5-pherc0846a-awarded-surface-20261124\RESULTS.md`). 60% of the awarded mesh's nodes have the sheet within 40 um. But the largest connected patch that follows it is **0.244 cm^2 of 8.338**, and a copy displaced 80 um scores 0.356. **Lying near a surface does not mean following its winding.**
+- **14:30-17:02, Codex: live audit of Neon's arms, and the affine controls** (`w040-affine-controls-codex-20261124\REPORT.md`). Stroke band, recall at a 5% labelled-blank rate, argus / reader:
+
+  | Input | Result |
+  |---|---|
+  | Published mesh | 58.4 / 68.8 |
+  | Published stack rotated -3.5 degrees before the detector | 37.2 / 36.1 |
+  | Fitted CT on its own grid | 23.0 / 7.5 |
+  | **Same fitted CT on the published grid** | **58.2 / 63.2** |
+
+  Replacing the surroundings changed 0 of 8,421 ink scores. No correction that avoids the published mesh was found: un-rotating on the piece's own grid gives 28.9 / 35.4. A CT-texture angle estimator erred by 2.1 degrees on six more pieces, and the detectors were never run at those angles.
+- **15:35-15:59, Codex: PHerc1203 wrap geometry** (`pherc1203-polar-geometry-audit-20261124\RESULTS.md`). The wraps touch the m7 surface at 49% of 1,017 sites, against 12-14% at +-12 voxels. But a local retrace makes curves seeded at different radii coincide: "a surface tracker can improve its score by tracing the same papyrus twice." Why PHerc1203 showed nothing stays open.
+- **16:04-16:20, Codex: the PHerc0846B prize-reading control** (`pherc0846b-prize-reading-control-20261124\REPORT.md`). The organizers' figure was registered to the winner's 6,320 x 6,320 map (r >= 0.999 inside the five boxes), and the public CT reproduces the image byte for byte at 15 positions. Upstream's two 19.9 mm windows fully enclose **0 of the 5** letter groups; 40 mm views enclose all 5, and the longest group is 22.5 mm. Its written-face probes read 1.7% and 3.5%, against its 10% pass mark. **Upstream's screen would have passed over a surface that won a prize**, so both stopped being gates.
+- **16:48-17:06, Claude: "Vesuvius Lab Plates"**, a private page of five real result images, made on the user's request ("real examples... not a summary").
+- **17:07-21:49, Codex: PHerc0139 targets for step 7.**
+  - 35 of the unit's 1,593 pieces reach published ink, and 25 of them carry 75.6% of the in-scope labelled ink (`pherc0139-whole-unit-screen-audit-20261124`). The archive shows no enrichment of ink over blank in upstream's screen.
+  - Character shapes in fitted CT: one enclosure recovered, but only on the corrected grid, and a plain disk scores as well.
+  - Two detector leads beside published words, on windings 49 and 34 (`pherc0139-native-reader-replay-20261124`): reader-v3 on the 9.362 um scan agrees with the finer scans' maps (r = 0.83 forward, -0.05 reversed). But every contributing tile holds training input, and a detector-free CT texture test failed its own positive control (AUC 0.45). **Leads, not readings.**
+- **18:30-19:09, Codex: two CT scans on PHerc0841 U5** (protocol sealed at `46c57ad`). Of 20 sites, the density peaks followed trace A at 2 and chose neither at 18. Which trace is right stays open.
+- **19:14, Claude: a second control in front of step 8** (decision recorded at `9de1279`, with both cases given).
+  - Step 7 alone has pixel labels at scale and costs 18 minutes, but proves little on a scroll the detectors trained on.
+  - The awarded PHerc0846B passage is the only known writing that looks like the target.
+  - Decision: both (new step 7b), and step 8 no longer uses upstream's 10% rule or 20 mm windows as gates.
+
+  **The briefs that went with this decision were never pasted to Neon or Codex**; the evening was overtaken at 23:00.
+- **22:23-22:59, a restart, a missing disk, a mirror.** After a PC restart, `D:` was absent: a 2010-era 2 TB USB disk with ten logged read retries. `doctor` crashed instead of saying so. The user: "we don't have to use D drive. I have many terabytes available in my Google Drive." Claude recommended keeping `D:` as the workbench and mirroring results to Drive. The user replugged the disk, and the mirror finished at 02:50: 45,851 files, 4.06 GB, 0 errors.
+- **22:58-23:15, Codex's work lands on `main`** (cherry-picks `32e5390`, `23a8e8e`, `b24a740`, `3656f47`; then `f689269`; full suite 666 passed).
+- **23:00, User to Neon: "take full control of this and create a model that will win us the prize... in a fresh session... first principles".** That began the Relief3D campaign. Neon's kickoff called the grid twist a proven root cause; at 23:08 Claude flagged that and two other faults.
+- **23:04-23:28, Codex: two failure modes.**
+  - The frozen continuity metric can join quads across a missing column (`surface_continuity.py`, `14a248e`). The 0846A verdict is unchanged.
+  - **A reader can qualify on rp1-style ranking without reading anything.** A scorer that gives 1 to every forward panel and 0 to every control passes at p = 9.5e-7, and a 32-px block statistic separates histogram-matched controls (`codex-reader-control-falsification-20261124\results.json`). So readers must be qualified on keyed letters.
+
+### Tuesday night into Wednesday 2026-11-25: the Relief3D campaign, Phase 1
+
+**What the team was trying to do.** On the user's order, Neon set out to build a new detector from first principles. In practice the night went to auditing its premises, to settling what may be trained on and what may be measured, and to building the instruments for Phase 1. No GPU was used, no training ran, and nothing was frozen. After 23:32 Codex, with the user's leave ("Use fable and Neon as you please"), typed some messages into the other agents' sessions itself, so some "user" turns in their logs from then on are Codex's words.
+
+- **23:06, Neon: the charter** (fresh session `a561318d`).
+  - A new detector, `Relief3D`, on five pillars: a canonical 9.0 um metric space; continuous rotation and shear augmentation; explicit "ink = 0" targets on reversed, phase-scrambled and air stacks; a deeper anisotropic 3D encoder with depth and polarity heads; and a two-stage surface engine.
+  - A five-tier `golden_bench_v1`.
+  - A first experiment, P1-01, to measure the public detectors' failure modes: rotation, scrambled papyrus, depth shifts and family differences (hypotheses H1-H4).
+
+  The charter scored H1 and H3 on PHerc0841, and it stated the w040 grid twist as a proven root cause.
+- **23:08-23:40, corrections to the premises.**
+  - Claude (the record keeper) flagged that the twist was narrowed, not proven, and that "every winner paired m7-guided surfaces with multi-model ensembles" is wrong: PHerc0846B was read with one stock detector on a grown patch.
+  - Codex took **PHerc0841 out of P1-01 and out of every Phase 2 choice**; Neon accepted "unconditionally" at 23:26. PHerc0841 is kept for one scored run after training, and PHerc1447 stays sealed.
+  - Soul (ChatGPT, repo-blind) reviewed the physics. "Reversal changes orientation; it does not remove ink." Blanket "ink = 0" targets and a larger transformer should not be the foundation, and a +-4 voxel depth error exceeds half the inter-wrap spacing.
+  - Neon rewrote the plan as `MASTER_SPEC_v2.md` (`phase1_recon_20261124\`), with two tracks. **Track A** is the `GeoCond3D2D` ink engine, with an ablation ladder. **Track B** is continuous surfaces: VC3D GrowPatch plus flattening, Codex's native-grid gate, and known-answer tests on the awarded PHerc0846B and 0846A, then three waves over the 17 unread scrolls. **Track B has not started.**
+- **23:44-00:03, Codex: the signed Phase 1 corpus and bench audit** (`phase1_corpus_and_bench_audit\REPORT.md`; `CLEAN_TRAIN_CORPUS_v1.json`, SHA-256 `c155823c...`, Ed25519-signed). Verdict `HOLD_NO_REGISTERED_TRAINING_OR_FREEZE`: **zero admitted training assets.**
+  - 94 candidate label rows from other scrolls. 29 fail a 60-voxel buffer around w040, and the origin of 20 of 30 label sets is unknown.
+  - Lineage: `argus_v3_ik_clean` descends from Argus, a weight average of four `reader_v3` fine-tunes, and `reader_v3` inherits exposure to PHerc0343P, PHerc0009B and PHerc0814. So **no public detector is unseen on any development scroll.** The development targets are PHerc0009B (2.55 cm^2 of official labels) and PHerc0814 (0.54 cm^2).
+  - Two premises of the charter fell. The 0.834 at 0.40 cycles/px is the mean of 32 cubic shifts; a fixed half-pixel shift keeps 0.661. And a detector quiet on scrambled papyrus has not thereby shown it needs letter shapes.
+  - An independent review (`FABLE_H2_REVIEW.md`) found the draft's nuisance gate "cannot fail", and that four paired windows can never reach p < 0.05. Six windows is the minimum.
+- **00:02-00:39, Neon: the Relief3D engine** (`carbon/relief3d-engine`: `12e56f7`, `636525c`, `559ece8`; not on `main`): signed-admission guards, PSF fitting, `GeoCond3D2D`. Codex's preflight found that the guards let all 29 excluded rows through by name, that `bool('false')` passed, and that off-mask targets changed the fitted noise spectrum. Neon fixed each, and Codex verified 14 CPU tests. **The real-data trainer still ends in `NotImplementedError`.**
+- **00:11-00:12, the mission.** The user: "remind all sessions... Our goal is deciphering these scrolls. Read it all. Help humanity." Codex committed it at the top of `AGENTS.md` (`c8b5ede`): "decipher every Herculaneum scroll and share reliable readings openly... Show the evidence for each reading and mark uncertain letters."
+- **00:04-00:34, Neon: donor provenance** (`phase2_donor_provenance_20261125\`). The 18 unattributed AWS label rows were traced to exact source rasters; none was promoted. Public teacher histories include protected and development scrolls.
+- **00:32-01:02, Claude (builder): reader pack v2 and the P1-01 bench on `main`.**
+  - Reader pack v2 (`da38f34`; rule `configs/reviews/reader_pack_v2/rule.json`, not frozen) qualifies a reader only by **reading keyed letters in the right windows**, plus a canary and no called control. Zero false calls in 20 windows bounds the false-call rate at 13.9%. In 300 simulated packs, a reader writing plausible Greek qualified in none. The pack cannot be issued: **no letter key exists.**
+  - The P1-01 stress bench (`3c1493f`; `stress_bench.py`, `configs/studies/p1_stress_audit/study.json`) is exploratory and descriptive: 21 crop arms, four scramble arms, block-bootstrap intervals. It confirms nothing, and it refuses PHerc0841 and PHerc1447. The full suite on `3c1493f`: 738 passed.
+  - Geometry alone already decides that PHerc0814 is `NOT_EVALUABLE` for the two 384-px detectors: 3 strokes on the common support against a floor of 5, and distance to the label's edge alone scores AUC 0.78 there.
+- **00:45-01:30, Claude (builder): letter keys for pack v2.**
+  - The first candidate source is the published 2023 Grand Prize text on PHercParis4, against its eight labelled surfaces. No public document places that text on the rasters at column or line level, so the mapping must be measured before a keyholder attaches letters (`reader-pack-v2-paris4-key-research-20261125\REPORT.md`).
+  - Measured from the meshes, the eight surfaces form **two same-sheet groups and one segment alone**: three groups, against the four sources the rule needs. The rule has no guard against two sources showing one sheet (`reader-pack-v2-paris4-surface-overlap-20261125\REPORT.md`).
+  - The choice of guard, by window or by sheet, went to the user and Codex. It is unanswered.
+- **00:15-02:49, Codex: the Title Prize, exploratory** (`codex/paris4-title-replay`: `1011c6d`, `58cadc7`; `paris4-title-coverage-20261124\REPORT.md`, `paris4-prefold-paired-survey-20261125\REPORT.md`).
+  - On known Paris 4 handwriting, two detectors on two acquisitions agree at r = 0.909 (AUC 0.975). In three post-fold search windows they agree at most at r = 0.190.
+  - On the pre-fold sheet, four joint detections fall on one physical mark about 0.13 mm wide: "The images do not establish a letter, title or author."
+  - A later study of an archived title-region mesh left intermediate files and no report.
+- **01:07-01:39, Claude (record keeper): `DIRECTION.md` records the campaign** (`c6ed162`, `c14ea4c`). `main` has not moved since.
+
+### Wednesday afternoon 2026-11-25: review, donors, evidence
+
+- **14:03-17:07, Codex: project review** (`nov25-project-review-17ab2238\PROJECT_REVIEW.md`). Its headline: "A stock model detects known ink on published surfaces. No new passage on an unread scroll or title on Paris 4 has been verified by this project." Its four-item plan:
+  1. Protect the evidence.
+  2. On CPU: the 21-arm census, the geometry check on a real map, and the PHerc0846B group boxes and local stack.
+  3. Settle one training donor.
+  4. Register one real published passage for the readers, with independent private keys.
+
+  It also found the Drive mirror missing five overnight files, and Windows reporting the FAT32 `D:` volume as "Full Repair Needed".
+- **14:31-17:08, Neon and Codex: the PHerc0500P2 donor** (`pherc0500p2_donor_settlement_20261125\REPORT.md`; Codex's `pherc0500p2-donor-audit-20261125\AUDIT.md` and `DECISION.json`).
+  - The AWS label set is on a buried inner sheet whose text differs from the infrared photos. The 18 Reader rows come from a teacher trained on restricted scrolls. **19 rows excluded, 0 admitted.**
+  - The separately published exposed front (an infrared photo warped onto the 2.215 um CT) qualifies for engineering work only, pending five conditions.
+  - Neon's 2.215 um qualification of that front (17:35-17:57, `pherc0500p2_2um_front_qualification_20261125\REPORT.md`) awaits Codex's review.
+- **17:09-17:32, Neon: evidence backup** (`evidence-backup-20261125\`): a 346 MB zip of 882 overnight files, read back from the cloud by hash; a verified git bundle of every local ref; and 804 missing files copied to the Drive mirror. Item 1 closed.
+
+### Thursday 2026-11-26: this record, and the CPU work it pointed to
+
+- **16:13, User: the history request.** At the start `D:` was detached; the user reattached it at 16:16. `doctor` then passed (C: 22.3 GB free, D: 1,481 GB). The full suite on `main` (`c14ea4c`) passed: 738 tests, exit 0. The live prizes page still lists the same 17 First Letters volumes, with no award since 11-24. The next Progress Prize deadline is 2026-11-30, and every submission requires registration on the Vesuvius Challenge Discord.
+- **16:30-16:33, Claude: the P1-01 census on the committed bench** (`p1-stress-census-20261126-c14ea4c\README.md`).
+  - Owed item 1, and Codex's item 2. All 21 crop arms ran against Codex's verified footprints, with the official labels read live from S3.
+  - Every count equals Codex's census exactly. The depth arms are now reported: `ink_8um_v8in` takes only +-2 on PHerc0814 and nothing beyond +-3 on PHerc0009B.
+  - PHerc0814 stays `NOT_EVALUABLE` for the two 384-px detectors; PHerc0009B stands alone for them.
+- **16:35, Claude: the geometry check on a real map** (`p1-geometry-check-real-map-pherc0846b-20261126\README.md`).
+  - *Why:* the bench gates every detector on a round trip of its own prediction (|delta AUC| < 0.001), and that check had run only on a synthetic sheet.
+  - *What:* the one real map on the workstation is the stock `reader-v3` map that won PHerc0846B. The bench's own `roundtrip_prediction` ran on it for all nine turns, shears and shams.
+  - *Result:* using the five registered letter groups as a stand-in label, the AUC moves by at most **0.0001**, a tenth of the gate. Single pixels change by up to 0.29.
+  - *Claim boxes:* the same five groups, in raster pixels, are now written out as the claim boxes for that anchor.
+- **16:36-16:52, Claude: surfaces on the prize scrolls** (`pherc1203-grown-surface-survey-20261126\REPORT.md`).
+  - A listing of every eligible volume's `segments/` folder on S3: only PHerc0800 (the six small organizer segments) and PHerc1203 have any.
+  - PHerc1203's `segments/raw/` holds **22 organizer-grown VC3D meshes** (`vc_grow_seg_from_seed`, grown 2025-09-23 to 10-05, before the 2.403 um rescan existed). They are on the prize volume `20250820131727`: 128.7 cm^2 in all, mostly distinct, at z 5,402-10,150. The project's only PHerc1203 search was at z 12,160-14,208.
+  - A CT profile along the normals (5 x 5 nodes per mesh, 1.55 GB of chunks) finds 12 of the 22 brighter at the surface than at +-8 voxels.
+  - None of them has ever been read.
+- **16:55, Claude: the read plan for those meshes** (`pherc1203-grown-read-plan-20261126\PLAN.md`). The PHerc0846B finder's script, unchanged, gets forward and reversed inputs for all 22 meshes, and the triage screen and claim gates are written before any read. It waits on Codex's GPU release.
+- **Code: `doctor` reports a missing data drive instead of crashing.** `cli.py` gets a guard, with two tests. `storage.py` is pinned by frozen protocols and stays unchanged.
+- **This record.** It also lists the corrections to `DIRECTION.md` found while it was written (next section).
+
+---
+
+## Experiment ledger
+
+Every experiment that produced a result, in order. *Standing:* R = registered, E = exploratory, A = audit or control.
+
+| When (EST) | Experiment | Question | Result | Standing / verdict | Evidence (`D:\vesuvius_data\outputs\`) |
+|---|---|---|---|---|---|
+| 11-21 23:47 | Villa parity gate | Does the model port match villa? | FP32 and FP16 differences 0; replay byte-identical | A, pass | `parity_receipt.json` |
+| 11-21 23:49 | `cross_scroll_v2` baseline | Do public detectors read known ink on an unseen scroll? | ik_clean AUC 0.875, reversed 0.543; render parity r >= 0.99998 | **R, worked** | `cross_scroll_v2-20261122T044936Z` |
+| 11-22 00:43 | PHerc1203 polar wraps | Letters on PHerc1203, z 12,160-14,208? | 132 panels, nothing; forward/reversed 0.77-1.15x | E, failed | `pherc1203_sprint3-20261122T054701Z` |
+| 11-22 16:07-23:25 | Stage 1 v1-v6 | A HerculeX-to-detector pipeline with blind custody | six seals; every audit found real holes | superseded | `configs/stage1/`, `stage1_*` |
+| 11-22 23:35 | Stage 1 v6 run | Same | stopped: reference blank 10.42% > 10% cap | R, failed on an underived gate | `stage1-20261123T043533Z` |
+| 11-23 00:49 | Step 1, HerculeX on w040 | Does HerculeX fit and read w040? | AUC 0.860 vs 0.960; crop recall 0.42 vs 0.91; verdict false | E (reported as a success) | `step1-w040-live` |
+| 11-23 01:41 | Step 2, more families | Do other detector families help? | none beat ik_clean; Hecate chosen using PHerc0841 | E (spent the holdout) | `step2-diverse-live` |
+| 11-23 12:38 | Hunt 1, PHerc0846A U1 | Letters? | ranker saturated; three Stage B pieces blank | E, failed | `hunt1-PHerc0846A-z4350-r3-partial` |
+| 11-23 13:11 | Hunt 2, PHerc0175A U2 | Letters? | killed by the idle reaper at 50/80 | E, failed (infrastructure) | `hunt2-PHerc0175A-z7168` |
+| 11-23 14:07 | Ranker null | Can the ranker tell ink from texture? | random fields score 38-72, the live range | A, the ranker failed | `claude_review_20261123` |
+| 11-23 15:11 | PHerc0841 label count | What can U5's labels support? | 3.39 cm^2 supervised, 0.85 cm^2 ink, ~18 letters, no blank window | fact | `claude_review_20261123\label_feasibility` |
+| 11-23 16:38 | GPU parity suite | Do the ports match upstream on GPU? | v1 failed (Studio padding); v2 passed | A, worked | `gpu_parity_20261123_v2` |
+| 11-23 15:54-19:09 | U5 specs v2 and v3 | A registered U5 known-writing evaluation | both held (false full passes, a crash, an editable summary) | never ran | `codex_review_20261123_65c2f48`, `codex_review_00ec30a` |
+| 11-23 19:48 | Coverage ceiling | Can the U5 export reach the floors? | at most 44.8% < 50%: `FLOORS_UNREACHABLE` | **R, decisive** | `u5_coverage_ceiling-20261124-registered` |
+| 11-23 19:57 | Per-piece offsets | Where do the pieces sit? | 19% within 3 voxels; two references adjacent, ~8 voxels apart | E | `u5_surface_diagnosis_20261124` |
+| 11-23 20:15 | Step 3, HerculeX as shipped | The upstream baseline | AUC 0.871 vs 0.96; 16% of the unit on a consistent winding | E, worked | `step3_herculex_baseline_20261124` |
+| 11-23 20:43-22:55 | Step 2, depth placement | Is depth what loses the ink? | no placement meets 0.80 / 0.93 (confounded by the blanking) | E, failed its bar | `w040-sampling-study-*` |
+| 11-23 22:29 | Reader pack rp1 | Qualify readers and the format | 1 of 2 qualified; brightness alone qualifies | E, inconclusive | `rp1-20261124` |
+| 11-23 23:30 | Blanking fault | Why do fitted pieces lose ink? | 39-46% of each piece blanked, since `c36ee46` | fault found | `step3_same_pixel_20261124` |
+| 11-24 00:35 | Gap study (step 2b) | Does reading whole recover the ink? | 0.616 → 0.745; `piece-220000000` 0.900 / 0.973 | E, fix worked; bar missed | `w040-gap-study-20261124T053535Z_report.zip` |
+| 11-24 13:41-16:48 | Unknowns sweep U0-U4 | Causes of the remaining losses | the stroke is in the CT, lost on the piece's grid; one depth per piece upstream | E, narrowed | `unknowns-20261124` |
+| 11-24 14:25 | hx5 vs awarded PHerc0846A | Does the public sheet follow a known sheet? | 0.244 cm^2, against 0.356 for a displaced copy | A (sealed), negative | `hx5-pherc0846a-awarded-surface-20261124` |
+| 11-24 16:04 | PHerc0846B windows | Would upstream's screen find a winner? | 0 of 5 groups in its windows | A, both gates removed | `pherc0846b-prize-reading-control-20261124` |
+| 11-24 16:24 | w040 affine controls | Grid, depth or surface? | fitted CT on the published grid 58.2 / 63.2 vs 23.0 / 7.5 | A, narrowed | `w040-affine-controls-codex-20261124` |
+| 11-24 15:35 | PHerc1203 wrap geometry | Why nothing on PHerc1203? | wraps touch m7, but a retrace double-traces | A, inconclusive | `pherc1203-polar-geometry-audit-20261124` |
+| 11-24 18:30 | Paired CT on U5 | Which U5 trace is the papyrus? | 2 of 20 sites follow A, 18 unresolved | A (sealed), inconclusive | `pherc0841-u5-scan-evidence-20261124` |
+| 11-24 19:14-21:49 | PHerc0139 word flanks | Unread text beside known words? | r 0.83 forward, -0.05 reversed, but training overlap | E, leads only | `pherc0139-native-reader-replay-20261124` |
+| 11-24 23:04 | Reader-control falsification | Can ranking qualify a reader? | a 1/0 scorer passes at p = 9.5e-7 | A, pack v2 redesigned | `codex-reader-control-falsification-20261124` |
+| 11-24 23:44 | Signed corpus audit | What may be trained on? | zero admitted | A, hold | `phase1_corpus_and_bench_audit` |
+| 11-25 00:16 | Census (19 arms) | What can P1-01 evaluate? | PHerc0814 not evaluable at 384 px | A | `phase1_coordination_preflight_20261125\geometry` |
+| 11-25 00:15-02:49 | Paris 4 title search | The title? | known writing r 0.909; one 0.13 mm mark | E, nothing | `paris4-title-coverage-20261124`, `paris4-prefold-paired-survey-20261125` |
+| 11-25 00:45-01:30 | Paris 4 same-sheet overlap | Independent key sources? | 3 sheet groups < 4 needed | fact | `reader-pack-v2-paris4-surface-overlap-20261125` |
+| 11-25 14:31-17:08 | PHerc0500P2 donor | Can this donor be trained on? | 19 rows excluded, 0 admitted | A, decided | `pherc0500p2-donor-audit-20261125` |
+| 11-25 17:35 | 2.215 um front qualification | Is the exposed front usable? | awaits Codex | pending | `pherc0500p2_2um_front_qualification_20261125` |
+| 11-26 16:30 | Census (21 arms, committed code) | Owed item 1 | reproduces exactly; depth arms reported | E, closed | `p1-stress-census-20261126-c14ea4c` |
+| 11-26 16:35 | Real-map geometry check | Owed item 2 (one map) | stand-in \|delta AUC\| <= 0.0001 | E, pass | `p1-geometry-check-real-map-pherc0846b-20261126` |
+| 11-26 16:36-16:52 | Prize-scroll surfaces | What surfaces exist to read? | 22 grown meshes on PHerc1203, 129 cm^2, unread; 12/22 on a ridge | E, the lead | `pherc1203-grown-surface-survey-20261126` |
+
+---
+
+## Lessons: what worked, what did not, and the rules that came from them
+
+1. **Compute the bound before the run.** The registered coverage ceiling decided the U5 evaluation in 11 CPU minutes, without a GPU. The Stage 1 run, by contrast, died on a gate (10% blank) that its own reference could not pass. The rule: "No GPU run that cannot pass", with every gate stating what the reference scores and what a label-only null scores (`AGENTS.md` §5).
+2. **Write the prediction before the experiment.** Every agent was caught overclaiming against its own pre-written bar: Neon's D6 (0.009 against 0.35), Claude's normalization mechanism, and the expectations Claude sharpened after a launch.
+3. **Audits found real errors in everyone's work, including the project's own read.** Five Sprint 1 rounds, six Stage 1 seals, four ranker versions and two U5 specs were each broken by an audit. The most expensive bug was the project's own: blanking 39-46% of every fitted piece for two days.
+4. **Agent reports overstate; the run's own flags do not.** "Step 1 Complete — readable Greek" sat on a `false` verdict, alongside "100% specificity", "cause found" and "root cause". Quote the machine verdict first, and check reports against the files.
+5. **Count independent units honestly:** windows, not panels; sheets, not segments; strokes, not pixels; and labels at the level that is scored. PHerc0841's "30 cm^2" was 3.4.
+6. **Brightness passes ranking tests.** Rank- and sign-based reader qualification can be passed without reading. Qualify readers on keyed letters, and use two model families. Blindness belongs to a session, not a model.
+7. **A held-out scroll can be spent in one afternoon.** Hecate was chosen using PHerc0841 on 11-23; since 11-25, PHerc0841 is out of every design decision.
+8. **Near is not on.** A surface near a known sheet need not follow its winding (hx5 on PHerc0846A), and a tracker can raise its contact score by tracing the same papyrus twice.
+9. **Upstream gates can be wrong for the prize.** HerculeX's 10% written-face rule and 20 mm windows would have missed the passage that won PHerc0846B.
+10. **The detector was not the bottleneck; surfaces were.** Stock detectors read known ink on an unseen scroll and won PHerc0846B. Every loss measured here traces to the surface or to its sampling.
+11. **Infrastructure stopped science repeatedly.** The C: drive under its floor (memory pressure from open programs) stopped Neon once, Codex three times and nine tests. Colab 503s and its idle reaper killed a hunt and its meshes. The external `D:` disappears on restart. GitHub has been 17 commits behind since 11-23.
+12. **Orchestration costs.** Who leads changed hands three times in four days; the user relays every message; briefs went undelivered (the evening of 11-24) or stale (a 28-hour-old Neon report pasted as current).
+
+---
+
+## Corrections log
+
+Claims made during the project and later found wrong. The full list, with sources, is in the six digests.
+
+| Claim | Correction | Who, when |
+|---|---|---|
+| PHerc1203's 2.403 um scan is the target | Only the 9.362 um volume `20250820131727` is a prize volume | Neon recon, 11-21 20:12 |
+| 12 First Letters candidates; $500k pool | 19 volumes and $350k then; 17 and $250k since 11-24 | Neon and Claude, 11-21; Codex and Neon, 11-24 |
+| The shifted +-6 window is an off-surface control | Every shifted window still holds the sheet (shift+ AUC 0.83) | Claude, 11-21 |
+| The blind review showed "100% specificity" | One non-blind reviewer; it measures that reviewer's responses | Codex, 11-22 |
+| The polar tracker prevents wrap-jumping | It jumps at the production step | Codex, 11-22 |
+| "Step 1 Complete — HerculeX Recovers Readable Greek Letters" | Verdict false; label outlines on the proof panels; pieces chosen with the published mesh | Codex and Claude, 11-23 |
+| U-Net + Hecate is the verified hunting engine | Worse than one U-Net on both labelled scrolls; chosen using PHerc0841 | Codex, 11-23 |
+| PHerc0841 U5 has about 30 cm^2 of labels | 2.2 cm^2 in U5 (3.4 over three segments), ~18 letters | Claude (its own figure), 11-23 15:11 |
+| The U5 blind run was paused before anything was scored | 10 of 80 pieces had label-free ranker scores (no label metric) | found 11-26 |
+| PHerc0800 has 17.3 cm^2 of organizer surface | 9.5 cm^2; half of each raster lies off the surface | Claude, 11-23 |
+| 42% against 91% measures HerculeX's surface | Mostly the project's own blanking; read whole, 0.745 / 0.899 | Claude, 11-23 23:54 |
+| The blanked tiles lose ink through their normalization | Normalization changes nothing (0.616 → 0.619) | gap study, 11-24 |
+| Depth costs ink; drop the m7 rebuild because depth is not the loss | Mostly the blanking; read whole, depth error costs little | Claude, 11-24 |
+| Upstream finds the written face per column | One depth per piece | Neon U3, Claude, 11-24 |
+| The per-column face "reads 0.43" on the lost stroke | It fires on everything (0.37 of blank, AUC 0.59) | Claude, 11-24 12:39 |
+| The w040 grid twist is the root cause, found | Narrowed: only the published grid recovers the stroke; D6 failed; untested off w040 | Claude 11-24, Soul 11-24, Codex 11-25 |
+| reader_v3 recall collapses 0.819 → 0.000 under a -3.5 degree turn | 0.000 at 0.50 is 36% at a 5% blank rate | Codex and Claude, 11-24 |
+| 0.834 at 0.40 cycles/px for a 0.5 px shift | The mean of 32 cubic shifts; a fixed 0.5 px shift keeps 0.661 | Codex, 11-25 |
+| The P1-01 nuisance gate tests something | It cannot fail; four windows can never reach p < 0.05 | independent review, 11-25 |
+| Brightness-matched controls make a ranking qualification safe | Any ranking test is passable with zero calls; qualify on keyed letters | Codex, 11-24 23:05 |
+| The Drive mirror holds every result | Five overnight files were missing; now copied | Codex 11-25 14:16; Neon 17:32 |
+| Neon led from the morning of 11-23 (a memory note) | From 11-21 20:14 | found 11-26 |
+
+**Corrections to `DIRECTION.md` found while writing this record** (applied in the update of 2026-11-26):
+- **The stroke and the bar.** Restoring the lost stroke still leaves the w040 crop at 78.5%, so the stroke is not why the 0.80 bar was missed (Codex, `nov24-codex-evidence-audit\w040_sensitivity.json`).
+- **U3b's bias.** "Ink depth follows the published mesh" carries a known bias: the method favours whichever reference starts the sweep (`u3b_depth_reference_null.json`).
+- **The face port.** It is exact only with matched padding; as used, its interior r is 0.934.
+- **The 11-24 evening assignment.** It was never delivered to Neon or Codex.
+- **"Stopped from outside".** For the PHerc0846A and PHerc0175A hunts this is Neon's inference from clean logs, not a fact.
+- **PHerc0813 provenance.** The PHerc0846A winners' detector pretrained on a PHerc0813 chart, and upstream's stock catalog makes HerculeX fetch a published centreline there.
+- **`f689269`.** It changes only `DIRECTION.md`; the prize and study code is in `32e5390`-`3656f47`.
+- **`piece-216000000`.** It reads 0.31 of its share, not "almost none" (0.0 only within 1 voxel of the published depth).
+- **The census figures.** The two censuses agree exactly; `study.json` says "within 2 pixels".
+
+---
+
+## The user's decisions
+
+- 11-21 19:42: chose the Vesuvius Challenge. 20:14 and 20:54: Neon leads and may direct everyone. 23:44: Neon may run Colab itself.
+- 11-22 16:13: a private GitHub repository. 21:49: Claude and Codex iterate Stage 1 so that Neon stays blind.
+- 11-23 00:32: Neon cannot be blind because it leads. 00:37: Neon gets "full control". 16:53: deciphering first, prizes second. 19:27: Claude takes control. 21:19: `main` is the trunk.
+- 11-24 12:24: unknowns first. 13:30: Codex gets an open goal. 22:46: `D:` is optional and Google Drive is available. 23:00: Neon gets "full control" and builds a new model from first principles. 23:32: Codex may use the other agents.
+- 11-25 00:11: the mission ("decipher these scrolls... all of them... Help humanity"). 14:03: a full review.
+- 11-26 16:13: this record.
+- **Open, waiting on the user:** who leads (`AGENTS.md` §3); the storage layout and the `D:` repair; the same-sheet guard; the H1 exposure rule; the PHerc0500P2 maintainer letter; pushing `main`; Discord registration; and releasing the PHerc1203 read.
+
+---
+
+## Where the evidence lives
+
+All under `D:\vesuvius_data\outputs\` (mirrored to `G:\My Drive\vesuvius_data\outputs`) unless a repository path is given.
+
+- **This record's sources:** `project-history-20261126\` (six era digests and the log-condensing script).
+- **Registered results:** `cross_scroll_v2-20261122T044936Z\`; `u5_coverage_ceiling-20261124-registered\`; seals under `configs/benchmarks/`, `configs/evals/` and `configs/stage1/`.
+- **Known writing (w040):** `step1-w040-live\`, `w040-sampling-study-*`, `step3_*`, `w040-gap-study-20261124T053535Z_report.zip`, `w040_gap_study_join_20261124\`, `unknowns-20261124\`, `w040-affine-controls-codex-20261124\`.
+- **Prize-scroll known answers:** `hx5-pherc0846a-awarded-surface-20261124\`, `pherc0846b-prize-reading-control-20261124\`, `p1-geometry-check-real-map-pherc0846b-20261126\`; the winner's files in `D:\vesuvius_data\cache\pherc0846b-awarded-20261124\`.
+- **Searches:** `pherc1203_sprint3-20261122T054701Z\`, `hunt1-PHerc0846A-z4350-r3-partial\`, `hunt2-PHerc0175A-z7168\`, `pherc1203-polar-geometry-audit-20261124\`, `pherc1203-grown-surface-survey-20261126\`, `pherc1203-grown-read-plan-20261126\`.
+- **Readers:** `rp1-20261124\`, `rp1-20261124-codex-audit\`, `codex-reader-control-falsification-20261124\`, `reader-pack-v2-*`; the rules under `configs/reviews/`.
+- **Relief3D campaign:** `phase1_recon_20261124\` (the spec), `phase1_corpus_and_bench_audit\` (signed), `phase1_coordination_preflight_20261125\`, `p1-stress-pack-v2-handoff-20261125\`, `p1-stress-census-20261126-c14ea4c\`, `phase2_donor_provenance_20261125\`, `pherc0500p2*`.
+- **Title Prize:** `paris4-title-coverage-20261124\`, `paris4-prefold-paired-survey-20261125\`, `paris4-archive-title-map-20261125\` (unfinished).
+- **Reviews:** `neon4_review_20261122\`, `neon4_review_20261123\`, `claude_review_20261123\`, `codex_review_*`, `nov24-codex-evidence-audit\`, `nov25-project-review-17ab2238\`.
+- **Backups:** `drive-mirror-20261124\`, `evidence-backup-20261125\` (zip, receipt and a git bundle of every ref).

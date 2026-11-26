@@ -7,7 +7,7 @@ Cloud-first, verification-driven research workbench for the **Vesuvius Challenge
 - **Code vs. Data Separation:** Clean git repo in `C:\dev\projects\active\vesuvius`; all OME-Zarr chunk caches, catalogs, slices, and checkpoints routed to `D:\vesuvius_data` (enforced by `configs/storage.toml` and `vesuvius_lab.storage`).
 - **Zero-Download Streaming:** Streams multiscale OME-Zarr chunks directly from AWS Open Data (`s3://vesuvius-challenge-open-data`, `us-east-1`, anonymous access, `CC BY-NC 4.0`).
 - **Cloud GPU Training:** Heavy 3D PyTorch / `vesuvius` training runs on Google Colab Pro+ Blackwell (`scripts/colab_bootstrap.py`), keeping local Windows dependencies lightweight (`< 200 MB`).
-- **Governance:** See [`DIRECTION.md`](DIRECTION.md), [`AGENTS.md`](AGENTS.md), and [`INVARIANTS.md`](INVARIANTS.md).
+- **Governance:** See [`DIRECTION.md`](DIRECTION.md), [`AGENTS.md`](AGENTS.md), and [`INVARIANTS.md`](INVARIANTS.md). [`HISTORY.md`](HISTORY.md) is the dated record of every experiment, what it showed, and why it was run.
 
 ## Quickstart
 
