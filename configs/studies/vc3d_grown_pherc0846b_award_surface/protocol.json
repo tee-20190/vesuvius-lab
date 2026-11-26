@@ -1,0 +1,90 @@
+{
+  "name": "VC3D-grown patches against the awarded PHerc0846B sheet (Track B known answer)",
+  "standing": "Exploratory known-answer control on a post-award public surface, written and committed before any growth (2026-11-26). Geometry only: no detector reads ink here.",
+  "question": "Does vc_grow_seg_from_seed, run with the organizers' seeded settings from seeds on the awarded sheet, grow a surface that follows that sheet over the five registered letter groups?",
+  "reference": {
+    "sample": "PHerc0846B",
+    "volume": "20250804142305",
+    "segment": "PHerc0846B-s20mm-b03-g08-t2-01-grow20261020153902-grow20261021205750",
+    "source": "https://github.com/brkzak/Pherc0846B_submission/tree/daabe53b90654f9aa46e1512bf4bef251fd3975b/input/PHerc0846B-s20mm-b03-g08-t2-01-grow20261020153902-grow20261021205750",
+    "original_local": "D:/vesuvius_data/cache/pherc0846b-awarded-20261124/input/PHerc0846B-s20mm-b03-g08-t2-01-grow20261020153902-grow20261021205750",
+    "original_sha256": {
+      "x.tif": "60a283da94459775a4d600913beb2504c76db3b6df121f48a510698cc0eaae8d",
+      "y.tif": "79ae0a751d2bdc2aec49fcd02c3c1bce9e525e8dbe9d26dd9c749c4955650e8e",
+      "z.tif": "5f007c3d081c6f63c868e33c90baa9171560382c0fe44675f428d6da1034bbd2"
+    },
+    "local": "D:/vesuvius_data/outputs/track-b-pherc0846b-growth-20261126/reference-uncompressed",
+    "sha256": {
+      "x.tif": "8b298381c92938e81930160e734ac09ab9b5aae1797dae6687c13da4c9437dc5",
+      "y.tif": "b8cbc8830a2a447ed7b43b9afa33ab8f2a9e2bcb33b504897302bd341a018931",
+      "z.tif": "2c5d0fd5be9aa44b8c1be6d23e1b42857768c1ac3db1ba42496e9aee7a3e1060"
+    },
+    "conversion": "The finder's files are LZW-compressed tiled float32 TIFFs, which the sealed reader (tifffile without imagecodecs) cannot decode. The scored copy was decoded with Pillow (tifxyz.read_float_tiff) and rewritten uncompressed; every value is bit-identical on reload with tifffile, its memmap and Pillow (convert_reference.py, receipt reference-uncompressed.json in the run folder)."
+  },
+  "letter_groups": {
+    "file": "D:/vesuvius_data/cache/p1_stress/PHerc0846B_awarded_claim_boxes.json",
+    "sha256": "a42782b11956fe8960f940806614644324530ba15ef26d9e362fafddfb76e7cd",
+    "convention": "half-open pixel boxes on the finder's 6,320 x 6,320 raster, 20 px per reference node; a reference quad (i, j) belongs to a box when its centre pixel ((i + 1) * 20 - 0.5, (j + 1) * 20 - 0.5) lies inside it"
+  },
+  "grower": {
+    "tool": "vc_grow_seg_from_seed",
+    "villa_commit": "c8f3ba45304f0a317a49a155929e30d294f201eb",
+    "build": "upstream's CI package of c8f3ba4 (GitHub release vc3d-archive-latest-453083907 of ScrollPrize/villa): VC3D-c8f3ba4-2026-11-20-win64.zip (sha256 012ca4d56a349512c9f8cdc3363daa560261d974e8b9d974fef6b69796c6928d) or VC3D-c8f3ba4-2026-11-20-linux-x86_64.AppImage (sha256 ed4846d5985ac3e67e2a5881e8c915a8fab111289a021f896cb49ab96dc290f9), whichever the user approves; the one used is named in the run receipt",
+    "volume": "s3://vesuvius-challenge-open-data/PHerc0846B/representations/predictions/surfaces/20250804142305-surface-20260413222639-surface-m7-L0-th0.2.zarr",
+    "volume_level0_zarray_sha256": "8850ce260ba796387c8493ecd0bd43b490d9ad42328b46d86248471526d93d87",
+    "normal_grids": "s3://vesuvius-challenge-open-data/PHerc0846B/representations/predictions/surfaces/20250804142305-surface-20260413222639-surface-m7-L0-th0.2.normal-grids",
+    "normal_grids_metadata_sha256": "bd8ac60ca7c6900a1a332f40777a3620d5a7af676554ce8874aae1c90eabe0da",
+    "params": {
+      "generations": 75,
+      "min_area_cm": 0.3,
+      "mode": "random_seed",
+      "normal_grid_path": "<local streaming directory for the normal grids above>",
+      "thread_limit": 1,
+      "use_cuda": false,
+      "voxelsize": 9.362
+    },
+    "rng_seed": 1,
+    "against_the_organizers": "The organizers' eleven seeded PHerc1203 runs (meta.json vc_gsfs_params) used the keys above except voxelsize, plus cache_root and one direction_fields entry (a structure-tensor normal field, st_3down.zarr, at 3x downsampling). At c8f3ba45 GrowPatch reads neither cache_root nor direction_fields (no reader for either key in volume-cartographer), and the field is not published, so both are left out. voxelsize is added because a streamed volume carries no voxel size and min_area_cm needs one; the organizers' volpkg carried it. An explicit seed overrides mode, as in their runs (vc_gsfs_mode explicit_seed). Their build was a 2025 'dev' build whose defaults may differ from c8f3ba45."
+  },
+  "seeds": {
+    "rule": "for each letter group, the valid reference node nearest the box centre (node-index space) whose trilinear m7 value is >= 128 (the grower's own dense-voxel test)",
+    "computed_by": "D:/vesuvius_data/outputs/track-b-pherc0846b-growth-20261126/m7_bound_and_seeds.py (sha256 e07fea5667c95d24a8850c736e5946349d60110f0bcac63456dc18e220d5f0a3)",
+    "result_file_sha256": "1dadea50715941f09275113e9f7b19e0fe31a19fd8b483a32ad914db2c488a41",
+    "node_rc": {"yellow": [57, 142], "green": [85, 161], "magenta": [143, 164], "orange": [172, 172], "blue": [199, 185]},
+    "xyz": {
+      "yellow": [3824.91455078125, 3244.59423828125, 6903.58740234375],
+      "green": [3485.860595703125, 3510.145751953125, 6382.265625],
+      "magenta": [3411.538330078125, 3611.34228515625, 5236.03857421875],
+      "orange": [3257.137451171875, 3742.47119140625, 4682.55810546875],
+      "blue": [2985.430908203125, 3806.642822265625, 4150.13720703125]
+    }
+  },
+  "bound_before_growth": {
+    "what": "share of reference nodes whose own position is on the m7 prediction (>= 128), sampled along the reference normal; the grower traces that prediction",
+    "whole_sheet": 0.5984,
+    "letter_group_boxes": {"yellow": 0.833, "green": 0.980, "magenta": 0.856, "orange": 0.841, "blue": 0.876},
+    "within_2_voxels": {"whole_sheet": 0.723, "boxes_min": 0.902}
+  },
+  "evaluation": {
+    "primary": "For each grown patch, the sealed PHerc0846A rule unchanged (src/vesuvius_lab/award_surface.py; source hashes as in configs/studies/hx5_pherc0846a_award_surface/FREEZE.json; HerculeX nearest.py ffd5464f...): a per-patch manifest.json and FREEZE.json, with the patch's coordinate hashes, committed after growth and before scoring",
+    "geometry": {
+      "voxel_um": 9.362,
+      "depth_um": 40,
+      "lateral_step_fraction": 0.75,
+      "neighbors": 8,
+      "shifts_um": [-160, -80, 0, 80, 160],
+      "primary_nulls_um": [-80, 80],
+      "max_native_spread": 4
+    },
+    "witness": "For the same matches at every shift, src/vesuvius_lab/surface_continuity.native_supported_cells (Codex's native-grid witness, 14a248e / 43a8d10), computed as in D:/vesuvius_data/outputs/codex-surface-continuity-audit-20261124/replay_public_control.py",
+    "per_group": "For every patch, shift and letter group: the share of the group's reference-quad area inside the single largest-coverage strict component, and the share supported by any strict component"
+  },
+  "decision_rules": {
+    "patch_follows": "the sealed verdict is 'unshifted largest component exceeds both primary nulls' AND, under the native-grid witness, the unshifted largest component exceeds the largest component at both -80 and +80 um",
+    "group_held": "some patch that follows covers >= 0.90 of the group's reference-quad area with one strict component at 0 um, and that patch's best single-component coverage of the group at -80 and at +80 um is lower",
+    "statement": "All five groups held: this project can grow a surface that holds the known passage. Some held: say which. None held: it cannot yet.",
+    "area_that_follows": "per patch, the strict unshifted largest component in cm^2 of the reference; and the union over patches of reference quads in a following patch's strict unshifted largest component",
+    "derivation": "The reference matched against itself covers its full area at 0 um and almost nothing at +-80 um (PHerc0846A: 8.338 cm^2, 0 and 0.002 cm^2), so 1.0 is what the answer itself scores and about 0 what a displaced copy scores; 0.90 leaves 10% for where a patch's boundary falls. Here neighbouring windings lie 10-11 voxels from the sheet along its normal (m7 profiles at the five seeds), so the +-80 um copies (8.5 voxels) sit between or near the next windings and +-160 um (17.1 voxels) beyond them."
+  },
+  "interpretation": "Following the awarded sheet's geometry shows that the grown surface lies on the sheet that carries the passage. It does not read ink, does not show that letters would be legible on the grown surface, and does not establish winding identity outside the reference's footprint."
+}
