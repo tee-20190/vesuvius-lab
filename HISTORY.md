@@ -74,25 +74,26 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
 
 **What to do, in order.** These are Claude's recommendations. Items 1, 2 and 6 are judgment calls; the strongest case on each side is given.
 
-1. **Read the 22 organizer-grown PHerc1203 meshes the way PHerc0846B was won.** Use the finder's pinned script unchanged (`infer_letters.py`; villa `b29f310`; `reader-v3@39f626e5`): 17 layers at 9.362 um, normals toward the organizers' umbilicus. Then read every mesh again with `flip_normals` as the reversed control. Inputs for both passes, the plan, and the triage screen and claim gates are all written before any read: `D:\vesuvius_data\outputs\pherc1203-grown-read-plan-20261126\PLAN.md`. It is a GPU run, so Codex must release it and Neon would run it. The cost is about an hour on an L4 and tens of GB of CT. Everything short of the GPU is done (11-26):
+1. **Read the 22 organizer-grown PHerc1203 meshes the way PHerc0846B was won.** The plan (`D:\vesuvius_data\outputs\pherc1203-grown-read-plan-20261126\PLAN.md`) reads every mesh with stock reader-v3 at 9.362 um, normals toward the organizers' umbilicus, forward and with the layers reversed as the control; its screen and claim gates were written before any read. It was planned for a GPU; **since 19:51 on 11-26 it runs on this workstation's CPU** (`pherc1203-grown-cpu-read-20261126\`), after the CPU read reproduced the PHerc0846B finder's map (r 0.999985) and the plan's screen passed the awarded surface (ratio 9.15, the passage's window ranked 2nd). What was settled before it:
    - **Exposure:** PHerc1203 is not in `reader-v3`'s training data.
    - **Renderer:** this project's renderer reproduces the winning pipeline. Its render of the awarded PHerc0846B surface matches the winner's own centre-layer image on 99.85% of 20 million pixels.
    - **Surface quality:** by CT measures that need no model, all 22 meshes sit on papyrus as well as that winning surface.
    - *For.* It is the cheapest direct shot at a First Letters prize anywhere in the record. The recipe is the one that just won. The meshes lie on the top-ranked eligible scan, in a z range nobody here has searched, and they ride papyrus as well as a surface known to carry letters. A negative result says something too.
-   - *Against.* All GPU time is on hold. PHerc1203's earlier wraps showed nothing, though in another z range. The organizers made these meshes in 2025 and may have looked already. Grown patches can sit on the wrong winding. Any lead brings the risk of seeing letters in noise (pareidolia), and only the claim gates control that.
-   - *Recommendation:* run it as exploratory search. Nothing found there is a candidate until it survives a depth sweep in both directions, a second detector, and two blind model families.
+   - *Against.* PHerc1203's earlier wraps showed nothing, though in another z range. The organizers made these meshes in 2025 and may have looked already. Grown patches can sit on the wrong winding. Any lead brings the risk of seeing letters in noise (pareidolia), and only the claim gates control that.
+   - *Recommendation, now being carried out:* run it as exploratory search. Nothing found there is a candidate until it survives a depth sweep in both directions, a second detector, and two blind model families. The depth sweep runs on CPU too (`depth_sweep.py`, about an hour a window); the second detector's checkpoint is not cached here yet.
 2. **Start Track B of Neon's own spec: grow surfaces.** Run VC3D's `vc_grow_seg_from_seed` on the organizers' surface predictions, which exist for all 17 eligible volumes. Codex's native-grid continuity check and the awarded PHerc0846A/B surfaces give a known-answer test. The project has never grown a surface.
    - *For.* It removes the binding constraint, and it is the only road to the Grand Prize.
    - *Against.* It is engineering-heavy: VC3D builds on Linux, and its grower needs normal fields the organizers have computed for some scrolls only. Grown patches can switch sheets.
    - *What exists (checked 11-26):* **all 17 eligible prize volumes have published surface-prediction normal grids** (`...surface-m7-L0-th0.2.normal-grids/`). That is the input the organizers' grower used on PHerc1203. All 17 also have the m7 surface prediction; 11 have `lasagna`; 6 have an umbilicus. The build itself does not belong on this workstation, because its only Linux is WSL, whose disk is on C: (21.8 GB free against a 15 GB floor). It belongs on Colab or a Linux machine.
-   - *The runbook,* with the organizers' exact grower settings and every input located, is `D:\vesuvius_data\outputs\track-b-surface-growing-runbook-20261126\RUNBOOK.md`. It is proposed as its own session ("Track B: grow VC3D surfaces, PHerc0846B first"); you start it.
+   - *The runbook,* with the organizers' exact grower settings and every input located, is `D:\vesuvius_data\outputs\track-b-surface-growing-runbook-20261126\RUNBOOK.md`.
+   - *Started 11-26 18:08 by the user* as its own session. By 18:28 it had a growth protocol committed before any growth and found that upstream's CI publishes VC3D built at the pinned commit, so no build is needed. It waits on the user's choice of where to run the grower (see item 6).
    - *Recommendation:* start on PHerc0846B, where the answer is known, then the eligible scrolls.
 3. **Make a claim possible.** Without a letter key no reader can qualify, and no lead can become a candidate.
-   - Have fresh keyholder sessions register a published passage to render pixels and key its certain letters. A keyholder session is proposed with a complete brief ("Pack v2 letter keys (keyholder)"); you start it.
+   - Have fresh keyholder sessions register a published passage to render pixels and key its certain letters. The keyholder session ("Pack v2 letter keys (keyholder)") was started by the user at 18:08 and cut off mid-turn by the power failure; it needs resuming. Its work stays unread by every builder session.
    - Its sources are the awarded PHerc0846B passage and the Paris 4 body text. PHerc0846B is no longer eligible, is unseen by stock `reader-v3`, and carries 15 certain characters in five groups already registered to the winner's raster. Paris 4 gives three sheet groups, so PHerc0846B can be the fourth source the rule needs.
    - Decide the same-sheet guard. The record keeper and Codex favour counting by sheet.
    - Then qualify two fresh model families on pack v2.
-4. **Keep Relief3D behind the search, not in front of it.** Its Phase 1 instruments are useful, and w040's grid sensitivity is a fair question for a new detector. But it has no admitted training data and no trainer. Nothing shows the detector is the bottleneck for First Letters. The one test of rotation sensitivity off w040, the label-free PHerc0846B arm, now has its layer stack and claim boxes, and the bench accepts it (11-26). It needs only a GPU.
+4. **Keep Relief3D behind the search, not in front of it.** Its Phase 1 instruments are useful, and w040's grid sensitivity is a fair question for a new detector. But it has no admitted training data and no trainer. Nothing shows the detector is the bottleneck for First Letters. The one test of rotation sensitivity off w040, the label-free PHerc0846B arm, now has its layer stack and claim boxes, and the bench accepts it (11-26). Since the CPU parity it could run on this workstation too, once Codex releases the arm.
 5. **Clear the owed P1-01 items** (builder's handoff of 11-25). Done on 11-26:
    - the census;
    - the geometry check on the one real map;
@@ -105,7 +106,9 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
    - the two unbuilt arms, or their removal.
 6. **Decisions only the user can make.**
    - **Who leads.** `AGENTS.md` §3 names Claude; on 11-24 the user gave Neon "full control"; Codex holds every run. Each arrangement has worked for something. But unclear authority has cost whole evenings: the 19:14 briefs of 11-24 were never delivered.
-   - **The GPU run.** Whether to release item 1.
+   - **Where Track B grows surfaces** (its question of 18:28). *A:* upstream's own CI build of VC3D at the pinned commit `c8f3ba4` for Windows (111.6 MB, unsigned), on this PC's CPU. For: the exact commit, no Colab units, it can start at once. Against: an unsigned executable, a PC short on memory and busy with reads, and Windows rather than the organizers' Linux. *B:* the Linux AppImage of the same commit on a Colab CPU runtime. For: Linux like the organizers, no load here. Against: Colab units, Neon's lane, and someone has to drive the notebook.
+   - **Resume the keyholder session**, cut off by the power failure.
+   - **The GPU run** of item 1 is no longer needed to read; a run of the finder's unchanged script on a GPU would now be an independent replication.
    - **Discord.** Registration, required for any submission; it is your account, so only you can do it.
    - **Repairing `D:`** (state read 11-26).
      - The volume reports FAT32, HealthStatus Warning, OperationalStatus "Full Repair Needed". The physical Hitachi disk reports Healthy and OK, so this is a file-system repair, not a failing drive.
@@ -114,7 +117,7 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
        2. Close every program using `D:`.
        3. Run `chkdsk D: /f` from an elevated prompt. Skip `/r`, which takes hours on 2 TB.
        4. Afterwards, run `uv run vesuvius-lab doctor` and `Get-Volume -DriveLetter D`, and spot-check a few `SHA256SUMS` files.
-     - It can move or truncate damaged files, so it is your call.
+     - It can move or truncate damaged files, so it is your call. The power failure of 11-26 evening damaged no file this record checked, and the volume's state is unchanged.
    - *Done 11-26:* `main` was pushed to GitHub (`27fc616`), so the code has an off-machine copy again.
    - **The 11-25 review's open questions:** the same-sheet guard, the H1 exposure rule, and the PHerc0500P2 maintainer letter.
 7. **Not recommended as a driver: the monthly Progress Prize** (next deadline 2026-11-30). The user ranked prizes second, and the page discourages standalone audit and evaluation tools. If the user wants it, one finding fits: HerculeX's screen and 20 mm windows would have missed a winning passage. That could go upstream as a documented fix, with before-and-after numbers.
@@ -632,8 +635,8 @@ Claims made during the project and later found wrong. The full list, with source
 - 11-23 00:32: Neon cannot be blind because it leads. 00:37: Neon gets "full control". 16:53: deciphering first, prizes second. 19:27: Claude takes control. 21:19: `main` is the trunk.
 - 11-24 12:24: unknowns first. 13:30: Codex gets an open goal. 22:46: `D:` is optional and Google Drive is available. 23:00: Neon gets "full control" and builds a new model from first principles. 23:32: Codex may use the other agents.
 - 11-25 00:11: the mission ("decipher these scrolls... all of them... Help humanity"). 14:03: a full review.
-- 11-26 16:13: this record.
-- **Open, waiting on the user:** who leads (`AGENTS.md` §3); the storage layout and the `D:` repair; the same-sheet guard; the H1 exposure rule; the PHerc0500P2 maintainer letter; Discord registration; sending the GPU-release brief to Codex; and starting the two proposed sessions (keyholder, Track B).
+- 11-26 16:13: this record. 18:08: started the keyholder and Track B sessions. About 19:10: reconnected `D:` after the power failure.
+- **Open, waiting on the user:** who leads (`AGENTS.md` §3); the storage layout and the `D:` repair; the same-sheet guard; the H1 exposure rule; the PHerc0500P2 maintainer letter; Discord registration; where Track B runs the grower (A or B); resuming the keyholder session; and passing Codex the audit brief for the CPU read.
 
 ---
 
