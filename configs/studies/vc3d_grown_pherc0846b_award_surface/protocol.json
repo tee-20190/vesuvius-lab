@@ -24,8 +24,17 @@
   "letter_groups": {
     "file": "D:/vesuvius_data/cache/p1_stress/PHerc0846B_awarded_claim_boxes.json",
     "sha256": "a42782b11956fe8960f940806614644324530ba15ef26d9e362fafddfb76e7cd",
-    "convention": "half-open pixel boxes on the finder's 6,320 x 6,320 raster, 20 px per reference node; a reference quad (i, j) belongs to a box when its centre pixel ((i + 1) * 20 - 0.5, (j + 1) * 20 - 0.5) lies inside it"
+    "convention": "half-open pixel boxes on the finder's 6,320 x 6,320 raster, 20 px per reference node, in the renderer's pixel-centre convention (pixel p sits at node coordinate (p + 0.5) / 20, so node i at pixel 20 i - 0.5); a reference quad (i, j) belongs to a box when its centre pixel (20 i + 9.5, 20 j + 9.5) lies inside it (amendment 1)"
   },
+  "amendments": [
+    {
+      "n": 1,
+      "when": "2026-11-26, after growth and before any patch was downloaded, sealed or scored",
+      "what": "The first version mapped box pixels to nodes as node i = pixel 20 i + 9.5, half a node (10 px, 94 um) off the renderer's pixel-centre convention (tifxyz.pixel_surface: pixel p at node (p + 0.5) / 20), which the finder's raster and the claim boxes use. Group membership now follows the renderer's convention.",
+      "effect_on_seeds": "The seed rule used the same shifted mapping. Under the renderer's convention every seed still lies inside its box, 0.03 to 0.9 nodes from the box centre (yellow -0.10/-0.55, green -0.28/-0.90, magenta -0.32/-0.03, orange -0.25/-0.35, blue -0.85/-0.05 rows/cols), so the seeds stand.",
+      "effect_on_bound": "The per-box shares in m7_bound_and_seeds.json were computed over boxes shifted by half a node; the whole-sheet shares are unaffected."
+    }
+  ],
   "grower": {
     "tool": "vc_grow_seg_from_seed",
     "villa_commit": "c8f3ba45304f0a317a49a155929e30d294f201eb",
