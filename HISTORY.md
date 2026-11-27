@@ -500,6 +500,10 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
   - Villa's validity rule was copied exactly (`villa_geometry.py`): every one of the finder's 21,275,008 non-zero pixels lies inside the copy. The read now zeroes the input and the blend outside it, as the finder's render does. The statistics, screen and gates are unchanged.
   - *A correction this found:* the renderer parity of the afternoon compared the centre layer only, which tests positions, not normals. The claim that "a detector run on these stacks reads what the finder's reader-v3 read" was untested until parity run 1, and holds away from the edge strip.
 - **19:16-19:41, Claude: parity run 2 passed** (`run2-villa-mask\parity.json`). Restarted at 19:21 after the cold disk cache slowed it to 3 s a patch: the model's 17 layers are now read into memory in one sequential read first (a speed change only, recorded in the amendment). Under villa's mask, on the 20.8 M pixels with CT at every layer: **r = 0.999985, 97.0% identical, 100% within 2 grey levels, largest difference 3, and the share at p >= 0.5 9.952% in both maps**. A read on this workstation's CPU reproduces the map that won PHerc0846B; any surface this project renders can now be read with stock reader-v3 without a GPU. The known-answer reference and the PHerc1203 read started behind it.
+- **19:41-19:51, Claude: the read plan's statistics on the awarded PHerc0846B surface** (`run2-villa-mask\reference_statistics.json`). The surface carries accepted letters and reader-v3 never trained on it, so it is the known answer for the PHerc1203 screen.
+  - Whole interior (11.9 cm^2): 11.71% of pixels at p >= 0.5 forward against 1.28% reversed, **ratio 9.15**, well above the screen's 2.0. Inside the five awarded letter groups 17.2x; outside them 7.1x.
+  - Of 69 ranked 2 x 2 cm windows, the best one holding the awarded letters ranks **2nd** by forward minus reversed share, and ranks 3-5 hold them too. The plan's rule that a mesh's best three windows go forward would have carried the winning passage forward.
+  - *The warning:* forward beats reversed 7x even outside the letter groups. Part of the ratio is the side of the sheet the detector reads from, or writing the organizers did not mark; a high ratio is not, alone, evidence of letters.
 - **This record.** It also lists the corrections to `DIRECTION.md` found while it was written (next section).
 
 ---
@@ -554,6 +558,7 @@ Every experiment that produced a result, in order. *Standing:* R = registered, E
 | 11-26 17:27-17:48 | PHerc1203 surfaces on papyrus? | Do the grown meshes ride papyrus as well as the winner? | median 48.3% / 30.7% vs the winner's 47.7% / 29.4% | E, none ruled out | `surface-volumes-20261126` |
 | 11-26 18:42 | CPU parity, run 1 | Does a CPU read reproduce the finder's reader-v3 map? | r 0.967 (mark 0.99); the gap is a 40 px edge strip; interior r 0.999986 | A, failed as written; cause found | `cpu-reader-parity-pherc0846b-20261126` |
 | 11-26 19:21 | CPU parity, run 2 | The same, under villa's own mask | r 0.999985, 100% within 2 grey levels | A, pass | `cpu-reader-parity-pherc0846b-20261126\run2-villa-mask` |
+| 11-26 19:41 | Known-answer reference for the PHerc1203 screen | What do the plan's statistics give on a grown surface known to carry letters? | ratio 9.15 (screen 2.0); letters 17.2x, elsewhere 7.1x; the passage's best window ranks 2nd of 69 | A, the screen and ranking pass the known answer | `cpu-reader-parity-pherc0846b-20261126\run2-villa-mask` |
 
 ---
 
