@@ -507,6 +507,10 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
   - Whole interior (11.9 cm^2): 11.71% of pixels at p >= 0.5 forward against 1.28% reversed, **ratio 9.15**, well above the screen's 2.0. Inside the five awarded letter groups 17.2x; outside them 7.1x.
   - Of 69 ranked 2 x 2 cm windows, the best one holding the awarded letters ranks **2nd** by forward minus reversed share, and ranks 3-5 hold them too. The plan's rule that a mesh's best three windows go forward would have carried the winning passage forward.
   - *The warning:* forward beats reversed 7x even outside the letter groups. Part of the ratio is the side of the sheet the detector reads from, or writing the organizers did not mark; a high ratio is not, alone, evidence of letters.
+- **19:51-20:00, Claude: the PHerc1203 read starts, and the plan's edge margin turns out too wide for grown patches** (amendment 3 in `PREREGISTRATION.md`).
+  - The first mesh finished with every statistic empty: no pixel of it lies 384 px from its surface edge. The read was stopped during the second mesh, before any map statistic of it existed.
+  - From geometry alone: at 384 px only 8 of the 22 meshes have room for a ranked 2 x 2 cm window (44.5 cm^2 of interior in all), so the rule that every mesh's best three windows go forward would send nothing from 14 of them. At 96 px all 22 do (98.7 cm^2).
+  - The 384 px statistics stay primary; the same statistics at 96 px are added beside them in the same pass. Their known answer was computed first: the awarded PHerc0846B surface scores **7.46** at 96 px, and the passage's best window ranks **1st** of 78. The read restarted at 20:00.
 - **This record.** It also lists the corrections to `DIRECTION.md` found while it was written (next section).
 
 ---
