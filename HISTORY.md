@@ -111,12 +111,13 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
    - a path that can confirm H2;
    - noise estimates for the thresholds;
    - the two unbuilt arms, or their removal.
-6. **Decisions only the user can make.**
-   - **Who leads.** `AGENTS.md` §3 names Claude; on 11-24 the user gave Neon "full control"; Codex holds every run. Each arrangement has worked for something. But unclear authority has cost whole evenings: the 19:14 briefs of 11-24 were never delivered.
-   - *Decided 23:33:* Track B grows surfaces with the Linux build on Colab (option B), and Claude may run anything on Colab.
-   - **Resume the keyholder session**, cut off by the power failure.
+6. **Decisions only the user can make** (each with what it unblocks and Claude's recommendation; state of 04:30 on 11-27).
+   - **Resume the keyholder session.** Unblocks gate 3: no window from any scroll can become a candidate without pack v2's letter key and two qualified blind families. Recommendation: resume it first; nothing else on this list blocks a prize claim as directly.
+   - **Bring Track B's three commits to `main`.** Branch `claude/funny-elion-1352ab` holds the protocol committed before growth (`66df98b`), the amendment (`d05f84d`) and the seals (`8820dad`): 11 new files under `configs/studies/vc3d_grown_pherc0846b_award_surface/`, no overlap with `main`. `main` has moved on, so a fast-forward is impossible and `AGENTS.md` forbids merge commits. Recommendation: cherry-pick the three onto `main` with their original ids in the messages, as the Codex branches of 11-24 were, after the full suite passes, and keep the branch so the ids in Track B's report still resolve. The cost: new commit ids on `main` for the same content.
+   - **Who leads.** `AGENTS.md` §3 names Claude (direction, building) with Codex auditing; on 11-24 the user gave Neon "full control"; Codex has held every run since. *For writing down the arrangement that worked overnight* (Claude directs and builds, Codex audits, Neon runs GPU jobs when asked): it produced the CPU route, the reads and Track B's known answer in one night, and every step has a record. *For leaving it open:* Neon's Relief3D campaign and Codex's holds may still be live, and changing roles without them may cost more relaying. Recommendation: confirm `AGENTS.md` §3 as it stands and tell Neon and Codex, so briefs stop going undelivered.
+   - *Decided 23:33:* Track B grows surfaces with the Linux build on Colab (option B), and Claude may run anything on Colab. *Used since:* about 4 compute units overnight (balance 2,197); a growth batch costs well under 1, a GPU read night a few.
    - **The GPU run** of item 1 is no longer needed to read; a run of the finder's unchanged script on a GPU would now be an independent replication.
-   - **Discord.** Registration, required for any submission; it is your account, so only you can do it.
+   - **Discord.** Registration, required for any submission; it is your account, so only you can do it. Recommendation: register now, so a lead found later is not held up by it.
    - **Repairing `D:`** (state read 11-26).
      - The volume reports FAT32, HealthStatus Warning, OperationalStatus "Full Repair Needed". The physical Hitachi disk reports Healthy and OK, so this is a file-system repair, not a failing drive.
      - Safe order:
@@ -126,7 +127,7 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
        4. Afterwards, run `uv run vesuvius-lab doctor` and `Get-Volume -DriveLetter D`, and spot-check a few `SHA256SUMS` files.
      - It can move or truncate damaged files, so it is your call. The power failure of 11-26 evening damaged no file this record checked, and the volume's state is unchanged.
    - *Done 11-26:* `main` was pushed to GitHub (`27fc616`), so the code has an off-machine copy again.
-   - **The 11-25 review's open questions:** the same-sheet guard, the H1 exposure rule, and the PHerc0500P2 maintainer letter.
+   - **The 11-25 review's open questions.** *Same-sheet guard* (pack v2): recommendation, count independent sources by sheet, as Codex and this record favour, because Paris 4's eight labelled surfaces share sheets. *H1 exposure rule* (P1-01): Codex's to propose and the user's to accept. *PHerc0500P2 maintainer letter* (whether to ask the data's maintainers about its provenance): recommendation, send it only if training on that donor is still wanted; nothing in the current plan needs it.
 7. **Not recommended as a driver: the monthly Progress Prize** (next deadline 2026-11-30). The user ranked prizes second, and the page discourages standalone audit and evaluation tools. If the user wants it, one finding fits: HerculeX's screen and 20 mm windows would have missed a winning passage. That could go upstream as a documented fix, with before-and-after numbers.
 
 ---
