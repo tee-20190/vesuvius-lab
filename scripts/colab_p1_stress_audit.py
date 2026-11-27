@@ -49,6 +49,16 @@ except ImportError as exc:  # pragma: no cover
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STUDY = Path("configs/studies/p1_stress_audit/study.json")
+FAST_ARMS = [
+    "baseline_0deg_tta1",
+    "shift_0p25px_cubic_0deg_matched_mtf_control",
+    "rot_stack_minus3p5_cubic",
+    "rot_stack_plus3p5_cubic",
+    "rot_stack_plus7p0_cubic",
+    "z_shift_minus4",
+    "z_shift_plus4",
+    "reverse_depth",
+]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -58,6 +68,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--models", default=None, help="comma-separated model names (default: the study's)")
     p.add_argument("--arms", default=None, help="comma-separated arm ids to keep (the identity always stays)")
     p.add_argument("--without-arm", action="append", default=[], help="an arm to leave out, by id; repeatable")
+    p.add_argument("--skip-unbuilt", action="store_true", help="skip arms declared in the spec but not yet built")
+    p.add_argument("--fast", action="store_true", help="core H1/H3/reverse arms + --skip-unbuilt + --report-all")
+    p.add_argument("--report-all", action="store_true", help="warn instead of censoring metrics below support floors (e.g. PHerc0814)")
+    p.add_argument("--device", choices=("cuda", "cpu", "auto"), default="cuda", help="inference device (default: cuda; use cpu with D: cached torch)")
     p.add_argument("--data-root", type=Path, default=None, help="where a target's local files live")
     p.add_argument("--census-valid", action="append", default=[], metavar="TARGET=FILE.npy",
                    help="a boolean footprint raster to use in the census instead of reading the stack")
@@ -149,18 +163,33 @@ def open_target(target: dict[str, Any], data_root: Path | None, *, with_stack: b
         sb._require(expected is not None, f"{target['id']}: a labelled target needs expected_mapped_counts")
         sb._require(counted == expected, f"{target['id']}: mapped labels give {counted}, the study expects {expected}")
 
+    claim_mask = None
+    if "claim_boxes_json" in source:
+        sb._require(data_root is not None, f"{target['id']}: --data-root is needed for claim_boxes_json")
+        cb_path = data_root / source["claim_boxes_json"]
+        if cb_path.is_file():
+            claim_mask = sb.load_claim_boxes_mask(cb_path, raster)
+
     def read(box: tuple[int, int, int, int]) -> np.ndarray:
         return np.ascontiguousarray(np.asarray(stack[:, box[0] : box[1], box[2] : box[3]], dtype=np.uint8))
 
-    return {"raster": raster, "depth": depth, "ink": ink, "supervised": supervised, "roi": roi, "read": read}
+    return {
+        "raster": raster, "depth": depth, "ink": ink, "supervised": supervised,
+        "roi": roi, "claim_mask": claim_mask, "read": read,
+    }
 
 
 def crops_of(opened: dict[str, Any], perturbations, context_px: int, settings: sb.Settings, crops: dict[str, Any]) -> list[dict[str, Any]]:
-    """The boxes to read: one per cluster of supervised area, or the region of interest of a label-free target."""
+    """The boxes to read: one per cluster of supervised area, or the region of interest / claim boxes of a label-free target."""
     raster = opened["raster"]
     if opened["supervised"] is not None:
         labels, boxes = sb.supervised_clusters(opened["supervised"], int(crops["merge_px"]))
         clusters = [(box, labels == index + 1) for index, box in enumerate(boxes)]
+    elif opened.get("claim_mask") is not None:
+        cm = opened["claim_mask"]
+        ys, xs = np.nonzero(cm)
+        box = (int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1)
+        clusters = [(box, cm)]
     else:
         roi = opened["roi"] or {"rows": [0, raster[0]], "cols": [0, raster[1]]}
         clusters = [((roi["rows"][0], roi["rows"][1], roi["cols"][0], roi["cols"][1]), None)]
@@ -376,10 +405,19 @@ def main(argv: list[str] | None = None) -> int:
     study = sb.load_study(_repo(args.study))
     registry = dm.load_diverse_registry(_repo(study["registry"]))
     settings = sb.Settings.from_study(study)
+    if args.report_all or args.fast:
+        from dataclasses import replace
+
+        settings = replace(settings, warn_only_floors=True)
+    selected_arms = _names(args.arms)
+    if args.fast and selected_arms is None:
+        known_arms = {p["id"] for p in study["perturbations"]}
+        selected_arms = [a for a in FAST_ARMS if a in known_arms]
     try:
         plan = sb.build_plan(
-            study, registry, targets=_names(args.targets), models=_names(args.models), perturbations=_names(args.arms),
-            without_arms=args.without_arm,
+            study, registry, targets=_names(args.targets), models=_names(args.models),
+            perturbations=selected_arms, without_arms=args.without_arm,
+            skip_unbuilt=bool(args.skip_unbuilt or args.fast),
         )
     except sb.StressError as error:
         raise SystemExit(f"REFUSED: {error}") from error
@@ -422,20 +460,23 @@ def main(argv: list[str] | None = None) -> int:
             + "; ".join(f"{name} ({why})" for name, why in plan["not_built"].items())
             + ". Name each with --without-arm to run without it; nothing is skipped silently."
         )
-    baseline.check_workstation_guard()
+    if args.device != "cpu":
+        baseline.check_workstation_guard()
     import torch
 
-    if not torch.cuda.is_available():
-        raise SystemExit("The stress audit requires a CUDA GPU.")
+    use_cuda = args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available())
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("The stress audit requires a CUDA GPU (or pass --device cpu to run on CPU).")
     baseline.check_target_free_space_before_mkdir([out_root, args.checkpoint_dir.resolve()], args.min_free_gb)
     run_dir.mkdir(parents=True, exist_ok=False)
-    device = torch.device("cuda")
+    device = torch.device("cuda" if use_cuda else "cpu")
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    torch.cuda.manual_seed_all(args.seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    if use_cuda:
+        torch.cuda.manual_seed_all(args.seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
     args.checkpoint_dir.resolve().mkdir(parents=True, exist_ok=True)
     needed = sorted({entry["model"] for row in plan["targets"] for entry in row["models"]})
     loaded = load_models(needed, study, registry, args, device)
@@ -445,12 +486,13 @@ def main(argv: list[str] | None = None) -> int:
         detectors = detectors_for(row, study, loaded, args, device)
         targets[row["id"]] = run_target(row, by_id[row["id"]], study, perturbations, settings, detectors, args, run_dir, salt=100 * position)
         targets[row["id"]]["seconds"] = round(time.perf_counter() - tick, 1)
-        torch.cuda.empty_cache()
+        if use_cuda:
+            torch.cuda.empty_cache()
     hypotheses = sb.describe_hypotheses(targets, study, perturbations, settings)
     summary = {
         "run_id": run_id,
         **plan,
-        "gpu": torch.cuda.get_device_name(0),
+        "gpu": torch.cuda.get_device_name(0) if use_cuda else "cpu",
         "platform": platform.platform(),
         "started_utc": started_utc,
         "resampling_calibration_table": sb.resampling_calibration(perturbations, settings),

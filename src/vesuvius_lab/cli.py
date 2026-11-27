@@ -516,6 +516,73 @@ def _cmd_retrieval_b1_score(args: argparse.Namespace) -> int:
     return 0 if out["b1_review"]["passed"] else 3
 
 
+def _cmd_campaign_status(args: argparse.Namespace) -> int:
+    from . import surface_growth as sg
+
+    cfg = load_storage_config()
+    report = sg.campaign_status(cfg.data_root)
+    if args.json:
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return 0
+    header = (
+        f"{'Scroll':<12} {'Status':<15} {'um':>5} {'Umb':>4} "
+        f"{'Patches':>7} {'Area cm2':>9} {'Best 384x':>9} {'G1':>4} {'G2':>4}"
+    )
+    print(header)
+    print("-" * len(header))
+    for scroll, row in report["scrolls"].items():
+        r_str = f"{row['best_whole_ratio_384']:.2f}" if row["best_whole_ratio_384"] is not None else "-"
+        print(
+            f"{scroll:<12} {row['status']:<15} {row['pixel_um']:>5.3f} "
+            f"{('yes' if row['has_umbilicus'] else 'no'):>4} {row['patches_read']:>7} "
+            f"{row['area_cm2_read']:>9.1f} {r_str:>9} {row['gate1_pass']:>4} {row['gate2_pass']:>4}"
+        )
+    print(
+        f"\nTouched: {report['touched_scrolls']}/{report['eligible_scrolls']} eligible scrolls | "
+        f"Gate-3 queue: {report['total_gate2_queued_windows']} windows | "
+        f"Untouched ({len(report['untouched_scrolls'])}): {', '.join(report['untouched_scrolls'])}"
+    )
+    return 0
+
+
+def _cmd_torch_env(args: argparse.Namespace) -> int:
+    from . import villa_reader as vr
+
+    cfg = load_storage_config()
+    paths = vr.find_cached_cpu_torch_paths(cfg.data_root)
+    if not paths:
+        print(
+            f"No cached CPU PyTorch found under {cfg.data_root / 'cache' / 'uv_cpu_audit' / 'archive-v0'}.",
+            file=sys.stderr,
+        )
+        return 2
+    py_path = vr.cached_cpu_torch_pythonpath(data_root=cfg.data_root, include_existing=False)
+    if args.shell == "json":
+        print(json.dumps({"pythonpath": py_path, "paths": [str(p) for p in paths]}, indent=2))
+    elif args.shell == "bash":
+        print(f'export PYTHONPATH="{py_path}:$PYTHONPATH"')
+    else:
+        print(f'$env:PYTHONPATH = "{py_path};$env:PYTHONPATH"')
+    return 0
+
+
+def _cmd_fast_blind_score(args: argparse.Namespace) -> int:
+    from . import fast_blind as fb
+
+    try:
+        report = fb.score_fast_blind_pack(args.key, args.verdicts)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"FAST BLIND SCORE FAILED: {exc}", file=sys.stderr)
+        return 2
+    text = json.dumps(report, indent=2, allow_nan=False)
+    print(text)
+    if args.out is not None:
+        if not _disk_guard_allows_writing("FAST BLIND VERDICT"):
+            return 2
+        args.out.write_text(text, encoding="utf-8")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vesuvius-lab",
@@ -719,6 +786,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_b1x.add_argument("--summary", type=Path, default=None, help="Optional retrieval_summary.json to produce full final verdict")
     p_b1x.add_argument("--out", type=Path, default=None, help="Optional output JSON path for the scored verdict")
     p_b1x.set_defaults(func=_cmd_retrieval_b1_score)
+
+    p_cs = sub.add_parser(
+        "campaign-status",
+        help="Show grow-and-read progress and Gate-3 queue across all 17 First Letters eligible scrolls.",
+    )
+    p_cs.add_argument("--json", action="store_true", help="Emit structured JSON instead of a table.")
+    p_cs.set_defaults(func=_cmd_campaign_status)
+
+    p_te = sub.add_parser(
+        "torch-env",
+        help="Print PYTHONPATH wiring for the cached CPU PyTorch on D: (zero C: installation).",
+    )
+    p_te.add_argument("--shell", choices=("powershell", "bash", "json"), default="powershell")
+    p_te.set_defaults(func=_cmd_torch_env)
+
+    p_fbs = sub.add_parser(
+        "fast-blind-score",
+        help="Unseal and score fast blind triage verdict JSONs against a private key.json.",
+    )
+    p_fbs.add_argument("--key", type=Path, required=True, help="Path to private key.json on D:")
+    p_fbs.add_argument("verdicts", type=Path, nargs="+", help="One or more reader verdict JSON files")
+    p_fbs.add_argument("--out", type=Path, default=None, help="Optional output JSON path")
+    p_fbs.set_defaults(func=_cmd_fast_blind_score)
 
     return parser
 

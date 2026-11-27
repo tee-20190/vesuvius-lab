@@ -831,3 +831,21 @@ def test_main_runs_the_fixture_through_to_its_verdicts_and_hypotheses(runner, mo
     Path(argv[1]).write_text(json.dumps(wrong), encoding="utf-8")
     with pytest.raises(sb.StressError, match="the study expects"):
         runner.main([*argv[:-1], "counts"])
+
+
+def test_skip_unbuilt_warn_only_floors_and_claim_boxes_unblock_exploratory_runs(crop_reads, tmp_path) -> None:
+    study = sb.load_study(STUDY)
+    plan = plan_of(study, skip_unbuilt=True)
+    assert plan["not_built"] == {}
+    assert "rot_source_volume_coords_minus3p5_on_w040" in plan["left_out"]
+
+    # warn_only_floors reports actual AUC/metrics + warning instead of censoring low-stroke targets.
+    warn_settings = sb.Settings(min_ink_px=800, min_blank_px=800, min_strokes=11, stroke_min_px=150, warn_only_floors=True)
+    warned = sb.evaluate_model([crop_reads["plus_matcher"]], CROP_ARMS, warn_settings)
+    assert warned["status"] == sb.MEASURED and warned["cells"]
+    assert warned["support_warnings"] == ["10 strokes of 150 px or more on the support, 11 needed"]
+
+    cb_path = tmp_path / "claim_boxes.json"
+    cb_path.write_text(json.dumps({"boxes": {"a": {"rows": [10, 20], "cols": [5, 15]}}}), encoding="utf-8")
+    mask = sb.load_claim_boxes_mask(cb_path, (40, 40))
+    assert mask.shape == (40, 40) and int(mask.sum()) == 100

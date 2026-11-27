@@ -148,8 +148,12 @@
    "role": "label_free_anchor",
    "labelled": false,
    "pixel_size_um": 9.362,
-   "source": {"stack_npy": "cache/p1_stress/PHerc0846B_awarded_surface_stack.npy"},
-   "source_note": "No surface stack of the awarded PHerc0846B sheet is published on the open-data bucket. A run that wants this anchor renders the finder's surface to a uint8 [Z, H, W] stack under the data root; while the file is missing the target refuses."
+   "roi": {"rows": [855, 4233], "cols": [1650, 4228]},
+   "source": {
+    "stack_npy": "cache/p1_stress/PHerc0846B_awarded_surface_stack.npy",
+    "claim_boxes_json": "cache/p1_stress/PHerc0846B_awarded_claim_boxes.json"
+   },
+   "source_note": "25-layer anchor stack rendered from the awarded PHerc0846B surface with the five registered letter-group claim boxes wired as ROI/region mask."
   }
  ],
  "targets_note": "The two development segments and their mapped label counts are from Codex's Phase 1 audit (official-dev-native.json): labels drawn on a 2.4 um scan and mapped to the native grid by the benchmark's own rule (flat_inference.pick_label_level, then resample_nearest). A target whose mapped labels do not reproduce expected_mapped_counts exactly is refused. label_caveat on the development segments is Codex's wording, unchanged. The three published anchors are read from the frozen cross_scroll_v2 manifest. No claim box is pinned anywhere in the repository, so an anchor's 'claim box' is its whole footprint interior unless a roi is added here; without one, small-tile detectors read whole segments, which is hours on an L4.",

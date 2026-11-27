@@ -393,6 +393,7 @@ class Settings:
     bootstrap_replicates: int = 400
     bootstrap_block_um: float = 4000.0
     bootstrap_seed: int = 20261125
+    warn_only_floors: bool = False
 
     @classmethod
     def from_study(cls, study: dict[str, Any]) -> Settings:
@@ -1842,9 +1843,14 @@ def evaluate_model(
     enough, short = evaluable(counts, settings)
     out: dict[str, Any] = {"support": counts, "skipped": pooled["skipped"], "measured": {}, "forward_reverse": None}
     baseline = identity_of(arms).id
-    if not enough or baseline not in pooled["prediction"]:
+    if baseline not in pooled["prediction"]:
         out.update(status=NOT_EVALUABLE, why=short or ["the identity read was skipped"], cells={}, geometry_check=None)
         return out
+    if not enough and not settings.warn_only_floors:
+        out.update(status=NOT_EVALUABLE, why=short, cells={}, geometry_check=None)
+        return out
+    if not enough:
+        out["support_warnings"] = list(short)
     check = geometry_check(pooled, arms, settings)
     out["geometry_check"] = check
     if not check["passed"]:
@@ -2351,6 +2357,26 @@ def trained_on(spec: dict[str, Any], scroll: str) -> bool:
     )
 
 
+def load_claim_boxes_mask(path: str | Path, raster_hw: tuple[int, int]) -> np.ndarray:
+    """Load a union boolean mask from a ``vesuvius-lab claim boxes`` JSON file."""
+    payload = load_json_strict(Path(path))
+    boxes = payload.get("boxes")
+    _require(isinstance(boxes, dict) and bool(boxes), f"{path}: claim boxes JSON lacks a non-empty 'boxes' mapping")
+    mask = np.zeros(tuple(int(v) for v in raster_hw), dtype=bool)
+    for name, box in boxes.items():
+        rows, cols = box.get("rows"), box.get("cols")
+        _require(
+            isinstance(rows, list) and len(rows) == 2 and isinstance(cols, list) and len(cols) == 2,
+            f"{path}: bad claim box {name!r}",
+        )
+        r0, r1 = max(0, int(rows[0])), min(mask.shape[0], int(rows[1]))
+        c0, c1 = max(0, int(cols[0])), min(mask.shape[1], int(cols[1]))
+        if r1 > r0 and c1 > c0:
+            mask[r0:r1, c0:c1] = True
+    _require(bool(mask.any()), f"{path}: claim boxes mask is empty on raster {raster_hw}")
+    return mask
+
+
 def build_plan(
     study: dict[str, Any],
     registry: dict[str, Any],
@@ -2359,6 +2385,7 @@ def build_plan(
     models: Sequence[str] | None = None,
     perturbations: Sequence[str] | None = None,
     without_arms: Sequence[str] = (),
+    skip_unbuilt: bool = False,
 ) -> dict[str, Any]:
     """Which detector reads which target under which arms, or a refusal.
 
@@ -2367,8 +2394,8 @@ def build_plan(
     registry flags as trained on the target's scroll, and an optional verifier without the
     study's opt-in. Left out and listed with the reason, never silently: a detector on a target
     whose role it is not allowed, a detector on an anchor it has seen, and every arm named in
-    ``without_arms``. Arms that are declared and not built appear under ``not_built``; a run
-    must name each in ``without_arms`` or refuse. The reference detector is added to every target.
+    ``without_arms``. Arms that are declared and not built appear under ``not_built`` unless
+    ``skip_unbuilt=True`` moves them into ``left_out``. The reference detector is added to every target.
     """
     chosen = parse_perturbations(study["perturbations"])
     known = {p.id for p in chosen}
@@ -2376,6 +2403,10 @@ def build_plan(
     _require(not unknown, f"unknown arms {unknown}")
     _require(identity_of(chosen).id not in without_arms, "the identity arm cannot be left out")
     left_out = {name: "left out on the command line" for name in without_arms}
+    if skip_unbuilt:
+        for p in chosen:
+            if not p.built and p.id not in left_out:
+                left_out[p.id] = f"skipped (--skip-unbuilt): {NOT_BUILT[p.kind]}"
     if perturbations is not None:
         picked = set(perturbations)
         left_out.update({p.id: "not selected on the command line" for p in chosen if p.id not in picked and p.kind != "identity"})
