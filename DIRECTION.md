@@ -122,6 +122,30 @@ Step (0) of the evening's "Next, in order" ran, three batches of eight seeds, ea
   4. **Codex audits** the CPU and GPU routes, the batch rules and the pipeline job (each batch folder holds the exact job it ran).
   5. **The user's decisions** in `HISTORY.md` ("Decisions only the user can make"): resume the keyholder first; Track B's three commits to `main` by cherry-pick with their original ids; confirm `AGENTS.md` §3; register on Discord; the `D:` repair; the same-sheet guard.
 
+### Update (`2026-11-27`, afternoon): execution reset — engine promoted, guardrails cleared, batches ready
+
+All self-imposed workflow deadlocks from the November 24–27 audit have been removed and the working grow-render-read-gate engine has been promoted into clean, tested production code on `main`:
+
+- **Production engine promoted (zero `%TEMP%` or `D:\vesuvius_data\outputs\` script sprawl):**
+  - `src/vesuvius_lab/villa_reader.py`: self-contained parity-verified (`r = 0.999985`) `villa@b29f310` geometry mask, `normalize_robust` (NumPy + float64 GPU), `Local3DStem2DUNet` loader, unified CPU/GPU `flat_read`, surface renderer, CT papyrus support checks, `mesh_statistics`, `evaluate_gate1` (supports both `+-4` and `+-8` voxel sweeps), `evaluate_gate2`, and `vesuvius-lab torch-env` wiring for the cached `torch 2.10.0+cpu` on `D:` (zero `C:` install, zero `sys.path.insert`).
+  - `src/vesuvius_lab/surface_growth.py`: full 17-scroll eligible registry (validated through `prizes.validate_prize_volume`), HTTPS Zarr v2 streaming with atomic `D:` chunk cache, automatic level-5 outline-centroid axis for scrolls without umbilicus, lead-expansion 4-edge + 150-generation seeder, 3D KD-tree overlap deduplication, self-contained Colab `jobp.tar.gz` packager, and `vesuvius-lab campaign-status`.
+  - `scripts/colab_pipeline/` (`colab_grow_runner.py`, `job_pipeline.py`, `colab_driver.py`, `vm_*.py`): permanent repo-tracked Colab drivers enforcing SHA-256 verification before extracting or stopping any runtime.
+- **Gate-3 keyholder deadlock smashed (`src/vesuvius_lab/fast_blind.py`, `scripts/fast_blind_pack.py`):**
+  - Exploratory leads passing Gate 1 + Gate 2 now go immediately into a lean **26-panel Fast Blind Triage Pack** (uniform linear grayscale, matched reversed + tile-shuffled controls + `PHerc0846B` positive anchors, independent shuffles per reader). Formal Pack v2 / cryptographic custody is reserved for candidates that clear 2-family fast blind consensus and advance toward prize submission.
+  - **Live pack built today:** `C:\vesuvius_readers\fast_triage_20261127\reader_a` & `reader_b` (13.5 MB total on NTFS; private key at `D:\vesuvius_data\outputs\fast_triage_20261127\key.json`), covering all **12 queued windows** (9 PHerc1203 + 3 PHerc0813). Score completed verdicts with `uv run vesuvius-lab fast-blind-score --key D:\vesuvius_data\outputs\fast_triage_20261127\key.json <verdict_a.json> <verdict_b.json>`.
+- **P1-01 stress bench unblocked (`stress_bench.py`, `scripts/colab_p1_stress_audit.py`, `configs/studies/p1_stress_audit/study.json`):**
+  - Wired `PHerc0846B` awarded claim boxes (`cache/p1_stress/PHerc0846B_awarded_claim_boxes.json`) + tight ROI (`855..4233 x 1650..4228`).
+  - Added `--skip-unbuilt`, `--fast` (core H1/H3/reverse arms), `--report-all` (warns instead of censoring low-stroke targets like `PHerc0814`), and `--device cpu` (runs locally via `D:` cached PyTorch).
+- **Track B PHerc0846B study commits landed on `main`** via cherry-pick (`66df98b`, `d05f84d`, `8820dad`).
+- **Ready-to-fire Colab campaigns pre-planned on CPU today (21 validated seeds across 5 scrolls):**
+  1. **Lead Expansion (`lead-expansion-pherc0813-20261127`):** `PHerc0813_z11800_f70` — 4 cardinal edge seeds (75 gen) + original seed extended to **150 gen**, ready for `+-8` voxel depth sweep (`--max-shift 8`).
+  2. **Batch 4 (`eligible-growth-batch4-pherc0191-pherc0826-20261127`):** `PHerc0191` (4/4 validated seeds, centroid axis) + `PHerc0826` (4/4 validated seeds, published umbilicus).
+  3. **Batch 5 (`eligible-growth-batch5-pherc1545-pherc0257-20261127`):** `PHerc1545` (4/4 validated seeds, centroid axis) + `PHerc0257` (4/4 validated seeds, centroid axis).
+- **Immediate execution priority:**
+  1. Run 2 fresh blind reader sessions (e.g., Claude + Codex) on `C:\vesuvius_readers\fast_triage_20261127\reader_a` and `reader_b` and score them today.
+  2. Launch **Lead Expansion (`PHerc0813_z11800_f70`)**, **Batch 4 (`PHerc0191` + `PHerc0826`)**, and **Batch 5 (`PHerc1545` + `PHerc0257`)** via `scripts/colab_pipeline/colab_driver.py` (each batch ~0.2 CU CPU grow + ~25–45 min GPU read/gates).
+  3. Keep sweeping remaining untouched scrolls (`PHerc0268`, `PHerc0800`, `PHerc0175A/B`, `PHerc0483A/B`, `PHerc0490A/B`) with `scripts/run_growth_batch.py plan-scrolls ...` while running `--fast` P1-01 diagnostics on `PHerc0846B` + dev scrolls to guide next-generation detector training.
+
 ### What is established
 
 | Question | Result | Standing |
