@@ -104,9 +104,25 @@ def _cmd_pack_pipeline(args: argparse.Namespace) -> int:
         axis_files,
         REPO_ROOT,
         shifts=shifts,
+        min_gate1_diff=args.min_gate1_diff,
+        min_gate1_ratio=args.min_gate1_ratio,
         tarball_path=batch_dir / "jobp.tar.gz",
     )
     print(json.dumps(info, indent=2))
+    return 0
+
+
+def _cmd_summarize(args: argparse.Namespace) -> int:
+    protocol = json.loads(args.protocol.read_text(encoding="utf-8"))
+    scroll_of = protocol["seeds"]["scroll"]
+    res = sg.summarize_pipeline_output(args.out_dir, args.patch_root, scroll_of)
+    print((args.out_dir / "summary_table.md").read_text(encoding="utf-8"))
+    print((args.out_dir / "gates_table.md").read_text(encoding="utf-8"))
+    print(
+        f"Summary: {len(res['summary']['patches'])} patches | "
+        f"Gate 1 pass: {res['gates']['gate1_pass']}/{res['gates']['windows']} | "
+        f"Gate 2 pass: {res['gates']['gate2_pass']}"
+    )
     return 0
 
 
@@ -140,8 +156,16 @@ def main(argv: list[str] | None = None) -> int:
     p_pp.add_argument("--patch-root", type=Path, default=None)
     p_pp.add_argument("--cache-root", type=Path, default=None)
     p_pp.add_argument("--max-shift", type=int, default=4, help="Gate 1 sweep half-width (default 4 -> -4..+4; use 8 for lead expansion).")
+    p_pp.add_argument("--min-gate1-diff", type=float, default=0.0, help="Skip Gate-1 sweep on windows with fwd-rev diff below this (e.g. 0.01 for fast screening).")
+    p_pp.add_argument("--min-gate1-ratio", type=float, default=0.0, help="Skip Gate-1 sweep on windows with fwd/rev ratio below this (e.g. 1.5 for fast screening).")
     p_pp.add_argument("--prior-dir", type=Path, action="append", default=[])
     p_pp.set_defaults(func=_cmd_pack_pipeline)
+
+    p_sum = sub.add_parser("summarize", help="Generate summary.json, summary_table.md, gates_summary.json, and gates_table.md.")
+    p_sum.add_argument("out_dir", type=Path)
+    p_sum.add_argument("patch_root", type=Path)
+    p_sum.add_argument("protocol", type=Path)
+    p_sum.set_defaults(func=_cmd_summarize)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

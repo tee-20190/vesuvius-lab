@@ -94,3 +94,32 @@ def test_compute_patch_overlaps_and_build_growth_protocol(tmp_path) -> None:
     )
     assert set(proto["scrolls"]) == {"PHerc0191", "PHerc0826"}
     assert proto["seeds"]["generations"] == {"s1": 150}
+
+
+def test_summarize_pipeline_output_writes_tables_and_gate_counts(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    (out_dir / "gate1").mkdir(parents=True)
+    (out_dir / "gate2").mkdir(parents=True)
+    patch_root = tmp_path / "patches"
+    (patch_root / "p1").mkdir(parents=True)
+    (patch_root / "p1" / "meta.json").write_text(
+        '{"area_cm2": 8.5, "bbox": [[0, 0, 100], [100, 100, 500]]}', encoding="utf-8"
+    )
+    (out_dir / "results.json").write_text(
+        '{"p1": {"scroll": "PHerc0191", "ct_support": 0.99, "geometry": {"good_px": 100, "share_contrast_gt_4": 0.45, "share_peak_within_2": 0.30}, '
+        '"statistics": {"interior_px": 1000, "positive_px_fwd": 100, "positive_px_rev": 20, "share_fwd": 0.10, "share_rev": 0.02, "ratio": 5.0, "screen_pass": true, "windows_ranked": 1}, '
+        '"statistics_margin96": {"interior_px": 1200, "positive_px_fwd": 120, "positive_px_rev": 24, "share_fwd": 0.10, "share_rev": 0.02, "ratio": 5.0, "screen_pass": true, "windows_ranked": 1}}}',
+        encoding="utf-8",
+    )
+    (out_dir / "gate1" / "p1_r0_c0.json").write_text(
+        '{"label": "p1_r0_c0", "scroll": "PHerc0191", "ranked_at_margin": 384, "difference": 0.08, "share_fwd": 0.10, "share_rev": 0.02, '
+        '"gate1": {"384": {"evaluable": true, "forward_peak_shift": 0, "forward_peak_share": 0.10, "reversed_max_share": 0.02, "pass": true}}}',
+        encoding="utf-8",
+    )
+    (out_dir / "gate2" / "p1_r0_c0.json").write_text(
+        '{"label": "p1_r0_c0", "share_fwd": 0.12, "share_rev": 0.04, "ratio": 3.0, "pass": true}',
+        encoding="utf-8",
+    )
+    res = sg.summarize_pipeline_output(out_dir, patch_root, {"p1": "PHerc0191"})
+    assert res["gates"]["gate1_pass"] == 1 and res["gates"]["gate2_pass"] == 1
+    assert (out_dir / "summary_table.md").is_file() and (out_dir / "gates_table.md").is_file()

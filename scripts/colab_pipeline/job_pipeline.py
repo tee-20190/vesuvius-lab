@@ -171,7 +171,24 @@ def main() -> None:
             entry["gate_windows_from"] = "given"
         else:
             src, margin = (s, vr.PRIMARY_MARGIN_PX) if s["windows_ranked"] else (t, vr.SECONDARY_MARGIN_PX)
-            chosen = src["best_windows"][:3] if src["windows_ranked"] else []
+            raw_chosen = src["best_windows"][:3] if src["windows_ranked"] else []
+            min_diff = float(p.get("min_gate1_diff", 0.0))
+            min_ratio = float(p.get("min_gate1_ratio", 0.0))
+            chosen = []
+            skipped_g1 = []
+            for w in raw_chosen:
+                sf, sr = float(w["share_fwd"]), float(w["share_rev"])
+                diff = float(w["difference"])
+                ratio_ok = (min_ratio <= 0.0) or (sf > 0 and (sr == 0 or sf / sr >= min_ratio))
+                diff_ok = (min_diff <= 0.0) or (diff >= min_diff)
+                if ratio_ok and diff_ok:
+                    chosen.append(w)
+                else:
+                    skipped_g1.append(
+                        {"row": w["row"], "col": w["col"], "share_fwd": sf, "share_rev": sr, "difference": diff}
+                    )
+            if skipped_g1:
+                entry["gate1_prefilter_skipped"] = skipped_g1
             entry["gate_windows_from"] = "this_read"
 
         surface = reader_pack.surface_pixels(mesh)

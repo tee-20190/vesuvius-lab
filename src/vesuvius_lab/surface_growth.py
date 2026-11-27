@@ -651,6 +651,8 @@ def build_pipeline_job_tarball(
     repo_root: Path,
     *,
     shifts: list[int] | None = None,
+    min_gate1_diff: float = 0.0,
+    min_gate1_ratio: float = 0.0,
     screen_results: dict[str, Any] | None = None,
     tarball_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -687,6 +689,10 @@ def build_pipeline_job_tarball(
         }
         if shifts is not None:
             entry["shifts"] = [int(s) for s in shifts]
+        if min_gate1_diff > 0.0:
+            entry["min_gate1_diff"] = float(min_gate1_diff)
+        if min_gate1_ratio > 0.0:
+            entry["min_gate1_ratio"] = float(min_gate1_ratio)
         if screen_results is not None:
             info = screen_results.get(patch.name, {})
             s, t = info.get("statistics"), info.get("statistics_margin96")
@@ -716,6 +722,141 @@ def build_pipeline_job_tarball(
         "bytes": tarball.stat().st_size,
         "sha256": digest,
     }
+
+
+def summarize_pipeline_output(
+    out_dir: Path,
+    patch_root: Path,
+    scroll_of_patch: dict[str, str],
+) -> dict[str, Any]:
+    """Generate ``summary.json``, ``summary_table.md``, ``gates_summary.json``, and ``gates_table.md``."""
+    out_dir = Path(out_dir)
+    patch_root = Path(patch_root)
+    results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+
+    def _pct(v: Any) -> str:
+        return "-" if v is None else f"{100.0 * float(v):.2f}%"
+
+    def _num(v: Any) -> str:
+        if v is None:
+            return "-"
+        return v if isinstance(v, str) else f"{float(v):.2f}"
+
+    lines = [
+        (
+            "| Patch | Scroll | z range | Area cm^2 | CT support | Brighter | Peak +-2 | "
+            "384 px: fwd | rev | ratio | 96 px: fwd | rev | ratio | Screen |"
+        ),
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    pooled: dict[str, dict[str, list[int]]] = {}
+    rows: dict[str, dict[str, Any]] = {}
+    for name in sorted(results):
+        info = results[name]
+        scroll = scroll_of_patch.get(name, info.get("scroll", ""))
+        meta_path = patch_root / name / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        bbox = meta.get("bbox")
+        z_range = [round(bbox[0][2]), round(bbox[1][2])] if bbox else [0, 0]
+        area_cm2 = round(float(meta.get("area_cm2", 0.0)), 2)
+        render = info.get("render") or {}
+        support = float(
+            info.get("ct_support", render.get("good_px", 0) / max(render.get("geometric_px", 1), 1))
+        )
+        row: dict[str, Any] = {
+            "scroll": scroll,
+            "z_range": z_range,
+            "area_cm2": area_cm2,
+            "ct_support": round(support, 4),
+        }
+        g = info.get("geometry") or {}
+        s, t = info.get("statistics"), info.get("statistics_margin96")
+        if not s or not g.get("good_px"):
+            row["excluded"] = info.get("excluded", "no measured CT")
+            lines.append(
+                f"| `{name}` | {scroll} | {z_range[0]}-{z_range[1]} | {area_cm2} | "
+                f"{_pct(support)} | - | - | - | - | - | - | - | - | excluded |"
+            )
+            rows[name] = row
+            continue
+        row.update(
+            {
+                "brighter_share": g.get("share_contrast_gt_4"),
+                "peak_share": g.get("share_peak_within_2"),
+                "384": {
+                    k: s[k]
+                    for k in ("interior_px", "share_fwd", "share_rev", "ratio", "screen_pass", "windows_ranked")
+                },
+                "96": {
+                    k: t[k]
+                    for k in ("interior_px", "share_fwd", "share_rev", "ratio", "screen_pass", "windows_ranked")
+                },
+            }
+        )
+        passes = [m for m, st in (("384", s), ("96", t)) if st["screen_pass"]]
+        lines.append(
+            f"| `{name}` | {scroll} | {z_range[0]}-{z_range[1]} | {area_cm2} | {_pct(support)} | "
+            f"{_pct(g.get('share_contrast_gt_4'))} | {_pct(g.get('share_peak_within_2'))} | "
+            f"{_pct(s['share_fwd'])} | {_pct(s['share_rev'])} | {_num(s['ratio'])} | "
+            f"{_pct(t['share_fwd'])} | {_pct(t['share_rev'])} | {_num(t['ratio'])} | "
+            f"{'passes (' + ','.join(passes) + ')' if passes else 'fails'} |"
+        )
+        for m, st in (("384", s), ("96", t)):
+            p = pooled.setdefault(scroll, {}).setdefault(m, [0, 0, 0])
+            p[0] += int(st["interior_px"])
+            p[1] += int(st["positive_px_fwd"])
+            p[2] += int(st["positive_px_rev"])
+        rows[name] = row
+
+    pooled_out = {
+        sc: {
+            m: {
+                "interior_px": v[0],
+                "share_fwd": round(v[1] / max(v[0], 1), 6),
+                "share_rev": round(v[2] / max(v[0], 1), 6),
+                "ratio": round(v[1] / max(v[2], 1), 4),
+            }
+            for m, v in d.items()
+        }
+        for sc, d in pooled.items()
+    }
+    for sc, d in pooled_out.items():
+        lines.append(
+            f"| **pooled, {sc}** | {sc} | | | | | | {_pct(d['384']['share_fwd'])} | "
+            f"{_pct(d['384']['share_rev'])} | {_num(d['384']['ratio'])} | "
+            f"{_pct(d['96']['share_fwd'])} | {_pct(d['96']['share_rev'])} | {_num(d['96']['ratio'])} | |"
+        )
+    summary_payload = {"patches": rows, "pooled": pooled_out}
+    (out_dir / "summary.json").write_text(json.dumps(summary_payload, indent=1), encoding="utf-8")
+    (out_dir / "summary_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    g1_dir, g2_dir = out_dir / "gate1", out_dir / "gate2"
+    g1 = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted(g1_dir.glob("*.json"))} if g1_dir.is_dir() else {}
+    g2 = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted(g2_dir.glob("*.json"))} if g2_dir.is_dir() else {}
+    glines = [
+        "| Window | Scroll | Margin | Screen fwd/rev | G1 shift | G1 peak | G1 rev max | Gate 1 | Argus fwd | Argus rev | Argus ratio | Gate 2 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    gsummary: dict[str, Any] = {"windows": len(g1), "gate1_pass": 0, "gate2_pass": 0, "rows": []}
+    for label, r in sorted(g1.items(), key=lambda kv: -kv[1].get("difference", 0)):
+        m = int(r["ranked_at_margin"])
+        v = r["gate1"][str(m)]
+        passed1 = bool(v.get("pass"))
+        gsummary["gate1_pass"] += int(passed1)
+        a = g2.get(label)
+        passed2 = bool(a and a.get("pass"))
+        gsummary["gate2_pass"] += int(passed2)
+        glines.append(
+            f"| `{label}` | {r.get('scroll', '')} | {m} | {_pct(r.get('share_fwd'))}/{_pct(r.get('share_rev'))} | "
+            f"{v.get('forward_peak_shift', '-')} | {_pct(v.get('forward_peak_share'))} | {_pct(v.get('reversed_max_share'))} | "
+            f"{'passes' if passed1 else 'fails'} | {_pct(a['share_fwd']) if a else '-'} | "
+            f"{_pct(a['share_rev']) if a else '-'} | {_num(a['ratio']) if a else '-'} | "
+            f"{'**passes**' if passed2 else ('fails' if a else '-')} |"
+        )
+        gsummary["rows"].append({"label": label, "margin": m, "gate1": v, "gate2": a})
+    (out_dir / "gates_summary.json").write_text(json.dumps(gsummary, indent=1), encoding="utf-8")
+    (out_dir / "gates_table.md").write_text("\n".join(glines) + "\n", encoding="utf-8")
+    return {"summary": summary_payload, "gates": gsummary}
 
 
 def campaign_status(data_root: Path) -> dict[str, Any]:
