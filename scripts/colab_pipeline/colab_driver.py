@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"SHA-256 MISMATCH (refusing stop/extract): actual={actual} expected={expected}")
         print(f"VERIFIED growth_out.tar.gz SHA-256 {actual}")
         with tarfile.open(tar_local, "r:gz") as tf:
-            tf.extractall(out)
+            tf.extractall(out, filter="data")
         if args.stop:
             run_colab(["stop", "-s", args.session], **kw)
         return 0
@@ -144,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"SHA-256 MISMATCH (refusing reset/stop): actual={actual} expected={expected}")
         print(f"VERIFIED jobp_out.tar.gz SHA-256 {actual}")
         with tarfile.open(tar_local, "r:gz") as tf:
-            tf.extractall(out)
+            tf.extractall(out, filter="data")
         if args.reset:
             run_colab(["exec", "-s", args.session, "-f", win_to_wsl(HERE / "vm_reset.py")], **kw)
         if args.stop:

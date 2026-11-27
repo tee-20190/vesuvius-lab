@@ -56,8 +56,12 @@ def main() -> None:
     for sub in ("maps", "gate1", "gate2"):
         (OUT / sub).mkdir(parents=True, exist_ok=True)
 
-    reader_path, reader_sha = vr.resolve_checkpoint("reader_v3", download_dir=JOB, allow_download=True)
-    argus_path, argus_sha = vr.resolve_checkpoint("argus_v3_ik_clean", download_dir=JOB, allow_download=True)
+    reader_path, reader_sha = vr.resolve_checkpoint(
+        "reader_v3", data_root=JOB, download_dir=JOB, allow_download=True
+    )
+    argus_path, argus_sha = vr.resolve_checkpoint(
+        "argus_v3_ik_clean", data_root=JOB, download_dir=JOB, allow_download=True
+    )
     reader = vr.load_flat_model(reader_path, reader_sha, device="cuda")
     argus = vr.load_flat_model(argus_path, argus_sha, device="cuda")
     workers = max(2, os.cpu_count() or 4)
@@ -244,5 +248,5 @@ if __name__ == "__main__":
     except BaseException as error:
         status["error"] = repr(error)
         status["traceback"] = traceback.format_exc()[-6000:]
-        note("failed")
+        note(stage="failed")
         raise

@@ -531,9 +531,15 @@ def resolve_checkpoint(
     if name not in CHECKPOINT_SPECS:
         raise ValueError(f"Unknown checkpoint {name!r}; expected one of {sorted(CHECKPOINT_SPECS)}")
     spec = CHECKPOINT_SPECS[name]
-    root = Path(data_root) if data_root is not None else storage.load_storage_config().data_root
-    local_candidate = root / spec["relpath"]
-    if local_candidate.is_file():
+    local_candidate: Path | None = None
+    if data_root is not None:
+        local_candidate = Path(data_root) / spec["relpath"]
+    else:
+        try:
+            local_candidate = storage.load_storage_config().data_root / spec["relpath"]
+        except FileNotFoundError:
+            local_candidate = None
+    if local_candidate is not None and local_candidate.is_file():
         return local_candidate, spec["sha256"]
     if download_dir is not None:
         dest = Path(download_dir) / f"{name}.pth"
