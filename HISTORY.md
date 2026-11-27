@@ -511,6 +511,7 @@ The **Grand Prize** (13 volumes, deadline 2027-06-25) asks for 100% of a scroll'
   - The first mesh finished with every statistic empty: no pixel of it lies 384 px from its surface edge. The read was stopped during the second mesh, before any map statistic of it existed.
   - From geometry alone: at 384 px only 8 of the 22 meshes have room for a ranked 2 x 2 cm window (44.5 cm^2 of interior in all), so the rule that every mesh's best three windows go forward would send nothing from 14 of them. At 96 px all 22 do (98.7 cm^2).
   - The 384 px statistics stay primary; the same statistics at 96 px are added beside them in the same pass. Their known answer was computed first: the awarded PHerc0846B surface scores **7.46** at 96 px, and the passage's best window ranks **1st** of 78. The read restarted at 20:00.
+- **20:34-21:58, Claude: gate 1's known answer** (`run2-villa-mask\depth_sweep_passage_r2560_c2048.json`). The depth sweep on the awarded passage's best window, nine shifts both ways: the forward share rises from 12.3% at -4 to a **peak of 16.7% at +2** and falls to 15.1% at +4; the reversed share stays at 1.6-2.0% throughout. **The known answer passes gate 1**, but its peak sits at the edge of the allowed +-2 and the curve is broad, so a real passage one voxel further off its ink would fail.
 - **This record.** It also lists the corrections to `DIRECTION.md` found while it was written (next section).
 
 ---
@@ -566,6 +567,7 @@ Every experiment that produced a result, in order. *Standing:* R = registered, E
 | 11-26 18:42 | CPU parity, run 1 | Does a CPU read reproduce the finder's reader-v3 map? | r 0.967 (mark 0.99); the gap is a 40 px edge strip; interior r 0.999986 | A, failed as written; cause found | `cpu-reader-parity-pherc0846b-20261126` |
 | 11-26 19:21 | CPU parity, run 2 | The same, under villa's own mask | r 0.999985, 100% within 2 grey levels | A, pass | `cpu-reader-parity-pherc0846b-20261126\run2-villa-mask` |
 | 11-26 19:41 | Known-answer reference for the PHerc1203 screen | What do the plan's statistics give on a grown surface known to carry letters? | ratio 9.15 (screen 2.0); letters 17.2x, elsewhere 7.1x; the passage's best window ranks 2nd of 69 | A, the screen and ranking pass the known answer | `cpu-reader-parity-pherc0846b-20261126\run2-villa-mask` |
+| 11-26 20:34 | Known answer for gate 1 | Does the awarded passage pass the depth sweep as written? | forward peak 16.7% at +2, reversed at most 2.0% | A, passes at the edge of +-2 | `cpu-reader-parity-pherc0846b-20261126\run2-villa-mask` |
 
 ---
 
