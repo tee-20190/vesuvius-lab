@@ -1,0 +1,95 @@
+{
+  "name": "PHerc0846B awarded sheet and the VC3D patch grown from the magenta letter group's seed",
+  "scope": "Track B known-answer control. Only native CT-space coordinates are scored. The patch was grown by vc_grow_seg_from_seed from a seed node of the awarded mesh; no detector was run.",
+  "protocol": {
+    "path": "configs/studies/vc3d_grown_pherc0846b_award_surface/protocol.json",
+    "sha256_lf": "5e69757ad6318782ec194b5294bd11dad3676a853a8509f15c823be2f08c0d6b"
+  },
+  "reference": {
+    "sample": "PHerc0846B",
+    "volume": "20250804142305",
+    "segment": "PHerc0846B-s20mm-b03-g08-t2-01-grow20261020153902-grow20261021205750",
+    "source": "https://github.com/brkzak/Pherc0846B_submission/tree/daabe53b90654f9aa46e1512bf4bef251fd3975b/input/PHerc0846B-s20mm-b03-g08-t2-01-grow20261020153902-grow20261021205750",
+    "original_local": "D:/vesuvius_data/cache/pherc0846b-awarded-20261124/input/PHerc0846B-s20mm-b03-g08-t2-01-grow20261020153902-grow20261021205750",
+    "original_sha256": {
+      "x.tif": "60a283da94459775a4d600913beb2504c76db3b6df121f48a510698cc0eaae8d",
+      "y.tif": "79ae0a751d2bdc2aec49fcd02c3c1bce9e525e8dbe9d26dd9c749c4955650e8e",
+      "z.tif": "5f007c3d081c6f63c868e33c90baa9171560382c0fe44675f428d6da1034bbd2"
+    },
+    "local": "D:/vesuvius_data/outputs/track-b-pherc0846b-growth-20261126/reference-uncompressed",
+    "sha256": {
+      "x.tif": "8b298381c92938e81930160e734ac09ab9b5aae1797dae6687c13da4c9437dc5",
+      "y.tif": "b8cbc8830a2a447ed7b43b9afa33ab8f2a9e2bcb33b504897302bd341a018931",
+      "z.tif": "2c5d0fd5be9aa44b8c1be6d23e1b42857768c1ac3db1ba42496e9aee7a3e1060"
+    },
+    "conversion": "The finder's files are LZW-compressed tiled float32 TIFFs, which the sealed reader (tifffile without imagecodecs) cannot decode. The scored copy was decoded with Pillow (tifxyz.read_float_tiff) and rewritten uncompressed; every value is bit-identical on reload with tifffile, its memmap and Pillow (convert_reference.py, receipt reference-uncompressed.json in the run folder)."
+  },
+  "candidate": {
+    "sample": "PHerc0846B",
+    "volume": "20250804142305",
+    "seed_group": "magenta",
+    "seed_xyz": [
+      3411.538330078125,
+      3611.34228515625,
+      5236.03857421875
+    ],
+    "path": "colab_out/patches/magenta",
+    "grower_meta": {
+      "uuid": "6182f3c4-6339-4a2f-a022-da65b2d6c121",
+      "area_cm2": 7.606673031328943,
+      "max_gen": 75,
+      "seed": [
+        3411.538330078125,
+        3611.34228515625,
+        5236.03857421875
+      ],
+      "vc_gsfs_mode": "explicit_seed",
+      "vc_gsfs_params": {
+        "generations": 75,
+        "min_area_cm": 0.3,
+        "mode": "random_seed",
+        "normal_grid_path": "/content/trackb/rc/s3/vesuvius-challenge-open-data/PHerc0846B/representations/predictions/surfaces/20250804142305-surface-20260413222639-surface-m7-L0-th0.2.normal-grids",
+        "thread_limit": 1,
+        "use_cuda": false,
+        "voxelsize": 9.362
+      },
+      "elapsed_time_s": 458.148084359
+    },
+    "meta_sha256": "2729cf340cc093e45303a55e1609a99a11df3f66964fd934289db264f083fa8c",
+    "sha256": {
+      "x.tif": "f819bb6599bcc71dece895fd8f7fb5ee68e5e1824476268d800df8d3f78657ee",
+      "y.tif": "d17b5fb73bcf42f35b3eac8805e6f11de0e596ba980d14e87132d748ea20465c",
+      "z.tif": "13062c03013eaa429ff00ceb92754d7708c6cf71b1d13432ce28c3e26fca36ac"
+    }
+  },
+  "upstream": "https://github.com/adambetka2/HerculeX/tree/9f59e9669a2273e3bed6bbc39b519604f2a675b3/calibration/bench",
+  "upstream_nearest_sha256_lf": "ffd5464f95ac3a395b61f95f5ba9f53bd1af2c7496b100cca993d102e0d9273e",
+  "geometry": {
+    "voxel_um": 9.362,
+    "depth_um": 40,
+    "lateral_step_fraction": 0.75,
+    "neighbors": 8,
+    "shifts_um": [
+      -160,
+      -80,
+      0,
+      80,
+      160
+    ],
+    "primary_nulls_um": [
+      -80,
+      80
+    ],
+    "max_native_spread": 4
+  },
+  "derivation": "Depth, lateral reach, neighbor count and the magnitude of the 80 micrometer displacement follow upstream surface_score.truth_recall. Both normal directions are measured using the same denominator. The 160 micrometer controls are a sensitivity analysis. Four native grid steps is the local continuity tolerance used in this study. Its geometric baseline is measured by matching the reference against itself and translating it along its normals.",
+  "primary_measure": "Largest four-connected reference-quad area with all four corners matched and at most four rows and four columns of spread in the candidate chart. Report its area and the areas for both 80 micrometer controls, along with the full reference area and raw node recall. Equality counts as a tie with a control.",
+  "decision_rules": {
+    "patch_follows": "the sealed verdict is 'unshifted largest component exceeds both primary nulls' AND, under the native-grid witness, the unshifted largest component exceeds the largest component at both -80 and +80 um",
+    "group_held": "some patch that follows covers >= 0.90 of the group's reference-quad area with one strict component at 0 um, and that patch's best single-component coverage of the group at -80 and at +80 um is lower",
+    "statement": "All five groups held: this project can grow a surface that holds the known passage. Some held: say which. None held: it cannot yet.",
+    "area_that_follows": "per patch, the strict unshifted largest component in cm^2 of the reference; and the union over patches of reference quads in a following patch's strict unshifted largest component",
+    "derivation": "The reference matched against itself covers its full area at 0 um and almost nothing at +-80 um (PHerc0846A: 8.338 cm^2, 0 and 0.002 cm^2), so 1.0 is what the answer itself scores and about 0 what a displaced copy scores; 0.90 leaves 10% for where a patch's boundary falls. Here neighbouring windings lie 10-11 voxels from the sheet along its normal (m7 profiles at the five seeds), so the +-80 um copies (8.5 voxels) sit between or near the next windings and +-160 um (17.1 voxels) beyond them."
+  },
+  "interpretation": "Following the awarded sheet's geometry shows that the grown surface lies on the sheet that carries the passage. It does not read ink, does not show that letters would be legible on the grown surface, and does not establish winding identity outside the reference's footprint."
+}

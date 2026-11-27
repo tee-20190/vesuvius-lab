@@ -1,0 +1,11 @@
+{
+  "algorithm": "sha256",
+  "manifest_sha256": "f00ddec13314d4e4ae1967e065a95f0f81b1ad80ae8644386bb55c25f7f846bc",
+  "source_sha256_lf": {
+    "award_surface.py": "4a2d4e11bf2dad854db7bf6802d88906441fd149689b7d08325d8a069340f259",
+    "benchmark.py": "f1d39916eb8751b88660a46f5675c9ff5b56beef01863d06a0f2acf91e34cfaa",
+    "registration.py": "c8719699841818b4bd4d83964e720a4e1b14ace0ea3701405deb76d381571451",
+    "tifxyz.py": "e123c4c0f20575ddc34febc14cd99a0fb087312b1a248747c080160ddfeb832e"
+  },
+  "synthetic_entry_point": "tests/test_award_surface.py::test_committed_surface_study_to_final_verdict"
+}
