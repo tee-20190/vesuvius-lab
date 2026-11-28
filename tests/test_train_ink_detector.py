@@ -182,7 +182,8 @@ def test_load_blind_rejected_hard_negatives_filters_strictly(trainer, tmp_path: 
         "readers": {
             "reader_a": {
                 "panels": {
-                    "p01": {"source_id": "win_blank_ok", "category": "candidate_forward", "scroll": "PHerc0826", "mesh": "m1", "row": 0, "col": 0, "window_px": 2136},
+                    "p01": {"source_id": "win_blank_ok_9um", "category": "candidate_forward", "scroll": "PHerc0826", "mesh": "m1", "row": 0, "col": 0, "window_px": 2136},
+                    "p01b": {"source_id": "win_blank_ok_8um", "category": "candidate_forward", "scroll": "PHerc0175A", "mesh": "m1b", "row": 0, "col": 0, "window_px": 2136},
                     "p02": {"source_id": "win_vote2_skip", "category": "candidate_forward", "scroll": "PHerc0826", "mesh": "m2", "row": 512, "col": 0, "window_px": 2136},
                     "p03": {"source_id": "win_promoted_skip", "category": "candidate_forward", "scroll": "PHerc0257", "mesh": "m3", "row": 0, "col": 512, "window_px": 2136},
                     "p04": {"source_id": "PHerc0846B_pos", "category": "positive_anchor", "scroll": "PHerc0846B", "mesh": "awarded", "row": 0, "col": 0, "window_px": 2136},
@@ -195,7 +196,8 @@ def test_load_blind_rejected_hard_negatives_filters_strictly(trainer, tmp_path: 
         "calibrated_reader_count": 2,
         "calibrated_families": ["claude", "codex"],
         "candidates": {
-            "win_blank_ok": {"decision": "REJECT_EXPLORATORY", "mean_score": 0.5, "votes": [{"score": 0}, {"score": 1}]},
+            "win_blank_ok_9um": {"decision": "REJECT_EXPLORATORY", "mean_score": 0.5, "votes": [{"score": 0}, {"score": 1}]},
+            "win_blank_ok_8um": {"decision": "REJECT_EXPLORATORY", "mean_score": 0.0, "votes": [{"score": 0}, {"score": 0}]},
             "win_vote2_skip": {"decision": "REJECT_EXPLORATORY", "mean_score": 1.0, "votes": [{"score": 0}, {"score": 2}]},
             "win_promoted_skip": {"decision": "PROMOTE_TO_FORMAL_CANDIDATE", "mean_score": 2.5, "votes": [{"score": 2}, {"score": 3}]},
         },
@@ -206,8 +208,20 @@ def test_load_blind_rejected_hard_negatives_filters_strictly(trainer, tmp_path: 
     vp.write_text(json.dumps(verdict), encoding="utf-8")
 
     mined = trainer.load_blind_rejected_hard_negatives(kp, vp, max_allowed_vote=1)
-    assert [m["source_id"] for m in mined] == ["win_blank_ok"]
-    assert mined[0]["scroll"] == "PHerc0826"
+    by_sid = {m["source_id"]: m for m in mined}
+    assert sorted(by_sid) == ["win_blank_ok_8um", "win_blank_ok_9um"]
+    assert by_sid["win_blank_ok_9um"]["scroll"] == "PHerc0826"
+    assert by_sid["win_blank_ok_9um"]["pixel_size_um"] == pytest.approx(9.362)
+    assert by_sid["win_blank_ok_9um"]["volume_uri"].endswith("20250821151701-9.362um-1.2m-113keV-masked.zarr/0")
+    assert by_sid["win_blank_ok_9um"]["umbilicus_https_url"] is not None
+    assert by_sid["win_blank_ok_8um"]["scroll"] == "PHerc0175A"
+    assert by_sid["win_blank_ok_8um"]["pixel_size_um"] == pytest.approx(8.640)
+    assert by_sid["win_blank_ok_8um"]["volume_uri"].endswith("20250521115057-8.640um-1.2m-116keV-masked.zarr/0")
+    assert by_sid["win_blank_ok_8um"]["umbilicus_https_url"] is None
+
+    # Unknown scroll raises clear TrainingGuardError instead of empty volume_uri
+    with pytest.raises(trainer.TrainingGuardError, match="Unknown scroll"):
+        trainer.resolve_hardneg_volume_metadata("PHerc9999")
 
     # Uncalibrated single-family verdict is refused
     verdict_bad = {**verdict, "calibrated_reader_count": 1, "calibrated_families": ["claude"]}
@@ -358,3 +372,129 @@ def test_smoke_training_updates_all_trainable_weights_exports_dropin_and_writes_
     sums = json.loads((out_dir / "unit_smoke" / "SHA256SUMS.json").read_text(encoding="utf-8"))
     assert sums["final_model.pth"] == exported_sha
     assert torch.load(exported_path, map_location="cpu", weights_only=True)["step"] == 2
+    assert receipt["hyperparameters"]["mixed_precision"] == "fp32"
+    assert receipt["hyperparameters"]["eval_every"] == 0
+    assert receipt["training_stats"]["amp_overflow_skips"] == 0
+
+
+def test_amp_t4_bf16_fallback_and_fp16_gradscaler_overflow_handling(trainer) -> None:
+    torch = pytest.importorskip("torch")
+
+    # T4 (bf16 unsupported) falls back cleanly to fp16 + GradScaler; L4/A100 keeps bf16; CPU stays fp32
+    assert trainer.resolve_amp_runtime("bf16", use_cuda=True, bf16_supported=False) == (True, "fp16", True)
+    assert trainer.resolve_amp_runtime("bf16", use_cuda=True, bf16_supported=True) == (True, "bf16", False)
+    assert trainer.resolve_amp_runtime("fp16", use_cuda=True, bf16_supported=True) == (True, "fp16", True)
+    assert trainer.resolve_amp_runtime("bf16", use_cuda=False, bf16_supported=False) == (False, "fp32", False)
+
+    # Mock FP16 GradScaler simulating overflow skip + scale backoff
+    class _MockScaler:
+        def __init__(self, scale: float = 1024.0) -> None:
+            self._scale = scale
+            self._saw_inf = False
+            self.step_calls = 0
+
+        def get_scale(self) -> float:
+            return self._scale
+
+        def unscale_(self, opt) -> None:
+            self._saw_inf = any(
+                p.grad is not None and not torch.isfinite(p.grad).all()
+                for g in opt.param_groups
+                for p in g["params"]
+            )
+
+        def step(self, opt) -> None:
+            if not self._saw_inf:
+                self.step_calls += 1
+                opt.step()
+
+        def update(self) -> None:
+            if self._saw_inf:
+                self._scale *= 0.5
+
+    p = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
+    opt = torch.optim.SGD([p], lr=0.1)
+    scaler = _MockScaler(scale=1024.0)
+
+    # Overflow step under FP16 GradScaler: skips update cleanly instead of crashing
+    p.grad = torch.tensor([float("inf"), 1.0])
+    stepped, gnorm, consec = trainer.step_optimizer_with_amp(
+        opt, [p], grad_clip=1.0, scaler=scaler, use_grad_scaler=True, step_idx=1, consecutive_overflows=0
+    )
+    assert stepped is False and not np.isfinite(gnorm) and consec == 1
+    assert scaler.step_calls == 0 and scaler.get_scale() == 512.0
+
+    # Recovery step resets consecutive_overflows and steps optimizer
+    p.grad = torch.tensor([0.5, -0.5])
+    stepped, gnorm, consec = trainer.step_optimizer_with_amp(
+        opt, [p], grad_clip=1.0, scaler=scaler, use_grad_scaler=True, step_idx=2, consecutive_overflows=consec
+    )
+    assert stepped is True and np.isfinite(gnorm) and consec == 0 and scaler.step_calls == 1
+
+    # Consecutive overflow ceiling or scale < 1.0 aborts cleanly
+    p.grad = torch.tensor([float("inf"), 0.0])
+    with pytest.raises(RuntimeError, match="FP16 GradScaler overflow abort"):
+        trainer.step_optimizer_with_amp(
+            opt, [p], grad_clip=1.0, scaler=scaler, use_grad_scaler=True, step_idx=3,
+            consecutive_overflows=9, max_consecutive_overflows=10,
+        )
+
+    # Without GradScaler (bf16/fp32), non-finite grad still fails fast immediately
+    p.grad = torch.tensor([float("nan"), 0.0])
+    with pytest.raises(RuntimeError, match="non-finite grad_norm"):
+        trainer.step_optimizer_with_amp(
+            opt, [p], grad_clip=1.0, scaler=None, use_grad_scaler=False, step_idx=4, consecutive_overflows=0
+        )
+
+
+def test_l2sp_active_scale_and_periodic_eval_and_split_registration(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    torch = pytest.importorskip("torch")
+
+    # 1. Verify L2-SP is non-vanishing standard 0.5 * alpha * ||w - w_0||_2^2
+    lin = torch.nn.Linear(4, 1, bias=False)
+    with torch.no_grad():
+        lin.weight.fill_(1.0)
+    init_p = {"weight": torch.zeros_like(lin.weight)}
+    logits = torch.zeros(1, 1, 4, 4)
+    y = torch.zeros(1, 4, 4, dtype=torch.bool)
+    sup = torch.ones(1, 4, 4, dtype=torch.bool)
+    cfg = trainer.LossConfig(dice_weight=0.0, hard_neg_weight=0.0, rev_suppression_weight=0.0, polarity_margin_weight=0.0, l2sp_weight=1e-2)
+    _, parts = trainer.compute_composite_loss(logits, y, sup, model=lin, init_params=init_p, cfg=cfg)
+    # 0.5 * 1e-2 * (4 * 1.0^2) = 0.02
+    assert parts["loss_l2sp"] == pytest.approx(0.02, rel=1e-5)
+
+    # 2. Verify periodic --eval-every executes mid-run eval & saves intermediate checkpoint
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+    init_ckpt = _tiny_villa_checkpoint(tmp_path)
+    out_dir = tmp_path / "runs_periodic"
+    args = trainer.parse_args(
+        [
+            "--init-checkpoint", str(init_ckpt),
+            "--out-dir", str(out_dir),
+            "--run-id", "periodic_check",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "2",
+            "--eval-every", "1",
+            "--batch-size", "1",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--ema-decay", "0.0",
+            "--seed", "7",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    assert receipt["hyperparameters"]["eval_every"] == 1
+    assert len(receipt["periodic_evals"]) == 1
+    assert receipt["periodic_evals"][0]["step"] == 1
+    assert Path(receipt["periodic_evals"][0]["checkpoint_path"]).is_file()
+
+    # 3. Verify spatial_validation_mask ':train'/':val' suffix resolves label_registration accurately
+    reg_by_id = {spec["id"]: spec["label_registration"] for spec in trainer.DEFAULT_OPEN_LABELED_SEGMENTS}
+    assert trainer._label_registration_for("PHerc0009B-20250919125754:train", reg_by_id) == "transferred"
+    assert trainer._label_registration_for("PHerc0009B-20250919125754:val", reg_by_id) == "transferred"
+    assert trainer._label_registration_for("PHerc0139-w035", reg_by_id) == "native"
+    assert trainer._label_registration_for("PHerc0139-synth-train", reg_by_id) == "synthetic"

@@ -38,6 +38,7 @@ import re
 import subprocess
 import tarfile
 import time
+import urllib.request
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -52,6 +53,7 @@ from vesuvius_lab import ct_sampling as cs
 from vesuvius_lab import flat_inference as fi
 from vesuvius_lab import metrics, prizes, storage, tifxyz
 from vesuvius_lab import stress_bench as sb
+from vesuvius_lab import surface_growth as sg
 from vesuvius_lab import villa_reader as vr
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -509,6 +511,26 @@ DEFAULT_WAVE1_HARD_NEGATIVES: list[dict[str, Any]] = [
 ]
 
 
+def resolve_hardneg_volume_metadata(scroll: str) -> dict[str, Any]:
+    """Resolve authoritative First Letters CT volume URI, voxel spacing, and umbilicus URL for a scroll."""
+    skey = sb.scroll_key(scroll)
+    if skey is None:
+        raise TrainingGuardError(f"cannot parse scroll id for hard-negative volume lookup: {scroll!r}")
+    spec = next((v for k, v in sg.ELIGIBLE_VOLUME_SPECS.items() if sb.scroll_key(k) == skey), None)
+    if spec is None:
+        raise TrainingGuardError(
+            f"Unknown scroll {scroll!r} for hard-negative volume resolution; "
+            "register it in surface_growth.ELIGIBLE_VOLUME_SPECS or pass volume_uri/pixel_size_um explicitly."
+        )
+    prizes.validate_prize_volume(spec.scroll, spec.volume_id, track="first_letters")
+    return {
+        "scroll": spec.scroll,
+        "volume_uri": spec.ct_s3_uri,
+        "pixel_size_um": float(spec.pixel_um),
+        "umbilicus_https_url": spec.umbilicus_https_url,
+    }
+
+
 def load_blind_rejected_hard_negatives(
     key_path: Path,
     scored_verdict_path: Path,
@@ -520,7 +542,9 @@ def load_blind_rejected_hard_negatives(
     """Extract verified blank hard negatives from any Fast Blind Triage ``key.json`` + ``scored_verdict.json``.
 
     Enforces 2-family calibration, ``decision == "REJECT_EXPLORATORY"``, ``max_vote <= max_allowed_vote``,
-    and all holdout/unseen-anchor guards. Works seamlessly for Wave-1, Wave-2, and future waves.
+    all holdout/unseen-anchor guards, and resolves authoritative CT ``volume_uri``, ``pixel_size_um``,
+    and ``umbilicus_https_url`` from ``surface_growth.ELIGIBLE_VOLUME_SPECS`` + ``prizes.validate_prize_volume``.
+    Works seamlessly for Wave-1, Wave-2, and future waves across both ``9.362 um`` and ``8.640 um`` scrolls.
     """
     key_doc = json.loads(Path(key_path).read_text(encoding="utf-8"))
     verdict_doc = json.loads(Path(scored_verdict_path).read_text(encoding="utf-8"))
@@ -557,18 +581,26 @@ def load_blind_rejected_hard_negatives(
             continue
         split = "val" if mesh in val_meshes else "train"
         role = "hard_neg_val" if split == "val" else "hard_neg_train"
-        validate_source_guards(scroll=scroll, role=role, extra_texts=[sid, mesh])
+        vol_meta = resolve_hardneg_volume_metadata(scroll)
+        validate_source_guards(
+            scroll=vol_meta["scroll"],
+            role=role,
+            surface_volume_uri=vol_meta["volume_uri"],
+            extra_texts=[sid, mesh],
+        )
         entries.append(
             {
                 "source_id": sid,
-                "scroll": scroll,
+                "scroll": vol_meta["scroll"],
                 "mesh": mesh,
                 "split": split,
                 "row": int(meta["row"]),
                 "col": int(meta["col"]),
                 "window_px": int(meta.get("window_px", 2136)),
                 "margin_px": 384,
-                "pixel_size_um": 9.362,
+                "pixel_size_um": float(vol_meta["pixel_size_um"]),
+                "volume_uri": str(vol_meta["volume_uri"]),
+                "umbilicus_https_url": vol_meta["umbilicus_https_url"],
                 "blind_pack_id": str(key_doc["pack_id"]),
                 "blind_decision": str(cand["decision"]),
                 "blind_mean_score": float(cand.get("mean_score", 0.0)),
@@ -1001,25 +1033,47 @@ def _resolve_or_render_hardneg_stack(
         )
 
     vol_uri = str(spec.get("volume_uri") or "")
+    umb_url = spec.get("umbilicus_https_url")
+    if not vol_uri:
+        vol_meta = resolve_hardneg_volume_metadata(scroll)
+        vol_uri = str(vol_meta["volume_uri"])
+        if umb_url is None:
+            umb_url = vol_meta["umbilicus_https_url"]
+    elif umb_url is None:
+        skey = sb.scroll_key(scroll)
+        vspec = next((v for k, v in sg.ELIGIBLE_VOLUME_SPECS.items() if sb.scroll_key(k) == skey), None)
+        if vspec is not None:
+            umb_url = vspec.umbilicus_https_url
     validate_source_guards(scroll=scroll, role="hard_neg_val", surface_volume_uri=vol_uri)
     mesh = tifxyz.read_tifxyz(mesh_dir)
 
-    # Resolve scroll umbilicus axis (explicit file, or scroll volume XY centroid fallback)
+    # Resolve scroll umbilicus axis (bundled -> local data_root -> cached/fetched official URL -> volume XY center)
     umb_path: Path | None = None
+    cached_umb = cache_dir / "umbilicus" / f"{scroll}-umbilicus.json"
     if hard_neg_meshes_dir is not None and (Path(hard_neg_meshes_dir) / f"{scroll}-umbilicus.json").is_file():
         umb_path = Path(hard_neg_meshes_dir) / f"{scroll}-umbilicus.json"
     elif data_root is not None and spec.get("local_umbilicus_relpath"):
         cand_u = Path(data_root) / str(spec["local_umbilicus_relpath"])
         if cand_u.is_file():
             umb_path = cand_u
+    elif cached_umb.is_file():
+        umb_path = cached_umb
+    elif umb_url:
+        cached_umb.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(str(umb_url), timeout=30) as resp:
+            payload = resp.read()
+        tmp_u = cached_umb.with_suffix(".json.tmp")
+        tmp_u.write_bytes(payload)
+        tmp_u.replace(cached_umb)
+        umb_path = cached_umb
     if umb_path is not None:
         axis = vr.axis_from_control_points(json.loads(umb_path.read_text(encoding="utf-8"))["control_points"])
     else:
-        # Use volume center XY if umbilicus file is not bundled
+        # Only for scrolls that genuinely lack a published umbilicus file (e.g. PHerc0175A, PHerc0191)
         import zarr
 
-        vol_meta = zarr.open_array(vol_uri, mode="r", storage_options=S3_ANON)
-        cx, cy = vol_meta.shape[2] / 2.0, vol_meta.shape[1] / 2.0
+        vol_meta_z = zarr.open_array(vol_uri, mode="r", storage_options=S3_ANON)
+        cx, cy = vol_meta_z.shape[2] / 2.0, vol_meta_z.shape[1] / 2.0
         axis = lambda z, cx=cx, cy=cy: (np.full_like(z, cx, dtype=float), np.full_like(z, cy, dtype=float))
 
     ct_cache = (
@@ -1396,18 +1450,18 @@ def compute_composite_loss(
         total = total + cfg.polarity_margin_weight * loss_pol
         parts["loss_pol"] = float(loss_pol.detach().item())
 
-    # 5. Anchor L2-SP weight regularization toward initialization checkpoint
+    # 5. Anchor L2-SP weight regularization toward initialization checkpoint:
+    # Standard 0.5 * alpha * ||w - w_0||_2^2 so per-weight gradient is alpha * (w - w_0),
+    # matching weight-decay scale without vanishing by 1 / 34.5M.
     if model is not None and init_params and cfg.l2sp_weight > 0.0:
         sq_diff = logits_f.new_tensor(0.0)
-        n_el = 0
         for name, param in model.named_parameters():
             if param.requires_grad and name in init_params:
                 ref = init_params[name]
                 sq_diff = sq_diff + (param.float() - ref).pow(2).sum()
-                n_el += param.numel()
-        loss_l2sp = sq_diff / max(n_el, 1)
+        loss_l2sp = 0.5 * sq_diff
         total = total + cfg.l2sp_weight * loss_l2sp
-        parts["loss_l2sp"] = float(loss_l2sp.detach().item())
+        parts["loss_l2sp"] = float((cfg.l2sp_weight * loss_l2sp).detach().item())
 
     parts["loss_total"] = float(total.detach().item())
     if not math.isfinite(parts["loss_total"]):
@@ -1817,6 +1871,89 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def resolve_amp_runtime(
+    requested_amp: str,
+    *,
+    use_cuda: bool,
+    bf16_supported: bool,
+) -> tuple[bool, str, bool]:
+    """Resolve effective mixed-precision mode cleanly, falling back from bf16 -> fp16 on pre-Ampere GPUs (e.g. T4)."""
+    req = str(requested_amp).strip().lower()
+    if not use_cuda or req == "off":
+        return False, "fp32", False
+    if req == "bf16":
+        if bf16_supported:
+            return True, "bf16", False
+        print(
+            "[amp] WARNING: --amp bf16 requested on CUDA GPU without native bf16 support "
+            "(e.g. T4 sm_75); falling back cleanly to fp16 + GradScaler.",
+            flush=True,
+        )
+        return True, "fp16", True
+    if req == "fp16":
+        return True, "fp16", True
+    raise ValueError(f"unsupported --amp mode {requested_amp!r}")
+
+
+def step_optimizer_with_amp(
+    optimizer,
+    trainable_params: Sequence[Any],
+    *,
+    grad_clip: float,
+    scaler: Any | None,
+    use_grad_scaler: bool,
+    step_idx: int,
+    consecutive_overflows: int,
+    max_consecutive_overflows: int = 10,
+) -> tuple[bool, float, int]:
+    """Unscale, clip gradients, step optimizer, and tolerate normal FP16 GradScaler overflows.
+
+    Returns ``(stepped, grad_norm, new_consecutive_overflows)``. When ``use_grad_scaler`` is True and
+    unscaled gradients overflow to ``inf``/``nan``, ``scaler.step`` + ``scaler.update`` cleanly skips
+    the update and halves the loss scale (caller must skip EMA update when ``stepped is False``),
+    aborting only if consecutive skips hit ``max_consecutive_overflows`` or loss scale drops ``< 1.0``.
+    Under ``bf16``/``fp32``, non-finite gradients still fail fast immediately.
+    """
+    import torch
+
+    if scaler is not None and use_grad_scaler:
+        scaler.unscale_(optimizer)
+    grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, float(grad_clip)).item())
+
+    if scaler is not None and use_grad_scaler:
+        prev_scale = float(scaler.get_scale())
+        scaler.step(optimizer)
+        scaler.update()
+        new_scale = float(scaler.get_scale())
+        overflowed = (not math.isfinite(grad_norm)) or (new_scale < prev_scale)
+        if overflowed:
+            next_consec = consecutive_overflows + 1
+            print(
+                f"[amp] step {step_idx}: FP16 GradScaler overflow skipped "
+                f"(grad_norm={grad_norm}, scale {prev_scale:g} -> {new_scale:g}, "
+                f"consecutive={next_consec}/{max_consecutive_overflows})",
+                flush=True,
+            )
+            if next_consec >= max_consecutive_overflows or new_scale < 1.0:
+                raise RuntimeError(
+                    f"FP16 GradScaler overflow abort at step {step_idx}: "
+                    f"consecutive_overflows={next_consec}, scale={new_scale}"
+                )
+            return False, grad_norm, next_consec
+        return True, grad_norm, 0
+
+    if not math.isfinite(grad_norm):
+        raise RuntimeError(f"non-finite grad_norm={grad_norm} at step {step_idx}")
+    optimizer.step()
+    return True, grad_norm, 0
+
+
+def _label_registration_for(seg_id: str, reg_by_id: dict[str, str], *, default: str = "synthetic") -> str:
+    """Resolve ``label_registration`` for segment IDs including ``spatial_validation_mask`` ``:train``/``:val`` suffixes."""
+    base_id = str(seg_id).split(":", 1)[0]
+    return reg_by_id.get(seg_id, reg_by_id.get(base_id, default))
+
+
 def _lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_lr_ratio: float) -> float:
     if warmup_steps > 0 and step < warmup_steps:
         return float(step + 1) / float(warmup_steps)
@@ -1850,6 +1987,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     patch_size = 128 if (args.smoke_test and args.patch_size == 384) else int(args.patch_size)
     ema_decay = 0.0 if args.smoke_test else float(args.ema_decay)
     log_every = 1 if args.smoke_test else max(1, int(args.log_every))
+    eval_every = 0 if args.smoke_test else max(0, int(args.eval_every))
 
     use_cuda = (args.device == "cuda") or (args.device == "auto" and torch.cuda.is_available())
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -1985,11 +2123,21 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "synthetic_smoke": bool(args.synthetic_smoke),
         "native_labels_only": bool(args.native_labels_only),
         "positive_train_segments": [
-            {"id": v.seg_id, "scroll": v.scroll, "pixel_size_um": v.pixel_size_um, "label_registration": reg_by_id.get(v.seg_id, "synthetic")}
+            {
+                "id": v.seg_id,
+                "scroll": v.scroll,
+                "pixel_size_um": v.pixel_size_um,
+                "label_registration": _label_registration_for(v.seg_id, reg_by_id),
+            }
             for v in tr_labeled
         ],
         "positive_val_segments": [
-            {"id": v.seg_id, "scroll": v.scroll, "pixel_size_um": v.pixel_size_um, "label_registration": reg_by_id.get(v.seg_id, "synthetic")}
+            {
+                "id": v.seg_id,
+                "scroll": v.scroll,
+                "pixel_size_um": v.pixel_size_um,
+                "label_registration": _label_registration_for(v.seg_id, reg_by_id),
+            }
             for v in va_labeled
         ],
         "hard_neg_train_windows": [
@@ -2017,9 +2165,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             nesterov=True,
         )
 
-    amp_enabled = use_cuda and args.amp != "off"
-    amp_dtype = torch.bfloat16 if args.amp == "bf16" else (torch.float16 if args.amp == "fp16" else None)
-    use_grad_scaler = amp_enabled and args.amp == "fp16"
+    bf16_ok = bool(use_cuda and torch.cuda.is_bf16_supported())
+    amp_enabled, resolved_amp, use_grad_scaler = resolve_amp_runtime(
+        args.amp, use_cuda=use_cuda, bf16_supported=bf16_ok
+    )
+    amp_dtype = torch.bfloat16 if resolved_amp == "bf16" else (torch.float16 if resolved_amp == "fp16" else None)
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if use_cuda else None
 
     ema_state: dict[str, Any] | None = (
@@ -2052,6 +2202,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     rng = np.random.default_rng(int(args.seed))
     history: list[dict[str, Any]] = []
+    periodic_evals: list[dict[str, Any]] = []
+    amp_overflow_skips = 0
+    consecutive_overflows = 0
+    max_consecutive_overflows_seen = 0
     model.train()
 
     for step in range(steps):
@@ -2111,19 +2265,20 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             for k, v in parts.items():
                 step_parts[k] = step_parts.get(k, 0.0) + v / float(grad_accum)
 
-        if scaler is not None and use_grad_scaler:
-            scaler.unscale_(optimizer)
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, float(args.grad_clip)).item())
-        if not math.isfinite(grad_norm):
-            raise RuntimeError(f"non-finite grad_norm={grad_norm} at step {step + 1}")
+        stepped, grad_norm, consecutive_overflows = step_optimizer_with_amp(
+            optimizer,
+            trainable_params,
+            grad_clip=float(args.grad_clip),
+            scaler=scaler,
+            use_grad_scaler=use_grad_scaler,
+            step_idx=step + 1,
+            consecutive_overflows=consecutive_overflows,
+        )
+        if not stepped:
+            amp_overflow_skips += 1
+            max_consecutive_overflows_seen = max(max_consecutive_overflows_seen, consecutive_overflows)
 
-        if scaler is not None and use_grad_scaler:
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
-
-        if ema_state is not None:
+        if stepped and ema_state is not None:
             with torch.no_grad():
                 for k, v in model.state_dict().items():
                     ema_state[k].mul_(ema_decay).add_(v.detach().float(), alpha=1.0 - ema_decay)
@@ -2132,15 +2287,66 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             row = {
                 "step": step + 1,
                 "lr": round(lr_now, 8),
-                "grad_norm": round(grad_norm, 6),
+                "stepped": stepped,
+                "grad_norm": round(grad_norm, 6) if math.isfinite(grad_norm) else None,
                 **{k: round(v, 6) for k, v in step_parts.items()},
             }
             history.append(row)
+            gnorm_str = f"{grad_norm:.3f}" if math.isfinite(grad_norm) else "inf(skipped)"
             print(
                 f"[train] step {step + 1}/{steps} lr={lr_now:.2e} "
                 f"total={row['loss_total']:.4f} bce={row['loss_sup_bce']:.4f} "
                 f"dice={row['loss_sup_dice']:.4f} hn={row['loss_hardneg']:.4f} "
-                f"rev={row['loss_rev']:.4f} pol={row['loss_pol']:.4f} gnorm={grad_norm:.3f}",
+                f"rev={row['loss_rev']:.4f} pol={row['loss_pol']:.4f} gnorm={gnorm_str}",
+                flush=True,
+            )
+
+        if eval_every > 0 and (step + 1) % eval_every == 0 and (step + 1) < steps and not args.skip_post_eval:
+            ckpt_step_path = run_dir / f"checkpoint_step{step + 1}.pth"
+            step_export = export_villa_compatible_checkpoint(
+                model,
+                ckpt_step_path,
+                step=step + 1,
+                base_config=loaded_init["raw_config"],
+                training_meta={
+                    "run_id": run_id,
+                    "init_checkpoint": args.init_checkpoint,
+                    "init_checkpoint_sha256": loaded_init["sha256"],
+                    "dataset_manifest_sha256": dataset_manifest_sha256,
+                },
+                ema_state=ema_state,
+                verify_reload=False,
+            )
+            model.eval()
+            periodic_reader = {
+                "model": model,
+                "patch": patch_size if args.synthetic_smoke else int(loaded_init["patch"]),
+                "depth": int(loaded_init["depth"]),
+            }
+            pe = evaluate_reader_on_suite(
+                f"step_{step + 1}",
+                periodic_reader,
+                device=device_str,
+                val_labeled=va_labeled,
+                val_hardneg=va_hardneg,
+                pherc0846b_stack_path=None,
+                pherc0846b_claim_boxes_path=None,
+                batch_size=8 if use_cuda else 4,
+            )
+            model.train()
+            periodic_evals.append(
+                {
+                    "step": step + 1,
+                    "checkpoint_path": str(ckpt_step_path),
+                    "checkpoint_sha256": step_export["sha256"],
+                    "labeled_val_macro_auc": pe.get("labeled_val_macro_auc"),
+                    "hard_neg_val": pe.get("hard_neg_val"),
+                }
+            )
+            print(
+                f"[eval] step {step + 1}/{steps} macro_auc={pe.get('labeled_val_macro_auc')} "
+                f"hn_rate@0.50={pe.get('hard_neg_val', {}).get('mean_positive_rate@0.50')} "
+                f"hn_g2_fp={pe.get('hard_neg_val', {}).get('gate2_style_false_passes')} ckpt={ckpt_step_path.name}",
                 flush=True,
             )
 
@@ -2162,6 +2368,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "scheduler": "linear_warmup_cosine",
         "warmup_steps": warmup_steps,
         "total_steps": steps,
+        "eval_every": eval_every,
         "batch_size": batch_size,
         "hard_neg_batch_size": hn_batch_size,
         "grad_accum": grad_accum,
@@ -2170,7 +2377,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "patch_size": patch_size,
         "input_depth": int(loaded_init["depth"]),
         "grad_clip": float(args.grad_clip),
-        "mixed_precision": args.amp if amp_enabled else "fp32",
+        "requested_mixed_precision": str(args.amp),
+        "mixed_precision": resolved_amp,
+        "use_grad_scaler": bool(use_grad_scaler),
         "ema_decay": ema_decay,
         "seed": int(args.seed),
         "freeze_prefixes": list(freeze_prefixes),
@@ -2287,7 +2496,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             },
             **dataset_manifest,
         },
+        "training_stats": {
+            "amp_overflow_skips": amp_overflow_skips,
+            "max_consecutive_amp_overflows": max_consecutive_overflows_seen,
+        },
         "training_history": history,
+        "periodic_evals": periodic_evals,
         "raw_metrics": eval_comparison,
     }
     receipt_path = run_dir / "training_receipt.json"
