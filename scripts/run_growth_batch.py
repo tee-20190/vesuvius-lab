@@ -61,20 +61,36 @@ def _cmd_plan_lead_expansion(args: argparse.Namespace) -> int:
         args.patch_dir,
         args.scroll,
         cache_root=cache_root,
+        edge_inset_nodes=args.edge_inset_nodes,
         extended_generations=args.extended_generations,
         edge_generations=args.edge_generations,
     )
     (out_dir / "seeds.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+    valid_seed_count = sum(1 for v in res["seeds"].values() if v and "xyz" in v)
+    use_anti_drift = not args.legacy_params
     protocol = sg.build_growth_protocol(
         args.study_id,
         res["seeds"],
         generations=args.edge_generations,
         generations_by_seed=res["generations_by_seed"],
-        standing=f"Exploratory lead expansion around {args.patch_dir.name} on {args.scroll}.",
+        rng_seed=args.rng_seed,
+        standing=(
+            f"Exploratory anti-drift outward lead expansion around {args.patch_dir.name} "
+            f"on {args.scroll} (4 cardinal edges @ {args.edge_generations} gen + continuous "
+            f"center @ {args.extended_generations} gen, ~{res['expected_center_area_cm2']:.1f} cm^2)."
+            if use_anti_drift
+            else f"Exploratory lead expansion around {args.patch_dir.name} on {args.scroll}."
+        ),
+        use_drift_resistant_params=use_anti_drift,
+        seed_params=res["seed_params"] if use_anti_drift else None,
+        max_parallel=min(args.max_parallel, max(1, valid_seed_count)),
     )
     proto_path = out_dir / "protocol.json"
     proto_path.write_text(json.dumps(protocol, indent=1), encoding="utf-8")
-    print(f"Wrote {proto_path} ({len(protocol['seeds']['xyz'])} seeds; gens={res['generations_by_seed']})")
+    print(
+        f"Wrote {proto_path} ({len(protocol['seeds']['xyz'])} seeds; "
+        f"anti_drift={use_anti_drift}; gens={res['generations_by_seed']})"
+    )
     return 0
 
 
@@ -193,6 +209,20 @@ def _cmd_plan_ct_guided(args: argparse.Namespace) -> int:
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    priority_z_range = None
+    if args.priority_z_min is not None or args.priority_z_max is not None:
+        if args.priority_z_min is None or args.priority_z_max is None:
+            raise ValueError("Both --priority-z-min and --priority-z-max must be specified together.")
+        priority_z_range = (float(args.priority_z_min), float(args.priority_z_max))
+
+    extra_kw: dict = {}
+    if args.z_fractions:
+        extra_kw["z_fractions"] = tuple(float(v) for v in args.z_fractions)
+    if args.radial_fractions:
+        extra_kw["radial_fractions"] = tuple(float(v) for v in args.radial_fractions)
+    if args.bearings_per_ring:
+        extra_kw["bearings_per_ring"] = tuple(int(v) for v in args.bearings_per_ring)
+
     manifest: list[dict] = []
     for scroll in args.scrolls:
         prior_map = sg.discover_prior_patches(data_root, scroll=scroll)
@@ -200,14 +230,22 @@ def _cmd_plan_ct_guided(args: argparse.Namespace) -> int:
             scroll,
             cache_root=cache_root,
             prior_patches=prior_map,
+            planned_protocols=args.exclude_protocol,
             target_area_cm2=args.target_area_cm2,
             generations=args.generations,
             max_seeds=args.max_seeds,
             min_seed_quality=args.min_seed_quality,
+            fallback_min_seed_quality=args.fallback_min_seed_quality,
             prior_clearance_voxels=args.prior_clearance_voxels,
+            min_normal_wrap_voxels=args.min_normal_wrap_voxels,
+            min_tangential_voxels=args.min_tangential_voxels,
+            priority_z_range=priority_z_range,
+            priority_z_bonus=args.priority_z_bonus,
+            seed_prefix=args.seed_prefix,
             max_workers=args.workers,
+            **extra_kw,
         )
-        sc_dir = out_dir / scroll
+        sc_dir = out_dir if (args.flat_out and len(args.scrolls) == 1) else (out_dir / scroll)
         sc_dir.mkdir(parents=True, exist_ok=True)
         (sc_dir / "seeds.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
 
@@ -219,7 +257,8 @@ def _cmd_plan_ct_guided(args: argparse.Namespace) -> int:
             standing=(
                 f"Exploratory CT-guided high-density clean-sheet growth on {scroll} "
                 f"(target {args.target_area_cm2:.0f} cm^2; 3D KD-tree deduplicated against "
-                f"{res['prior_patches_checked']} prior patches; drift-resistant VC3D params)."
+                f"{res['prior_patches_checked']} prior patches + "
+                f"{res['planned_seeds_excluded']} planned seeds; drift-resistant VC3D params)."
             ),
             use_drift_resistant_params=not args.legacy_params,
             seed_params=res["seed_params"],
@@ -259,13 +298,16 @@ def _cmd_plan_ct_guided(args: argparse.Namespace) -> int:
             "expected_area_cm2": res["expected_total_area_cm2"],
             "prior_patches_checked": res["prior_patches_checked"],
             "rejected_prior_overlap": res["rejected_prior_overlap"],
+            "planned_seeds_excluded": res["planned_seeds_excluded"],
+            "rejected_planned_overlap": res["rejected_planned_overlap"],
             "master_protocol": str(master_path),
             "wave_protocols": chunk_paths,
         }
         manifest.append(entry)
         print(
             f"[plan-ct-guided] {scroll}: {len(res['seeds'])} seeds -> ~{res['expected_total_area_cm2']:.1f} cm^2 "
-            f"(prior dedup: {res['prior_patches_checked']} patches / {res['rejected_prior_overlap']} rejected) -> {master_path}",
+            f"(prior dedup: {res['prior_patches_checked']} patches / {res['rejected_prior_overlap']} rej; "
+            f"planned dedup: {res['planned_seeds_excluded']} seeds / {res['rejected_planned_overlap']} rej) -> {master_path}",
             flush=True,
         )
 
@@ -308,14 +350,21 @@ def main(argv: list[str] | None = None) -> int:
     p_ps.add_argument("--radial-fractions", type=float, nargs="+", default=[0.35, 0.70])
     p_ps.set_defaults(func=_cmd_plan_scrolls)
 
-    p_le = sub.add_parser("plan-lead-expansion", help="Generate 4 edge seeds + 150-gen center seed around a lead patch.")
+    p_le = sub.add_parser(
+        "plan-lead-expansion",
+        help="Generate 4 anti-drift cardinal edge seeds + 150-200 gen center seed around a lead patch.",
+    )
     p_le.add_argument("study_id")
     p_le.add_argument("scroll")
     p_le.add_argument("patch_dir", type=Path)
     p_le.add_argument("--out-dir", type=Path, required=True)
     p_le.add_argument("--cache-root", type=Path, default=None)
-    p_le.add_argument("--extended-generations", type=int, default=150)
+    p_le.add_argument("--extended-generations", type=int, default=175)
     p_le.add_argument("--edge-generations", type=int, default=75)
+    p_le.add_argument("--edge-inset-nodes", type=int, default=8)
+    p_le.add_argument("--max-parallel", type=int, default=5)
+    p_le.add_argument("--rng-seed", type=int, default=1)
+    p_le.add_argument("--legacy-params", action="store_true", help="Disable anti-drift weights & per-seed bboxes.")
     p_le.set_defaults(func=_cmd_plan_lead_expansion)
 
     p_pp = sub.add_parser("pack-pipeline", help="Run optional 3D overlap check and pack self-contained jobp.tar.gz.")
@@ -344,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rs.add_argument("--workers", type=int, default=8)
     p_rs.set_defaults(func=_cmd_rank_scrolls)
 
-    p_cg = sub.add_parser("plan-ct-guided", help="Generate CT-guided high-density clean-sheet protocol.json plans (100-300 cm^2/scroll).")
+    p_cg = sub.add_parser("plan-ct-guided", help="Generate CT-guided high-density clean-sheet protocol.json plans (100-500+ cm^2/scroll).")
     p_cg.add_argument("study_id")
     p_cg.add_argument("scrolls", nargs="+")
     p_cg.add_argument("--out-dir", type=Path, required=True)
@@ -353,7 +402,19 @@ def main(argv: list[str] | None = None) -> int:
     p_cg.add_argument("--generations", type=int, default=75)
     p_cg.add_argument("--max-seeds", type=int, default=36)
     p_cg.add_argument("--min-seed-quality", type=float, default=78.0)
+    p_cg.add_argument("--fallback-min-seed-quality", type=float, default=70.0)
     p_cg.add_argument("--prior-clearance-voxels", type=float, default=120.0)
+    p_cg.add_argument("--min-normal-wrap-voxels", type=float, default=120.0)
+    p_cg.add_argument("--min-tangential-voxels", type=float, default=1600.0)
+    p_cg.add_argument("--priority-z-min", type=float, default=None)
+    p_cg.add_argument("--priority-z-max", type=float, default=None)
+    p_cg.add_argument("--priority-z-bonus", type=float, default=15.0)
+    p_cg.add_argument("--z-fractions", type=float, nargs="+", default=None)
+    p_cg.add_argument("--radial-fractions", type=float, nargs="+", default=None)
+    p_cg.add_argument("--bearings-per-ring", type=int, nargs="+", default=None)
+    p_cg.add_argument("--seed-prefix", default="ct")
+    p_cg.add_argument("--exclude-protocol", type=Path, action="append", default=[])
+    p_cg.add_argument("--flat-out", action="store_true", help="Write single-scroll outputs directly into --out-dir.")
     p_cg.add_argument("--chunk-size", type=int, default=8, help="Also emit Colab-friendly N-seed wave sub-protocols (0 to disable).")
     p_cg.add_argument("--max-parallel", type=int, default=8)
     p_cg.add_argument("--rng-seed", type=int, default=1)

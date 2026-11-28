@@ -271,3 +271,217 @@ def test_pick_ct_guided_seeds_deduplicates_prior_patches_and_enforces_prize_guar
     assert only_seed["xyz"] == [190.0, 50.0, 50.0]
     assert res["seed_params"][only_name]["seed_anchor_xyz"] == [190.0, 50.0, 50.0]
     assert only_seed["prior_nearest_voxels"] >= 120.0
+
+
+def test_pick_lead_expansion_seeds_anti_drift_edges_and_bbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Holdout / non-eligible scrolls must be refused
+    for forbidden in ("PHerc1447", "PHerc0841", "PHerc0846B"):
+        with pytest.raises(ValueError, match="not an eligible"):
+            sg.pick_lead_expansion_seeds(tmp_path / "missing", forbidden, cache_root=tmp_path)
+
+    # Create a 40x40 patch at step=20 with a deliberately distorted node near the north midpoint
+    patch_dir = tmp_path / "PHerc0813_ct17_z11455_f28_b5"
+    patch_dir.mkdir()
+    rr, cc = np.indices((40, 40), dtype=np.float32)
+    x = 200.0 + cc * 20.0
+    y = np.full((40, 40), 300.0, dtype=np.float32)
+    z = 200.0 + rr * 20.0
+    # Inject a buckled spike right at the north band center (r=9, c=20)
+    y[9, 20] = 325.0
+    tifffile.imwrite(patch_dir / "x.tif", x)
+    tifffile.imwrite(patch_dir / "y.tif", y)
+    tifffile.imwrite(patch_dir / "z.tif", z)
+    (patch_dir / "meta.json").write_text(
+        '{"format": "tifxyz", "scale": [0.05, 0.05], "seed": [600.0, 300.0, 600.0]}',
+        encoding="utf-8",
+    )
+
+    m7_arr = np.zeros((1100, 450, 1100), dtype=np.uint8)
+    m7_arr[200:1050, 300, 200:1050] = 255  # Thin clean sheet at y=300
+    ct0_arr = np.full((1100, 450, 1100), 120, dtype=np.uint8)
+    # Level-5 mask covering the scroll
+    ct5_arr = np.zeros((40, 20, 40), dtype=np.uint8)
+    ct5_arr[2:36, 4:15, 3:36] = 150
+
+    class _FakeReader:
+        def __init__(self, url: str, _cache_dir: Path, **_kw) -> None:
+            if url.endswith("/5/"):
+                self.arr = ct5_arr
+            elif "surface-m7" in url:
+                self.arr = m7_arr
+            else:
+                self.arr = ct0_arr
+            self.shape = np.array(self.arr.shape, dtype=np.int64)
+
+        def read(self, lo, hi) -> np.ndarray:
+            lo_a = np.maximum(np.asarray(lo, dtype=int), 0)
+            hi_a = np.minimum(np.asarray(hi, dtype=int), self.arr.shape)
+            return self.arr[lo_a[0] : hi_a[0], lo_a[1] : hi_a[1], lo_a[2] : hi_a[2]]
+
+    monkeypatch.setattr(sg, "HttpZarrReader", _FakeReader)
+    res = sg.pick_lead_expansion_seeds(
+        patch_dir,
+        "PHerc0813",
+        cache_root=tmp_path,
+        edge_inset_nodes=8,
+        extended_generations=175,
+        edge_generations=75,
+    )
+    assert res["volume_id"] == prizes.FIRST_LETTERS_ELIGIBLE_VOLUMES["PHerc0813"]
+    assert res["extended_generations"] == 175
+    assert 35.0 <= res["expected_center_area_cm2"] <= 60.0
+    assert len(res["seeds"]) == 5
+    assert all(v is not None and "xyz" in v for v in res["seeds"].values())
+
+    # North edge seed must avoid the buckled spike at (9, 20) and snap cleanly on-sheet
+    north = res["seeds"]["PHerc0813_ct17_z11455_f28_b5_edge_north"]
+    assert north["edge_grid_rc"] != [9, 20]
+    assert north["edge_local_step_err"] < 1.0
+    assert north["distance_to_target_voxels"] <= 4.0
+
+    # Anti-drift protocol wiring check
+    proto = sg.build_growth_protocol(
+        "lead-expand-test",
+        res["seeds"],
+        generations=75,
+        generations_by_seed=res["generations_by_seed"],
+        use_drift_resistant_params=True,
+        seed_params=res["seed_params"],
+        max_parallel=5,
+    )
+    gp = proto["grower"]["params"]
+    assert gp["snap_weight"] == 0.4
+    assert gp["straight_weight"] == 0.5
+    assert gp["dist_weight"] == 1.5
+    assert proto["grower"]["max_parallel"] == 5
+    center_name = "PHerc0813_ct17_z11455_f28_b5_gen175"
+    assert proto["seeds"]["generations"][center_name] == 175
+    assert proto["seeds"]["params"][center_name]["seed_anchor_xyz"] == [600.0, 300.0, 600.0]
+    assert proto["seeds"]["params"][center_name]["z_min"] >= res["safe_bbox"]["z_min"]
+    assert proto["seeds"]["params"][center_name]["z_max"] <= res["safe_bbox"]["z_max"]
+
+
+def test_discover_prior_patches_includes_deep_clean_and_skips_gpu_read_staging(tmp_path: Path) -> None:
+    out = tmp_path / "outputs"
+    _write_patch(out / "eligible-growth-batch4-pherc0826" / "colab_out" / "patches" / "PHerc0826_z6700_f35", 500.0)
+    _write_patch(out / "deep-clean-pherc0826-w234-20261127" / "colab_out" / "patches" / "PHerc0826_ct17_z12607_f28_b132", 600.0)
+    _write_patch(out / "lead-expand-pherc0826-ct17-20261128" / "colab_out" / "patches" / "PHerc0826_ct17_gen175", 620.0)
+    _write_patch(out / "scale-clean-pherc0826-20261128" / "colab_out" / "patches" / "PHerc0826_sc01_z11000", 700.0)
+    # These staging / gpu-read copies must be ignored
+    _write_patch(out / "deep-clean-pherc0826-w234-gpu-read-20261127" / "meshes" / "PHerc0826_ct17_z12607_f28_b132", 600.0)
+    _write_patch(out / "deep-clean-pherc0826-w234-20261127" / "pipeline_job_staging" / "PHerc0826_ct17_copy", 600.0)
+
+    found = sg.discover_prior_patches(tmp_path, scroll="PHerc0826")
+    assert set(found) == {
+        "eligible-growth-batch4-pherc0826/PHerc0826_z6700_f35",
+        "deep-clean-pherc0826-w234-20261127/PHerc0826_ct17_z12607_f28_b132",
+        "lead-expand-pherc0826-ct17-20261128/PHerc0826_ct17_gen175",
+        "scale-clean-pherc0826-20261128/PHerc0826_sc01_z11000",
+    }
+
+
+def test_pick_ct_guided_seeds_planned_protocol_dedup_and_priority_z_band(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Write a planned gen175 lead-expansion protocol at (50, 50, 50)
+    planned_proto = tmp_path / "lead_protocol.json"
+    planned_proto.write_text(
+        '{"grower": {"params": {"generations": 75}}, '
+        '"seeds": {"xyz": {"PHerc0826_ct17_gen175": [50.0, 50.0, 50.0]}, '
+        '"scroll": {"PHerc0826_ct17_gen175": "PHerc0826"}, '
+        '"generations": {"PHerc0826_ct17_gen175": 175}}}',
+        encoding="utf-8",
+    )
+
+    m7_arr = np.zeros((420, 120, 360), dtype=np.uint8)
+    m7_arr[50, 50, 50] = 255    # Right on planned seed
+    m7_arr[350, 50, 50] = 255   # Same sheet (euclid=300>=220, but d_norm=0 & d_tang=300<3900) -> must reject!
+    m7_arr[350, 50, 300] = 255  # Distinct wrap (d_norm=250>=120, euclid=390>=220) & in priority Z band [300, 400]
+    m7_arr[60, 50, 300] = 255   # Distinct wrap outside priority Z band with higher raw score
+    ct0_arr = np.full((420, 120, 360), 120, dtype=np.uint8)
+
+    class _FakeReader:
+        def __init__(self, url: str, _cache_dir: Path, **_kw) -> None:
+            self.arr = m7_arr if "surface-m7" in url else ct0_arr
+            self.shape = np.array(self.arr.shape, dtype=np.int64)
+
+        def read(self, lo, hi) -> np.ndarray:
+            lo_a = np.maximum(np.asarray(lo, dtype=int), 0)
+            hi_a = np.minimum(np.asarray(hi, dtype=int), self.arr.shape)
+            return self.arr[lo_a[0] : hi_a[0], lo_a[1] : hi_a[1], lo_a[2] : hi_a[2]]
+
+    monkeypatch.setattr(sg, "HttpZarrReader", _FakeReader)
+    precomputed = {
+        "axis_source": "published_umbilicus",
+        "axis_json": str(tmp_path / "umb.json"),
+        "safe_bbox": {"x_min": 0, "x_max": 355, "y_min": 0, "y_max": 115, "z_min": 0, "z_max": 415},
+        "slabs": [
+            {
+                "xyz": [50.0, 50.0, 350.0],
+                "empty": False,
+                "ct_laminar_score": 92.0,
+                "m7_sheet_score": 96.0,
+                "seed_quality_score": 94.0,
+                "abs_nz": 0.10,
+                "plan_med": 0.85,
+                "m7_plan": 0.98,
+                "m7_nem": 0.95,
+                "m7_share": 0.22,
+                "dominant_normal_zyx": [0.0, 0.0, 1.0],
+                "radial_fraction": 0.30,
+                "bearing_deg": 10.0,
+            },
+            {
+                "xyz": [300.0, 50.0, 60.0],
+                "empty": False,
+                "ct_laminar_score": 90.0,
+                "m7_sheet_score": 95.0,
+                "seed_quality_score": 92.0,
+                "abs_nz": 0.10,
+                "plan_med": 0.85,
+                "m7_plan": 0.98,
+                "m7_nem": 0.95,
+                "m7_share": 0.22,
+                "dominant_normal_zyx": [0.0, 0.0, 1.0],
+                "radial_fraction": 0.50,
+                "bearing_deg": 90.0,
+            },
+            {
+                "xyz": [300.0, 50.0, 350.0],
+                "empty": False,
+                "ct_laminar_score": 82.0,
+                "m7_sheet_score": 88.0,
+                "seed_quality_score": 85.0,
+                "abs_nz": 0.10,
+                "plan_med": 0.85,
+                "m7_plan": 0.98,
+                "m7_nem": 0.95,
+                "m7_share": 0.22,
+                "dominant_normal_zyx": [0.0, 0.0, 1.0],
+                "radial_fraction": 0.65,
+                "bearing_deg": 180.0,
+            },
+        ],
+    }
+    res = sg.pick_ct_guided_seeds(
+        "PHerc0826",
+        cache_root=tmp_path,
+        planned_protocols=[planned_proto],
+        target_area_cm2=200.0,
+        min_tangential_voxels=100.0,
+        priority_z_range=(300.0, 400.0),
+        priority_z_bonus=15.0,
+        seed_prefix="sc",
+        precomputed_scan=precomputed,
+    )
+    assert res["planned_seeds_excluded"] == 1
+    assert res["rejected_planned_overlap"] == 1
+    seed_names = list(res["seeds"].keys())
+    assert len(seed_names) == 2
+    # Priority Z band seed (z=350, raw 85 + 15 bonus = 100) must rank #1 ahead of z=60 (raw 92)
+    assert seed_names[0].startswith("PHerc0826_sc01_z350_")
+    assert res["seeds"][seed_names[0]]["in_priority_z_band"] is True
+    assert seed_names[1].startswith("PHerc0826_sc02_z60_")
+    assert res["seeds"][seed_names[1]]["in_priority_z_band"] is False

@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -480,50 +481,127 @@ def pick_lead_expansion_seeds(
     *,
     cache_root: Path,
     edge_inset_nodes: int = 8,
-    extended_generations: int = 150,
+    edge_band_width: int = 8,
+    max_edge_snap_voxels: float = 4.0,
+    max_edge_surface_share: float = 0.42,
+    extended_generations: int = 175,
     edge_generations: int = 75,
+    step_size: float = 20.0,
+    z_pad_extra: int = 600,
+    safe_bbox: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Generate 4 cardinal edge seeds around an existing lead patch plus a long-gen center seed.
 
-    Reads the patch's ``tifxyz`` grid, takes the valid midpoint along each of the four grid edges
-    (inset by ``edge_inset_nodes`` so the seed sits cleanly on the traced sheet), validates each
-    point on ``m7`` + level-0 CT, and adds an extended-generation seed at the original seed point.
+    Reads the patch's ``tifxyz`` grid, selects the geometrically cleanest (lowest local step
+    distortion) valid node near the center of each cardinal edge band (inset by
+    ``edge_inset_nodes``), validates each point on ``m7`` + level-0 CT, adds an
+    extended-generation continuous center seed at the original seed point, and emits per-seed
+    anti-drift ``seed_params`` (``seed_anchor_xyz`` + Level-5 ``safe_bbox`` + local Z envelope).
     """
+    from . import ct_quality as cq
+
     spec = get_eligible_spec(scroll)
+    if int(extended_generations) < 1 or int(edge_generations) < 1:
+        raise ValueError("extended_generations and edge_generations must be >= 1")
+
+    patch_dir = Path(patch_dir)
+    cache_root = Path(cache_root)
     mesh = tifxyz.read_tifxyz(patch_dir)
-    meta_path = Path(patch_dir) / "meta.json"
+    meta_path = patch_dir / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-    x, y, z = (np.asarray(arr, dtype=np.float64) for arr in mesh.xyz)
+    xyz = np.asarray(mesh.xyz, dtype=np.float64)
+    x, y, z = xyz[0], xyz[1], xyz[2]
     valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(z) & (x != -1) & (y != -1) & (z > 0)
     h, w = valid.shape
     inset_r = min(edge_inset_nodes, max(1, h // 6))
     inset_c = min(edge_inset_nodes, max(1, w // 6))
 
+    # Per-node local step deviation from nominal step_size so cardinal edge seeds avoid buckled fringes.
+    step_err = np.zeros((h, w), dtype=np.float64)
+    if h > 1:
+        dv = np.linalg.norm(xyz[:, 1:, :] - xyz[:, :-1, :], axis=0)
+        v_pair = valid[1:, :] & valid[:-1, :]
+        dv_err = np.where(v_pair, np.abs(dv - float(step_size)), 0.0)
+        step_err[:-1, :] = np.maximum(step_err[:-1, :], dv_err)
+        step_err[1:, :] = np.maximum(step_err[1:, :], dv_err)
+    if w > 1:
+        du = np.linalg.norm(xyz[:, :, 1:] - xyz[:, :, :-1], axis=0)
+        u_pair = valid[:, 1:] & valid[:, :-1]
+        du_err = np.where(u_pair, np.abs(du - float(step_size)), 0.0)
+        step_err[:, :-1] = np.maximum(step_err[:, :-1], du_err)
+        step_err[:, 1:] = np.maximum(step_err[:, 1:], du_err)
+
     ct0 = HttpZarrReader(spec.ct_https_base + "0/", cache_root / f"{scroll}-ct-L0")
     m7 = HttpZarrReader(spec.m7_https_level0, cache_root / f"{scroll}-m7-L0")
+    if safe_bbox is None:
+        ct5 = HttpZarrReader(spec.ct_https_base + "5/", cache_root / f"{scroll}-ct-L5")
+        level5 = ct5.read((0, 0, 0), ct5.shape)
+        bbox = cq.scroll_safe_bbox_from_level5(level5)
+    else:
+        bbox = {k: int(safe_bbox[k]) for k in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")}
 
-    def _pick_edge(mask_band: np.ndarray) -> tuple[float, float, float] | None:
+    def _ranked_edge_candidates(
+        mask_band: np.ndarray,
+        target_rc: tuple[float, float],
+        max_candidates: int = 8,
+    ) -> list[tuple[int, int, float, tuple[float, float, float]]]:
         coords = np.argwhere(valid & mask_band)
         if not len(coords):
-            return None
-        mid = coords[len(coords) // 2]
-        r, c = int(mid[0]), int(mid[1])
-        return (float(x[r, c]), float(y[r, c]), float(z[r, c]))
+            return []
+        rr = coords[:, 0].astype(np.float64)
+        cc = coords[:, 1].astype(np.float64)
+        errs = step_err[coords[:, 0], coords[:, 1]]
+        dist_center = np.hypot(rr - target_rc[0], cc - target_rc[1])
+        # Strongly favor undistorted nodes while breaking ties toward the band midpoint.
+        rank_score = errs + 0.02 * dist_center
+        order = np.argsort(rank_score)[:max_candidates]
+        out: list[tuple[int, int, float, tuple[float, float, float]]] = []
+        for idx in order:
+            r, c = int(coords[idx, 0]), int(coords[idx, 1])
+            out.append((r, c, float(errs[idx]), (float(x[r, c]), float(y[r, c]), float(z[r, c]))))
+        return out
 
+    def _make_seed_params(seed_xyz: Sequence[float], gens: int) -> dict[str, Any]:
+        z_int = round(float(seed_xyz[2]))
+        z_pad = int(gens) * round(float(step_size)) + int(z_pad_extra)
+        return {
+            "seed_anchor_xyz": [float(v) for v in seed_xyz],
+            "x_min": int(bbox["x_min"]),
+            "x_max": int(bbox["x_max"]),
+            "y_min": int(bbox["y_min"]),
+            "y_max": int(bbox["y_max"]),
+            "z_min": max(int(bbox["z_min"]), z_int - z_pad),
+            "z_max": min(int(bbox["z_max"]), z_int + z_pad),
+        }
+
+    band_r = min(max(3, int(edge_band_width)), max(3, h // 8))
+    band_c = min(max(3, int(edge_band_width)), max(3, w // 8))
     bands = {
         "north": np.zeros_like(valid),
         "south": np.zeros_like(valid),
         "west": np.zeros_like(valid),
         "east": np.zeros_like(valid),
     }
-    bands["north"][inset_r : inset_r + 3, w // 4 : (3 * w) // 4] = True
-    bands["south"][max(0, h - inset_r - 3) : max(1, h - inset_r), w // 4 : (3 * w) // 4] = True
-    bands["west"][h // 4 : (3 * h) // 4, inset_c : inset_c + 3] = True
-    bands["east"][h // 4 : (3 * h) // 4, max(0, w - inset_c - 3) : max(1, w - inset_c)] = True
+    bands["north"][inset_r : inset_r + band_r, w // 4 : (3 * w) // 4] = True
+    bands["south"][max(0, h - inset_r - band_r) : max(1, h - inset_r), w // 4 : (3 * w) // 4] = True
+    bands["west"][h // 4 : (3 * h) // 4, inset_c : inset_c + band_c] = True
+    bands["east"][h // 4 : (3 * h) // 4, max(0, w - inset_c - band_c) : max(1, w - inset_c)] = True
+    band_centers = {
+        "north": (float(inset_r) + 0.5 * band_r, float(w) / 2.0),
+        "south": (float(max(0, h - inset_r)) - 0.5 * band_r, float(w) / 2.0),
+        "west": (float(h) / 2.0, float(inset_c) + 0.5 * band_c),
+        "east": (float(h) / 2.0, float(max(0, w - inset_c)) - 0.5 * band_c),
+    }
 
-    base_name = Path(patch_dir).name
+    base_name = patch_dir.name
     seeds: dict[str, dict[str, Any] | None] = {}
     generations_by_seed: dict[str, int] = {}
+    seed_params: dict[str, dict[str, Any]] = {}
+
+    def _expected_cm2(gens: int) -> float:
+        # Calibrated to VC3D c8f3ba4 clean output (~(2*g - 3)^2 quads at step_size).
+        side_quads = max(1, 2 * int(gens) - 3)
+        return round((side_quads * float(step_size) * spec.pixel_um * 1e-4) ** 2, 2)
 
     # 1. Extended-generation run from the original seed
     orig_seed = meta.get("seed")
@@ -531,36 +609,71 @@ def pick_lead_expansion_seeds(
         coords = np.argwhere(valid)
         r, c = int(coords[len(coords) // 2, 0]), int(coords[len(coords) // 2, 1])
         orig_seed = [float(x[r, c]), float(y[r, c]), float(z[r, c])]
-    ext_name = f"{base_name}_gen{extended_generations}"
+    ext_name = f"{base_name}_gen{int(extended_generations)}"
     ext_checked = validate_seed_voxel((orig_seed[0], orig_seed[1], orig_seed[2]), m7, ct0)
     if "xyz" not in ext_checked:
         # Preserve original valid seed directly if it came straight from meta.json
         ext_checked["xyz"] = [float(orig_seed[0]), float(orig_seed[1]), float(orig_seed[2])]
         ext_checked["note"] = "retained original lead meta.json seed"
-    seeds[ext_name] = {"seed": ext_name, "scroll": scroll, "role": "extended_center", **ext_checked}
+    seeds[ext_name] = {
+        "seed": ext_name,
+        "scroll": scroll,
+        "role": "extended_center",
+        "generations": int(extended_generations),
+        "expected_area_cm2": _expected_cm2(int(extended_generations)),
+        **ext_checked,
+    }
     generations_by_seed[ext_name] = int(extended_generations)
+    seed_params[ext_name] = _make_seed_params(ext_checked["xyz"], int(extended_generations))
 
-    # 2. Four cardinal edge seeds
+    # 2. Four cardinal edge seeds (lowest local step distortion + crisp on-sheet m7 snap)
     for direction, band in bands.items():
         name = f"{base_name}_edge_{direction}"
-        pt = _pick_edge(band)
-        if pt is None:
-            seeds[name] = None
-            continue
-        checked = validate_seed_voxel(pt, m7, ct0)
-        seeds[name] = (
-            {"seed": name, "scroll": scroll, "role": f"edge_{direction}", **checked}
-            if "xyz" in checked
-            else None
-        )
-        if seeds[name] is not None:
+        cands = _ranked_edge_candidates(band, band_centers[direction], max_candidates=32)
+        chosen: dict[str, Any] | None = None
+        fallback: tuple[float, float, dict[str, Any]] | None = None
+        for r, c, local_err, pt in cands:
+            checked = validate_seed_voxel(pt, m7, ct0)
+            if "xyz" not in checked:
+                continue
+            snap_dist = float(checked.get("distance_to_target_voxels", 0.0))
+            surf_share = float(checked.get("surface_share_in_cube", 0.0))
+            entry = {
+                "seed": name,
+                "scroll": scroll,
+                "role": f"edge_{direction}",
+                "generations": int(edge_generations),
+                "expected_area_cm2": _expected_cm2(int(edge_generations)),
+                "edge_grid_rc": [r, c],
+                "edge_local_step_err": round(local_err, 2),
+                **checked,
+            }
+            if snap_dist <= float(max_edge_snap_voxels) and surf_share <= float(max_edge_surface_share):
+                chosen = entry
+                break
+            fb_key = (snap_dist, surf_share)
+            if fallback is None or fb_key < (fallback[0], fallback[1]):
+                fallback = (snap_dist, surf_share, entry)
+        if chosen is None and fallback is not None:
+            chosen = fallback[2]
+        seeds[name] = chosen
+        if chosen is not None:
             generations_by_seed[name] = int(edge_generations)
+            seed_params[name] = _make_seed_params(chosen["xyz"], int(edge_generations))
 
     return {
         "lead_patch": str(patch_dir),
         "scroll": scroll,
+        "volume_id": spec.volume_id,
+        "pixel_um": spec.pixel_um,
+        "safe_bbox": bbox,
+        "extended_generations": int(extended_generations),
+        "edge_generations": int(edge_generations),
+        "expected_center_area_cm2": _expected_cm2(int(extended_generations)),
+        "expected_edge_area_cm2": _expected_cm2(int(edge_generations)),
         "seeds": seeds,
         "generations_by_seed": generations_by_seed,
+        "seed_params": seed_params,
     }
 
 
@@ -733,13 +846,21 @@ def discover_prior_patches(
 
     outputs = data_root / "outputs"
     if outputs.is_dir():
+        growth_prefixes = (
+            "eligible-growth-",
+            "lead-expansion-",
+            "lead-expand-",
+            "deep-clean-",
+            "scale-clean-",
+        )
+        skip_parts = {"pipeline_job_staging", "staging", "jobp"}
         for folder in sorted(outputs.iterdir()):
             if not folder.is_dir():
                 continue
-            if not folder.name.startswith(("eligible-growth-", "lead-expansion-")):
+            if not folder.name.startswith(growth_prefixes) or "-gpu-read-" in folder.name:
                 continue
             for xtif in sorted(folder.rglob("x.tif")):
-                if "pipeline_job_staging" in str(xtif):
+                if skip_parts.intersection(part.lower() for part in xtif.parts):
                     continue
                 pdir = xtif.parent
                 sc = _infer_scroll(folder.name, pdir.name)
@@ -810,11 +931,72 @@ def _is_seed_separated_from_selected(
     return True
 
 
+def load_planned_protocol_exclusions(
+    protocol_paths: Sequence[Path],
+    *,
+    scroll: str | None = None,
+) -> list[dict[str, Any]]:
+    """Load planned (not-yet-grown) seed locations & generations from ``protocol.json`` files."""
+    exclusions: list[dict[str, Any]] = []
+    for proto_path in protocol_paths:
+        p = Path(proto_path)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        default_gens = int((data.get("grower") or {}).get("params", {}).get("generations", 75))
+        seeds_block = data.get("seeds") or {}
+        xyz_map = seeds_block.get("xyz") or {}
+        scroll_map = seeds_block.get("scroll") or {}
+        gen_map = seeds_block.get("generations") or {}
+        for name, coords in xyz_map.items():
+            sc = str(scroll_map.get(name, ""))
+            if scroll is not None and sc != scroll:
+                continue
+            exclusions.append(
+                {
+                    "seed": name,
+                    "scroll": sc,
+                    "xyz": [float(v) for v in coords],
+                    "generations": int(gen_map.get(name, default_gens)),
+                    "protocol": str(p),
+                }
+            )
+    return exclusions
+
+
+def _is_seed_separated_from_planned(
+    candidate_xyz: np.ndarray,
+    candidate_normal_xyz: np.ndarray,
+    planned_exclusions: list[dict[str, Any]],
+    *,
+    min_euclidean_voxels: float = 220.0,
+    min_normal_wrap_voxels: float = 120.0,
+    min_tangential_voxels: float = 1600.0,
+    step_size: float = 20.0,
+    tangential_pad_voxels: float = 400.0,
+) -> bool:
+    """Reject seeds colliding with planned (un-grown) patches or their expected tangential reach."""
+    for item in planned_exclusions:
+        prev_xyz = np.asarray(item["xyz"], dtype=np.float64)
+        delta = candidate_xyz - prev_xyz
+        euclid = float(np.linalg.norm(delta))
+        if euclid < min_euclidean_voxels:
+            return False
+        d_norm = abs(float(np.dot(delta, candidate_normal_xyz)))
+        d_tang = math.sqrt(max(0.0, euclid * euclid - d_norm * d_norm))
+        tang_reach = max(
+            float(min_tangential_voxels),
+            float(item.get("generations", 75)) * float(step_size) + float(tangential_pad_voxels),
+        )
+        if d_norm < min_normal_wrap_voxels and d_tang < tang_reach:
+            return False
+    return True
+
+
 def pick_ct_guided_seeds(
     scroll: str,
     *,
     cache_root: Path,
     prior_patches: dict[str, Path] | None = None,
+    planned_protocols: Sequence[Path] | None = None,
     target_area_cm2: float = 200.0,
     generations: int = 75,
     max_seeds: int = 36,
@@ -831,6 +1013,10 @@ def pick_ct_guided_seeds(
     z_fractions: tuple[float, ...] = (0.14, 0.24, 0.34, 0.44, 0.54, 0.64, 0.74, 0.84),
     radial_fractions: tuple[float, ...] = (0.28, 0.52, 0.76),
     bearings_per_ring: tuple[int, ...] = (4, 5, 6),
+    priority_z_range: tuple[float, float] | None = None,
+    priority_z_bonus: float = 15.0,
+    z_range: tuple[float, float] | None = None,
+    seed_prefix: str = "ct",
     max_workers: int = 8,
     precomputed_scan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -852,6 +1038,8 @@ def pick_ct_guided_seeds(
 
     prior_map = dict(prior_patches) if prior_patches is not None else {}
     prior_tree, prior_nodes, prior_counts = build_prior_patch_kdtree(prior_map, subsample=2)
+    planned_paths = [Path(p) for p in (planned_protocols or [])]
+    planned_exclusions = load_planned_protocol_exclusions(planned_paths, scroll=scroll)
 
     ct0 = HttpZarrReader(spec.ct_https_base + "0/", cache_root / f"{scroll}-ct-L0")
     m7 = HttpZarrReader(spec.m7_https_level0, cache_root / f"{scroll}-m7-L0")
@@ -876,10 +1064,21 @@ def pick_ct_guided_seeds(
             return False
         return not (m7_sh is not None and not 0.06 <= float(m7_sh) <= max_m7_share)
 
-    valid_slabs = sorted(
-        [s for s in scan["slabs"] if not s.get("empty")],
-        key=lambda s: -float(s.get("seed_quality_score", 0.0)),
-    )
+    def _slab_sort_key(slab: dict[str, Any]) -> tuple[float, float]:
+        q = float(slab.get("seed_quality_score", 0.0))
+        bonus = 0.0
+        if priority_z_range is not None:
+            z_val = float(slab["xyz"][2])
+            if float(priority_z_range[0]) <= z_val <= float(priority_z_range[1]):
+                bonus = float(priority_z_bonus)
+        return (-(q + bonus), -q)
+
+    raw_valid = [s for s in scan["slabs"] if not s.get("empty")]
+    if z_range is not None:
+        raw_valid = [
+            s for s in raw_valid if float(z_range[0]) <= float(s["xyz"][2]) <= float(z_range[1])
+        ]
+    valid_slabs = sorted(raw_valid, key=_slab_sort_key)
     tier_specs = [
         ("tier1_strict", min_seed_quality, max_abs_nz, min_m7_plan),
         ("tier2_clean", fallback_min_seed_quality, min(0.55, max_abs_nz + 0.10), max(0.75, min_m7_plan - 0.10)),
@@ -889,6 +1088,7 @@ def pick_ct_guided_seeds(
     seed_params: dict[str, dict[str, Any]] = {}
     selected_geom: list[tuple[np.ndarray, np.ndarray]] = []
     rejected_prior_overlap = 0
+    rejected_planned_overlap = 0
     rejected_mutual_spacing = 0
     rejected_voxel_snap = 0
     seen_slab_ids: set[int] = set()
@@ -932,6 +1132,17 @@ def pick_ct_guided_seeds(
                     rejected_prior_overlap += 1
                     continue
 
+            if planned_exclusions and not _is_seed_separated_from_planned(
+                cand_xyz,
+                cand_n_xyz,
+                planned_exclusions,
+                min_euclidean_voxels=max(min_seed_euclidean_voxels, prior_clearance_voxels),
+                min_normal_wrap_voxels=max(min_normal_wrap_voxels, prior_clearance_voxels),
+                min_tangential_voxels=min_tangential_voxels,
+            ):
+                rejected_planned_overlap += 1
+                continue
+
             if not _is_seed_separated_from_selected(
                 cand_xyz,
                 cand_n_xyz,
@@ -947,7 +1158,7 @@ def pick_ct_guided_seeds(
             z_int = round(float(cand_xyz[2]))
             rf_int = round(float(slab.get("radial_fraction", 0.5)) * 100)
             b_int = round(float(slab.get("bearing_deg", 0.0)))
-            seed_name = f"{scroll}_ct{rank_i:02d}_z{z_int}_f{rf_int}_b{b_int}"
+            seed_name = f"{scroll}_{seed_prefix}{rank_i:02d}_z{z_int}_f{rf_int}_b{b_int}"
 
             # Per-seed anchor + safe 3D bounding box clamped to scroll Level-5 outline
             # plus a reasonable local Z envelope (+- (generations * 20 + 600) voxels) so
@@ -962,10 +1173,15 @@ def pick_ct_guided_seeds(
                 "z_min": max(int(safe_bbox["z_min"]), z_int - z_pad),
                 "z_max": min(int(safe_bbox["z_max"]), z_int + z_pad),
             }
+            in_priority_band = bool(
+                priority_z_range is not None
+                and float(priority_z_range[0]) <= float(cand_xyz[2]) <= float(priority_z_range[1])
+            )
             selected_seeds[seed_name] = {
                 "seed": seed_name,
                 "scroll": scroll,
                 "tier": tier_name,
+                "in_priority_z_band": in_priority_band,
                 "expected_area_cm2": round(per_patch_cm2, 2),
                 "prior_nearest_voxels": prior_dist,
                 "ct_laminar_score": slab["ct_laminar_score"],
@@ -993,12 +1209,16 @@ def pick_ct_guided_seeds(
         "per_patch_expected_cm2": round(per_patch_cm2, 2),
         "target_area_cm2": round(float(target_area_cm2), 1),
         "expected_total_area_cm2": round(len(selected_seeds) * per_patch_cm2, 1),
+        "priority_z_range": list(priority_z_range) if priority_z_range is not None else None,
         "prior_patches_checked": len(prior_counts),
         "prior_nodes_indexed": prior_nodes,
         "prior_clearance_voxels": float(prior_clearance_voxels),
+        "planned_protocols_checked": [str(p) for p in planned_paths],
+        "planned_seeds_excluded": len(planned_exclusions),
         "slabs_evaluated": len(scan["slabs"]),
         "slabs_valid": len(valid_slabs),
         "rejected_prior_overlap": rejected_prior_overlap,
+        "rejected_planned_overlap": rejected_planned_overlap,
         "rejected_mutual_spacing": rejected_mutual_spacing,
         "rejected_voxel_snap": rejected_voxel_snap,
         "seeds": selected_seeds,
