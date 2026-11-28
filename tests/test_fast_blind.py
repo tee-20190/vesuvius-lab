@@ -76,3 +76,49 @@ def test_build_and_score_fast_blind_pack_end_to_end(tmp_path: Path) -> None:
     assert scored["promoted_candidates"] == ["cand_w1"]
     assert scored["candidates"]["cand_w1"]["decision"] == "PROMOTE_TO_FORMAL_CANDIDATE"
     assert scored["candidates"]["cand_w2"]["decision"] == "REJECT_EXPLORATORY"
+
+
+def test_wave_panels_from_pipelines_uses_non_candidate_shuffled_controls(tmp_path: Path) -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "fast_blind_pack.py"
+    spec = importlib.util.spec_from_file_location("fast_blind_pack_script", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pipe_out = tmp_path / "pipe_out"
+    maps = pipe_out / "maps"
+    maps.mkdir(parents=True)
+    for name in ("mesh_hit_forward_reader-v3_raw.tif", "mesh_hit_reversed_reader-v3_raw.tif", "mesh_bg_forward_reader-v3_raw.tif"):
+        tifffile.imwrite(maps / name, np.full((64, 64), 40, dtype=np.uint8))
+    (pipe_out / "results.json").write_text(
+        json.dumps({"mesh_hit": {"scroll": "PHerc0826"}, "mesh_bg": {"scroll": "PHerc0191"}}),
+        encoding="utf-8",
+    )
+    (pipe_out / "gates_summary.json").write_text(
+        json.dumps(
+            {
+                "windows": 2,
+                "gate1_pass": 2,
+                "gate2_pass": 1,
+                "rows": [
+                    {
+                        "label": "mesh_hit_r0_c0",
+                        "gate1": {"pass": True, "forward_peak_shift": 1, "forward_peak_share": 0.08, "reversed_max_share": 0.02},
+                        "gate2": {"mesh": "mesh_hit", "scroll": "PHerc0826", "row": 0, "col": 0, "ratio": 2.4, "pass": True},
+                    },
+                    {
+                        "label": "mesh_hit_r512_c0",
+                        "gate1": {"pass": True, "forward_peak_shift": 0, "forward_peak_share": 0.12, "reversed_max_share": 0.04},
+                        "gate2": {"mesh": "mesh_hit", "scroll": "PHerc0826", "row": 512, "col": 0, "ratio": 1.7, "pass": False},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    panels = mod._wave_panels_from_pipelines([pipe_out], tmp_path)
+    cands = [p for p in panels if p.category == "candidate_forward"]
+    shufs = [p for p in panels if p.category == "control_shuffled"]
+    assert {p.source_id for p in cands} == {"mesh_hit_r0_c0", "mesh_hit_r512_c0"}
+    assert len(shufs) == 1 and shufs[0].mesh == "mesh_bg"

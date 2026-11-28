@@ -142,38 +142,45 @@ def _wave_panels_from_pipelines(
         res_path = out_dir / "results.json"
         if not gs_path.is_file() or not res_path.is_file():
             raise FileNotFoundError(f"Expected gates_summary.json and results.json in {out_dir}")
-        gates = json.loads(gs_path.read_text(encoding="utf-8"))
+        gates_doc = json.loads(gs_path.read_text(encoding="utf-8"))
+        gate_rows = gates_doc["rows"] if isinstance(gates_doc, dict) else gates_doc
         results = json.loads(res_path.read_text(encoding="utf-8"))
         maps_dir = out_dir / "maps"
 
         cand_meshes: set[str] = set()
-        for g in gates:
-            if not g.get("gate1_pass"):
+        for entry in gate_rows:
+            g1 = entry.get("gate1") or {}
+            g2 = entry.get("gate2") or {}
+            if not g1.get("pass"):
                 continue
-            g2_pass = bool(g.get("gate2_pass"))
-            g2_ratio = g.get("gate2_ratio") or 0.0
-            screen_diff = (g.get("screen_fwd") or 0.0) - (g.get("screen_rev") or 0.0)
+            g2_pass = bool(g2.get("pass"))
+            g2_ratio = float(g2.get("ratio") or 0.0)
+            g1_peak = float(g1.get("forward_peak_share") or 0.0)
+            g1_rev = float(g1.get("reversed_max_share") or 0.0)
+            g1_excess = g1_peak - g1_rev
             high_excess_g1 = (
                 include_gate1_min_diff > 0
-                and screen_diff >= include_gate1_min_diff
+                and g1_excess >= include_gate1_min_diff
                 and g2_ratio >= include_gate1_min_argus_ratio
             )
             if not (g2_pass or high_excess_g1):
                 continue
-            sid = str(g["window"])
+            sid = str(entry["label"])
             if sid in seen_sids:
                 continue
             seen_sids.add(sid)
-            mesh = str(g["patch"])
-            scroll = str(g.get("scroll") or results.get(mesh, {}).get("scroll", ""))
+            mesh = str(g2.get("mesh") or sid.rsplit("_r", 1)[0])
+            scroll = str(g2.get("scroll") or results.get(mesh, {}).get("scroll", ""))
+            row_px = int(g2["row"])
+            col_px = int(g2["col"])
             fwd = maps_dir / f"{mesh}_forward_reader-v3_raw.tif"
             rev = maps_dir / f"{mesh}_reversed_reader-v3_raw.tif"
             note = (
-                f"Gate2 PASS (shift {g.get('gate1_shift')}, argus {g2_ratio:.2f}x)"
+                f"Gate2 PASS (shift {g1.get('forward_peak_shift')}, argus {g2_ratio:.2f}x)"
                 if g2_pass
-                else f"High-excess Gate1 PASS (shift {g.get('gate1_shift')}, diff {screen_diff:.3f}, argus {g2_ratio:.2f}x)"
+                else f"High-excess Gate1 PASS (shift {g1.get('forward_peak_shift')}, g1_excess {g1_excess:.3f}, argus {g2_ratio:.2f}x)"
             )
-            candidates.append((sid, scroll, mesh, fwd, rev, int(g["row"]), int(g["col"]), note))
+            candidates.append((sid, scroll, mesh, fwd, rev, row_px, col_px, note))
             cand_meshes.add(mesh)
 
         for mesh, info in sorted(results.items()):
