@@ -151,6 +151,7 @@ def _wave_panels_from_pipelines(
     include_gate1_min_argus_ratio: float = 1.5,
     negative_control_mode: str = "blank",
     prefer_optimal_shift: bool = True,
+    prefer_autofocus: bool = False,
     num_blank_controls: int = 4,
     positive_anchor_fwd: Path | None = None,
     positive_anchor_rev: Path | None = None,
@@ -241,15 +242,42 @@ def _wave_panels_from_pipelines(
             win_px = int((mesh_info.get("statistics") or {}).get("window_px") or 2136)
             model_name = str(entry.get("primary_model") or mesh_info.get("primary_model") or "reader_v3")
 
+            g1_file_doc: dict[str, Any] | None = None
             opt_meta = entry.get("optimal_shift_map")
-            if opt_meta is None:
+            af_meta = entry.get("autofocus")
+            if opt_meta is None or (prefer_autofocus and af_meta is None):
                 g1_file = out_dir / "gate1" / f"{sid}.json"
                 if g1_file.is_file():
-                    opt_meta = json.loads(g1_file.read_text(encoding="utf-8")).get("optimal_shift_map")
+                    g1_file_doc = json.loads(g1_file.read_text(encoding="utf-8"))
+                    if opt_meta is None:
+                        opt_meta = g1_file_doc.get("optimal_shift_map")
+                    if af_meta is None:
+                        af_meta = g1_file_doc.get("autofocus")
             if opt_meta is None:
                 opt_meta = (mesh_info.get("optimal_shift_windows") or {}).get(sid)
+            if af_meta is None:
+                af_meta = (mesh_info.get("autofocus_windows") or {}).get(sid)
 
-            if prefer_optimal_shift and isinstance(opt_meta, dict) and opt_meta.get("primary_map_path"):
+            routed_autofocus = False
+            if prefer_autofocus and isinstance(af_meta, dict) and af_meta.get("primary_map_path"):
+                af_prim = _resolve_out_relpath(out_dir, af_meta["primary_map_path"])
+                if af_prim.is_file():
+                    cand_map = af_prim
+                    cand_shift = af_meta.get("anchor_shift", g1.get("forward_peak_shift", 0))
+                    cand_is_crop = bool(af_meta.get("is_window_crop", True))
+                    if af_meta.get("window_px"):
+                        win_px = int(af_meta["window_px"])
+                    if af_meta.get("model"):
+                        model_name = str(af_meta["model"])
+                    if af_meta.get("control_map_path"):
+                        af_ctrl = _resolve_out_relpath(out_dir, af_meta["control_map_path"])
+                        if af_ctrl.is_file():
+                            ctrl_map = af_ctrl
+                            ctrl_shift = cand_shift
+                            ctrl_is_crop = cand_is_crop
+                    routed_autofocus = True
+
+            if (not routed_autofocus) and prefer_optimal_shift and isinstance(opt_meta, dict) and opt_meta.get("primary_map_path"):
                 opt_prim = _resolve_out_relpath(out_dir, opt_meta["primary_map_path"])
                 if opt_prim.is_file():
                     cand_map = opt_prim
@@ -267,7 +295,12 @@ def _wave_panels_from_pipelines(
                             ctrl_is_crop = cand_is_crop
 
             pol_tag = " [polarity=rev]" if polarity == "rev" else ""
-            shift_tag = f" [opt_shift={cand_shift}]" if cand_is_crop or cand_shift != 0 else ""
+            if routed_autofocus:
+                shift_tag = f" [autofocus anchor={cand_shift}]"
+            elif cand_is_crop or cand_shift != 0:
+                shift_tag = f" [opt_shift={cand_shift}]"
+            else:
+                shift_tag = ""
             ratio_str = "inf" if raw_ratio == "inf" else f"{g2_ratio:.2f}x"
             note = (
                 f"Gate2 PASS (shift {g1.get('forward_peak_shift')}, argus {ratio_str}){pol_tag}{shift_tag}"
@@ -471,6 +504,12 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Force shift=0 maps even when optimal-shift .tif maps are available.",
     )
+    p_bw.add_argument(
+        "--prefer-autofocus",
+        action="store_true",
+        default=False,
+        help="Prefer sub-voxel local autofocus .tif maps (with matched autofocus reversed controls) when present.",
+    )
     p_bw.add_argument("--positive-anchor-fwd", type=Path, default=None, help="Optional PHerc0846B positive anchor forward .tif.")
     p_bw.add_argument("--positive-anchor-rev", type=Path, default=None, help="Optional PHerc0846B positive anchor reversed .tif.")
     p_bw.add_argument("--readers-root", type=Path, default=Path("C:/vesuvius_readers"))
@@ -500,6 +539,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_gate1_min_argus_ratio=args.include_gate1_min_argus_ratio,
                 negative_control_mode=args.negative_control_mode,
                 prefer_optimal_shift=not bool(args.use_shift0),
+                prefer_autofocus=bool(args.prefer_autofocus),
                 num_blank_controls=args.num_blank_controls,
                 positive_anchor_fwd=args.positive_anchor_fwd,
                 positive_anchor_rev=args.positive_anchor_rev,

@@ -11,6 +11,10 @@ Preserves the exact ``villa@b29f310`` legacy parity path by default while exposi
 - Optimal Gate-1 peak-shift ``.tif`` probability map persistence (supporting integer and sub-voxel
   shifts such as ``-3, -2, -1, 0, +1``) cleanly saved alongside ``shift=0`` maps with exact
   ``best_shift``, polarity, relative map path, and SHA-256 metadata.
+- 8-way dihedral test-time augmentation (``--tta`` / ``--tta-mode d4``) and two-stage sub-voxel
+  local depth autofocus (``--local-autofocus pass|all``, default ``-3.0..+2.0`` in ``0.5 vx`` steps)
+  with smooth continuous CT resampling, Lipschitz wrap-jump guard, and matched opposite-polarity
+  controls on the exact same refocused surface.
 - Regularized local CT z-peak surface snapping + pre/post flat-sheet quality & wrap-jump metrics.
 - Voxel-size scale-matched resampling (e.g. ``8.640 um`` -> ``9.362 um`` or ``7.91 um``).
 - Symmetric dual-polarity gating (``fwd/rev`` AND ``rev/fwd``) with local sheet curvature and
@@ -26,6 +30,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -138,6 +143,55 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Also score Gate-2 cross-check models at best_shift (when best_shift != 0) alongside official shift=0 Gate-2.",
     )
     parser.add_argument(
+        "--tta",
+        action="store_true",
+        default=False,
+        help="Shorthand for --tta-mode d4 (8-way dihedral TTA: 4 rotations x 2 flips).",
+    )
+    parser.add_argument(
+        "--tta-mode",
+        choices=("off", "flip2", "rot4", "d4"),
+        default=os.environ.get("VESUVIUS_TTA_MODE", "off").strip().lower(),
+        help="Test-time augmentation mode: off (legacy parity), flip2, rot4, or d4 (8-way dihedral).",
+    )
+    parser.add_argument(
+        "--tta-scope",
+        choices=("optimal", "all"),
+        default=os.environ.get("VESUVIUS_TTA_SCOPE", "optimal").strip().lower(),
+        help="Where to apply TTA: 'optimal' (optimal-shift & autofocus renders, default) or 'all' (also screen & Gate-2).",
+    )
+    parser.add_argument(
+        "--local-autofocus",
+        nargs="?",
+        const="pass",
+        choices=("off", "pass", "all"),
+        default=os.environ.get("VESUVIUS_LOCAL_AUTOFOCUS", "off").strip().lower(),
+        help="Sub-voxel local depth autofocus per window ('off', 'pass', or 'all'; bare --local-autofocus enables 'pass').",
+    )
+    parser.add_argument(
+        "--autofocus-shifts",
+        default=_env_str("VESUVIUS_AUTOFOCUS_SHIFTS"),
+        help="Comma-separated sub-voxel autofocus shifts (default: -3.0..+2.0 in 0.5-voxel steps).",
+    )
+    parser.add_argument(
+        "--autofocus-block-px",
+        type=int,
+        default=int(os.environ.get("VESUVIUS_AUTOFOCUS_BLOCK_PX", "256")),
+        help="Coarse spatial region size in pixels for local depth autofocus (default: 256).",
+    )
+    parser.add_argument(
+        "--autofocus-max-step",
+        type=float,
+        default=float(os.environ.get("VESUVIUS_AUTOFOCUS_MAX_STEP", "1.0")),
+        help="Lipschitz max neighbor shift step in voxels per autofocus block (default: 1.0).",
+    )
+    parser.add_argument(
+        "--autofocus-mode",
+        choices=("surface_resample", "prob_blend"),
+        default=os.environ.get("VESUVIUS_AUTOFOCUS_MODE", "surface_resample").strip().lower(),
+        help="Local autofocus rendering mode: 'surface_resample' (genuine refocused CT + TTA, default) or 'prob_blend'.",
+    )
+    parser.add_argument(
         "--zpeak-refine",
         action="store_true",
         default=_env_bool("VESUVIUS_ZPEAK_REFINE", False),
@@ -181,9 +235,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--device", default="cuda", help="Inference device ('cuda' or 'cpu').")
     parser.add_argument("--batch", type=int, default=8, help="Tile batch size for flat_read.")
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    norm_argv: list[str] = []
+    idx_arg = 0
+    while idx_arg < len(raw_argv):
+        tok = raw_argv[idx_arg]
+        if (
+            tok in ("--shifts", "--autofocus-shifts")
+            and idx_arg + 1 < len(raw_argv)
+            and raw_argv[idx_arg + 1].startswith("-")
+            and len(raw_argv[idx_arg + 1]) > 1
+            and (raw_argv[idx_arg + 1][1].isdigit() or raw_argv[idx_arg + 1][1] == ".")
+        ):
+            norm_argv.append(f"{tok}={raw_argv[idx_arg + 1]}")
+            idx_arg += 2
+            continue
+        norm_argv.append(tok)
+        idx_arg += 1
+    args = parser.parse_args(norm_argv)
     if args.dual_polarity:
         args.dual_polarity_mode = "on"
+    if args.tta:
+        args.tta_mode = "d4"
     return args
 
 
@@ -261,6 +334,38 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
     gate2_at_best_shift = bool(args.gate2_at_best_shift or file_cfg.get("gate2_at_best_shift", False))
     default_shifts = _parse_shifts_spec(args.shifts if args.shifts is not None else file_cfg.get("shifts"))
 
+    tta_mode = str(file_cfg.get("tta_mode", args.tta_mode)).strip().lower()
+    if args.tta_mode != "off":
+        tta_mode = args.tta_mode
+    vr.resolve_tta_transforms(tta_mode)  # validate eagerly
+    tta_scope = str(file_cfg.get("tta_scope", args.tta_scope)).strip().lower()
+    if args.tta_scope != "optimal":
+        tta_scope = args.tta_scope
+    if tta_scope not in ("optimal", "all"):
+        raise ValueError(f"tta_scope must be 'optimal' or 'all', got {tta_scope!r}")
+
+    local_af = str(file_cfg.get("local_autofocus", args.local_autofocus)).strip().lower()
+    if args.local_autofocus != "off":
+        local_af = args.local_autofocus
+    if local_af not in ("off", "pass", "all"):
+        raise ValueError(f"local_autofocus must be 'off', 'pass', or 'all', got {local_af!r}")
+
+    raw_af_shifts = args.autofocus_shifts if args.autofocus_shifts is not None else file_cfg.get("autofocus_shifts")
+    autofocus_shifts = (
+        _parse_shifts_spec(raw_af_shifts) if raw_af_shifts is not None else list(vr.DEFAULT_AUTOFOCUS_SHIFTS)
+    )
+    af_block_px = int(file_cfg.get("autofocus_block_px", args.autofocus_block_px))
+    if args.autofocus_block_px != 256:
+        af_block_px = int(args.autofocus_block_px)
+    af_max_step = float(file_cfg.get("autofocus_max_step", args.autofocus_max_step))
+    if abs(float(args.autofocus_max_step) - 1.0) > 1e-9:
+        af_max_step = float(args.autofocus_max_step)
+    af_mode = str(file_cfg.get("autofocus_mode", args.autofocus_mode)).strip().lower()
+    if args.autofocus_mode != "surface_resample":
+        af_mode = args.autofocus_mode
+    if af_mode not in ("surface_resample", "prob_blend"):
+        raise ValueError(f"autofocus_mode must be 'surface_resample' or 'prob_blend', got {af_mode!r}")
+
     return {
         "primary_checkpoint": primary_ckpt,
         "primary_checkpoint_sha256": primary_sha,
@@ -273,6 +378,13 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
         "render_patch_optimal_shift": render_patch_opt,
         "gate2_at_best_shift": gate2_at_best_shift,
         "default_shifts": default_shifts,
+        "tta_mode": tta_mode,
+        "tta_scope": tta_scope,
+        "local_autofocus": local_af,
+        "autofocus_shifts": autofocus_shifts,
+        "autofocus_block_px": af_block_px,
+        "autofocus_max_step": af_max_step,
+        "autofocus_mode": af_mode,
         "custom_model_json_path": custom_path_json if custom_path_json.is_file() else None,
         "pipeline_config_json_path": cfg_path if cfg_path.is_file() else None,
     }
@@ -302,6 +414,26 @@ def resolve_patch_options(
     default_save_opt = runtime_cfg["save_optimal_shift_maps"] if runtime_cfg is not None else getattr(args, "save_optimal_shift_maps", "pass")
     default_render_patch_opt = runtime_cfg["render_patch_optimal_shift"] if runtime_cfg is not None else getattr(args, "render_patch_optimal_shift", "off")
     default_g2_best = runtime_cfg["gate2_at_best_shift"] if runtime_cfg is not None else getattr(args, "gate2_at_best_shift", False)
+    default_tta_mode = runtime_cfg["tta_mode"] if runtime_cfg is not None else getattr(args, "tta_mode", "off")
+    default_tta_scope = runtime_cfg["tta_scope"] if runtime_cfg is not None else getattr(args, "tta_scope", "optimal")
+    default_local_af = runtime_cfg["local_autofocus"] if runtime_cfg is not None else getattr(args, "local_autofocus", "off")
+    default_af_shifts = (
+        runtime_cfg["autofocus_shifts"]
+        if runtime_cfg is not None
+        else (
+            _parse_shifts_spec(getattr(args, "autofocus_shifts", None))
+            if getattr(args, "autofocus_shifts", None) is not None
+            else list(vr.DEFAULT_AUTOFOCUS_SHIFTS)
+        )
+    )
+    default_af_block = runtime_cfg["autofocus_block_px"] if runtime_cfg is not None else int(getattr(args, "autofocus_block_px", 256))
+    default_af_step = runtime_cfg["autofocus_max_step"] if runtime_cfg is not None else float(getattr(args, "autofocus_max_step", 1.0))
+    default_af_mode = runtime_cfg["autofocus_mode"] if runtime_cfg is not None else str(getattr(args, "autofocus_mode", "surface_resample"))
+    raw_p_tta = patch_entry.get("tta_mode", patch_entry.get("tta", default_tta_mode))
+    tta_mode = "d4" if raw_p_tta is True else ("off" if raw_p_tta is False else str(raw_p_tta).strip().lower())
+    raw_p_af = patch_entry.get("local_autofocus", default_local_af)
+    local_af = "pass" if raw_p_af is True else ("off" if raw_p_af is False else str(raw_p_af).strip().lower())
+    af_shifts = _parse_shifts_spec(patch_entry.get("autofocus_shifts", default_af_shifts))
     return {
         "shifts": shifts,
         "pixel_um": pixel_um,
@@ -314,19 +446,28 @@ def resolve_patch_options(
         "save_optimal_shift_maps": str(patch_entry.get("save_optimal_shift_maps", default_save_opt)).strip().lower(),
         "render_patch_optimal_shift": str(patch_entry.get("render_patch_optimal_shift", default_render_patch_opt)).strip().lower(),
         "gate2_at_best_shift": bool(patch_entry.get("gate2_at_best_shift", default_g2_best)),
+        "tta_mode": tta_mode,
+        "tta_scope": str(patch_entry.get("tta_scope", default_tta_scope)).strip().lower(),
+        "local_autofocus": local_af,
+        "autofocus_shifts": af_shifts,
+        "autofocus_block_px": int(patch_entry.get("autofocus_block_px", default_af_block)),
+        "autofocus_max_step": float(patch_entry.get("autofocus_max_step", default_af_step)),
+        "autofocus_mode": str(patch_entry.get("autofocus_mode", default_af_mode)).strip().lower(),
     }
 
 
 def compute_render_offsets(
-    shifts: list[int | float],
+    shifts: list[float],
     *,
     pixel_um: float,
     target_pixel_um: float | None,
     zpeak_refine: bool,
     zpeak_max_shift: int,
+    autofocus_shifts: list[float] | None = None,
 ) -> tuple[list[int], list[int]]:
-    """Compute ``(render_offsets, working_offsets)`` with enough halo for z-peak, shifts, & depth scaling."""
-    max_shift = math.ceil(max((abs(float(s)) for s in shifts), default=4.0))
+    """Compute ``(render_offsets, working_offsets)`` with enough halo for z-peak, shifts, autofocus, & depth scaling."""
+    all_shifts = list(shifts) + (list(autofocus_shifts) if autofocus_shifts else [])
+    max_shift = math.ceil(max((abs(float(s)) for s in all_shifts), default=4.0))
     if target_pixel_um is not None and abs(target_pixel_um - pixel_um) > 1e-6 * max(target_pixel_um, pixel_um):
         inv_scale = float(target_pixel_um) / float(pixel_um)
     else:
@@ -351,23 +492,23 @@ def gpu_read(
     *,
     device: str = "cuda",
     batch: int = 8,
+    tta: bool | str = False,
 ) -> dict[str, Any]:
     import torch
 
     use_cuda = str(device).startswith("cuda")
-    return vr.flat_read(
-        stack,
-        mask,
-        model,
-        direction,
-        log_every=0,
-        input_mask=mask,
-        device=device,
-        workers=workers,
-        batch=batch,
-        gpu_normalize=use_cuda,
-        autocast_dtype=torch.float16 if use_cuda else None,
-    )
+    kw: dict[str, Any] = {
+        "log_every": 0,
+        "input_mask": mask,
+        "device": device,
+        "workers": workers,
+        "batch": batch,
+        "gpu_normalize": use_cuda,
+        "autocast_dtype": torch.float16 if use_cuda else None,
+    }
+    if tta is not False and str(tta).strip().lower() != "off":
+        kw["tta"] = tta
+    return vr.flat_read(stack, mask, model, direction, **kw)
 
 
 def _read_at_scale(
@@ -383,8 +524,9 @@ def _read_at_scale(
     is_identity: bool,
     device: str,
     batch: int,
+    tta: bool | str = False,
 ) -> dict[str, Any]:
-    res = gpu_read(stack_dst, mask_dst, model, direction, workers, device=device, batch=batch)
+    res = gpu_read(stack_dst, mask_dst, model, direction, workers, device=device, batch=batch, tta=tta)
     if is_identity:
         return res
     prob_native = vr.resample_map_to_source(
@@ -474,6 +616,7 @@ def _eval_gate2_models(
     crop_is_id: bool,
     device: str,
     batch: int,
+    tta: bool | str = False,
 ) -> dict[str, dict[str, Any]]:
     checks: dict[str, dict[str, Any]] = {}
     for g2_name, g2_model in gate2_models.items():
@@ -495,6 +638,7 @@ def _eval_gate2_models(
                 is_identity=crop_is_id,
                 device=device,
                 batch=batch,
+                tta=tta,
             )["probability"]
             probs[key] = prob
             shares[key] = float((prob[px] >= vr.DEFAULT_THRESHOLD).mean()) if px.any() else None
@@ -526,7 +670,7 @@ def main(argv: list[str] | None = None) -> None:
     if use_cuda:
         torch.backends.cudnn.allow_tf32 = False
         torch.backends.cuda.matmul.allow_tf32 = False
-    for sub in ("maps", "maps/optimal_shift", "gate1", "gate2"):
+    for sub in ("maps", "maps/optimal_shift", "maps/autofocus", "gate1", "gate2"):
         (OUT / sub).mkdir(parents=True, exist_ok=True)
 
     runtime_cfg = resolve_runtime_config(args, JOB)
@@ -548,6 +692,11 @@ def main(argv: list[str] | None = None) -> None:
         gate2_models={k: str(m.get("sha256", ""))[:12] for k, m in gate2_models.items()},
         save_optimal_shift_maps=runtime_cfg["save_optimal_shift_maps"],
         render_patch_optimal_shift=runtime_cfg["render_patch_optimal_shift"],
+        tta_mode=runtime_cfg["tta_mode"],
+        tta_scope=runtime_cfg["tta_scope"],
+        local_autofocus=runtime_cfg["local_autofocus"],
+        autofocus_mode=runtime_cfg["autofocus_mode"],
+        autofocus_block_px=runtime_cfg["autofocus_block_px"],
         gpu=torch.cuda.get_device_name(0) if use_cuda else "cpu",
         cpus=os.cpu_count(),
         zpeak_refine=bool(args.zpeak_refine),
@@ -573,7 +722,13 @@ def main(argv: list[str] | None = None) -> None:
         tick = time.perf_counter()
         opts = resolve_patch_options(p, args, runtime_cfg=runtime_cfg)
         shifts = opts["shifts"]
-        max_shift = math.ceil(max((abs(float(s)) for s in shifts), default=4.0))
+        tta_mode = opts["tta_mode"]
+        tta_scope = opts["tta_scope"]
+        tta_views = len(vr.resolve_tta_transforms(tta_mode))
+        local_af = opts["local_autofocus"]
+        af_shifts = opts["autofocus_shifts"]
+        all_shifts = list(shifts) + (list(af_shifts) if local_af != "off" else [])
+        max_shift = math.ceil(max((abs(float(s)) for s in all_shifts), default=4.0))
         pixel_um = opts["pixel_um"]
         dst_um = opts["target_pixel_um"] if opts["target_pixel_um"] is not None else pixel_um
         render_offsets, work_offsets = compute_render_offsets(
@@ -582,6 +737,7 @@ def main(argv: list[str] | None = None) -> None:
             target_pixel_um=opts["target_pixel_um"],
             zpeak_refine=opts["zpeak_refine"],
             zpeak_max_shift=opts["zpeak_max_shift"],
+            autofocus_shifts=(af_shifts if local_af != "off" else None),
         )
         window_px = round(vr.WINDOW_MM * 1000.0 / pixel_um)
 
@@ -639,6 +795,14 @@ def main(argv: list[str] | None = None) -> None:
             "ct_support": round(support, 4),
             "normal_consistency": consistency,
             "dual_polarity": {"mode": dual_mode, "active": dual_active},
+            "tta": {"mode": tta_mode, "scope": tta_scope, "views": tta_views},
+            "local_autofocus": {
+                "mode": local_af,
+                "autofocus_mode": opts["autofocus_mode"],
+                "block_px": opts["autofocus_block_px"],
+                "max_step": opts["autofocus_max_step"],
+                "shifts": af_shifts,
+            },
             "render_seconds": render_s,
             "route": "colab-gpu" if use_cuda else "cpu",
         }
@@ -708,6 +872,7 @@ def main(argv: list[str] | None = None) -> None:
         maps: dict[str, np.ndarray] = {}
         map_paths: dict[str, str] = {}
         map_sha256: dict[str, str] = {}
+        screen_tta: bool | str = tta_mode if (tta_mode != "off" and tta_scope == "all") else False
         for direction, label in (("forward", "forward"), ("reverse", "reversed")):
             res = _read_at_scale(
                 screen_stack_dst,
@@ -721,6 +886,7 @@ def main(argv: list[str] | None = None) -> None:
                 is_identity=is_scale_id,
                 device=device,
                 batch=args.batch,
+                tta=screen_tta,
             )
             maps[label] = res["probability"]
             fname = f"{name}_{label}_{primary_slug}_raw.tif"
@@ -879,6 +1045,7 @@ def main(argv: list[str] | None = None) -> None:
         dst_sweep_offsets = list(range(-(8 + max_shift), 8 + max_shift + 1))
         primary_depth = int(primary_model.get("depth", 17))
         opt_windows_meta: dict[str, Any] = {}
+        af_windows_meta: dict[str, Any] = {}
         passing_window_shifts: list[tuple[float, int | float, str]] = []
 
         for w in chosen:
@@ -929,6 +1096,7 @@ def main(argv: list[str] | None = None) -> None:
                         is_identity=crop_is_id,
                         device=device,
                         batch=args.batch,
+                        tta=screen_tta,
                     )["probability"]
                     pair_probs[key] = prob
                     for m, px in pixels.items():
@@ -989,8 +1157,33 @@ def main(argv: list[str] | None = None) -> None:
                 shift_tag = vr.format_shift_tag(best_shift)
                 pol_label = "forward" if winning_polarity == "fwd" else "reversed"
                 ctrl_label = "reversed" if winning_polarity == "fwd" else "forward"
-                prim_prob = best_pair[winning_polarity]
-                ctrl_prob = best_pair["rev" if winning_polarity == "fwd" else "fwd"]
+                opt_pair = best_pair
+                opt_tta_stats: dict[str, Any] | None = None
+                if tta_mode != "off" and tta_scope == "optimal":
+                    sub_best = vr.slice_stack_at_shift(
+                        crop_dst, dst_sweep_offsets, best_shift, model_depth=primary_depth
+                    )
+                    opt_pair = {}
+                    for direction, key in (("forward", "fwd"), ("reverse", "rev")):
+                        opt_pair[key] = _read_at_scale(
+                            sub_best,
+                            region_dst,
+                            region,
+                            primary_model,
+                            direction,
+                            workers,
+                            src_um=pixel_um,
+                            dst_um=dst_um,
+                            is_identity=crop_is_id,
+                            device=device,
+                            batch=args.batch,
+                            tta=tta_mode,
+                        )["probability"]
+                    opt_tta_stats = vr.window_polarity_stats(
+                        opt_pair["fwd"], opt_pair["rev"], prim_px, polarity=winning_polarity
+                    )
+                prim_prob = opt_pair[winning_polarity]
+                ctrl_prob = opt_pair["rev" if winning_polarity == "fwd" else "fwd"]
 
                 prim_crop = vr.extract_window_crop(
                     (np.clip(prim_prob, 0.0, 1.0) * 255.0).astype(np.uint8),
@@ -1008,8 +1201,9 @@ def main(argv: list[str] | None = None) -> None:
                     region_c0=c0,
                     window_px=window_px,
                 )
-                prim_fname = f"{label}_shift{shift_tag}_{pol_label}_{primary_slug}_raw.tif"
-                ctrl_fname = f"{label}_shift{shift_tag}_{ctrl_label}_{primary_slug}_raw.tif"
+                opt_tta_tag = f"_tta-{tta_mode}" if tta_mode != "off" else ""
+                prim_fname = f"{label}_shift{shift_tag}_{pol_label}_{primary_slug}{opt_tta_tag}_raw.tif"
+                ctrl_fname = f"{label}_shift{shift_tag}_{ctrl_label}_{primary_slug}{opt_tta_tag}_raw.tif"
                 prim_out = OUT / "maps" / "optimal_shift" / prim_fname
                 ctrl_out = OUT / "maps" / "optimal_shift" / ctrl_fname
                 tifffile.imwrite(prim_out, prim_crop, compression="zlib")
@@ -1020,6 +1214,8 @@ def main(argv: list[str] | None = None) -> None:
                     "polarity": winning_polarity,
                     "model": primary_label,
                     "model_sha256": primary_model.get("sha256"),
+                    "tta_mode": tta_mode,
+                    "tta_views": tta_views,
                     "primary_map_path": f"maps/optimal_shift/{prim_fname}",
                     "primary_map_sha256": vr.sha256_file(prim_out),
                     "control_map_path": f"maps/optimal_shift/{ctrl_fname}",
@@ -1030,7 +1226,139 @@ def main(argv: list[str] | None = None) -> None:
                     "window_px": window_px,
                     "is_window_crop": True,
                 }
+                if opt_tta_stats is not None:
+                    opt_map_meta["window_stats_tta"] = opt_tta_stats
                 opt_windows_meta[label] = opt_map_meta
+
+            autofocus_meta: dict[str, Any] | None = None
+            should_autofocus = local_af == "all" or (local_af == "pass" and bool(verdict.get("pass")))
+            if should_autofocus:
+                pol_label = "forward" if winning_polarity == "fwd" else "reversed"
+                ctrl_label = "reversed" if winning_polarity == "fwd" else "forward"
+                af_dir = "forward" if winning_polarity == "fwd" else "reverse"
+                af_tta: bool | str = tta_mode if tta_mode != "off" else False
+                af_res = vr.local_autofocus_read(
+                    crop_dst,
+                    region_dst,
+                    primary_model,
+                    af_dir,
+                    shifts=af_shifts,
+                    offsets=dst_sweep_offsets,
+                    mode=opts["autofocus_mode"],
+                    block_px=opts["autofocus_block_px"],
+                    max_block_step=opts["autofocus_max_step"],
+                    anchor_shift=best_shift,
+                    tta=af_tta,
+                    evaluate_control=True,
+                    src_um=pixel_um,
+                    dst_um=dst_um,
+                    mask_native=region,
+                    is_identity=crop_is_id,
+                    batch=args.batch,
+                    device=device,
+                    workers=workers,
+                    gpu_normalize=use_cuda,
+                    autocast_dtype=torch.float16 if use_cuda else None,
+                )
+                af_prim_crop = vr.extract_window_crop(
+                    af_res["uint8"],
+                    row=row,
+                    col=col,
+                    region_r0=r0,
+                    region_c0=c0,
+                    window_px=window_px,
+                )
+                af_ctrl_crop = (
+                    vr.extract_window_crop(
+                        af_res["control_uint8"],
+                        row=row,
+                        col=col,
+                        region_r0=r0,
+                        region_c0=c0,
+                        window_px=window_px,
+                    )
+                    if af_res["control_uint8"] is not None
+                    else None
+                )
+                af_shift_crop = vr.extract_window_crop(
+                    af_res["shift_full"],
+                    row=row,
+                    col=col,
+                    region_r0=r0,
+                    region_c0=c0,
+                    window_px=window_px,
+                    pad_value=float(af_res["anchor_shift"]),
+                )
+                af_ct_crop = vr.extract_window_crop(
+                    af_res["refocused_ct_center"],
+                    row=row,
+                    col=col,
+                    region_r0=r0,
+                    region_c0=c0,
+                    window_px=window_px,
+                )
+                af_eff_tta = tta_mode if opts["autofocus_mode"] == "surface_resample" else "off"
+                af_tta_tag = f"_tta-{af_eff_tta}" if af_eff_tta != "off" else ""
+                af_prim_fname = f"{label}_autofocus_{pol_label}_{primary_slug}{af_tta_tag}_raw.tif"
+                af_ctrl_fname = f"{label}_autofocus_{ctrl_label}_{primary_slug}{af_tta_tag}_raw.tif"
+                af_field_fname = f"{label}_autofocus_shift_field.tif"
+                af_ct_fname = f"{label}_autofocus_ct.png"
+                af_prim_out = OUT / "maps" / "autofocus" / af_prim_fname
+                af_ctrl_out = OUT / "maps" / "autofocus" / af_ctrl_fname
+                af_field_out = OUT / "maps" / "autofocus" / af_field_fname
+                af_ct_out = OUT / "maps" / "autofocus" / af_ct_fname
+                tifffile.imwrite(af_prim_out, af_prim_crop, compression="zlib")
+                if af_ctrl_crop is not None:
+                    tifffile.imwrite(af_ctrl_out, af_ctrl_crop, compression="zlib")
+                tifffile.imwrite(af_field_out, af_shift_crop.astype(np.float32), compression="zlib")
+                Image.fromarray(af_ct_crop, mode="L").save(af_ct_out)
+
+                if af_res["control_probability"] is not None:
+                    af_fwd_p = af_res["probability"] if winning_polarity == "fwd" else af_res["control_probability"]
+                    af_rev_p = af_res["control_probability"] if winning_polarity == "fwd" else af_res["probability"]
+                    af_stats = vr.window_polarity_stats(af_fwd_p, af_rev_p, prim_px, polarity=winning_polarity)
+                else:
+                    af_stats = vr.window_probability_stats(af_res["probability"], prim_px)
+
+                autofocus_meta = {
+                    "mode": af_res["mode"],
+                    "polarity": winning_polarity,
+                    "anchor_shift": af_res["anchor_shift"],
+                    "model": primary_label,
+                    "model_sha256": primary_model.get("sha256"),
+                    "tta_mode": af_eff_tta,
+                    "tta_views": int(af_res["tta_views"]),
+                    "primary_map_path": f"maps/autofocus/{af_prim_fname}",
+                    "primary_map_sha256": vr.sha256_file(af_prim_out),
+                    "control_map_path": f"maps/autofocus/{af_ctrl_fname}" if af_ctrl_crop is not None else None,
+                    "control_map_sha256": vr.sha256_file(af_ctrl_out) if af_ctrl_crop is not None else None,
+                    "shift_field_path": f"maps/autofocus/{af_field_fname}",
+                    "shift_field_sha256": vr.sha256_file(af_field_out),
+                    "refocused_ct_png": f"maps/autofocus/{af_ct_fname}",
+                    "guard": af_res["guard"],
+                    "params": af_res["params"],
+                    "in_bounds_fraction": af_res["in_bounds_fraction"],
+                    "per_shift_summary": af_res["per_shift_summary"],
+                    "window_stats_autofocus": af_stats,
+                    "crop_origin": [row, col],
+                    "window_px": window_px,
+                    "is_window_crop": True,
+                    "seconds": af_res["seconds"],
+                }
+                af_windows_meta[label] = autofocus_meta
+                note(
+                    stage="autofocus",
+                    window=label,
+                    polarity=winning_polarity,
+                    mode=af_res["mode"],
+                    tta_views=int(af_res["tta_views"]),
+                    guard_passed=bool(af_res["guard"].get("guard_passed")),
+                    shift_range=[af_res["guard"].get("shift_min_voxels"), af_res["guard"].get("shift_max_voxels")],
+                    share_prim_50=af_stats.get("share_primary@0.50") if isinstance(af_stats, dict) else None,
+                    ratio_50=af_stats.get("ratio@0.50") if isinstance(af_stats, dict) else None,
+                    seconds=af_res["seconds"],
+                )
+                del af_res
 
             if verdict.get("pass"):
                 passing_window_shifts.append((float(opt_info.get("best_share") or 0.0), best_shift, winning_polarity))
@@ -1042,6 +1370,7 @@ def main(argv: list[str] | None = None) -> None:
                 "scroll": p["scroll"],
                 "primary_model": primary_label,
                 "primary_model_sha256": primary_model.get("sha256"),
+                "tta_mode": tta_mode,
                 "row": row,
                 "col": col,
                 "ranked_at_margin": margin,
@@ -1066,6 +1395,8 @@ def main(argv: list[str] | None = None) -> None:
             }
             if opt_map_meta is not None:
                 g1_result["optimal_shift_map"] = opt_map_meta
+            if autofocus_meta is not None:
+                g1_result["autofocus"] = autofocus_meta
             (OUT / "gate1" / f"{label}.json").write_text(json.dumps(g1_result, indent=1), encoding="utf-8")
             note(
                 stage="gate1",
@@ -1096,6 +1427,7 @@ def main(argv: list[str] | None = None) -> None:
                 crop_is_id=crop_is_id,
                 device=device,
                 batch=args.batch,
+                tta=screen_tta,
             )
             primary_g2 = g2_checks[primary_gate2_name]
             g2_result: dict[str, Any] = {
@@ -1141,6 +1473,7 @@ def main(argv: list[str] | None = None) -> None:
                     crop_is_id=crop_is_id,
                     device=device,
                     batch=args.batch,
+                    tta=screen_tta,
                 )
 
             (OUT / "gate2" / f"{label}.json").write_text(json.dumps(g2_result, indent=1), encoding="utf-8")
@@ -1156,6 +1489,8 @@ def main(argv: list[str] | None = None) -> None:
 
         if opt_windows_meta:
             entry["optimal_shift_windows"] = opt_windows_meta
+        if af_windows_meta:
+            entry["autofocus_windows"] = af_windows_meta
 
         # Optional whole-patch optimal-shift render for patches passing Gate 1 at shift != 0
         if opts["render_patch_optimal_shift"] == "pass" and passing_window_shifts:
@@ -1175,6 +1510,8 @@ def main(argv: list[str] | None = None) -> None:
                     patch_rs["stack"], dst_sweep_offsets, patch_best_shift, model_depth=primary_depth
                 )
                 shift_tag = vr.format_shift_tag(patch_best_shift)
+                patch_tta: bool | str = tta_mode if tta_mode != "off" else False
+                patch_tta_tag = f"_tta-{tta_mode}" if tta_mode != "off" else ""
                 opt_patch_paths: dict[str, str] = {}
                 opt_patch_sha: dict[str, str] = {}
                 opt_patch_maps: dict[str, np.ndarray] = {}
@@ -1191,9 +1528,10 @@ def main(argv: list[str] | None = None) -> None:
                         is_identity=bool(patch_rs["meta"]["is_identity"]),
                         device=device,
                         batch=args.batch,
+                        tta=patch_tta,
                     )
                     opt_patch_maps[label] = res["probability"]
-                    fname = f"{name}_shift{shift_tag}_{label}_{primary_slug}_raw.tif"
+                    fname = f"{name}_shift{shift_tag}_{label}_{primary_slug}{patch_tta_tag}_raw.tif"
                     out_tif = OUT / "maps" / fname
                     tifffile.imwrite(out_tif, res["uint8"], compression="zlib")
                     opt_patch_paths[label] = f"maps/{fname}"
@@ -1204,7 +1542,7 @@ def main(argv: list[str] | None = None) -> None:
                     for k in ("forward", "reversed")
                 ]
                 gap_opt = np.full((small_opt[0].shape[0], 8), 255, dtype=np.uint8)
-                q4_opt = f"{name}_shift{shift_tag}_q4.png"
+                q4_opt = f"{name}_shift{shift_tag}{patch_tta_tag}_q4.png"
                 Image.fromarray(np.concatenate([small_opt[0], gap_opt, small_opt[1], gap_opt, small_opt[2]], axis=1)).save(
                     OUT / "maps" / q4_opt
                 )
@@ -1213,6 +1551,8 @@ def main(argv: list[str] | None = None) -> None:
                     "shift_tag": shift_tag,
                     "polarity": patch_pol,
                     "model": primary_label,
+                    "tta_mode": tta_mode,
+                    "tta_views": tta_views,
                     "map_paths": opt_patch_paths,
                     "map_sha256": opt_patch_sha,
                     "q4_preview": f"maps/{q4_opt}",

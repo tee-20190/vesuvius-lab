@@ -812,3 +812,178 @@ def test_job_pipeline_custom_primary_checkpoint_sha256_and_optimal_shift_maps(
     assert cm_cfg["primary_checkpoint_sha256"] == ckpt_sha
     assert cm_cfg["gate2_models"] == ["reader_v3", "argus_v3_ik_clean"]
 
+
+def test_job_pipeline_tta_and_local_autofocus_end_to_end_and_pipeline_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --tta + --local-autofocus pass end-to-end and zero-arg pipeline_config.json discovery."""
+    jp_mod = _load_script_module("scripts/colab_pipeline/job_pipeline.py", "job_pipeline_phase2_e2e")
+    job_dir = tmp_path / "jobp_af"
+    meshes_dir = job_dir / "meshes"
+    meshes_dir.mkdir(parents=True)
+
+    # Verify compute_render_offsets expands halo when autofocus_shifts exceed Gate-1 shifts
+    r_off, w_off = jp_mod.compute_render_offsets(
+        [-2, -1, 0, 1, 2],
+        pixel_um=9.362,
+        target_pixel_um=None,
+        zpeak_refine=False,
+        zpeak_max_shift=0,
+        autofocus_shifts=[-4.5, 0.0, 2.0],
+    )
+    assert min(w_off) <= -13 and max(w_off) >= 13
+    assert r_off == w_off
+
+    # Verify zero-arg pipeline_config.json discovery (Colab vm_launch.py pattern)
+    cfg_dir = tmp_path / "jobp_cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "pipeline_config.json").write_text(
+        json.dumps(
+            {
+                "tta_mode": "d4",
+                "tta_scope": "optimal",
+                "local_autofocus": "pass",
+                "autofocus_shifts": [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0],
+                "autofocus_block_px": 128,
+                "autofocus_max_step": 0.75,
+                "autofocus_mode": "surface_resample",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rcfg = jp_mod.resolve_runtime_config(jp_mod.parse_args(["--job-dir", str(cfg_dir)]), cfg_dir)
+    assert rcfg["tta_mode"] == "d4"
+    assert rcfg["tta_scope"] == "optimal"
+    assert rcfg["local_autofocus"] == "pass"
+    assert rcfg["autofocus_shifts"] == [-3, -2, -1, 0, 1, 2]
+    assert rcfg["autofocus_block_px"] == 128
+    assert rcfg["autofocus_max_step"] == 0.75
+    assert rcfg["autofocus_mode"] == "surface_resample"
+
+    # End-to-end mocked run with --primary-checkpoint + --tta + --local-autofocus pass
+    ckpt_path = tmp_path / "step500_af.pth"
+    ckpt_path.write_bytes(b"synthetic-step500-phase2")
+    ckpt_sha = vr.sha256_file(ckpt_path)
+
+    mesh = _flat_mesh(grid_h=16, grid_w=16, stride=10)
+    tifxyz.write_tifxyz(meshes_dir / "patch_warp", mesh)
+    umb = {"control_points": [{"x": 200.0, "y": 300.0, "z": 0.0}, {"x": 200.0, "y": 300.0, "z": 1000.0}]}
+    (meshes_dir / "umb_w.json").write_text(json.dumps(umb), encoding="utf-8")
+    (job_dir / "patches.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "patch_warp",
+                    "scroll": "PHerc0826",
+                    "umbilicus": "umb_w.json",
+                    "volume": "s3://fake/pherc0826/0",
+                    "pixel_um": 9.362,
+                    "shifts": [-2, -1, 0, 1],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_render(_mesh, _vol, _axis, *, offsets=None, **_kw):
+        off = list(range(-12, 13)) if offsets is None else list(offsets)
+        h, w = 160, 160
+        # Ridge varies gently from -1.5 (left) to -0.5 (right), centered near -1.0
+        z_map = np.broadcast_to(np.linspace(-1.5, -0.5, w, dtype=np.float32)[None, :], (h, w))
+        st = _synthetic_sheet_stack(h, w, off, z_map, noise_std=0.4, seed=17)
+        mask = np.ones((h, w), dtype=bool)
+        return st, mask, mask, 1
+
+    tta_seen: list[object] = []
+
+    def _fake_flat_read(stack, mask, model, direction, **kw):
+        tta_seen.append(kw.get("tta"))
+        center = stack[8].astype(np.float32)
+        if direction == "forward":
+            prob = np.clip((center - 115.0) / 35.0, 0.05, 0.90).astype(np.float32)
+        else:
+            prob = np.full(mask.shape, 0.06, dtype=np.float32)
+        prob *= mask
+        tta_v = len(vr.resolve_tta_transforms(kw.get("tta", False)))
+        return {"probability": prob, "uint8": (prob * 255.0).astype(np.uint8), "tta_views": tta_v}
+
+    monkeypatch.setattr(jp_mod.cs, "open_s3_volume", lambda *_a, **_kw: object())
+    monkeypatch.setattr(jp_mod.vr, "render_surface_stack", _fake_render)
+    monkeypatch.setattr(jp_mod.vr, "resolve_checkpoint", lambda name, **_kw: (tmp_path / f"{name}.pth", "c" * 64))
+    monkeypatch.setattr(
+        jp_mod.vr,
+        "load_flat_model",
+        lambda path, sha=None, **_kw: {"sha256": sha or ckpt_sha, "model": Path(path).stem, "depth": 17, "container": "ema_model"},
+    )
+    monkeypatch.setattr(jp_mod.vr, "flat_read", _fake_flat_read)
+    monkeypatch.setattr(jp_mod.vr, "PRIMARY_MARGIN_PX", 16)
+    monkeypatch.setattr(jp_mod.vr, "SECONDARY_MARGIN_PX", 8)
+    monkeypatch.setattr(jp_mod.vr, "READ_MARGIN_PX", 8)
+    monkeypatch.setattr(jp_mod.vr, "WINDOW_MM", 0.6)
+    monkeypatch.setattr(jp_mod.vr, "LATTICE_PX", 32)
+    monkeypatch.setattr(jp_mod, "MARGINS", (16, 8))
+    monkeypatch.setitem(__import__("sys").modules, "torch", type("FakeTorch", (), {"float16": None})())
+
+    jp_mod.main(
+        [
+            "--job-dir",
+            str(job_dir),
+            "--primary-checkpoint",
+            str(ckpt_path),
+            "--primary-checkpoint-sha256",
+            ckpt_sha,
+            "--primary-label",
+            "step500",
+            "--tta",
+            "--local-autofocus",
+            "pass",
+            "--autofocus-shifts",
+            "-2.0,-1.5,-1.0,-0.5,0.0,0.5",
+            "--autofocus-block-px",
+            "32",
+            "--render-patch-optimal-shift",
+            "pass",
+            "--device",
+            "cpu",
+        ]
+    )
+
+    out_dir = job_dir / "out"
+    assert (out_dir / "DONE").is_file()
+    results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    entry = results["patch_warp"]
+    assert entry["tta"] == {"mode": "d4", "scope": "optimal", "views": 8}
+    assert entry["local_autofocus"]["mode"] == "pass"
+    assert "autofocus_windows" in entry and len(entry["autofocus_windows"]) >= 1
+    assert entry["optimal_shift_patch_map"]["tta_mode"] == "d4"
+    assert entry["optimal_shift_patch_map"]["tta_views"] == 8
+
+    # Both non-TTA screening calls (None) and 8-way TTA optimal/autofocus calls ("d4") must have occurred
+    assert None in tta_seen and "d4" in tta_seen
+
+    gs = json.loads((out_dir / "gates_summary.json").read_text(encoding="utf-8"))
+    row0 = gs["rows"][0]
+    assert row0["tta_mode"] == "d4"
+    assert row0["optimal_shift_map"]["tta_views"] == 8
+    assert "_tta-d4_raw.tif" in row0["optimal_shift_map"]["primary_map_path"]
+    assert (out_dir / row0["optimal_shift_map"]["primary_map_path"]).is_file()
+
+    af = row0["autofocus"]
+    assert af["mode"] == "surface_resample"
+    assert af["tta_mode"] == "d4" and af["tta_views"] == 8
+    assert af["guard"]["guard_passed"] is True
+    assert af["is_window_crop"] is True
+    af_prim = out_dir / af["primary_map_path"]
+    af_ctrl = out_dir / af["control_map_path"]
+    af_field = out_dir / af["shift_field_path"]
+    af_ct = out_dir / af["refocused_ct_png"]
+    assert af_prim.is_file() and vr.sha256_file(af_prim) == af["primary_map_sha256"]
+    assert af_ctrl.is_file() and vr.sha256_file(af_ctrl) == af["control_map_sha256"]
+    assert af_field.is_file() and vr.sha256_file(af_field) == af["shift_field_sha256"]
+    assert af_ct.is_file()
+    import tifffile
+
+    field_arr = tifffile.imread(af_field)
+    assert field_arr.dtype == np.float32
+    assert field_arr.shape == (af["window_px"], af["window_px"])
+

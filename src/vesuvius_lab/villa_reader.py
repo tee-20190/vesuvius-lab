@@ -1984,6 +1984,8 @@ def build_gates_summary(
             "primary_model",
             "primary_model_sha256",
             "optimal_shift_map",
+            "autofocus",
+            "tta_mode",
             "window_stats_shift0",
             "window_stats_best_shift",
         ):
@@ -2372,6 +2374,396 @@ def normalize_robust_torch(x):
     return torch.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+# ------------------------------------------------------------------------------------------
+# 8-way Dihedral (D4) Test-Time Augmentation & Sub-Voxel Local Depth Autofocus
+# ------------------------------------------------------------------------------------------
+
+D4_TRANSFORMS: tuple[tuple[int, bool], ...] = (
+    (0, False),
+    (1, False),
+    (2, False),
+    (3, False),
+    (0, True),
+    (1, True),
+    (2, True),
+    (3, True),
+)
+
+TTA_MODES: dict[str, tuple[tuple[int, bool], ...]] = {
+    "off": ((0, False),),
+    "flip2": ((0, False), (0, True)),
+    "rot4": ((0, False), (1, False), (2, False), (3, False)),
+    "d4": D4_TRANSFORMS,
+}
+
+DEFAULT_AUTOFOCUS_SHIFTS: tuple[float, ...] = (
+    -3.0,
+    -2.5,
+    -2.0,
+    -1.5,
+    -1.0,
+    -0.5,
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+)
+
+
+def resolve_tta_transforms(tta: bool | str = False) -> tuple[tuple[int, bool], ...]:
+    """Resolve a TTA flag/mode into exact ``(k_rot90, flip_h)`` dihedral group transforms."""
+    if isinstance(tta, bool):
+        return TTA_MODES["d4"] if tta else TTA_MODES["off"]
+    key = str(tta).strip().lower()
+    aliases = {
+        "": "off",
+        "none": "off",
+        "false": "off",
+        "0": "off",
+        "1": "off",
+        "off": "off",
+        "2": "flip2",
+        "flip2": "flip2",
+        "4": "rot4",
+        "rot4": "rot4",
+        "8": "d4",
+        "on": "d4",
+        "true": "d4",
+        "d4": "d4",
+    }
+    if key not in aliases:
+        raise ValueError(f"Unsupported tta mode {tta!r}; expected one of off, flip2, rot4, d4")
+    return TTA_MODES[aliases[key]]
+
+
+def apply_d4_transform_np(arr: np.ndarray, k_rot: int, flip_h: bool) -> np.ndarray:
+    """Apply dihedral symmetry ``(k_rot, flip_h)`` on spatial axes ``(-2, -1)`` (depth axis invariant)."""
+    out = np.rot90(arr, k=int(k_rot) % 4, axes=(-2, -1)) if (int(k_rot) % 4) else arr
+    if flip_h:
+        out = np.flip(out, axis=-1)
+    return out
+
+
+def invert_d4_transform_np(arr: np.ndarray, k_rot: int, flip_h: bool) -> np.ndarray:
+    """Exact inverse of :func:`apply_d4_transform_np` on spatial axes ``(-2, -1)``."""
+    out = np.flip(arr, axis=-1) if flip_h else arr
+    k_inv = (-int(k_rot)) % 4
+    if k_inv:
+        out = np.rot90(out, k=k_inv, axes=(-2, -1))
+    return out
+
+
+def _apply_d4_transform_torch(x, k_rot: int, flip_h: bool):
+    import torch
+
+    out = torch.rot90(x, k=int(k_rot) % 4, dims=(-2, -1)) if (int(k_rot) % 4) else x
+    if flip_h:
+        out = torch.flip(out, dims=(-1,))
+    return out
+
+
+def _invert_d4_transform_torch(y, k_rot: int, flip_h: bool):
+    import torch
+
+    out = torch.flip(y, dims=(-1,)) if flip_h else y
+    k_inv = (-int(k_rot)) % 4
+    if k_inv:
+        out = torch.rot90(out, k=k_inv, dims=(-2, -1))
+    return out
+
+
+def _coarse_block_focus_energies(
+    prob_stack: np.ndarray,
+    valid: np.ndarray,
+    *,
+    block_px: int,
+    prob_floor: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-block mean soft-ink focus energy ``[Bh, Bw, K]`` and valid support ``[Bh, Bw]``."""
+    k_count, height, width = prob_stack.shape
+    bp = max(1, int(block_px))
+    bh = (height + bp - 1) // bp
+    bw = (width + bp - 1) // bp
+    energies = np.zeros((bh, bw, k_count), dtype=np.float32)
+    support = np.zeros((bh, bw), dtype=np.float32)
+    pad_w = bw * bp - width
+    floor_f = float(prob_floor)
+
+    for bi in range(bh):
+        r0 = bi * bp
+        r1 = min(height, r0 + bp)
+        rows_n = r1 - r0
+        v_strip = np.asarray(valid[r0:r1], dtype=bool)
+        if pad_w:
+            v_strip = np.pad(v_strip, ((0, 0), (0, pad_w)), constant_values=False)
+        v_blocks = v_strip.reshape(rows_n, bw, bp)
+        counts = v_blocks.sum(axis=(0, 2), dtype=np.int64)
+        col_widths = np.full(bw, bp, dtype=np.int64)
+        if pad_w:
+            col_widths[-1] = width - (bw - 1) * bp
+        support[bi] = (counts / np.maximum(rows_n * col_widths, 1)).astype(np.float32)
+        if not counts.any():
+            continue
+        v_f32 = v_blocks.astype(np.float32)
+        denom = np.maximum(counts.astype(np.float32), 1.0)
+        for k in range(k_count):
+            p_strip = np.maximum(np.asarray(prob_stack[k, r0:r1], dtype=np.float32) - floor_f, 0.0)
+            if pad_w:
+                p_strip = np.pad(p_strip, ((0, 0), (0, pad_w)), constant_values=0.0)
+            p_blocks = p_strip.reshape(rows_n, bw, bp)
+            sums = (p_blocks * v_f32).sum(axis=(0, 2))
+            energies[bi, :, k] = np.where(counts > 0, sums / denom, 0.0)
+    return energies, support
+
+
+def solve_local_focus_shift_field(
+    prob_stack: np.ndarray,
+    valid: np.ndarray,
+    shifts: list[float] | tuple[float, ...],
+    *,
+    block_px: int = 256,
+    min_block_support: float = 0.25,
+    prob_floor: float = 0.20,
+    smooth_lambda: float = 0.08,
+    anchor_lambda: float = 0.04,
+    max_block_step: float = 1.0,
+    jump_penalty: float = 8.0,
+    gaussian_sigma_blocks: float = 0.55,
+    bp_iterations: int = 24,
+    anchor_shift: float | None = None,
+) -> dict[str, Any]:
+    """Solve a smooth, Lipschitz-bounded, anti-hallucination sub-voxel local focus shift field.
+
+    Uses soft-ink energy ``relu(prob - prob_floor)`` aggregated over coarse spatial blocks,
+    confidence-gated so blank papyrus blocks cleanly default to ``anchor_shift`` (zero noise
+    inflation), regularized via 2D damped min-sum BP + parabolic sub-step refinement + normalized
+    Gaussian smoothing + red-black Lipschitz projection + bilinear upsampling (zero tile seams).
+    """
+    if prob_stack.ndim != 3:
+        raise ValueError(f"prob_stack must be 3D [K, H, W], got {prob_stack.shape}")
+    k_count, height, width = prob_stack.shape
+    if valid.shape != (height, width):
+        raise ValueError(f"valid {valid.shape} vs prob_stack {prob_stack.shape}")
+    if len(shifts) != k_count or k_count == 0:
+        raise ValueError(f"shifts length {len(shifts)} incompatible with prob_stack depth {k_count}")
+
+    order = np.argsort(np.asarray(shifts, dtype=np.float64))
+    s_arr = np.asarray(shifts, dtype=np.float64)[order]
+    p_ord = prob_stack[order] if not np.array_equal(order, np.arange(k_count)) else prob_stack
+    s_min, s_max = float(s_arr[0]), float(s_arr[-1])
+    bp = max(1, int(block_px))
+    bh = (height + bp - 1) // bp
+    bw = (width + bp - 1) // bp
+
+    params = {
+        "shifts": [_canonical_shift_value(float(v)) for v in s_arr],
+        "block_px": bp,
+        "min_block_support": float(min_block_support),
+        "prob_floor": float(prob_floor),
+        "smooth_lambda": float(smooth_lambda),
+        "anchor_lambda": float(anchor_lambda),
+        "max_block_step": float(max_block_step),
+        "jump_penalty": float(jump_penalty),
+        "gaussian_sigma_blocks": float(gaussian_sigma_blocks),
+        "bp_iterations": int(bp_iterations),
+    }
+
+    v_mask = np.asarray(valid, dtype=bool)
+    if k_count == 1 or not v_mask.any():
+        val0 = float(s_arr[0]) if anchor_shift is None else float(np.clip(anchor_shift, s_min, s_max))
+        sc = np.full((bh, bw), val0, dtype=np.float32)
+        sf = np.full((height, width), val0, dtype=np.float32)
+        return {
+            "shift_coarse": sc,
+            "shift_full": sf,
+            "block_support": np.zeros((bh, bw), dtype=np.float32),
+            "block_confidence": np.zeros((bh, bw), dtype=np.float32),
+            "anchor_shift": _canonical_shift_value(val0),
+            "params": params,
+            "guard": {
+                "valid_blocks": 0,
+                "active_focus_blocks": 0,
+                "total_blocks": bh * bw,
+                "shift_min_voxels": round(val0, 4),
+                "shift_max_voxels": round(val0, 4),
+                "shift_mean_voxels": round(val0, 4),
+                "shift_std_voxels": 0.0,
+                "max_neighbor_step_voxels": 0.0,
+                "p99_neighbor_step_voxels": 0.0,
+                "post_guard_jump_edges": 0,
+                "guard_passed": True,
+            },
+        }
+
+    energies, support = _coarse_block_focus_energies(p_ord, v_mask, block_px=bp, prob_floor=prob_floor)
+    active = support >= float(min_block_support)
+    # Global anchor shift: shift maximizing total valid soft-ink energy (ties broken toward 0)
+    if anchor_shift is None:
+        w_sup = np.where(active, support, 0.0)
+        tot_w = float(w_sup.sum())
+        if tot_w > 0.0:
+            global_e = (energies * w_sup[:, :, None]).sum(axis=(0, 1)) / tot_w
+            best_g = max(range(k_count), key=lambda i: (float(global_e[i]), -abs(float(s_arr[i]))))
+            eff_anchor = float(s_arr[best_g])
+        else:
+            eff_anchor = float(s_arr[int(np.argmin(np.abs(s_arr)))])
+    else:
+        eff_anchor = float(np.clip(anchor_shift, s_min, s_max))
+
+    e_f64 = energies.astype(np.float64, copy=False)
+    e_min = e_f64.min(axis=-1)
+    e_max = e_f64.max(axis=-1)
+    e_rng = e_max - e_min
+    # Anti-noise-inflation gate: blank blocks (e_max ~ 0) get conf=0 and stay smoothly at eff_anchor
+    conf = np.where(
+        active,
+        np.clip(e_max / 0.04, 0.0, 1.0) * np.clip(e_rng / 0.005, 0.0, 1.0) * support,
+        0.0,
+    )
+    norm_e = (e_f64 - e_min[:, :, None]) / np.maximum(e_rng[:, :, None], 1e-4)
+    span = max(s_max - s_min, 1.0)
+    anchor_term = float(anchor_lambda) * ((s_arr - eff_anchor) / span) ** 2
+    unary = -conf[:, :, None] * norm_e + np.where(active, 1.0, 0.25)[:, :, None] * anchor_term[None, None, :]
+
+    delta_mat = np.abs(s_arr[:, None] - s_arr[None, :])
+    over = np.maximum(0.0, delta_mat - float(max_block_step))
+    pairwise = float(smooth_lambda) * (delta_mat**2) + float(jump_penalty) * (over**2)
+
+    msg_up = np.zeros((bh, bw, k_count), dtype=np.float64)
+    msg_down = np.zeros((bh, bw, k_count), dtype=np.float64)
+    msg_left = np.zeros((bh, bw, k_count), dtype=np.float64)
+    msg_right = np.zeros((bh, bw, k_count), dtype=np.float64)
+    if bh > 1 or bw > 1:
+        for _ in range(max(1, int(bp_iterations))):
+            if bh > 1:
+                src = unary[:-1] + msg_down[:-1] + msg_left[:-1] + msg_right[:-1]
+                nxt = (src[:, :, :, None] + pairwise[None, None, :, :]).min(axis=2)
+                nxt -= nxt.min(axis=-1, keepdims=True)
+                msg_down[1:] = 0.5 * msg_down[1:] + 0.5 * nxt
+                src = unary[1:] + msg_up[1:] + msg_left[1:] + msg_right[1:]
+                nxt = (src[:, :, :, None] + pairwise[None, None, :, :]).min(axis=2)
+                nxt -= nxt.min(axis=-1, keepdims=True)
+                msg_up[:-1] = 0.5 * msg_up[:-1] + 0.5 * nxt
+            if bw > 1:
+                src = unary[:, :-1] + msg_up[:, :-1] + msg_down[:, :-1] + msg_right[:, :-1]
+                nxt = (src[:, :, :, None] + pairwise[None, None, :, :]).min(axis=2)
+                nxt -= nxt.min(axis=-1, keepdims=True)
+                msg_right[:, 1:] = 0.5 * msg_right[:, 1:] + 0.5 * nxt
+                src = unary[:, 1:] + msg_up[:, 1:] + msg_down[:, 1:] + msg_left[:, 1:]
+                nxt = (src[:, :, :, None] + pairwise[None, None, :, :]).min(axis=2)
+                nxt -= nxt.min(axis=-1, keepdims=True)
+                msg_left[:, :-1] = 0.5 * msg_left[:, :-1] + 0.5 * nxt
+
+    belief = unary + msg_up + msg_down + msg_left + msg_right
+    best_k = np.argmin(belief, axis=-1)
+    chosen_s = s_arr[best_k]
+
+    # Parabolic sub-step refinement for interior local maxima with confident focus signal
+    sub = np.zeros((bh, bw), dtype=np.float64)
+    interior_k = active & (conf > 0.1) & (best_k > 0) & (best_k < k_count - 1)
+    if interior_k.any():
+        ir, ic = np.nonzero(interior_k)
+        ik = best_k[ir, ic]
+        ym = e_f64[ir, ic, ik - 1]
+        y0 = e_f64[ir, ic, ik]
+        yp = e_f64[ir, ic, ik + 1]
+        step_lo = s_arr[ik] - s_arr[ik - 1]
+        step_hi = s_arr[ik + 1] - s_arr[ik]
+        step_avg = 0.5 * (step_lo + step_hi)
+        denom = ym - 2.0 * y0 + yp
+        is_peak = (y0 >= ym) & (y0 >= yp) & (denom < -1e-9)
+        frac_sub = np.where(is_peak, 0.5 * (ym - yp) / np.where(is_peak, denom, -1.0), 0.0)
+        sub[ir, ic] = np.clip(frac_sub, -0.5, 0.5) * step_avg
+
+    raw_field = np.clip(chosen_s + sub, s_min, s_max)
+    raw_field = np.where(active, raw_field, eff_anchor)
+
+    # Confidence-weighted normalized Gaussian smoothing (blank blocks stay pinned near eff_anchor)
+    if float(gaussian_sigma_blocks) > 0.0 and (bh > 1 or bw > 1):
+        w_field = np.where(active, 0.15 + 0.85 * conf, 0.05)
+        num = ndimage.gaussian_filter(raw_field * w_field, sigma=float(gaussian_sigma_blocks), mode="nearest")
+        den = ndimage.gaussian_filter(w_field, sigma=float(gaussian_sigma_blocks), mode="nearest")
+        smooth_field = np.divide(num, den, out=np.full_like(num, eff_anchor), where=den > 1e-6)
+    else:
+        smooth_field = raw_field
+
+    # Hard Lipschitz projection centered on [s_min, s_max] midpoint (handles asymmetric bounds cleanly)
+    mid = 0.5 * (s_min + s_max)
+    half_span = 0.5 * (s_max - s_min)
+    guarded_rel = _project_lipschitz_2d(
+        smooth_field - mid, active, max_step=float(max_block_step), max_abs=half_span
+    )
+    guarded = np.clip(guarded_rel + mid, s_min, s_max)
+    shift_coarse = guarded.astype(np.float32)
+    shift_full = np.clip(_upsample_block_field(shift_coarse, (height, width), block_px=bp), s_min, s_max)
+
+    step_stats = _neighbor_step_stats(guarded, active, max_step=float(max_block_step))
+    act_vals = guarded[active]
+    guard_passed = bool(
+        step_stats["jump_edges"] == 0
+        and step_stats["max_step"] <= float(max_block_step) + 1e-3
+        and (not act_vals.size or (float(act_vals.min()) >= s_min - 1e-3 and float(act_vals.max()) <= s_max + 1e-3))
+    )
+    guard = {
+        "valid_blocks": int(active.sum()),
+        "active_focus_blocks": int((active & (conf > 0.1)).sum()),
+        "total_blocks": int(bh * bw),
+        "shift_min_voxels": round(float(act_vals.min()), 4) if act_vals.size else round(eff_anchor, 4),
+        "shift_max_voxels": round(float(act_vals.max()), 4) if act_vals.size else round(eff_anchor, 4),
+        "shift_mean_voxels": round(float(act_vals.mean()), 4) if act_vals.size else round(eff_anchor, 4),
+        "shift_std_voxels": round(float(act_vals.std()), 4) if act_vals.size else 0.0,
+        "max_neighbor_step_voxels": round(step_stats["max_step"], 4),
+        "p99_neighbor_step_voxels": round(step_stats["p99_step"], 4),
+        "post_guard_jump_edges": int(step_stats["jump_edges"]),
+        "guard_passed": guard_passed,
+    }
+    return {
+        "shift_coarse": shift_coarse,
+        "shift_full": shift_full,
+        "block_support": support,
+        "block_confidence": conf.astype(np.float32),
+        "anchor_shift": _canonical_shift_value(eff_anchor),
+        "params": params,
+        "guard": guard,
+    }
+
+
+def interpolate_prob_stack_at_shift_field(
+    prob_stack: np.ndarray,
+    shifts: list[float] | tuple[float, ...],
+    shift_full: np.ndarray,
+    *,
+    band_rows: int = BAND_ROWS,
+) -> np.ndarray:
+    """Smoothly linearly interpolate ``prob_stack[K, H, W]`` along ``shifts`` at pixel-wise ``shift_full``."""
+    k_count, height, width = prob_stack.shape
+    if shift_full.shape != (height, width):
+        raise ValueError(f"shift_full {shift_full.shape} vs prob_stack {prob_stack.shape}")
+    order = np.argsort(np.asarray(shifts, dtype=np.float64))
+    s_arr = np.asarray(shifts, dtype=np.float64)[order]
+    p_ord = prob_stack[order] if not np.array_equal(order, np.arange(k_count)) else prob_stack
+    if k_count == 1:
+        return np.asarray(p_ord[0], dtype=np.float32).copy()
+
+    out = np.zeros((height, width), dtype=np.float32)
+    s_lo, s_hi = float(s_arr[0]), float(s_arr[-1])
+    for r0 in range(0, height, max(1, int(band_rows))):
+        r1 = min(height, r0 + max(1, int(band_rows)))
+        sf = np.clip(np.asarray(shift_full[r0:r1], dtype=np.float64), s_lo, s_hi)
+        idx_hi = np.clip(np.searchsorted(s_arr, sf, side="right"), 1, k_count - 1)
+        idx_lo = idx_hi - 1
+        s0 = s_arr[idx_lo]
+        s1 = s_arr[idx_hi]
+        frac = np.divide(sf - s0, s1 - s0, out=np.zeros_like(sf), where=(s1 - s0) > 1e-9).astype(np.float32)
+        rr = np.arange(r1 - r0)[:, None]
+        cc = np.arange(width)[None, :]
+        strip = np.asarray(p_ord[:, r0:r1, :], dtype=np.float32)
+        val = strip[idx_lo, rr, cc] * (1.0 - frac) + strip[idx_hi, rr, cc] * frac
+        out[r0:r1] = np.clip(val, 0.0, 1.0)
+    return out
+
+
 def flat_read(
     stack: np.ndarray,
     mask: np.ndarray,
@@ -2386,10 +2778,12 @@ def flat_read(
     workers: int = 0,
     gpu_normalize: bool = False,
     autocast_dtype: Any = None,
+    tta: bool | str = False,
 ) -> dict[str, Any]:
-    """Run ``villa@b29f310`` flat tiled inference on CPU or CUDA GPU."""
+    """Run ``villa@b29f310`` flat tiled inference on CPU or CUDA GPU (optional 8-way D4 TTA)."""
     import torch
 
+    tta_transforms = resolve_tta_transforms(tta)
     model, patch = reader["model"], int(reader["patch"])
     depth, height, width = stack.shape
     if mask.shape != (height, width):
@@ -2420,6 +2814,7 @@ def flat_read(
     tick = time.perf_counter()
     run = skipped = 0
     pending: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
+    is_identity_tta = len(tta_transforms) == 1 and tta_transforms[0] == (0, False)
 
     def flush() -> None:
         nonlocal run
@@ -2437,14 +2832,30 @@ def flat_read(
             else nullcontext()
         )
         with torch.inference_mode(), amp:
-            logits = model(images).float()
-            if not torch.isfinite(logits).all():
-                raise RuntimeError("non-finite logits")
-            probs = logits.sigmoid_()
-            if probs.shape[-2:] != images.shape[-2:]:
-                probs = torch.nn.functional.interpolate(
-                    probs, size=images.shape[-2:], mode="bilinear", align_corners=False
-                )
+            if is_identity_tta:
+                logits = model(images).float()
+                if not torch.isfinite(logits).all():
+                    raise RuntimeError("non-finite logits")
+                probs = logits.sigmoid_()
+                if probs.shape[-2:] != images.shape[-2:]:
+                    probs = torch.nn.functional.interpolate(
+                        probs, size=images.shape[-2:], mode="bilinear", align_corners=False
+                    )
+            else:
+                probs_acc = None
+                for k_rot, flip_h in tta_transforms:
+                    aug = _apply_d4_transform_torch(images, k_rot, flip_h)
+                    logits = model(aug).float()
+                    if not torch.isfinite(logits).all():
+                        raise RuntimeError("non-finite logits")
+                    p_view = logits.sigmoid_()
+                    if p_view.shape[-2:] != aug.shape[-2:]:
+                        p_view = torch.nn.functional.interpolate(
+                            p_view, size=aug.shape[-2:], mode="bilinear", align_corners=False
+                        )
+                    p_view = _invert_d4_transform_torch(p_view, k_rot, flip_h)
+                    probs_acc = p_view if probs_acc is None else (probs_acc + p_view)
+                probs = probs_acc / float(len(tta_transforms))
         probs_np = probs.cpu().numpy()[:, 0]
         for prob, (y0, x0, vh, vw) in zip(probs_np, (b for _, b in pending), strict=True):
             w = weight[:vh, :vw] * mask_f32[y0 : y0 + vh, x0 : x0 + vw]
@@ -2511,6 +2922,7 @@ def flat_read(
         "patches_run": run,
         "patches_skipped_empty": skipped,
         "stride": stride,
+        "tta_views": len(tta_transforms),
         "seconds": round(time.perf_counter() - tick, 1),
     }
 
@@ -2535,25 +2947,25 @@ def read_stack_at_shift(
     workers: int = 0,
     gpu_normalize: bool = False,
     autocast_dtype: Any = None,
+    tta: bool | str = False,
 ) -> dict[str, Any]:
-    """Run ``flat_read`` at an integer or sub-voxel normal shift with optional scale back-projection."""
+    """Run ``flat_read`` at an integer or sub-voxel normal shift with optional TTA & scale back-projection."""
     model_depth = int(reader.get("depth", 17))
     sub = slice_stack_at_shift(stack, offsets, shift, model_depth=model_depth)
     eff_input_mask = mask if input_mask is None else input_mask
-    res = flat_read(
-        sub,
-        mask,
-        reader,
-        direction,
-        batch=batch,
-        log_every=log_every,
-        label=label,
-        input_mask=eff_input_mask,
-        device=device,
-        workers=workers,
-        gpu_normalize=gpu_normalize,
-        autocast_dtype=autocast_dtype,
-    )
+    flat_kw: dict[str, Any] = {
+        "batch": batch,
+        "log_every": log_every,
+        "label": label,
+        "input_mask": eff_input_mask,
+        "device": device,
+        "workers": workers,
+        "gpu_normalize": gpu_normalize,
+        "autocast_dtype": autocast_dtype,
+    }
+    if tta is not False and str(tta).strip().lower() != "off":
+        flat_kw["tta"] = tta
+    res = flat_read(sub, mask, reader, direction, **flat_kw)
     if not is_identity:
         if mask_native is None:
             raise ValueError("mask_native is required when is_identity=False")
@@ -2573,12 +2985,223 @@ def read_stack_at_shift(
     return res
 
 
+def _resample_float_field_to_source(
+    field_dst: np.ndarray,
+    src_shape: tuple[int, int],
+    *,
+    src_um: float,
+    dst_um: float,
+    is_identity: bool,
+) -> np.ndarray:
+    arr = np.asarray(field_dst, dtype=np.float32)
+    h_src, w_src = int(src_shape[0]), int(src_shape[1])
+    if is_identity and arr.shape == (h_src, w_src):
+        return arr.copy()
+    h_dst, w_dst = arr.shape
+    r_dst, c_dst = map_pixel_src_to_dst(
+        np.arange(h_src, dtype=np.float64),
+        np.arange(w_src, dtype=np.float64),
+        src_um,
+        dst_um,
+    )
+    r_dst = np.clip(r_dst, 0.0, max(h_dst - 1, 0))
+    c_dst = np.clip(c_dst, 0.0, max(w_dst - 1, 0))
+    r0 = np.floor(r_dst).astype(np.int64)
+    c0 = np.floor(c_dst).astype(np.int64)
+    r1 = np.minimum(r0 + 1, h_dst - 1)
+    c1 = np.minimum(c0 + 1, w_dst - 1)
+    fr = (r_dst - r0).astype(np.float32)[:, None]
+    fc = (c_dst - c0).astype(np.float32)[None, :]
+    interp_c = arr[:, c0] * (1.0 - fc) + arr[:, c1] * fc
+    return (interp_c[r0, :] * (1.0 - fr) + interp_c[r1, :] * fr).astype(np.float32)
+
+
+def local_autofocus_read(
+    stack: np.ndarray,
+    mask: np.ndarray,
+    reader: dict[str, Any],
+    direction: str,
+    *,
+    shifts: list[float] | tuple[float, ...] = DEFAULT_AUTOFOCUS_SHIFTS,
+    offsets: list[int] | None = None,
+    mode: str = "surface_resample",
+    block_px: int = 256,
+    prob_floor: float = 0.20,
+    smooth_lambda: float = 0.08,
+    anchor_lambda: float = 0.04,
+    max_block_step: float = 1.0,
+    gaussian_sigma_blocks: float = 0.55,
+    anchor_shift: float | None = None,
+    tta: bool | str = False,
+    evaluate_control: bool = True,
+    src_um: float = 9.362,
+    dst_um: float = 9.362,
+    mask_native: np.ndarray | None = None,
+    is_identity: bool = True,
+    batch: int = 2,
+    device: str = "cpu",
+    workers: int = 0,
+    gpu_normalize: bool = False,
+    autocast_dtype: Any = None,
+) -> dict[str, Any]:
+    """Two-stage sub-voxel local depth autofocus with optional 8-way D4 TTA on the refocused surface.
+
+    Stage 1 sweeps ``shifts`` (e.g. ``-3.0..+2.0`` in ``0.5 vx`` steps, non-TTA) and solves a
+    smooth, Lipschitz-bounded, confidence-gated continuous shift field ``shift_full[H, W]``.
+    Stage 2 resamples the CT stack along ``target_offsets + shift_full`` (zero tile seams!) and
+    runs a single inference pass (with optional 8-way D4 TTA) on the genuinely refocused CT
+    surface (plus optional matched opposite-polarity control on the exact same refocused surface).
+    """
+    if mode not in ("surface_resample", "prob_blend"):
+        raise ValueError(f"mode must be 'surface_resample' or 'prob_blend', got {mode!r}")
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+
+    tick = time.perf_counter()
+    in_off = _default_offsets(stack.shape[0]) if offsets is None else [int(v) for v in offsets]
+    model_depth = int(reader.get("depth", 17))
+    half = model_depth // 2
+    target_offs = list(range(-half, -half + model_depth))
+    shifts_sorted = sorted({_canonical_shift_value(float(s)) for s in shifts})
+    tta_transforms = resolve_tta_transforms(tta)
+    opp_direction = "reverse" if direction == "forward" else "forward"
+
+    # Stage 1: fast non-TTA sweep across sub-voxel shifts in working (dst) coordinates
+    prob_list: list[np.ndarray] = []
+    per_shift_summary: list[dict[str, Any]] = []
+    m_bool = np.asarray(mask, dtype=bool)
+    for sh in shifts_sorted:
+        sub = slice_stack_at_shift(stack, in_off, sh, model_depth=model_depth)
+        out = flat_read(
+            sub,
+            mask,
+            reader,
+            direction,
+            batch=batch,
+            log_every=0,
+            input_mask=mask,
+            device=device,
+            workers=workers,
+            gpu_normalize=gpu_normalize,
+            autocast_dtype=autocast_dtype,
+        )
+        p_dst = out["probability"]
+        prob_list.append(p_dst)
+        if m_bool.any():
+            vals = p_dst[m_bool]
+            per_shift_summary.append(
+                {
+                    "shift": sh,
+                    "share_ge_0p35": round(float((vals >= 0.35).mean()), 6),
+                    "share_ge_0p50": round(float((vals >= DEFAULT_THRESHOLD).mean()), 6),
+                    "mean": round(float(vals.mean()), 6),
+                    "max": round(float(vals.max()), 6),
+                }
+            )
+        else:
+            per_shift_summary.append({"shift": sh, "share_ge_0p35": None, "share_ge_0p50": None, "mean": None, "max": None})
+
+    prob_stack = np.stack(prob_list, axis=0)
+    field_res = solve_local_focus_shift_field(
+        prob_stack,
+        m_bool,
+        shifts_sorted,
+        block_px=block_px,
+        prob_floor=prob_floor,
+        smooth_lambda=smooth_lambda,
+        anchor_lambda=anchor_lambda,
+        max_block_step=max_block_step,
+        gaussian_sigma_blocks=gaussian_sigma_blocks,
+        anchor_shift=anchor_shift,
+    )
+    shift_full_dst = field_res["shift_full"]
+
+    # Stage 2: resample CT smoothly along shift_full_dst and read with optional TTA (or direct prob_blend)
+    refocused_stack, in_bounds = _resample_stack_along_z_offsets(
+        stack, in_off, target_offs, dz_full=shift_full_dst
+    )
+    refocused_ct_dst = refocused_stack[half]
+
+    flat_kw: dict[str, Any] = {
+        "batch": batch,
+        "log_every": 0,
+        "input_mask": mask,
+        "device": device,
+        "workers": workers,
+        "gpu_normalize": gpu_normalize,
+        "autocast_dtype": autocast_dtype,
+    }
+    if len(tta_transforms) > 1:
+        flat_kw["tta"] = tta
+
+    if mode == "surface_resample":
+        final_res = flat_read(refocused_stack, mask, reader, direction, **flat_kw)
+        prob_dst = final_res["probability"]
+        eff_tta_views = int(final_res.get("tta_views", len(tta_transforms)))
+    else:
+        prob_dst = interpolate_prob_stack_at_shift_field(prob_stack, shifts_sorted, shift_full_dst)
+        prob_dst *= m_bool
+        eff_tta_views = 1
+
+    ctrl_prob_dst: np.ndarray | None = None
+    if evaluate_control:
+        ctrl_kw = flat_kw if mode == "surface_resample" else {k: v for k, v in flat_kw.items() if k != "tta"}
+        ctrl_res = flat_read(refocused_stack, mask, reader, opp_direction, **ctrl_kw)
+        ctrl_prob_dst = ctrl_res["probability"]
+
+    # Map back to native source grid when src_um != dst_um
+    if is_identity:
+        prob_native = prob_dst
+        ctrl_native = ctrl_prob_dst
+        shift_full_native = shift_full_dst
+        ct_native = refocused_ct_dst
+    else:
+        if mask_native is None:
+            raise ValueError("mask_native is required when is_identity=False")
+        prob_native = resample_map_to_source(
+            prob_dst, mask_native.shape, src_um=src_um, dst_um=dst_um, src_mask=mask_native
+        )
+        ctrl_native = (
+            resample_map_to_source(
+                ctrl_prob_dst, mask_native.shape, src_um=src_um, dst_um=dst_um, src_mask=mask_native
+            )
+            if ctrl_prob_dst is not None
+            else None
+        )
+        shift_full_native = _resample_float_field_to_source(
+            shift_full_dst, mask_native.shape, src_um=src_um, dst_um=dst_um, is_identity=False
+        )
+        ct_f32 = _resample_float_field_to_source(
+            refocused_ct_dst.astype(np.float32), mask_native.shape, src_um=src_um, dst_um=dst_um, is_identity=False
+        )
+        ct_native = np.rint(np.clip(ct_f32, 0.0, 255.0)).astype(np.uint8)
+
+    return {
+        "probability": prob_native,
+        "uint8": (np.clip(prob_native, 0.0, 1.0) * 255.0).astype(np.uint8),
+        "control_probability": ctrl_native,
+        "control_uint8": (np.clip(ctrl_native, 0.0, 1.0) * 255.0).astype(np.uint8) if ctrl_native is not None else None,
+        "refocused_ct_center": ct_native,
+        "shift_coarse": field_res["shift_coarse"],
+        "shift_full": shift_full_native,
+        "anchor_shift": field_res["anchor_shift"],
+        "guard": field_res["guard"],
+        "params": field_res["params"],
+        "in_bounds_fraction": round(float(in_bounds[m_bool].mean()), 6) if m_bool.any() else 1.0,
+        "per_shift_summary": per_shift_summary,
+        "mode": mode,
+        "direction": direction,
+        "tta_views": eff_tta_views,
+        "seconds": round(time.perf_counter() - tick, 1),
+    }
+
+
 def sweep_window_focus(
     crop_stack: np.ndarray,
     region_mask: np.ndarray,
     reader: dict[str, Any],
     *,
-    shifts: list[int | float] | tuple[int | float, ...] = (-3, -2, -1, 0, 1),
+    shifts: list[float] | tuple[float, ...] = (-3, -2, -1, 0, 1),
     offsets: list[int] | None = None,
     pixels_by_margin: dict[int, np.ndarray] | None = None,
     primary_margin: int = PRIMARY_MARGIN_PX,
@@ -2593,6 +3216,7 @@ def sweep_window_focus(
     workers: int = 0,
     gpu_normalize: bool = False,
     autocast_dtype: Any = None,
+    tta: bool | str = False,
     keep_all_maps: bool = False,
 ) -> dict[str, Any]:
     """Sweep integer or sub-voxel normal shifts on a window crop and retain optimal-shift maps.
@@ -2634,6 +3258,7 @@ def sweep_window_focus(
                 workers=workers,
                 gpu_normalize=gpu_normalize,
                 autocast_dtype=autocast_dtype,
+                tta=tta,
             )
             prob = out["probability"]
             pair_probs[key] = prob

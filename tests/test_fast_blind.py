@@ -324,3 +324,143 @@ def test_wave_panels_routes_optimal_shift_window_crops_and_preserves_mesh_coords
     cand0 = next(p for p in panels_s0 if p.category == "candidate_forward")
     assert cand0.map_path == maps / "m813_reversed_step500_raw.tif"
     assert cand0.shift == 0 and cand0.map_is_window_crop is False
+
+
+def test_wave_panels_prefer_autofocus_routes_autofocus_maps_and_preserves_coords(tmp_path: Path) -> None:
+    mod = _load_fast_blind_script()
+    pipe_out = tmp_path / "pipe_af"
+    maps = pipe_out / "maps"
+    opt_dir = maps / "optimal_shift"
+    af_dir = maps / "autofocus"
+    opt_dir.mkdir(parents=True)
+    af_dir.mkdir(parents=True)
+
+    # Shift=0 full patch = 40; optimal-shift crop = 140; autofocus crop = 225 (control = 18)
+    tifffile.imwrite(maps / "m826_forward_step500_raw.tif", np.full((768, 768), 40, dtype=np.uint8))
+    tifffile.imwrite(maps / "m826_reversed_step500_raw.tif", np.full((768, 768), 20, dtype=np.uint8))
+    tifffile.imwrite(maps / "m_blank_forward_step500_raw.tif", np.full((768, 768), 12, dtype=np.uint8))
+    tifffile.imwrite(maps / "m_blank_reversed_step500_raw.tif", np.full((768, 768), 12, dtype=np.uint8))
+
+    opt_prim = opt_dir / "m826_r0_c512_shift-1_forward_step500_tta-d4_raw.tif"
+    opt_ctrl = opt_dir / "m826_r0_c512_shift-1_reversed_step500_tta-d4_raw.tif"
+    tifffile.imwrite(opt_prim, np.full((128, 128), 140, dtype=np.uint8))
+    tifffile.imwrite(opt_ctrl, np.full((128, 128), 22, dtype=np.uint8))
+
+    af_prim = af_dir / "m826_r0_c512_autofocus_forward_step500_tta-d4_raw.tif"
+    af_ctrl = af_dir / "m826_r0_c512_autofocus_reversed_step500_tta-d4_raw.tif"
+    tifffile.imwrite(af_prim, np.full((128, 128), 225, dtype=np.uint8))
+    tifffile.imwrite(af_ctrl, np.full((128, 128), 18, dtype=np.uint8))
+
+    pos_fwd = tmp_path / "pos_fwd.tif"
+    pos_rev = tmp_path / "pos_rev.tif"
+    tifffile.imwrite(pos_fwd, np.full((3000, 3000), 190, dtype=np.uint8))
+    tifffile.imwrite(pos_rev, np.full((3000, 3000), 10, dtype=np.uint8))
+
+    (pipe_out / "results.json").write_text(
+        json.dumps(
+            {
+                "m826": {
+                    "scroll": "PHerc0826",
+                    "primary_model": "step500",
+                    "map_paths": {
+                        "forward": "maps/m826_forward_step500_raw.tif",
+                        "reversed": "maps/m826_reversed_step500_raw.tif",
+                    },
+                    "statistics": {"window_px": 128},
+                },
+                "m_blank": {
+                    "scroll": "PHerc0358",
+                    "primary_model": "step500",
+                    "map_paths": {
+                        "forward": "maps/m_blank_forward_step500_raw.tif",
+                        "reversed": "maps/m_blank_reversed_step500_raw.tif",
+                    },
+                    "statistics": {"window_px": 128},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pipe_out / "gates_summary.json").write_text(
+        json.dumps(
+            {
+                "windows": 1,
+                "gate1_pass": 1,
+                "gate2_pass": 1,
+                "rows": [
+                    {
+                        "label": "m826_r0_c512",
+                        "margin": 384,
+                        "polarity": "fwd",
+                        "best_shift": -1,
+                        "primary_model": "step500",
+                        "optimal_shift_map": {
+                            "best_shift": -1,
+                            "polarity": "fwd",
+                            "model": "step500",
+                            "primary_map_path": "maps/optimal_shift/m826_r0_c512_shift-1_forward_step500_tta-d4_raw.tif",
+                            "control_map_path": "maps/optimal_shift/m826_r0_c512_shift-1_reversed_step500_tta-d4_raw.tif",
+                            "crop_origin": [0, 512],
+                            "window_px": 128,
+                            "is_window_crop": True,
+                        },
+                        "autofocus": {
+                            "anchor_shift": -1,
+                            "polarity": "fwd",
+                            "model": "step500",
+                            "primary_map_path": "maps/autofocus/m826_r0_c512_autofocus_forward_step500_tta-d4_raw.tif",
+                            "control_map_path": "maps/autofocus/m826_r0_c512_autofocus_reversed_step500_tta-d4_raw.tif",
+                            "crop_origin": [0, 512],
+                            "window_px": 128,
+                            "is_window_crop": True,
+                        },
+                        "gate1": {"pass": True, "polarity": "fwd", "forward_peak_shift": -1, "forward_peak_share": 0.06, "reversed_max_share": 0.01},
+                        "gate2": {"mesh": "m826", "scroll": "PHerc0826", "row": 0, "col": 512, "polarity": "fwd", "ratio": 5.5, "pass": True},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # With prefer_autofocus=True -> routes to autofocus map (225) and matched autofocus control (18)
+    panels_af = mod._wave_panels_from_pipelines(
+        [pipe_out],
+        tmp_path,
+        prefer_optimal_shift=True,
+        prefer_autofocus=True,
+        positive_anchor_fwd=pos_fwd,
+        positive_anchor_rev=pos_rev,
+    )
+    cand_af = next(p for p in panels_af if p.category == "candidate_forward")
+    ctrl_af = next(p for p in panels_af if p.source_id == "m826_r0_c512__reversed")
+    assert cand_af.map_path == af_prim and ctrl_af.map_path == af_ctrl
+    assert (cand_af.row, cand_af.col) == (0, 512)
+    assert cand_af.map_is_window_crop is True
+    assert "[autofocus anchor=-1]" in cand_af.note
+
+    rep = fb.build_fast_blind_pack(
+        "af_pack",
+        panels_af,
+        readers_root=tmp_path / "readers",
+        key_dir=tmp_path / "keys",
+        scale=1.0,
+        seed=99,
+    )
+    key = json.loads(Path(rep["key_path"]).read_text(encoding="utf-8"))
+    slot_map = key["readers"]["reader_a"]["panels"]
+    cand_pid, cand_meta = next((pid, m) for pid, m in slot_map.items() if m["source_id"] == "m826_r0_c512")
+    assert cand_meta["row"] == 0 and cand_meta["col"] == 512
+    assert cand_meta["source_map_sha256"] == hashlib.sha256(af_prim.read_bytes()).hexdigest()
+    arr = np.asarray(Image.open(Path(rep["reader_dirs"]["reader_a"]) / "panels" / f"{cand_pid}.png"))
+    assert arr.shape == (128, 128) and int(arr.mean()) == 225
+
+    # Default (prefer_autofocus=False) remains backward-compatible and selects optimal-shift map (140)
+    panels_opt = mod._wave_panels_from_pipelines(
+        [pipe_out],
+        tmp_path,
+        positive_anchor_fwd=pos_fwd,
+        positive_anchor_rev=pos_rev,
+    )
+    cand_opt = next(p for p in panels_opt if p.category == "candidate_forward")
+    assert cand_opt.map_path == opt_prim

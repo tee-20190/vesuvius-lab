@@ -235,3 +235,208 @@ def test_select_inference_weights_prefers_ema_and_sha256_file(tmp_path: Path) ->
     f.write_bytes(b"vesuvius-sha-check")
     import hashlib
     assert vr.sha256_file(f) == hashlib.sha256(b"vesuvius-sha-check").hexdigest()
+
+
+def test_d4_tta_transforms_group_and_exact_invertibility() -> None:
+    assert len(vr.resolve_tta_transforms(False)) == 1
+    assert len(vr.resolve_tta_transforms("off")) == 1
+    assert len(vr.resolve_tta_transforms("flip2")) == 2
+    assert len(vr.resolve_tta_transforms("rot4")) == 4
+    assert len(vr.resolve_tta_transforms(True)) == 8
+    assert len(vr.resolve_tta_transforms("d4")) == 8
+    with pytest.raises(ValueError, match="Unsupported tta mode"):
+        vr.resolve_tta_transforms("bogus")
+
+    # Asymmetric 3D [Z, H, W] array with distinct depth slices and unique spatial entries
+    arr3 = np.arange(3 * 6 * 6, dtype=np.float32).reshape(3, 6, 6)
+    seen: list[bytes] = []
+    for k_rot, flip_h in vr.D4_TRANSFORMS:
+        fwd = vr.apply_d4_transform_np(arr3, k_rot, flip_h)
+        inv = vr.invert_d4_transform_np(fwd, k_rot, flip_h)
+        assert np.array_equal(inv, arr3)
+        # Depth axis must remain strictly invariant (slice means unchanged)
+        assert np.allclose(fwd.mean(axis=(1, 2)), arr3.mean(axis=(1, 2)))
+        seen.append(np.ascontiguousarray(fwd).tobytes())
+    # All 8 D4 views must be distinct on an asymmetric square
+    assert len(set(seen)) == 8
+
+
+def test_flat_read_8way_d4_tta_equivariance_and_legacy_parity() -> None:
+    torch = pytest.importorskip("torch")
+
+    class _AsymmetricDetector(torch.nn.Module):
+        """Directional 2D conv over center slice: strongly non-equivariant without TTA."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            # Asymmetric kernel sensitive to horizontal + vertical gradient direction
+            k = torch.tensor(
+                [[[[-0.6, 0.2, 0.9], [-0.4, 0.5, 0.7], [-0.2, -0.3, 0.1]]]],
+                dtype=torch.float32,
+            )
+            self.register_buffer("kernel", k)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # x: [B, 1, D, H, W]
+            center = x[:, :, x.shape[2] // 2, :, :]
+            return torch.nn.functional.conv2d(center, self.kernel, padding=1)
+
+    rng = np.random.default_rng(123)
+    stack = rng.integers(40, 220, size=(5, 16, 16), dtype=np.uint8)
+    mask = np.ones((16, 16), dtype=bool)
+    reader = {"model": _AsymmetricDetector().eval(), "depth": 5, "patch": 16}
+
+    res_false = vr.flat_read(stack, mask, reader, "forward", tta=False)
+    res_off = vr.flat_read(stack, mask, reader, "forward", tta="off")
+    assert res_false["tta_views"] == 1 and res_off["tta_views"] == 1
+    assert np.array_equal(res_false["probability"], res_off["probability"])
+    assert np.array_equal(res_false["uint8"], res_off["uint8"])
+
+    res_d4 = vr.flat_read(stack, mask, reader, "forward", tta="d4")
+    assert res_d4["tta_views"] == 8
+    # D4-averaged probability differs from single asymmetric view
+    assert float(np.abs(res_d4["probability"] - res_false["probability"]).max()) > 0.02
+
+    # Exact D4 equivariance: transforming input by any (k_rot, flip_h) yields transformed D4 output!
+    for k_rot, flip_h in ((1, False), (2, True), (3, True)):
+        st_aug = np.ascontiguousarray(vr.apply_d4_transform_np(stack, k_rot, flip_h))
+        res_aug = vr.flat_read(st_aug, mask, reader, "forward", tta="d4")
+        restored = vr.invert_d4_transform_np(res_aug["probability"], k_rot, flip_h)
+        assert float(np.abs(restored - res_d4["probability"]).max()) < 1e-5
+
+
+def test_solve_local_focus_shift_field_warped_sheet_and_blank_anti_hallucination() -> None:
+    shifts = vr.DEFAULT_AUTOFOCUS_SHIFTS
+    h, w = 64, 128
+    valid = np.ones((h, w), dtype=bool)
+
+    # 1. Smoothly warped sheet: true peak shift ramps linearly from -2.5 (left) to +1.5 (right)
+    true_shift = np.broadcast_to(np.linspace(-2.5, 1.5, w, dtype=np.float32)[None, :], (h, w))
+    prob_stack = np.stack(
+        [
+            (0.15 + 0.72 * np.exp(-0.5 * ((float(s) - true_shift) / 0.75) ** 2)).astype(np.float32)
+            for s in shifts
+        ],
+        axis=0,
+    )
+    solved = vr.solve_local_focus_shift_field(
+        prob_stack,
+        valid,
+        shifts,
+        block_px=16,
+        max_block_step=1.0,
+        anchor_shift=-0.5,
+    )
+    assert solved["guard"]["guard_passed"] is True
+    assert solved["guard"]["post_guard_jump_edges"] == 0
+    assert solved["guard"]["max_neighbor_step_voxels"] <= 1.0 + 1e-3
+    assert solved["guard"]["active_focus_blocks"] == (h // 16) * (w // 16)
+    sf = solved["shift_full"]
+    assert sf.shape == (h, w)
+    assert float(sf[:, :16].mean()) < -1.8
+    assert float(sf[:, -16:].mean()) > 0.8
+    assert float(np.abs(sf - true_shift).mean()) < 0.35
+    # Interpolated probability at solved field must outperform every single global shift
+    blended = vr.interpolate_prob_stack_at_shift_field(prob_stack, shifts, sf)
+    best_global_mean = max(float(prob_stack[i].mean()) for i in range(len(shifts)))
+    assert float(blended.mean()) > best_global_mean + 0.12
+
+    # 2. Blank papyrus anti-hallucination check: low probabilities (< prob_floor=0.20) stay pinned at anchor
+    rng = np.random.default_rng(7)
+    blank_stack = rng.uniform(0.05, 0.19, size=(len(shifts), h, w)).astype(np.float32)
+    blank_res = vr.solve_local_focus_shift_field(
+        blank_stack,
+        valid,
+        shifts,
+        block_px=16,
+        anchor_shift=-1.0,
+    )
+    assert blank_res["guard"]["guard_passed"] is True
+    assert blank_res["guard"]["active_focus_blocks"] == 0
+    assert float(np.abs(blank_res["shift_full"] - (-1.0)).max()) < 1e-4
+
+
+def test_local_autofocus_read_surface_resample_and_prob_blend_beats_global_shift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offsets = list(range(-12, 13))
+    h, w = 64, 128
+    # Synthetic smoothly warped papyrus sheet: true focus depth ramps from -2.5 (left) to +1.5 (right)
+    true_z = np.broadcast_to(np.linspace(-2.5, 1.5, w, dtype=np.float32)[None, :], (h, w))
+    z_grid = np.asarray(offsets, dtype=np.float32)[:, None, None]
+    stack = np.rint(np.clip(80.0 + 130.0 * np.exp(-0.5 * ((z_grid - true_z[None, :, :]) / 0.8) ** 2), 0, 255)).astype(
+        np.uint8
+    )
+    mask = np.ones((h, w), dtype=bool)
+    shifts = (-3.0, -2.5, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0)
+
+    recorded_calls: list[tuple[str, object]] = []
+
+    def _mock_flat_read(sub, m, reader, direction, **kw):
+        recorded_calls.append((direction, kw.get("tta")))
+        # Center layer (index 8) bright (~210) iff pixel is in focus at local true_z!
+        center = sub[8].astype(np.float32)
+        if direction == "forward":
+            prob = np.clip((center - 110.0) / 115.0, 0.05, 0.92).astype(np.float32)
+        else:
+            prob = np.full(m.shape, 0.06, dtype=np.float32)
+        prob *= m
+        tta_v = len(vr.resolve_tta_transforms(kw.get("tta", False)))
+        return {
+            "probability": prob,
+            "uint8": (prob * 255.0).astype(np.uint8),
+            "tta_views": tta_v,
+        }
+
+    monkeypatch.setattr(vr, "flat_read", _mock_flat_read)
+
+    res = vr.local_autofocus_read(
+        stack,
+        mask,
+        {"depth": 17, "model": None},
+        "forward",
+        shifts=shifts,
+        offsets=offsets,
+        mode="surface_resample",
+        block_px=16,
+        max_block_step=1.0,
+        anchor_shift=0.0,
+        tta="d4",
+        evaluate_control=True,
+    )
+    assert res["mode"] == "surface_resample"
+    assert res["tta_views"] == 8
+    assert res["guard"]["guard_passed"] is True
+    assert res["in_bounds_fraction"] == 1.0
+    assert res["control_probability"] is not None
+    assert res["refocused_ct_center"].shape == (h, w)
+    # Stage 1 (11 sweeps) ran non-TTA; Stage 2 primary + reverse control both ran with tta="d4"
+    assert len(recorded_calls) == len(shifts) + 2
+    assert all(t is None for _, t in recorded_calls[: len(shifts)])
+    assert recorded_calls[-2] == ("forward", "d4")
+    assert recorded_calls[-1] == ("reverse", "d4")
+
+    # Autofocus share@0.50 must beat EVERY single global shift (each global shift focuses only ~45% of the ramp!)
+    best_global_50 = max(float(s["share_ge_0p50"]) for s in res["per_shift_summary"])
+    af_share_50 = float((res["probability"] >= 0.50).mean())
+    assert best_global_50 <= 0.55
+    assert af_share_50 >= 0.85
+
+    # Also verify prob_blend mode keeps matched control at non-TTA (apples-to-apples)
+    recorded_calls.clear()
+    res_blend = vr.local_autofocus_read(
+        stack,
+        mask,
+        {"depth": 17, "model": None},
+        "forward",
+        shifts=shifts,
+        offsets=offsets,
+        mode="prob_blend",
+        block_px=16,
+        max_block_step=1.0,
+        tta="d4",
+        evaluate_control=True,
+    )
+    assert res_blend["tta_views"] == 1
+    assert recorded_calls[-1] == ("reverse", None)
+    assert float((res_blend["probability"] >= 0.50).mean()) >= 0.80
