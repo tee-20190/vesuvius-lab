@@ -764,3 +764,20 @@ def test_parity_script_rejects_nan_min_free_and_builds_synthetic_batch(
     batch = parity_mod.make_synthetic_input_batch(17, 64, seed=0, batch_size=2)
     assert batch.shape == (2, 1, 17, 64, 64)
     assert "torch" not in sys.modules
+
+
+def test_colab_driver_times_out_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    driver_path = REPO_ROOT / "scripts" / "colab_pipeline" / "colab_driver.py"
+    spec = importlib.util.spec_from_file_location("colab_driver", driver_path)
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(driver.subprocess, "run", fake_run)
+    with pytest.raises(SystemExit) as exc:
+        driver.run_colab(["sessions"], timeout=0.5)
+    assert exc.value.code == 124

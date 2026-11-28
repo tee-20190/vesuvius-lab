@@ -55,6 +55,7 @@ def test_build_and_score_fast_blind_pack_end_to_end(tmp_path: Path) -> None:
     for slot, family in (("reader_a", "claude"), ("reader_b", "codex")):
         rdir = Path(report["reader_dirs"][slot])
         assert (rdir / "README.txt").is_file() and (rdir / "PROMPT.txt").is_file()
+        assert "histogram" in (rdir / "PROMPT.txt").read_text(encoding="utf-8")
         tpl = json.loads((rdir / "verdict_template.json").read_text(encoding="utf-8"))
         tpl["reader_id"] = f"{family}-01"
         tpl["model_family"] = family
