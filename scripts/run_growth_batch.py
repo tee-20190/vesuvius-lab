@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from vesuvius_lab import ct_quality as cq
 from vesuvius_lab import storage
 from vesuvius_lab import surface_growth as sg
 
@@ -126,6 +127,172 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_rank_scrolls(args: argparse.Namespace) -> int:
+    data_root = storage.load_storage_config().data_root
+    cache_root = args.cache_root or _default_cache_root()
+    out_dir = args.out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    scrolls = list(args.scrolls) if args.scrolls else sorted(sg.ELIGIBLE_VOLUME_SPECS)
+    print(f"[rank-scrolls] Scanning {len(scrolls)} eligible scrolls + PHerc0846B anchor (workers={args.workers})...", flush=True)
+    anchor_scan = cq.scan_scroll_ct_quality(
+        cq.AWARDED_ANCHOR_SPEC.scroll,
+        cache_root=cache_root,
+        include_m7=True,
+        max_workers=args.workers,
+        allow_calibration_anchor=True,
+    )
+    print(
+        f"  [anchor] PHerc0846B: ct_laminar={anchor_scan['summary']['mean_ct_laminar_score']:.1f} "
+        f"seed_q={anchor_scan['summary']['mean_seed_quality_score']:.1f} "
+        f"clean={100*anchor_scan['summary']['clean_seed_slab_share']:.0f}%",
+        flush=True,
+    )
+
+    scans: list[dict] = []
+    for sc in scrolls:
+        res = cq.scan_scroll_ct_quality(sc, cache_root=cache_root, include_m7=True, max_workers=args.workers)
+        scans.append(res)
+        s = res["summary"]
+        print(
+            f"  {sc:<12} ({res['pixel_um']:.3f} um): rank={s['composite_rank_score']:5.1f} "
+            f"seed_q={s['mean_seed_quality_score']:5.1f}/{s['p75_seed_quality_score']:5.1f} "
+            f"ct={s['mean_ct_laminar_score']:5.1f} crush={s['mean_crush_level']:4.1f} "
+            f"clean={100*s['clean_seed_slab_share']:3.0f}% est_cm2={s['est_clean_sheet_cm2']:6.0f}",
+            flush=True,
+        )
+
+    scans.sort(key=lambda r: -float(r["summary"]["composite_rank_score"]))
+    selected_top = cq.select_top_scrolls_dual_scale(
+        scans, total_top=args.top_n, min_per_voxel_size=args.min_per_scale
+    )
+
+    prior_records = cq.collect_existing_patch_metrics(data_root)
+    calibration = cq.calibrate_scorer_against_patches(
+        prior_records, cache_root=cache_root, max_workers=args.workers
+    )
+    report = {
+        "study": args.study_id,
+        "anchor_scan": anchor_scan,
+        "ranked_scrolls": scans,
+        "selected_top_scrolls": selected_top,
+        "calibration": calibration,
+    }
+    json_path = out_dir / "scroll_laminar_ranking.json"
+    md_path = out_dir / "scroll_laminar_ranking.md"
+    json_path.write_text(json.dumps(report, indent=1), encoding="utf-8")
+    md_path.write_text(cq.format_ranking_markdown(report), encoding="utf-8")
+    print(f"Wrote {json_path} and {md_path}")
+    print("Top selected:", [f"{r['scroll']} ({r['pixel_um']} um)" for r in selected_top])
+    return 0
+
+
+def _cmd_plan_ct_guided(args: argparse.Namespace) -> int:
+    data_root = storage.load_storage_config().data_root
+    cache_root = args.cache_root or _default_cache_root()
+    out_dir = args.out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest: list[dict] = []
+    for scroll in args.scrolls:
+        prior_map = sg.discover_prior_patches(data_root, scroll=scroll)
+        res = sg.pick_ct_guided_seeds(
+            scroll,
+            cache_root=cache_root,
+            prior_patches=prior_map,
+            target_area_cm2=args.target_area_cm2,
+            generations=args.generations,
+            max_seeds=args.max_seeds,
+            min_seed_quality=args.min_seed_quality,
+            prior_clearance_voxels=args.prior_clearance_voxels,
+            max_workers=args.workers,
+        )
+        sc_dir = out_dir / scroll
+        sc_dir.mkdir(parents=True, exist_ok=True)
+        (sc_dir / "seeds.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+
+        master_proto = sg.build_growth_protocol(
+            f"{args.study_id}-{scroll.lower()}",
+            res["seeds"],
+            generations=args.generations,
+            rng_seed=args.rng_seed,
+            standing=(
+                f"Exploratory CT-guided high-density clean-sheet growth on {scroll} "
+                f"(target {args.target_area_cm2:.0f} cm^2; 3D KD-tree deduplicated against "
+                f"{res['prior_patches_checked']} prior patches; drift-resistant VC3D params)."
+            ),
+            use_drift_resistant_params=not args.legacy_params,
+            seed_params=res["seed_params"],
+            max_parallel=args.max_parallel,
+        )
+        master_path = sc_dir / "protocol.json"
+        master_path.write_text(json.dumps(master_proto, indent=1), encoding="utf-8")
+
+        chunk_paths: list[str] = []
+        if args.chunk_size > 0 and len(res["seeds"]) > args.chunk_size:
+            chunks_dir = sc_dir / "waves"
+            chunks_dir.mkdir(parents=True, exist_ok=True)
+            seed_items = list(res["seeds"].items())
+            for w_idx in range(0, len(seed_items), args.chunk_size):
+                wave_num = w_idx // args.chunk_size + 1
+                sub_seeds = dict(seed_items[w_idx : w_idx + args.chunk_size])
+                sub_params = {k: res["seed_params"][k] for k in sub_seeds if k in res["seed_params"]}
+                sub_proto = sg.build_growth_protocol(
+                    f"{args.study_id}-{scroll.lower()}-wave{wave_num}",
+                    sub_seeds,
+                    generations=args.generations,
+                    rng_seed=args.rng_seed,
+                    standing=master_proto["standing"],
+                    use_drift_resistant_params=not args.legacy_params,
+                    seed_params=sub_params,
+                    max_parallel=min(args.max_parallel, len(sub_seeds)),
+                )
+                wp = chunks_dir / f"wave{wave_num}_protocol.json"
+                wp.write_text(json.dumps(sub_proto, indent=1), encoding="utf-8")
+                chunk_paths.append(str(wp))
+
+        entry = {
+            "scroll": scroll,
+            "volume_id": res["volume_id"],
+            "pixel_um": res["pixel_um"],
+            "seeds": len(res["seeds"]),
+            "expected_area_cm2": res["expected_total_area_cm2"],
+            "prior_patches_checked": res["prior_patches_checked"],
+            "rejected_prior_overlap": res["rejected_prior_overlap"],
+            "master_protocol": str(master_path),
+            "wave_protocols": chunk_paths,
+        }
+        manifest.append(entry)
+        print(
+            f"[plan-ct-guided] {scroll}: {len(res['seeds'])} seeds -> ~{res['expected_total_area_cm2']:.1f} cm^2 "
+            f"(prior dedup: {res['prior_patches_checked']} patches / {res['rejected_prior_overlap']} rejected) -> {master_path}",
+            flush=True,
+        )
+
+    (out_dir / "plans_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return 0
+
+
+def _cmd_qc_patches(args: argparse.Namespace) -> int:
+    rows: dict[str, dict] = {}
+    passed = 0
+    for pdir in sorted(p for p in args.patch_root.iterdir() if p.is_dir() and (p / "x.tif").is_file()):
+        scroll = next((sc for sc in sg.ELIGIBLE_VOLUME_SPECS if pdir.name.startswith(sc)), args.scroll)
+        vox = sg.ELIGIBLE_VOLUME_SPECS[scroll].pixel_um if scroll in sg.ELIGIBLE_VOLUME_SPECS else args.pixel_um
+        qc = sg.assess_patch_geometry(pdir, pixel_um=vox)
+        rows[pdir.name] = {"scroll": scroll, "pixel_um": vox, **qc}
+        passed += int(qc["qc_pass"])
+        status = "PASS" if qc["qc_pass"] else f"FAIL ({', '.join(qc['qc_reasons'])})"
+        print(
+            f"  {pdir.name:<34} area={qc['area_cm2']:5.2f} ar={qc['area_ratio']:.3f} "
+            f"stp90={qc['step_p90']:5.2f} bend={qc['bend_deg_med']:4.1f}/{qc['bend_deg_p90']:4.1f} -> {status}"
+        )
+    print(f"Geometric QC: {passed}/{len(rows)} patches passed")
+    if args.out is not None:
+        args.out.write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -166,6 +333,40 @@ def main(argv: list[str] | None = None) -> int:
     p_sum.add_argument("patch_root", type=Path)
     p_sum.add_argument("protocol", type=Path)
     p_sum.set_defaults(func=_cmd_summarize)
+
+    p_rs = sub.add_parser("rank-scrolls", help="Scan CT laminar-sheet quality across all 17 eligible scrolls + calibrate against PHerc0846B & prior patches.")
+    p_rs.add_argument("--study-id", default="ct-scout-laminar-ranking")
+    p_rs.add_argument("--out-dir", type=Path, required=True)
+    p_rs.add_argument("--cache-root", type=Path, default=None)
+    p_rs.add_argument("--scrolls", nargs="*", default=None, help="Optional subset of eligible scrolls (default: all 17).")
+    p_rs.add_argument("--top-n", type=int, default=4)
+    p_rs.add_argument("--min-per-scale", type=int, default=1)
+    p_rs.add_argument("--workers", type=int, default=8)
+    p_rs.set_defaults(func=_cmd_rank_scrolls)
+
+    p_cg = sub.add_parser("plan-ct-guided", help="Generate CT-guided high-density clean-sheet protocol.json plans (100-300 cm^2/scroll).")
+    p_cg.add_argument("study_id")
+    p_cg.add_argument("scrolls", nargs="+")
+    p_cg.add_argument("--out-dir", type=Path, required=True)
+    p_cg.add_argument("--cache-root", type=Path, default=None)
+    p_cg.add_argument("--target-area-cm2", type=float, default=200.0)
+    p_cg.add_argument("--generations", type=int, default=75)
+    p_cg.add_argument("--max-seeds", type=int, default=36)
+    p_cg.add_argument("--min-seed-quality", type=float, default=78.0)
+    p_cg.add_argument("--prior-clearance-voxels", type=float, default=120.0)
+    p_cg.add_argument("--chunk-size", type=int, default=8, help="Also emit Colab-friendly N-seed wave sub-protocols (0 to disable).")
+    p_cg.add_argument("--max-parallel", type=int, default=8)
+    p_cg.add_argument("--rng-seed", type=int, default=1)
+    p_cg.add_argument("--workers", type=int, default=8)
+    p_cg.add_argument("--legacy-params", action="store_true", help="Use upstream default VC3D weights instead of drift-resistant weights.")
+    p_cg.set_defaults(func=_cmd_plan_ct_guided)
+
+    p_qc = sub.add_parser("qc-patches", help="Zero-GPU geometric drift/buckling QC on grown tifxyz patches before GPU reading.")
+    p_qc.add_argument("patch_root", type=Path)
+    p_qc.add_argument("--scroll", default=None)
+    p_qc.add_argument("--pixel-um", type=float, default=9.362)
+    p_qc.add_argument("--out", type=Path, default=None)
+    p_qc.set_defaults(func=_cmd_qc_patches)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

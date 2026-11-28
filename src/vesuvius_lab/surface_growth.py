@@ -12,8 +12,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import shutil
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -41,6 +43,32 @@ CENTROID_STEP_SLICES = 16  # 512 level-0 voxels
 CENTROID_MIN_PX = 1000
 SEED_CUBE_HALF = 48
 MAX_SURFACE_SHARE = 0.60
+
+# Calibrated anti-drift Ceres weights for VC3D c8f3ba4 GrowPatch (GrowPatch.cpp:602-644):
+# Upstream defaults are NORMAL=10.0, DIST=1.0, SDIR=1.0, STRAIGHT=0.2, SNAP=0.1.
+# Raising SNAP (0.1->0.4), STRAIGHT (0.2->0.5), and DIST (1.0->1.5) curbs starburst buckling
+# (30-58 deg bends, 20->44 vx step stretch) and parallel winding jumps without destabilizing Ceres.
+DEFAULT_VC3D_LOSS_WEIGHTS: dict[str, float] = {
+    "normal_weight": 10.0,
+    "dist_weight": 1.0,
+    "straight_weight": 0.2,
+    "snap_weight": 0.1,
+    "sdir_weight": 1.0,
+}
+RECOMMENDED_VC3D_LOSS_WEIGHTS: dict[str, float] = {
+    "normal_weight": 10.0,
+    "dist_weight": 1.5,
+    "straight_weight": 0.5,
+    "snap_weight": 0.4,
+    "sdir_weight": 1.0,
+}
+
+# Zero-GPU post-growth geometric QC thresholds calibrated on PHerc0846B + 76 eligible patches
+# (corr(area_ratio, Peak+-2) = -0.765, corr(bend_deg_med, Peak+-2) = -0.758).
+GEOM_QC_MAX_AREA_RATIO = 1.15
+GEOM_QC_MAX_STEP_P90 = 26.0
+GEOM_QC_MAX_BEND_MED_DEG = 6.5
+GEOM_QC_MAX_BEND_P90_DEG = 25.0
 
 
 @dataclass(frozen=True)
@@ -178,9 +206,12 @@ class HttpZarrReader:
         else:
             raw = self._fetch_bytes(".zarray")
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp = meta_path.with_suffix(".part")
+            tmp = meta_path.with_name(f".zarray.{os.getpid()}.{threading.get_ident()}.part")
             tmp.write_bytes(raw)
-            tmp.replace(meta_path)
+            try:
+                tmp.replace(meta_path)
+            except OSError:
+                tmp.unlink(missing_ok=True)
             self.meta = json.loads(raw.decode("utf-8"))
         comp = self.meta.get("compressor")
         self.codec = numcodecs.get_codec(comp) if comp else None
@@ -215,9 +246,12 @@ class HttpZarrReader:
                     return np.zeros(tuple(int(v) for v in self.chunks), dtype=self.dtype)
                 raise
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".part")
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.part")
             tmp.write_bytes(data)
-            tmp.replace(path)
+            try:
+                tmp.replace(path)
+            except OSError:
+                tmp.unlink(missing_ok=True)
         raw = self.codec.decode(data) if self.codec is not None else data
         return np.frombuffer(raw, dtype=self.dtype).reshape(tuple(int(v) for v in self.chunks))
 
@@ -575,6 +609,403 @@ def compute_patch_overlaps(
     return report
 
 
+def assess_patch_geometry(
+    patch_dir: Path,
+    *,
+    pixel_um: float,
+    step_size: float = 20.0,
+    max_area_ratio: float = GEOM_QC_MAX_AREA_RATIO,
+    max_step_p90: float = GEOM_QC_MAX_STEP_P90,
+    max_bend_med_deg: float = GEOM_QC_MAX_BEND_MED_DEG,
+    max_bend_p90_deg: float = GEOM_QC_MAX_BEND_P90_DEG,
+) -> dict[str, Any]:
+    """Zero-GPU pre-read VC3D mesh drift/buckling QC from ``tifxyz`` geometry alone.
+
+    Measures quad area stretch relative to nominal ``step_size``, adjacent step lengths,
+    and inter-node normal bend angles. Buckled starburst patches inflate area by 20-40%
+    and exhibit 30-58 deg local bends (strongly anti-correlated with ``Peak +-2``).
+    """
+    patch_dir = Path(patch_dir)
+    mesh = tifxyz.read_tifxyz(patch_dir)
+    xyz = np.asarray(mesh.xyz, dtype=np.float64)
+    valid = np.asarray(mesh.valid, dtype=bool)
+    meta_path = patch_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+
+    dv = np.linalg.norm(xyz[:, 1:, :] - xyz[:, :-1, :], axis=0)
+    du = np.linalg.norm(xyz[:, :, 1:] - xyz[:, :, :-1], axis=0)
+    steps = np.concatenate([dv[valid[1:, :] & valid[:-1, :]], du[valid[:, 1:] & valid[:, :-1]]])
+
+    t_r, t_c, known = tifxyz.node_tangents(xyz, valid)
+    normals = np.cross(t_r, t_c, axis=0)
+    nlen = np.linalg.norm(normals, axis=0)
+    ok = known & (nlen > 1e-6)
+    n_unit = np.divide(normals, nlen, out=np.zeros_like(normals), where=ok)
+    abs_nz = np.abs(n_unit[2, ok]) if ok.any() else np.zeros(0, dtype=np.float64)
+    dn_r = np.abs(np.sum(n_unit[:, 1:, :] * n_unit[:, :-1, :], axis=0))[ok[1:, :] & ok[:-1, :]]
+    dn_c = np.abs(np.sum(n_unit[:, :, 1:] * n_unit[:, :, :-1], axis=0))[ok[:, 1:] & ok[:, :-1]]
+    ang_deg = np.degrees(np.arccos(np.clip(np.concatenate([dn_r, dn_c]), -1.0, 1.0)))
+
+    n_quads = int((valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]).sum())
+    vox_cm = float(pixel_um) * 1e-4
+    nom_cm2 = float(n_quads) * (float(step_size) * vox_cm) ** 2
+    area_cm2 = float(meta.get("area_cm2", 0.0))
+    if area_cm2 <= 0.0 and n_quads > 0:
+        p00 = xyz[:, :-1, :-1]
+        p10 = xyz[:, 1:, :-1]
+        p01 = xyz[:, :-1, 1:]
+        p11 = xyz[:, 1:, 1:]
+        qmask = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
+        a1 = 0.5 * np.linalg.norm(np.cross(p10 - p00, p01 - p00, axis=0), axis=0)
+        a2 = 0.5 * np.linalg.norm(np.cross(p10 - p11, p01 - p11, axis=0), axis=0)
+        area_cm2 = float((a1[qmask] + a2[qmask]).sum()) * (vox_cm**2)
+
+    area_ratio = area_cm2 / max(nom_cm2, 1e-9) if nom_cm2 > 0 else 0.0
+    step_med = float(np.median(steps)) if steps.size else 0.0
+    step_p90 = float(np.percentile(steps, 90)) if steps.size else 0.0
+    step_std = float(np.std(steps)) if steps.size else 0.0
+    abs_nz_med = float(np.median(abs_nz)) if abs_nz.size else 0.0
+    bend_med = float(np.median(ang_deg)) if ang_deg.size else 0.0
+    bend_p90 = float(np.percentile(ang_deg, 90)) if ang_deg.size else 0.0
+
+    valid_coords = xyz[:, valid]
+    if valid_coords.size:
+        h, w = valid.shape
+        if valid[h // 2, w // 2]:
+            center_xyz = [round(float(xyz[i, h // 2, w // 2]), 1) for i in range(3)]
+        else:
+            center_xyz = [round(float(np.median(valid_coords[i])), 1) for i in range(3)]
+        bbox_xyz = [
+            [round(float(valid_coords[i].min()), 1) for i in range(3)],
+            [round(float(valid_coords[i].max()), 1) for i in range(3)],
+        ]
+    else:
+        center_xyz = None
+        bbox_xyz = None
+
+    qc_reasons: list[str] = []
+    if n_quads == 0:
+        qc_reasons.append("empty_mesh")
+    if area_ratio > max_area_ratio:
+        qc_reasons.append(f"area_ratio={area_ratio:.3f}>{max_area_ratio:.2f}")
+    if step_p90 > max_step_p90:
+        qc_reasons.append(f"step_p90={step_p90:.2f}>{max_step_p90:.1f}")
+    if bend_med > max_bend_med_deg:
+        qc_reasons.append(f"bend_med={bend_med:.2f}>{max_bend_med_deg:.1f}")
+    if bend_p90 > max_bend_p90_deg:
+        qc_reasons.append(f"bend_p90={bend_p90:.2f}>{max_bend_p90_deg:.1f}")
+
+    return {
+        "grid_shape": [int(v) for v in mesh.grid_shape],
+        "valid_quads": n_quads,
+        "area_cm2": round(area_cm2, 3),
+        "nominal_area_cm2": round(nom_cm2, 3),
+        "area_ratio": round(area_ratio, 4),
+        "step_med": round(step_med, 2),
+        "step_p90": round(step_p90, 2),
+        "step_std": round(step_std, 2),
+        "abs_nz_med": round(abs_nz_med, 4),
+        "bend_deg_med": round(bend_med, 2),
+        "bend_deg_p90": round(bend_p90, 2),
+        "center_xyz": center_xyz,
+        "bbox_xyz": bbox_xyz,
+        "qc_pass": len(qc_reasons) == 0,
+        "qc_reasons": qc_reasons,
+    }
+
+
+def discover_prior_patches(
+    data_root: Path,
+    *,
+    scroll: str | None = None,
+) -> dict[str, Path]:
+    """Locate all prior eligible ``tifxyz`` patches on ``D:`` for 3D KD-tree deduplication."""
+    data_root = Path(data_root)
+    found: dict[str, Path] = {}
+
+    def _infer_scroll(batch_name: str, patch_name: str) -> str | None:
+        for sc in ELIGIBLE_VOLUME_SPECS:
+            if patch_name.startswith(sc):
+                return sc
+        if "pherc1203" in batch_name.lower():
+            return "PHerc1203"
+        return None
+
+    outputs = data_root / "outputs"
+    if outputs.is_dir():
+        for folder in sorted(outputs.iterdir()):
+            if not folder.is_dir():
+                continue
+            if not folder.name.startswith(("eligible-growth-", "lead-expansion-")):
+                continue
+            for xtif in sorted(folder.rglob("x.tif")):
+                if "pipeline_job_staging" in str(xtif):
+                    continue
+                pdir = xtif.parent
+                sc = _infer_scroll(folder.name, pdir.name)
+                if scroll is not None and sc != scroll:
+                    continue
+                found[f"{folder.name}/{pdir.name}"] = pdir
+
+    org_1203 = data_root / "cache" / "pherc1203-auto-grown"
+    if org_1203.is_dir() and (scroll is None or scroll == "PHerc1203"):
+        for xtif in sorted(org_1203.rglob("x.tif")):
+            pdir = xtif.parent
+            found[f"pherc1203-auto-grown/{pdir.name}"] = pdir
+
+    return found
+
+
+def build_prior_patch_kdtree(
+    prior_patches: dict[str, Path],
+    *,
+    subsample: int = 2,
+) -> tuple[cKDTree | None, int, dict[str, int]]:
+    """Build a unified 3D ``cKDTree`` over all valid nodes of ``prior_patches``."""
+    clouds: list[np.ndarray] = []
+    counts: dict[str, int] = {}
+    step = max(1, int(subsample))
+    for pname, pdir in sorted(prior_patches.items()):
+        try:
+            mesh = tifxyz.read_tifxyz(pdir)
+        except (tifxyz.TifxyzError, OSError):
+            counts[pname] = 0
+            continue
+        x, y, z = (np.asarray(arr, dtype=np.float32)[::step, ::step] for arr in mesh.xyz)
+        valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(z) & (x != -1) & (y != -1) & (z > 0)
+        if not valid.any():
+            counts[pname] = 0
+            continue
+        pts = np.column_stack([x[valid], y[valid], z[valid]])
+        clouds.append(pts)
+        counts[pname] = len(pts)
+    if not clouds:
+        return None, 0, counts
+    all_pts = np.vstack(clouds)
+    return cKDTree(all_pts), len(all_pts), counts
+
+
+def _is_seed_separated_from_selected(
+    candidate_xyz: np.ndarray,
+    candidate_normal_xyz: np.ndarray,
+    selected: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    min_euclidean_voxels: float = 220.0,
+    min_normal_wrap_voxels: float = 120.0,
+    min_tangential_voxels: float = 1600.0,
+) -> bool:
+    """Anisotropic sheet-aware 3D seed spacing: permits distinct wraps >=120 vx apart, spaces same-sheet seeds >=1600 vx."""
+    for prev_xyz, prev_n in selected:
+        delta = candidate_xyz - prev_xyz
+        euclid = float(np.linalg.norm(delta))
+        if euclid < min_euclidean_voxels:
+            return False
+        # Evaluate normal separation using both local normals so curved wraps stay conservative
+        d_norm_a = abs(float(np.dot(delta, candidate_normal_xyz)))
+        d_norm_b = abs(float(np.dot(delta, prev_n)))
+        d_norm = min(d_norm_a, d_norm_b)
+        d_tang = math.sqrt(max(0.0, euclid * euclid - max(d_norm_a, d_norm_b) ** 2))
+        if d_norm < min_normal_wrap_voxels and d_tang < min_tangential_voxels:
+            return False
+    return True
+
+
+def pick_ct_guided_seeds(
+    scroll: str,
+    *,
+    cache_root: Path,
+    prior_patches: dict[str, Path] | None = None,
+    target_area_cm2: float = 200.0,
+    generations: int = 75,
+    max_seeds: int = 36,
+    min_seed_quality: float = 78.0,
+    fallback_min_seed_quality: float = 70.0,
+    max_abs_nz: float = 0.42,
+    min_m7_plan: float = 0.90,
+    min_m7_nem: float = 0.78,
+    max_m7_share: float = 0.35,
+    prior_clearance_voxels: float = 120.0,
+    min_seed_euclidean_voxels: float = 220.0,
+    min_normal_wrap_voxels: float = 120.0,
+    min_tangential_voxels: float = 1600.0,
+    z_fractions: tuple[float, ...] = (0.14, 0.24, 0.34, 0.44, 0.54, 0.64, 0.74, 0.84),
+    radial_fractions: tuple[float, ...] = (0.28, 0.52, 0.76),
+    bearings_per_ring: tuple[int, ...] = (4, 5, 6),
+    max_workers: int = 8,
+    precomputed_scan: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Select CT-guided high-density clean laminar seeds deduplicated via 3D KD-tree against prior patches."""
+    from . import ct_quality as cq
+
+    spec = get_eligible_spec(scroll)
+    cache_root = Path(cache_root)
+    scan = precomputed_scan or cq.scan_scroll_ct_quality(
+        scroll,
+        cache_root=cache_root,
+        include_m7=True,
+        z_fractions=z_fractions,
+        radial_fractions=radial_fractions,
+        bearings_per_ring=bearings_per_ring,
+        max_workers=max_workers,
+    )
+    safe_bbox = scan["safe_bbox"]
+
+    prior_map = dict(prior_patches) if prior_patches is not None else {}
+    prior_tree, prior_nodes, prior_counts = build_prior_patch_kdtree(prior_map, subsample=2)
+
+    ct0 = HttpZarrReader(spec.ct_https_base + "0/", cache_root / f"{scroll}-ct-L0")
+    m7 = HttpZarrReader(spec.m7_https_level0, cache_root / f"{scroll}-m7-L0")
+
+    # Expected clean patch area for `generations` (step=20, 8-way square grid = (2*g+1)x(2*g+1) quads)
+    per_patch_cm2 = ((2 * int(generations) + 1) * 20.0 * spec.pixel_um * 1e-4) ** 2
+    needed_seeds = min(int(max_seeds), max(8, math.ceil(float(target_area_cm2) / max(per_patch_cm2, 0.5))))
+
+    def _passes_tier(slab: dict[str, Any], min_q: float, nz_cap: float, plan_floor: float) -> bool:
+        if slab.get("empty"):
+            return False
+        if float(slab.get("seed_quality_score", 0.0)) < min_q:
+            return False
+        if float(slab.get("abs_nz", 1.0)) > nz_cap:
+            return False
+        m7_plan = slab.get("m7_plan")
+        m7_nem = slab.get("m7_nem")
+        m7_sh = slab.get("m7_share")
+        if m7_plan is not None and float(m7_plan) < plan_floor:
+            return False
+        if m7_nem is not None and float(m7_nem) < min_m7_nem:
+            return False
+        return not (m7_sh is not None and not 0.06 <= float(m7_sh) <= max_m7_share)
+
+    valid_slabs = sorted(
+        [s for s in scan["slabs"] if not s.get("empty")],
+        key=lambda s: -float(s.get("seed_quality_score", 0.0)),
+    )
+    tier_specs = [
+        ("tier1_strict", min_seed_quality, max_abs_nz, min_m7_plan),
+        ("tier2_clean", fallback_min_seed_quality, min(0.55, max_abs_nz + 0.10), max(0.75, min_m7_plan - 0.10)),
+    ]
+
+    selected_seeds: dict[str, dict[str, Any]] = {}
+    seed_params: dict[str, dict[str, Any]] = {}
+    selected_geom: list[tuple[np.ndarray, np.ndarray]] = []
+    rejected_prior_overlap = 0
+    rejected_mutual_spacing = 0
+    rejected_voxel_snap = 0
+    seen_slab_ids: set[int] = set()
+
+    for tier_name, min_q, nz_cap, plan_floor in tier_specs:
+        if len(selected_seeds) >= needed_seeds:
+            break
+        for idx, slab in enumerate(valid_slabs):
+            if len(selected_seeds) >= needed_seeds:
+                break
+            if idx in seen_slab_ids or not _passes_tier(slab, min_q, nz_cap, plan_floor):
+                continue
+            seen_slab_ids.add(idx)
+
+            tx, ty, tz = (float(v) for v in slab["xyz"])
+            checked = validate_seed_voxel(
+                (tx, ty, tz),
+                m7,
+                ct0,
+                max_surface_share=max(0.45, max_m7_share + 0.08),
+            )
+            if "xyz" not in checked:
+                rejected_voxel_snap += 1
+                continue
+
+            cand_xyz = np.array(checked["xyz"], dtype=np.float64)
+            # Dominant normal from ct_quality is (nz, ny, nx) -> convert to (nx, ny, nz)
+            n_zyx = slab.get("dominant_normal_zyx") or [0.0, 0.0, 1.0]
+            cand_n_xyz = np.array([n_zyx[2], n_zyx[1], n_zyx[0]], dtype=np.float64)
+            n_len = float(np.linalg.norm(cand_n_xyz))
+            if n_len > 1e-6:
+                cand_n_xyz /= n_len
+            else:
+                cand_n_xyz = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+            prior_dist = None
+            if prior_tree is not None:
+                dist, _ = prior_tree.query(cand_xyz)
+                prior_dist = round(float(dist), 2)
+                if float(dist) < float(prior_clearance_voxels):
+                    rejected_prior_overlap += 1
+                    continue
+
+            if not _is_seed_separated_from_selected(
+                cand_xyz,
+                cand_n_xyz,
+                selected_geom,
+                min_euclidean_voxels=min_seed_euclidean_voxels,
+                min_normal_wrap_voxels=min_normal_wrap_voxels,
+                min_tangential_voxels=min_tangential_voxels,
+            ):
+                rejected_mutual_spacing += 1
+                continue
+
+            rank_i = len(selected_seeds) + 1
+            z_int = round(float(cand_xyz[2]))
+            rf_int = round(float(slab.get("radial_fraction", 0.5)) * 100)
+            b_int = round(float(slab.get("bearing_deg", 0.0)))
+            seed_name = f"{scroll}_ct{rank_i:02d}_z{z_int}_f{rf_int}_b{b_int}"
+
+            # Per-seed anchor + safe 3D bounding box clamped to scroll Level-5 outline
+            # plus a reasonable local Z envelope (+- (generations * 20 + 600) voxels) so
+            # growth stays inside the verified laminar band.
+            z_pad = int(generations) * 20 + 600
+            sp = {
+                "seed_anchor_xyz": [float(v) for v in checked["xyz"]],
+                "x_min": int(safe_bbox["x_min"]),
+                "x_max": int(safe_bbox["x_max"]),
+                "y_min": int(safe_bbox["y_min"]),
+                "y_max": int(safe_bbox["y_max"]),
+                "z_min": max(int(safe_bbox["z_min"]), z_int - z_pad),
+                "z_max": min(int(safe_bbox["z_max"]), z_int + z_pad),
+            }
+            selected_seeds[seed_name] = {
+                "seed": seed_name,
+                "scroll": scroll,
+                "tier": tier_name,
+                "expected_area_cm2": round(per_patch_cm2, 2),
+                "prior_nearest_voxels": prior_dist,
+                "ct_laminar_score": slab["ct_laminar_score"],
+                "m7_sheet_score": slab.get("m7_sheet_score"),
+                "seed_quality_score": slab["seed_quality_score"],
+                "abs_nz": slab["abs_nz"],
+                "plan_med": slab["plan_med"],
+                "m7_plan": slab.get("m7_plan"),
+                "m7_nem": slab.get("m7_nem"),
+                "radial_fraction": slab.get("radial_fraction"),
+                "bearing_deg": slab.get("bearing_deg"),
+                **checked,
+            }
+            seed_params[seed_name] = sp
+            selected_geom.append((cand_xyz, cand_n_xyz))
+
+    return {
+        "scroll": scroll,
+        "volume_id": spec.volume_id,
+        "pixel_um": spec.pixel_um,
+        "axis_source": scan["axis_source"],
+        "axis_json": scan["axis_json"],
+        "safe_bbox": safe_bbox,
+        "generations": int(generations),
+        "per_patch_expected_cm2": round(per_patch_cm2, 2),
+        "target_area_cm2": round(float(target_area_cm2), 1),
+        "expected_total_area_cm2": round(len(selected_seeds) * per_patch_cm2, 1),
+        "prior_patches_checked": len(prior_counts),
+        "prior_nodes_indexed": prior_nodes,
+        "prior_clearance_voxels": float(prior_clearance_voxels),
+        "slabs_evaluated": len(scan["slabs"]),
+        "slabs_valid": len(valid_slabs),
+        "rejected_prior_overlap": rejected_prior_overlap,
+        "rejected_mutual_spacing": rejected_mutual_spacing,
+        "rejected_voxel_snap": rejected_voxel_snap,
+        "seeds": selected_seeds,
+        "seed_params": seed_params,
+    }
+
+
 def build_growth_protocol(
     study_id: str,
     seeds: dict[str, dict[str, Any] | None],
@@ -584,12 +1015,17 @@ def build_growth_protocol(
     min_area_cm: float = 0.3,
     rng_seed: int = 1,
     standing: str = "Exploratory search growth on First Letters eligible scrolls.",
+    use_drift_resistant_params: bool = False,
+    loss_weights: dict[str, float] | None = None,
+    seed_params: dict[str, dict[str, Any]] | None = None,
+    max_parallel: int | None = None,
 ) -> dict[str, Any]:
     """Assemble a ``protocol.json`` consumable by ``scripts/colab_pipeline/colab_grow_runner.py``."""
     scrolls_block: dict[str, dict[str, Any]] = {}
     xyz_map: dict[str, list[float]] = {}
     scroll_map: dict[str, str] = {}
     gen_map: dict[str, int] = {}
+    per_seed_params_map: dict[str, dict[str, Any]] = {}
 
     for name, info in seeds.items():
         if not info or "xyz" not in info:
@@ -608,12 +1044,34 @@ def build_growth_protocol(
         scroll_map[name] = scroll
         if generations_by_seed and name in generations_by_seed:
             gen_map[name] = int(generations_by_seed[name])
+        if seed_params and name in seed_params:
+            per_seed_params_map[name] = dict(seed_params[name])
 
     if not xyz_map:
         raise ValueError("Cannot build growth protocol: zero valid seeds provided.")
 
     voxelsizes = {v["voxelsize"] for v in scrolls_block.values()}
     default_vox = next(iter(voxelsizes)) if len(voxelsizes) == 1 else 9.362
+    grower_params: dict[str, Any] = {
+        "generations": int(generations),
+        "min_area_cm": float(min_area_cm),
+        "mode": "random_seed",
+        "thread_limit": 1,
+        "use_cuda": False,
+        "voxelsize": float(default_vox),
+    }
+    if use_drift_resistant_params:
+        grower_params.update(RECOMMENDED_VC3D_LOSS_WEIGHTS)
+    if loss_weights:
+        grower_params.update({str(k): float(v) for k, v in loss_weights.items()})
+
+    grower_block: dict[str, Any] = {
+        "rng_seed": int(rng_seed),
+        "params": grower_params,
+    }
+    if max_parallel is not None:
+        grower_block["max_parallel"] = max(1, int(max_parallel))
+
     protocol: dict[str, Any] = {
         "study": study_id,
         "standing": standing,
@@ -621,17 +1079,7 @@ def build_growth_protocol(
             "url": VC3D_APPIMAGE_URL,
             "sha256": VC3D_APPIMAGE_SHA256,
         },
-        "grower": {
-            "rng_seed": int(rng_seed),
-            "params": {
-                "generations": int(generations),
-                "min_area_cm": float(min_area_cm),
-                "mode": "random_seed",
-                "thread_limit": 1,
-                "use_cuda": False,
-                "voxelsize": float(default_vox),
-            },
-        },
+        "grower": grower_block,
         "scrolls": scrolls_block,
         "seeds": {
             "xyz": xyz_map,
@@ -640,6 +1088,8 @@ def build_growth_protocol(
     }
     if gen_map:
         protocol["seeds"]["generations"] = gen_map
+    if per_seed_params_map:
+        protocol["seeds"]["params"] = per_seed_params_map
     return protocol
 
 

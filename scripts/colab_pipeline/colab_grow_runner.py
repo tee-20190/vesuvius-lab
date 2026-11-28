@@ -123,50 +123,72 @@ def main() -> None:
         grids_by_scroll[scroll] = grids_dir
 
     per_seed_gens = (protocol["seeds"].get("generations") or {})
+    per_seed_params = (protocol["seeds"].get("params") or {})
+    params_by_group: dict[str, Path] = {}
     params_by_key: dict[tuple[str, int], Path] = {}
     receipt["params"] = {}
     for group in protocol["seeds"]["xyz"]:
         scroll = protocol["seeds"]["scroll"][group]
         gens = int(per_seed_gens.get(group, grower["params"]["generations"]))
-        key = (scroll, gens)
-        if key not in params_by_key:
+        extra_seed_params = per_seed_params.get(group)
+        if extra_seed_params:
             params = dict(grower["params"], normal_grid_path=str(grids_by_scroll[scroll]))
             params["generations"] = gens
             if "voxelsize" in protocol["scrolls"][scroll]:
                 params["voxelsize"] = float(protocol["scrolls"][scroll]["voxelsize"])
-            p_path = OUT / f"params_{scroll}_g{gens}.json"
+            params.update(extra_seed_params)
+            p_path = OUT / f"params_{group}.json"
             p_path.write_text(json.dumps(params, indent=2) + "\n", encoding="utf-8")
-            params_by_key[key] = p_path
-            receipt["params"][f"{scroll}_g{gens}"] = {"params": params, "sha256": sha256(p_path)}
+            params_by_group[group] = p_path
+            receipt["params"][group] = {"params": params, "sha256": sha256(p_path)}
+        else:
+            key = (scroll, gens)
+            if key not in params_by_key:
+                params = dict(grower["params"], normal_grid_path=str(grids_by_scroll[scroll]))
+                params["generations"] = gens
+                if "voxelsize" in protocol["scrolls"][scroll]:
+                    params["voxelsize"] = float(protocol["scrolls"][scroll]["voxelsize"])
+                p_path = OUT / f"params_{scroll}_g{gens}.json"
+                p_path.write_text(json.dumps(params, indent=2) + "\n", encoding="utf-8")
+                params_by_key[key] = p_path
+                receipt["params"][f"{scroll}_g{gens}"] = {"params": params, "sha256": sha256(p_path)}
+            params_by_group[group] = params_by_key[key]
 
     env = dict(os.environ, VC3D_CONFIG_DIR=str(config))
     receipt["cache_json"] = cache_json
 
-    note("grow")
-    procs: dict[str, dict] = {}
-    for group, (x, y, z) in protocol["seeds"]["xyz"].items():
-        target = OUT / "patches" / group
-        target.mkdir(parents=True, exist_ok=True)
-        scroll = protocol["seeds"]["scroll"][group]
-        gens = int(per_seed_gens.get(group, grower["params"]["generations"]))
-        cmd = [
-            str(apprun), "vc_grow_seg_from_seed",
-            "-v", protocol["scrolls"][scroll]["volume"],
-            "-t", str(target),
-            "-p", str(params_by_key[(scroll, gens)]),
-            "-s", repr(x), repr(y), repr(z),
-            "--rng-seed", str(grower["rng_seed"]),
-            "--segment-name", f"{scroll.lower()}-grown-{group}",
-        ]
-        log = (OUT / "logs" / f"{group}.log").open("w", encoding="utf-8")
-        procs[group] = {
-            "proc": subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT),
-            "start": time.time(),
-            "cmd": cmd,
-            "log": log,
-        }
+    max_parallel = int(grower.get("max_parallel") or max(1, min(8, os.cpu_count() or 8)))
+    receipt["max_parallel"] = max_parallel
+    note("grow", total_seeds=len(protocol["seeds"]["xyz"]), max_parallel=max_parallel)
 
+    pending = list(protocol["seeds"]["xyz"].items())
+    procs: dict[str, dict] = {}
     runs: dict[str, dict] = {}
+
+    def _launch_next() -> None:
+        while pending and len(procs) < max_parallel:
+            group, (x, y, z) = pending.pop(0)
+            target = OUT / "patches" / group
+            target.mkdir(parents=True, exist_ok=True)
+            scroll = protocol["seeds"]["scroll"][group]
+            cmd = [
+                str(apprun), "vc_grow_seg_from_seed",
+                "-v", protocol["scrolls"][scroll]["volume"],
+                "-t", str(target),
+                "-p", str(params_by_group[group]),
+                "-s", repr(x), repr(y), repr(z),
+                "--rng-seed", str(grower["rng_seed"]),
+                "--segment-name", f"{scroll.lower()}-grown-{group}",
+            ]
+            log = (OUT / "logs" / f"{group}.log").open("w", encoding="utf-8")
+            procs[group] = {
+                "proc": subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT),
+                "start": time.time(),
+                "cmd": cmd,
+                "log": log,
+            }
+
+    _launch_next()
     while procs:
         for group in list(procs):
             item = procs[group]
@@ -185,8 +207,10 @@ def main() -> None:
                     }
                 )
                 del procs[group]
-                note("grow", finished=group, exit_code=code, wall_s=runs[group]["wall_s"])
-        time.sleep(5)
+                note("grow", finished=group, exit_code=code, wall_s=runs[group]["wall_s"], remaining=len(pending) + len(procs))
+                _launch_next()
+        if procs:
+            time.sleep(5)
 
     note("hash")
     for group, info in runs.items():
