@@ -645,3 +645,170 @@ def test_job_pipeline_end_to_end_mocked_zpeak_scale_and_dual_polarity(
     assert gs["rows"][0]["polarity"] == "rev"
     assert "polarity_verification" in gs["rows"][0]
 
+
+def test_job_pipeline_custom_primary_checkpoint_sha256_and_optimal_shift_maps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --primary-checkpoint SHA-256 checks, dual Gate-2 cross-checks, and optimal-shift .tif saving."""
+    jp_mod = _load_script_module("scripts/colab_pipeline/job_pipeline.py", "job_pipeline_custom_e2e")
+    job_dir = tmp_path / "jobp_custom"
+    meshes_dir = job_dir / "meshes"
+    meshes_dir.mkdir(parents=True)
+
+    ckpt_path = tmp_path / "checkpoint_step500.pth"
+    ckpt_path.write_bytes(b"synthetic-step500-ema-weights")
+    ckpt_sha = vr.sha256_file(ckpt_path)
+
+    # 1. Verify --primary-checkpoint-sha256 without checkpoint raises ValueError
+    with pytest.raises(ValueError, match="without --primary-checkpoint"):
+        jp_mod.resolve_runtime_config(jp_mod.parse_args(["--primary-checkpoint-sha256", ckpt_sha]), job_dir)
+
+    # 2. Verify SHA-256 mismatch is refused before loading model
+    bad_cfg = jp_mod.resolve_runtime_config(
+        jp_mod.parse_args(["--primary-checkpoint", str(ckpt_path), "--primary-checkpoint-sha256", "0" * 64]),
+        job_dir,
+    )
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        jp_mod._load_primary_and_gate2_models(bad_cfg, job_dir=job_dir, device="cpu")
+
+    # 3. End-to-end run with custom primary checkpoint, optimal shift=-1 peak, and reader_v3 + argus Gate-2 cross-checks
+    mesh = _flat_mesh(grid_h=16, grid_w=16, stride=10)
+    tifxyz.write_tifxyz(meshes_dir / "patch_ct17", mesh)
+    umb = {"control_points": [{"x": 200.0, "y": 300.0, "z": 0.0}, {"x": 200.0, "y": 300.0, "z": 1000.0}]}
+    (meshes_dir / "umb_0826.json").write_text(json.dumps(umb), encoding="utf-8")
+    (job_dir / "patches.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "patch_ct17",
+                    "scroll": "PHerc0826",
+                    "umbilicus": "umb_0826.json",
+                    "volume": "s3://fake/pherc0826/0",
+                    "pixel_um": 9.362,
+                    "shifts": [-3, -2, -1, 0, 1],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_render(_mesh, _vol, _axis, *, offsets=None, **_kw):
+        off = list(range(-12, 13)) if offsets is None else list(offsets)
+        h, w = 160, 160
+        # Ridge sits at offset -1.0 -> shift -1 aligns layer 8 directly onto the peak!
+        st = _synthetic_sheet_stack(h, w, off, np.full((h, w), -1.0, dtype=np.float32), noise_std=0.5, seed=11)
+        mask = np.ones((h, w), dtype=bool)
+        return st, mask, mask, 1
+
+    def _fake_load_model(path, sha=None, **kw):
+        name = Path(path).stem
+        return {"sha256": sha or ckpt_sha, "model": name, "depth": 17, "container": "ema_model"}
+
+    def _fake_flat_read(stack, mask, model, direction, **_kw):
+        h, w = mask.shape
+        prob = np.zeros((h, w), dtype=np.float32)
+        center_mean = float(stack[8].mean())
+        mname = str(model.get("model"))
+        if direction == "forward":
+            if mname == "checkpoint_step500":
+                # Peak share uniquely highest at shift=-1 (center_mean ~145 -> 100% >=0.50), lower at shift=0 (~138 -> 50% >=0.50)
+                if center_mean >= 142.0:
+                    prob[mask] = 0.86
+                elif center_mean >= 134.0:
+                    prob[: h // 2, :] = 0.62
+                    prob[h // 2 :, :] = 0.40
+                    prob[~mask] = 0.0
+                else:
+                    prob[mask] = 0.30
+            else:
+                prob[mask] = 0.72 if center_mean >= 130.0 else 0.25
+        else:
+            prob[mask] = 0.08
+        return {"probability": prob, "uint8": (prob * 255).astype(np.uint8)}
+
+    monkeypatch.setattr(jp_mod.cs, "open_s3_volume", lambda *_a, **_kw: object())
+    monkeypatch.setattr(jp_mod.vr, "render_surface_stack", _fake_render)
+    monkeypatch.setattr(jp_mod.vr, "resolve_checkpoint", lambda name, **_kw: (tmp_path / f"{name}.pth", "b" * 64))
+    monkeypatch.setattr(jp_mod.vr, "load_flat_model", _fake_load_model)
+    monkeypatch.setattr(jp_mod.vr, "flat_read", _fake_flat_read)
+    monkeypatch.setattr(jp_mod.vr, "PRIMARY_MARGIN_PX", 16)
+    monkeypatch.setattr(jp_mod.vr, "SECONDARY_MARGIN_PX", 8)
+    monkeypatch.setattr(jp_mod.vr, "READ_MARGIN_PX", 8)
+    monkeypatch.setattr(jp_mod.vr, "WINDOW_MM", 0.6)
+    monkeypatch.setattr(jp_mod.vr, "LATTICE_PX", 32)
+    monkeypatch.setattr(jp_mod, "MARGINS", (16, 8))
+    monkeypatch.setitem(__import__("sys").modules, "torch", type("FakeTorch", (), {"float16": None})())
+
+    jp_mod.main(
+        [
+            "--job-dir",
+            str(job_dir),
+            "--primary-checkpoint",
+            str(ckpt_path),
+            "--primary-checkpoint-sha256",
+            ckpt_sha.upper(),
+            "--primary-label",
+            "step500_ema",
+            "--save-optimal-shift-maps",
+            "pass",
+            "--render-patch-optimal-shift",
+            "pass",
+            "--gate2-at-best-shift",
+            "--device",
+            "cpu",
+        ]
+    )
+
+    out_dir = job_dir / "out"
+    assert (out_dir / "DONE").is_file()
+    results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    entry = results["patch_ct17"]
+    assert entry["primary_model"] == "step500_ema"
+    assert entry["primary_model_sha256"] == ckpt_sha
+    assert entry["primary_model_container"] == "ema_model"
+    assert entry["gate2_model"] == "reader_v3"
+    assert entry["gate2_models"] == ["reader_v3", "argus_v3_ik_clean"]
+
+    # Both shift=0 and optimal-shift (-1) whole-patch + per-window .tif maps must exist and hash-verify!
+    fwd0 = out_dir / entry["map_paths"]["forward"]
+    assert fwd0.is_file() and vr.sha256_file(fwd0) == entry["map_sha256"]["forward"]
+    assert "optimal_shift_patch_map" in entry
+    assert entry["optimal_shift_patch_map"]["best_shift"] == -1
+    opt_patch_fwd = out_dir / entry["optimal_shift_patch_map"]["map_paths"]["forward"]
+    assert opt_patch_fwd.is_file() and (out_dir / entry["optimal_shift_patch_map"]["q4_preview"]).is_file()
+
+    gs = json.loads((out_dir / "gates_summary.json").read_text(encoding="utf-8"))
+    assert gs["gate1_pass"] >= 1 and gs["gate2_pass"] >= 1
+    top_row = gs["rows"][0]
+    assert top_row["best_shift"] == -1
+    assert top_row["primary_model"] == "step500_ema"
+    assert "optimal_shift_map" in top_row
+    opt_win_tif = out_dir / top_row["optimal_shift_map"]["primary_map_path"]
+    assert opt_win_tif.is_file()
+    assert vr.sha256_file(opt_win_tif) == top_row["optimal_shift_map"]["primary_map_sha256"]
+    assert top_row["optimal_shift_map"]["is_window_crop"] is True
+    assert top_row["window_stats_best_shift"]["share_fwd@0.35"] == 1.0
+    assert top_row["window_stats_best_shift"]["share_fwd@0.50"] == 1.0
+    assert set(top_row["gate2_crosschecks"].keys()) == {"reader_v3", "argus_v3_ik_clean"}
+    assert "gate2_at_best_shift" in top_row
+    assert set(top_row["gate2_at_best_shift"].keys()) == {"reader_v3", "argus_v3_ik_clean"}
+
+    # 4. Also verify zero-arg custom_model.json discovery (Colab vm_launch.py pattern)
+    cm_dir = tmp_path / "jobp_cm"
+    cm_dir.mkdir()
+    (cm_dir / "custom_model.json").write_text(
+        json.dumps(
+            {
+                "checkpoint_path": str(ckpt_path),
+                "checkpoint_sha256": ckpt_sha,
+                "checkpoint_label": "from_json_v2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cm_cfg = jp_mod.resolve_runtime_config(jp_mod.parse_args(["--job-dir", str(cm_dir)]), cm_dir)
+    assert cm_cfg["is_custom_primary"] is True
+    assert cm_cfg["primary_label"] == "from_json_v2"
+    assert cm_cfg["primary_checkpoint_sha256"] == ckpt_sha
+    assert cm_cfg["gate2_models"] == ["reader_v3", "argus_v3_ik_clean"]
+

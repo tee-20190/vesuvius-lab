@@ -3,13 +3,16 @@
 Replaces the deadlocked 96-panel keyholder ceremony for exploratory triage while preserving
 every real anti-pareidolia control:
 - Uniform linear grayscale rendering (zero per-panel contrast stretching, lossless PNG).
-- Candidate forward windows mixed blindly with:
+- Candidate windows (supporting optimal Gate-1 peak-shift ``.tif`` maps as well as ``shift=0``)
+  mixed blindly with:
   1. Matched depth-reversed controls (same geometry, inverted depth order).
-  2. Tile-shuffled negative controls (exact pixel histogram preserved, spatial stroke shapes destroyed).
+  2. Genuine disjoint non-candidate blank-patch controls (natural papyrus noise, zero visible
+     mosaic seams; optional legacy tile-shuffled fallback retained for backwards compatibility).
   3. Known-answer positive anchors (e.g. awarded PHerc0846B windows rendered by the same detector).
 - Independent random panel numbering per reader folder placed on NTFS (``C:\\vesuvius_readers\\...``)
   so fresh Claude / Codex / Gemini sessions can read them directly with zero leaks.
-- Private unsealing key written strictly under ``D:\\vesuvius_data\\outputs\\<pack_id>\\key.json``.
+- Private unsealing key written strictly under ``D:\\vesuvius_data\\outputs\\<pack_id>\\key.json``
+  recording exact shift, polarity, source map path, and source map SHA-256 provenance.
 
 Once a candidate window passes fast blind consensus from >= 2 calibrated model families, it earns
 promotion to formal verification (full Pack v2 + papyrologist review) for prize submission.
@@ -38,11 +41,13 @@ RUBRIC_SCALE = {
     3: "clear legible Greek/Latin letters (name letters and approximate quadrant)",
 }
 
+NEGATIVE_CONTROL_CATEGORIES = frozenset({"control_reversed", "control_blank", "control_shuffled"})
+
 
 @dataclass(frozen=True)
 class PanelSpec:
     source_id: str
-    category: str  # "candidate_forward" | "control_reversed" | "control_shuffled" | "positive_anchor"
+    category: str  # "candidate_forward" | "control_reversed" | "control_blank" | "control_shuffled" | "positive_anchor"
     map_path: Path
     row: int
     col: int
@@ -52,6 +57,10 @@ class PanelSpec:
     note: str = ""
     shuffle_block_px: int = 128
     shuffle_seed: int = 0
+    shift: int | float = 0
+    polarity: str = ""
+    map_is_window_crop: bool = False
+    model_name: str = ""
 
 
 def _load_uint8_crop(map_path: Path, row: int, col: int, window_px: int) -> np.ndarray:
@@ -85,7 +94,7 @@ def _load_uint8_crop(map_path: Path, row: int, col: int, window_px: int) -> np.n
 
 
 def tile_shuffle(image: np.ndarray, *, block_px: int = 128, seed: int = 0) -> np.ndarray:
-    """Shuffle non-overlapping ``block_px`` tiles randomly (exact histogram, destroyed letters)."""
+    """Shuffle non-overlapping ``block_px`` tiles randomly (legacy fallback; exact histogram, destroyed letters)."""
     h, w = image.shape
     bh, bw = h // block_px, w // block_px
     if bh == 0 or bw == 0:
@@ -111,14 +120,33 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _reader_readme(pack_id: str, reader_slot: str, panel_ids: list[str]) -> str:
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _reader_readme(
+    pack_id: str,
+    reader_slot: str,
+    panel_ids: list[str],
+    *,
+    has_shuffled_controls: bool = False,
+) -> str:
+    ctrl_desc = (
+        "(depth-reversed, disjoint non-candidate papyrus, and tile-shuffled)"
+        if has_shuffled_controls
+        else "(depth-reversed and disjoint non-candidate papyrus patches)"
+    )
     return f"""FAST BLIND TRIAGE PACK: {pack_id} ({reader_slot})
 ============================================================
 All {len(panel_ids)} PNGs in panels/ are uniform 0..255 linear grayscale ink-probability maps
 (2x2 cm papyrus windows, uniform scale, no per-panel contrast stretching).
 
 The set mixes real candidate regions, known-answer positive controls, and negative controls
-(depth-reversed and tile-shuffled). Do NOT inspect any path outside this folder.
+{ctrl_desc}. Do NOT inspect any path outside this folder.
 
 SCORE EACH PANEL (0, 1, 2, or 3):
   0 = {RUBRIC_SCALE[0]}
@@ -162,11 +190,18 @@ def build_fast_blind_pack(
     pack_root = Path(readers_root) / pack_id
     key_dir = Path(key_dir)
     key_dir.mkdir(parents=True, exist_ok=True)
+    has_shuffled = any(spec.category == "control_shuffled" for spec in panels)
 
     # Render canonical panel PNG bytes once so every reader sees bit-identical images.
     rendered: list[dict[str, Any]] = []
+    source_sha_cache: dict[Path, str] = {}
     for idx, spec in enumerate(panels):
-        crop = _load_uint8_crop(spec.map_path, spec.row, spec.col, spec.window_px)
+        mpath = Path(spec.map_path)
+        if mpath not in source_sha_cache:
+            source_sha_cache[mpath] = _sha256_file(mpath)
+        crop_row = 0 if spec.map_is_window_crop else spec.row
+        crop_col = 0 if spec.map_is_window_crop else spec.col
+        crop = _load_uint8_crop(mpath, crop_row, crop_col, spec.window_px)
         if spec.category == "control_shuffled":
             crop = tile_shuffle(crop, block_px=spec.shuffle_block_px, seed=spec.shuffle_seed or (1000 + idx))
         img = _downsample_uniform(crop, scale)
@@ -179,6 +214,8 @@ def build_fast_blind_pack(
                 "shape": list(img.shape),
                 "mean_prob": mean_val,
                 "share_ge_0p5": share_05,
+                "source_map_path": str(mpath),
+                "source_map_sha256": source_sha_cache[mpath],
             }
         )
 
@@ -206,6 +243,12 @@ def build_fast_blind_pack(
                 "row": spec.row,
                 "col": spec.col,
                 "window_px": spec.window_px,
+                "shift": spec.shift,
+                "polarity": spec.polarity,
+                "model_name": spec.model_name,
+                "source_map_path": item["source_map_path"],
+                "source_map_sha256": item["source_map_sha256"],
+                "map_is_window_crop": bool(spec.map_is_window_crop),
                 "note": spec.note,
                 "shape": item["shape"],
                 "mean_prob": item["mean_prob"],
@@ -223,7 +266,10 @@ def build_fast_blind_pack(
             },
         }
         (rdir / "verdict_template.json").write_text(json.dumps(template, indent=2), encoding="utf-8")
-        (rdir / "README.txt").write_text(_reader_readme(pack_id, slot, panel_ids), encoding="utf-8")
+        (rdir / "README.txt").write_text(
+            _reader_readme(pack_id, slot, panel_ids, has_shuffled_controls=has_shuffled),
+            encoding="utf-8",
+        )
         (rdir / "PROMPT.txt").write_text(_reader_prompt(rdir, len(panel_ids)), encoding="utf-8")
         reader_keys[slot] = {
             "reader_dir": str(rdir),
@@ -291,7 +337,7 @@ def score_fast_blind_pack(
             cat = meta["category"]
             if cat == "positive_anchor":
                 pos_scores.append(score)
-            elif cat in ("control_reversed", "control_shuffled"):
+            elif cat in NEGATIVE_CONTROL_CATEGORIES:
                 neg_scores.append(score)
             elif cat == "candidate_forward":
                 cand_scores[meta["source_id"]] = score

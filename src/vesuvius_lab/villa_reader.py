@@ -1537,6 +1537,264 @@ def mesh_statistics(
     return out
 
 
+def format_shift_tag(shift: float) -> str:
+    """Format an integer or sub-voxel shift into a clean, filesystem-safe tag (e.g. ``-2``, ``0``, ``+1``, ``-1p5``)."""
+    val = float(shift)
+    if abs(val) < 1e-6:
+        return "0"
+    if abs(val - round(val)) <= 1e-6:
+        s_int = round(val)
+        return f"+{s_int}" if s_int > 0 else str(s_int)
+    sign = "+" if val > 0 else "-"
+    mag = f"{abs(val):.4f}".rstrip("0").rstrip(".").replace(".", "p")
+    return f"{sign}{mag}"
+
+
+def _canonical_shift_value(shift: float) -> int | float:
+    val = float(shift)
+    if abs(val - round(val)) <= 1e-6:
+        return round(val)
+    return round(val, 4)
+
+
+def slice_stack_at_shift(
+    stack: np.ndarray,
+    offsets: list[int] | None,
+    shift: float,
+    *,
+    model_depth: int = 17,
+    band_rows: int = BAND_ROWS,
+) -> np.ndarray:
+    """Extract a ``[model_depth, H, W]`` uint8 sub-stack centered at ``shift`` voxels along the normal.
+
+    Preserves bit-exact zero-interpolation slicing for integer shifts (including ``villa@b29f310``
+    parity at ``shift=0``) and uses linear depth interpolation for fractional sub-voxel shifts.
+    """
+    if stack.ndim != 3:
+        raise ValueError(f"stack must be 3D [Z, H, W], got {stack.shape}")
+    depth = int(stack.shape[0])
+    if model_depth < 1 or model_depth > depth:
+        raise ValueError(f"model_depth={model_depth} incompatible with stack depth {depth}")
+    in_off = _default_offsets(depth) if offsets is None else [int(v) for v in offsets]
+    if len(in_off) != depth:
+        raise ValueError(f"offsets length {len(in_off)} != stack depth {depth}")
+    half = model_depth // 2
+    rel_offs = list(range(-half, -half + model_depth))
+    shift_f = float(shift)
+    min_req = rel_offs[0] + shift_f
+    max_req = rel_offs[-1] + shift_f
+    if min_req < in_off[0] - 1e-5 or max_req > in_off[-1] + 1e-5:
+        raise ValueError(
+            f"shift {shift} requires offsets [{min_req:.2f}, {max_req:.2f}] outside stack [{in_off[0]}, {in_off[-1]}]"
+        )
+    if abs(shift_f - round(shift_f)) <= 1e-6:
+        s_int = round(shift_f)
+        if depth <= 1 or np.all(np.diff(in_off) == 1):
+            start = in_off.index(rel_offs[0] + s_int)
+            return stack[start : start + model_depth]
+        idx = [in_off.index(o + s_int) for o in rel_offs]
+        return np.ascontiguousarray(stack[idx], dtype=np.uint8)
+    target_offs = [float(o) + shift_f for o in rel_offs]
+    sub, _ = _resample_stack_along_z_offsets(stack, in_off, target_offs, band_rows=band_rows)
+    return sub
+
+
+def extract_window_crop(
+    raster: np.ndarray,
+    *,
+    row: int,
+    col: int,
+    region_r0: int = 0,
+    region_c0: int = 0,
+    window_px: int = 2136,
+    pad_value: float = 0,
+) -> np.ndarray:
+    """Extract an exact ``(window_px, window_px)`` window anchored at mesh ``(row, col)``."""
+    arr = np.asarray(raster)
+    if arr.ndim != 2:
+        raise ValueError(f"raster must be 2D, got {arr.shape}")
+    h, w = arr.shape
+    win = int(window_px)
+    out = np.full((win, win), pad_value, dtype=arr.dtype)
+    rel_r0 = int(row) - int(region_r0)
+    rel_c0 = int(col) - int(region_c0)
+    src_r0 = max(0, rel_r0)
+    src_c0 = max(0, rel_c0)
+    src_r1 = min(h, rel_r0 + win)
+    src_c1 = min(w, rel_c0 + win)
+    if src_r1 <= src_r0 or src_c1 <= src_c0:
+        return out
+    dst_r0 = src_r0 - rel_r0
+    dst_c0 = src_c0 - rel_c0
+    out[dst_r0 : dst_r0 + (src_r1 - src_r0), dst_c0 : dst_c0 + (src_c1 - src_c0)] = arr[src_r0:src_r1, src_c0:src_c1]
+    return out
+
+
+def window_components_stats(
+    prob: np.ndarray,
+    mask: np.ndarray,
+    *,
+    threshold: float = 0.60,
+    min_px: int = 500,
+) -> dict[str, int]:
+    """Count connected components above ``threshold`` with at least ``min_px`` pixels inside ``mask``."""
+    binary = (np.asarray(prob) >= float(threshold)) & np.asarray(mask, dtype=bool)
+    if not binary.any():
+        return {"count": 0, "px": 0, "largest_px": 0}
+    labeled, n = ndimage.label(binary)
+    if n == 0:
+        return {"count": 0, "px": 0, "largest_px": 0}
+    sizes = np.bincount(labeled.ravel())[1:]
+    big = sizes[sizes >= int(min_px)]
+    if big.size == 0:
+        return {"count": 0, "px": 0, "largest_px": 0}
+    return {"count": int(big.size), "px": int(big.sum()), "largest_px": int(big.max())}
+
+
+def _safe_ratio(a: float, b: float) -> float | str | None:
+    if a <= 0.0 and b <= 0.0:
+        return None
+    if b <= 0.0:
+        return "inf"
+    return round(float(a / b), 4)
+
+
+def window_probability_stats(
+    prob: np.ndarray,
+    mask: np.ndarray,
+    *,
+    thresholds: tuple[float, ...] = (0.35, 0.50, 0.60, 0.65),
+    component_threshold: float = 0.60,
+    component_min_px: int = 500,
+) -> dict[str, Any]:
+    """Compute un-censored per-window probability statistics inside ``mask``."""
+    m = np.asarray(mask, dtype=bool)
+    n = int(m.sum())
+    if n == 0:
+        out: dict[str, Any] = {
+            "interior_px": 0,
+            "mean": None,
+            "p95": None,
+            "p99": None,
+            "max": None,
+            "components_500px_ge_0p60": {"count": 0, "px": 0, "largest_px": 0},
+        }
+        for th in thresholds:
+            tag = f"{th:.2f}".replace(".", "p")
+            out[f"share_ge_{tag}"] = None
+            out[f"positive_px_{tag}"] = 0
+        return out
+    vals = np.asarray(prob, dtype=np.float32)[m]
+    out = {
+        "interior_px": n,
+        "mean": round(float(vals.mean()), 6),
+        "p95": round(float(np.percentile(vals, 95)), 6),
+        "p99": round(float(np.percentile(vals, 99)), 6),
+        "max": round(float(vals.max()), 6),
+        "components_500px_ge_0p60": window_components_stats(
+            prob, m, threshold=component_threshold, min_px=component_min_px
+        ),
+    }
+    for th in thresholds:
+        tag = f"{th:.2f}".replace(".", "p")
+        cnt = int((vals >= float(th)).sum())
+        out[f"share_ge_{tag}"] = round(cnt / n, 6)
+        out[f"positive_px_{tag}"] = cnt
+    return out
+
+
+def window_polarity_stats(
+    prob_fwd: np.ndarray,
+    prob_rev: np.ndarray,
+    mask: np.ndarray,
+    *,
+    polarity: str = "fwd",
+    component_threshold: float = 0.60,
+    component_min_px: int = 500,
+) -> dict[str, Any]:
+    """Compute paired forward/reversed ``@0.35``/``@0.50``/``@0.60``/``@0.65`` & component stats."""
+    if polarity not in ("fwd", "rev"):
+        raise ValueError(f"polarity must be 'fwd' or 'rev', got {polarity!r}")
+    sf = window_probability_stats(
+        prob_fwd, mask, component_threshold=component_threshold, component_min_px=component_min_px
+    )
+    sr = window_probability_stats(
+        prob_rev, mask, component_threshold=component_threshold, component_min_px=component_min_px
+    )
+    n = int(sf["interior_px"])
+    if n == 0:
+        return {"interior_px": 0, "polarity": polarity, "fwd": sf, "rev": sr}
+    f35, r35 = float(sf["share_ge_0p35"]), float(sr["share_ge_0p35"])
+    f50, r50 = float(sf["share_ge_0p50"]), float(sr["share_ge_0p50"])
+    return {
+        "interior_px": n,
+        "polarity": polarity,
+        "share_fwd@0.35": f35,
+        "share_rev@0.35": r35,
+        "ratio@0.35": _safe_ratio(f35, r35) if polarity == "fwd" else _safe_ratio(r35, f35),
+        "share_fwd@0.50": f50,
+        "share_rev@0.50": r50,
+        "ratio@0.50": _safe_ratio(f50, r50) if polarity == "fwd" else _safe_ratio(r50, f50),
+        "share_fwd@0.60": float(sf["share_ge_0p60"]),
+        "share_rev@0.60": float(sr["share_ge_0p60"]),
+        "share_fwd@0.65": float(sf["share_ge_0p65"]),
+        "share_rev@0.65": float(sr["share_ge_0p65"]),
+        "mean_fwd": sf["mean"],
+        "mean_rev": sr["mean"],
+        "p95_fwd": sf["p95"],
+        "p99_fwd": sf["p99"],
+        "max_fwd": sf["max"],
+        "p95_rev": sr["p95"],
+        "p99_rev": sr["p99"],
+        "max_rev": sr["max"],
+        "components_500px@0.60_fwd": sf["components_500px_ge_0p60"],
+        "components_500px@0.60_rev": sr["components_500px_ge_0p60"],
+    }
+
+
+def select_optimal_shift(
+    sweep_rows: list[dict[str, Any]],
+    margin: int,
+    *,
+    polarity: str = "fwd",
+    max_abs_shift: float | None = None,
+    metric_prefix: str = "share",
+) -> dict[str, Any]:
+    """Select the peak-response depth shift from Gate-1 or fine-focus sweep rows."""
+    if polarity not in ("fwd", "rev"):
+        raise ValueError(f"polarity must be 'fwd' or 'rev', got {polarity!r}")
+    opp = "rev" if polarity == "fwd" else "fwd"
+    prim_key = f"{metric_prefix}_{polarity}_{margin}"
+    ctrl_key = f"{metric_prefix}_{opp}_{margin}"
+    candidates = [
+        row
+        for row in sweep_rows
+        if row.get(prim_key) is not None
+        and (max_abs_shift is None or abs(float(row["shift"])) <= float(max_abs_shift) + 1e-6)
+    ]
+    if not candidates:
+        return {"evaluable": False, "polarity": polarity, "best_shift": 0}
+    best_row = max(candidates, key=lambda r: (float(r[prim_key]), -abs(float(r["shift"]))))
+    best_shift = _canonical_shift_value(best_row["shift"])
+    best_share = float(best_row[prim_key])
+    ctrl_at_best = float(best_row[ctrl_key]) if best_row.get(ctrl_key) is not None else None
+    ctrl_vals = [float(r[ctrl_key]) for r in candidates if r.get(ctrl_key) is not None]
+    ctrl_max = max(ctrl_vals) if ctrl_vals else None
+    shift0_row = next((r for r in sweep_rows if abs(float(r["shift"])) < 1e-6 and r.get(prim_key) is not None), None)
+    shift0_share = float(shift0_row[prim_key]) if shift0_row is not None else None
+    return {
+        "evaluable": True,
+        "polarity": polarity,
+        "best_shift": best_shift,
+        "best_share": round(best_share, 6),
+        "control_share_at_best_shift": round(ctrl_at_best, 6) if ctrl_at_best is not None else None,
+        "control_max_share": round(ctrl_max, 6) if ctrl_max is not None else None,
+        "shift0_share": round(shift0_share, 6) if shift0_share is not None else None,
+        "gain_vs_shift0": round(best_share - shift0_share, 6) if shift0_share is not None else None,
+        "ratio_at_best_shift": _safe_ratio(best_share, ctrl_at_best) if ctrl_at_best is not None else None,
+    }
+
+
 def evaluate_gate1(
     sweep_rows: list[dict[str, Any]],
     margin: int,
@@ -1557,10 +1815,10 @@ def evaluate_gate1(
     prim = fwd if polarity == "fwd" else rev
     ctrl = rev if polarity == "fwd" else fwd
     best = int(np.argmax(prim))
-    peak_shift = int(sweep_rows[best]["shift"])
+    peak_shift = _canonical_shift_value(sweep_rows[best]["shift"])
     peak_prim = float(prim[best])
     max_ctrl = float(max(ctrl))
-    passed = abs(peak_shift) <= max_abs_peak_shift and max_ctrl < peak_prim
+    passed = abs(float(peak_shift)) <= float(max_abs_peak_shift) + 1e-6 and max_ctrl < peak_prim
     if polarity == "fwd":
         return {
             "evaluable": True,
@@ -1576,7 +1834,7 @@ def evaluate_gate1(
         "forward_peak_share": peak_prim,
         "reversed_max_share": max_ctrl,
         "primary_peak_shift": peak_shift,
-        "polarity_peak_shift": -peak_shift,
+        "polarity_peak_shift": _canonical_shift_value(-float(peak_shift)),
         "primary_peak_share": peak_prim,
         "control_max_share": max_ctrl,
         "pass": passed,
@@ -1615,7 +1873,7 @@ def evaluate_gate1_dual(
         winning = "fwd" if ex_f >= ex_r else "rev"
 
     active = g1_fwd if winning == "fwd" else g1_rev
-    peak_shift = int(active["forward_peak_shift"])
+    peak_shift = _canonical_shift_value(active["forward_peak_shift"])
     peak_prim = float(active["forward_peak_share"])
     max_ctrl = float(active["reversed_max_share"])
     return {
@@ -1625,7 +1883,7 @@ def evaluate_gate1_dual(
         "forward_peak_share": peak_prim,
         "reversed_max_share": max_ctrl,
         "primary_peak_shift": peak_shift,
-        "polarity_peak_shift": peak_shift if winning == "fwd" else -peak_shift,
+        "polarity_peak_shift": peak_shift if winning == "fwd" else _canonical_shift_value(-float(peak_shift)),
         "primary_peak_share": peak_prim,
         "control_max_share": max_ctrl,
         "pass": bool(active["pass"]),
@@ -1718,6 +1976,23 @@ def build_gates_summary(
             "gate1": verdict,
             "gate2": g2_doc,
         }
+        if "best_shift" in g1_doc:
+            row["best_shift"] = g1_doc["best_shift"]
+        elif verdict.get("forward_peak_shift") is not None:
+            row["best_shift"] = verdict["forward_peak_shift"]
+        for opt_key in (
+            "primary_model",
+            "primary_model_sha256",
+            "optimal_shift_map",
+            "window_stats_shift0",
+            "window_stats_best_shift",
+        ):
+            if opt_key in g1_doc:
+                row[opt_key] = g1_doc[opt_key]
+        if g2_doc:
+            for g2_opt in ("crosschecks", "gate2_at_best_shift"):
+                if g2_opt in g2_doc:
+                    row[f"gate2_{g2_opt}" if not g2_opt.startswith("gate2_") else g2_opt] = g2_doc[g2_opt]
         if "polarity_verification" in g1_doc:
             row["polarity_verification"] = g1_doc["polarity_verification"]
         elif g2_doc and "polarity_verification" in g2_doc:
@@ -1731,12 +2006,16 @@ def build_gates_summary(
 # ------------------------------------------------------------------------------------------
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> str:
+    """Return lowercase hex SHA-256 digest of a file streamed in 4 MiB chunks."""
     h = hashlib.sha256()
     with Path(path).open("rb") as fh:
         for block in iter(lambda: fh.read(1 << 22), b""):
             h.update(block)
     return h.hexdigest()
+
+
+_sha256_file = sha256_file
 
 
 def resolve_checkpoint(
@@ -1781,9 +2060,17 @@ def _clean_state_dict(state: dict[str, Any]) -> dict[str, Any]:
     return dict(state)
 
 
-def _select_inference_weights(payload: Any) -> tuple[str, dict[str, Any]]:
+def _select_inference_weights(
+    payload: Any,
+    *,
+    prefer_container: str | None = None,
+) -> tuple[str, dict[str, Any]]:
     if not isinstance(payload, dict) or not payload:
         raise ValueError("checkpoint must be a non-empty mapping")
+    if prefer_container is not None:
+        if isinstance(payload.get(prefer_container), dict) and payload[prefer_container]:
+            return prefer_container, payload[prefer_container]
+        raise ValueError(f"checkpoint missing requested weight container {prefer_container!r}")
     for name in WEIGHT_CONTAINERS:
         if isinstance(payload.get(name), dict) and payload[name]:
             return name, payload[name]
@@ -2008,16 +2295,19 @@ def load_flat_model(
     expected_sha256: str | None = None,
     *,
     device: str = "cpu",
+    prefer_container: str | None = None,
 ) -> dict[str, Any]:
     """Load and verify a ``vesuvius_unet_3d_stem_2d`` checkpoint (lazy torch import)."""
     import torch
 
     path = Path(checkpoint)
-    observed = _sha256_file(path)
-    if expected_sha256 is not None and observed != expected_sha256:
-        raise RuntimeError(f"checkpoint hash {observed} != pinned {expected_sha256}")
+    observed = sha256_file(path)
+    if expected_sha256 is not None:
+        expected_norm = str(expected_sha256).strip().lower()
+        if observed != expected_norm:
+            raise RuntimeError(f"checkpoint hash {observed} != pinned {expected_norm}")
     payload = torch.load(path, map_location="cpu", weights_only=True)
-    container, state = _select_inference_weights(payload)
+    container, state = _select_inference_weights(payload, prefer_container=prefer_container)
     state = _clean_state_dict(state)
     config = payload["config"]
     crop_z, crop_y, crop_x = (int(v) for v in config["crop_size"])
@@ -2222,4 +2512,190 @@ def flat_read(
         "patches_skipped_empty": skipped,
         "stride": stride,
         "seconds": round(time.perf_counter() - tick, 1),
+    }
+
+
+def read_stack_at_shift(
+    stack: np.ndarray,
+    mask: np.ndarray,
+    reader: dict[str, Any],
+    direction: str,
+    *,
+    shift: float = 0,
+    offsets: list[int] | None = None,
+    src_um: float = 9.362,
+    dst_um: float = 9.362,
+    mask_native: np.ndarray | None = None,
+    is_identity: bool = True,
+    batch: int = 2,
+    log_every: int = 0,
+    label: str = "",
+    input_mask: np.ndarray | None = None,
+    device: str = "cpu",
+    workers: int = 0,
+    gpu_normalize: bool = False,
+    autocast_dtype: Any = None,
+) -> dict[str, Any]:
+    """Run ``flat_read`` at an integer or sub-voxel normal shift with optional scale back-projection."""
+    model_depth = int(reader.get("depth", 17))
+    sub = slice_stack_at_shift(stack, offsets, shift, model_depth=model_depth)
+    eff_input_mask = mask if input_mask is None else input_mask
+    res = flat_read(
+        sub,
+        mask,
+        reader,
+        direction,
+        batch=batch,
+        log_every=log_every,
+        label=label,
+        input_mask=eff_input_mask,
+        device=device,
+        workers=workers,
+        gpu_normalize=gpu_normalize,
+        autocast_dtype=autocast_dtype,
+    )
+    if not is_identity:
+        if mask_native is None:
+            raise ValueError("mask_native is required when is_identity=False")
+        prob_native = resample_map_to_source(
+            res["probability"],
+            mask_native.shape,
+            src_um=src_um,
+            dst_um=dst_um,
+            src_mask=mask_native,
+        )
+        res = {
+            **res,
+            "probability": prob_native,
+            "uint8": (np.clip(prob_native, 0.0, 1.0) * 255.0).astype(np.uint8),
+        }
+    res["shift"] = _canonical_shift_value(shift)
+    return res
+
+
+def sweep_window_focus(
+    crop_stack: np.ndarray,
+    region_mask: np.ndarray,
+    reader: dict[str, Any],
+    *,
+    shifts: list[int | float] | tuple[int | float, ...] = (-3, -2, -1, 0, 1),
+    offsets: list[int] | None = None,
+    pixels_by_margin: dict[int, np.ndarray] | None = None,
+    primary_margin: int = PRIMARY_MARGIN_PX,
+    dual_polarity: bool = False,
+    max_abs_peak_shift: int = 2,
+    src_um: float = 9.362,
+    dst_um: float = 9.362,
+    region_mask_native: np.ndarray | None = None,
+    is_identity: bool = True,
+    device: str = "cpu",
+    batch: int = 2,
+    workers: int = 0,
+    gpu_normalize: bool = False,
+    autocast_dtype: Any = None,
+    keep_all_maps: bool = False,
+) -> dict[str, Any]:
+    """Sweep integer or sub-voxel normal shifts on a window crop and retain optimal-shift maps.
+
+    Returns sweep metrics (``@0.50`` and ``@0.35`` per margin), Gate-1 verdict, exact ``best_shift``,
+    paired ``window_stats_shift0`` / ``window_stats_best_shift``, and the optimal-shift probability
+    maps without re-running inference.
+    """
+    native_mask = region_mask if region_mask_native is None else region_mask_native
+    px_map = pixels_by_margin or {int(primary_margin): np.asarray(native_mask, dtype=bool)}
+    margins = sorted(px_map.keys(), reverse=True)
+    if int(primary_margin) not in px_map:
+        primary_margin = margins[0]
+    prim_px = px_map[int(primary_margin)]
+
+    sweep_rows: list[dict[str, Any]] = []
+    maps_by_shift: dict[int | float, dict[str, np.ndarray]] = {}
+    best_by_pol: dict[str, tuple[float, int | float, dict[str, np.ndarray]]] = {}
+    shift0_maps: dict[str, np.ndarray] | None = None
+
+    for raw_shift in shifts:
+        shift_val = _canonical_shift_value(raw_shift)
+        row_entry: dict[str, Any] = {"shift": shift_val}
+        pair_probs: dict[str, np.ndarray] = {}
+        for direction, key in (("forward", "fwd"), ("reverse", "rev")):
+            out = read_stack_at_shift(
+                crop_stack,
+                region_mask,
+                reader,
+                direction,
+                shift=shift_val,
+                offsets=offsets,
+                src_um=src_um,
+                dst_um=dst_um,
+                mask_native=native_mask,
+                is_identity=is_identity,
+                device=device,
+                batch=batch,
+                workers=workers,
+                gpu_normalize=gpu_normalize,
+                autocast_dtype=autocast_dtype,
+            )
+            prob = out["probability"]
+            pair_probs[key] = prob
+            for m, px in px_map.items():
+                if px.any():
+                    vals = prob[px]
+                    row_entry[f"share_{key}_{m}"] = round(float((vals >= DEFAULT_THRESHOLD).mean()), 6)
+                    row_entry[f"share_{key}_0p35_{m}"] = round(float((vals >= 0.35).mean()), 6)
+                else:
+                    row_entry[f"share_{key}_{m}"] = None
+                    row_entry[f"share_{key}_0p35_{m}"] = None
+        sweep_rows.append(row_entry)
+
+        if abs(float(shift_val)) < 1e-6:
+            shift0_maps = pair_probs
+        if keep_all_maps:
+            maps_by_shift[shift_val] = pair_probs
+        for pol in ("fwd", "rev"):
+            sc = row_entry.get(f"share_{pol}_{primary_margin}")
+            score_val = float(sc) if sc is not None else -1.0
+            prev = best_by_pol.get(pol)
+            if prev is None or (score_val, -abs(float(shift_val))) > (prev[0], -abs(float(prev[1]))):
+                best_by_pol[pol] = (score_val, shift_val, pair_probs)
+
+    if dual_polarity:
+        g1_evals = {
+            str(m): evaluate_gate1_dual(sweep_rows, m, max_abs_peak_shift=max_abs_peak_shift)
+            for m in margins
+        }
+        verdict = g1_evals[str(primary_margin)]
+        winning_polarity = str(verdict.get("polarity", "fwd"))
+    else:
+        g1_evals = {
+            str(m): evaluate_gate1(sweep_rows, m, max_abs_peak_shift=max_abs_peak_shift)
+            for m in margins
+        }
+        verdict = g1_evals[str(primary_margin)]
+        winning_polarity = "fwd"
+
+    opt_info = select_optimal_shift(sweep_rows, primary_margin, polarity=winning_polarity)
+    best_shift = opt_info["best_shift"] if opt_info.get("evaluable") else 0
+    best_pair = best_by_pol[winning_polarity][2] if winning_polarity in best_by_pol else None
+    stats_best = (
+        window_polarity_stats(best_pair["fwd"], best_pair["rev"], prim_px, polarity=winning_polarity)
+        if best_pair is not None
+        else None
+    )
+    stats_shift0 = (
+        window_polarity_stats(shift0_maps["fwd"], shift0_maps["rev"], prim_px, polarity=winning_polarity)
+        if shift0_maps is not None
+        else None
+    )
+    return {
+        "sweep": sweep_rows,
+        "gate1": g1_evals,
+        "verdict": verdict,
+        "polarity": winning_polarity,
+        "best_shift": best_shift,
+        "optimal_shift_info": opt_info,
+        "window_stats_shift0": stats_shift0,
+        "window_stats_best_shift": stats_best,
+        "best_maps": best_pair,
+        "shift0_maps": shift0_maps,
+        "maps_by_shift": maps_by_shift if keep_all_maps else None,
     }

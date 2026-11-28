@@ -1,8 +1,16 @@
 """Single-GPU (or CPU) Colab pipeline: render -> optional z-peak refine -> scale match -> screen -> Gate 1 -> Gate 2.
 
 Completely self-contained against ``vesuvius_lab.villa_reader`` (no external scratchpad paths).
-Preserves the exact ``villa@b29f310`` legacy parity path by default while exposing opt-in flags
-and ``patches.json`` overrides for:
+Preserves the exact ``villa@b29f310`` legacy parity path by default while exposing native support
+(via CLI flags, environment variables, ``custom_model.json`` / ``pipeline_config.json``, and
+``patches.json`` overrides) for:
+- Custom primary detector checkpoints (``--primary-checkpoint`` + mandatory SHA-256 verification
+  via ``--primary-checkpoint-sha256``, ``ema_model`` weight loading, ``del ref`` + ``gc.collect()``
+  memory hygiene, per-window ``@0.35``/``@0.50`` stats) alongside independent ``reader_v3`` and
+  ``argus_v3_ik_clean`` Gate-2 cross-checks.
+- Optimal Gate-1 peak-shift ``.tif`` probability map persistence (supporting integer and sub-voxel
+  shifts such as ``-3, -2, -1, 0, +1``) cleanly saved alongside ``shift=0`` maps with exact
+  ``best_shift``, polarity, relative map path, and SHA-256 metadata.
 - Regularized local CT z-peak surface snapping + pre/post flat-sheet quality & wrap-jump metrics.
 - Voxel-size scale-matched resampling (e.g. ``8.640 um`` -> ``9.362 um`` or ``7.91 um``).
 - Symmetric dual-polarity gating (``fwd/rev`` AND ``rev/fwd``) with local sheet curvature and
@@ -12,9 +20,12 @@ and ``patches.json`` overrides for:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
+import re
+import shutil
 import time
 import traceback
 from pathlib import Path
@@ -31,7 +42,7 @@ from vesuvius_lab import villa_reader as vr
 JOB = Path(os.environ.get("VESUVIUS_JOB_DIR", "/content/jobp"))
 OUT = JOB / "out"
 MIN_SUPPORT = 0.5
-DEFAULT_SHIFTS = list(range(-4, 5))
+DEFAULT_SHIFTS: list[int | float] = list(range(-4, 5))
 MARGINS = (vr.PRIMARY_MARGIN_PX, vr.SECONDARY_MARGIN_PX)
 
 status: dict[str, Any] = {"t0": time.time(), "events": []}
@@ -51,9 +62,81 @@ def _env_float(name: str) -> float | None:
     return float(raw.strip())
 
 
+def _env_str(name: str) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip()
+
+
+def _parse_shifts_spec(raw: Any) -> list[int | float]:
+    if raw is None:
+        return list(DEFAULT_SHIFTS)
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if not parts:
+            raise ValueError("shifts specification must be non-empty")
+        return [vr._canonical_shift_value(float(p)) for p in parts]
+    return [vr._canonical_shift_value(float(s)) for s in raw]
+
+
+def _sanitize_slug(label: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(label).strip()).strip("._-")
+    return slug or "primary"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job-dir", type=Path, default=JOB, help="Working job directory containing patches.json & meshes/.")
+    parser.add_argument(
+        "--primary-checkpoint",
+        type=Path,
+        default=Path(_env_str("VESUVIUS_PRIMARY_CHECKPOINT")) if _env_str("VESUVIUS_PRIMARY_CHECKPOINT") else None,
+        help="Optional custom primary detector .pth checkpoint (e.g. Track A step500 or v2; loads ema_model first).",
+    )
+    parser.add_argument(
+        "--primary-checkpoint-sha256",
+        default=_env_str("VESUVIUS_PRIMARY_CHECKPOINT_SHA256"),
+        help="Pinned 64-hex SHA-256 digest for --primary-checkpoint (strictly verified before loading when provided).",
+    )
+    parser.add_argument(
+        "--primary-label",
+        default=_env_str("VESUVIUS_PRIMARY_LABEL"),
+        help="Optional short model label for custom primary detector metadata and output map filenames.",
+    )
+    parser.add_argument(
+        "--primary-weight-key",
+        default=_env_str("VESUVIUS_PRIMARY_WEIGHT_KEY"),
+        help="Optional explicit checkpoint weight key (e.g. 'ema_model'); defaults to ema_model-first auto-selection.",
+    )
+    parser.add_argument(
+        "--gate2-models",
+        default=os.environ.get("VESUVIUS_GATE2_MODELS", "auto").strip(),
+        help="Gate-2 cross-check models: 'auto' (argus in stock mode; reader_v3 + argus in custom mode) or comma-separated names.",
+    )
+    parser.add_argument(
+        "--shifts",
+        default=_env_str("VESUVIUS_SHIFTS"),
+        help="Optional comma-separated Gate-1 depth shifts (supports integer & sub-voxel, e.g. '-3,-2,-1,0,1').",
+    )
+    parser.add_argument(
+        "--save-optimal-shift-maps",
+        choices=("pass", "all", "off"),
+        default=os.environ.get("VESUVIUS_SAVE_OPTIMAL_SHIFT_MAPS", "pass").strip().lower(),
+        help="Save per-window optimal Gate-1 peak-shift .tif maps alongside shift=0 maps ('pass', 'all', or 'off'; default: 'pass').",
+    )
+    parser.add_argument(
+        "--render-patch-optimal-shift",
+        choices=("off", "pass"),
+        default=os.environ.get("VESUVIUS_RENDER_PATCH_OPTIMAL_SHIFT", "off").strip().lower(),
+        help="When 'pass', also render full-patch optimal-shift .tif maps for patches with Gate-1 passes peaking at shift != 0.",
+    )
+    parser.add_argument(
+        "--gate2-at-best-shift",
+        action="store_true",
+        default=_env_bool("VESUVIUS_GATE2_AT_BEST_SHIFT", False),
+        help="Also score Gate-2 cross-check models at best_shift (when best_shift != 0) alongside official shift=0 Gate-2.",
+    )
     parser.add_argument(
         "--zpeak-refine",
         action="store_true",
@@ -115,9 +198,99 @@ def _normalize_dual_mode(value: Any, default_mode: str) -> str:
     return mode
 
 
-def resolve_patch_options(patch_entry: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
-    """Merge per-patch overrides from ``patches.json`` on top of CLI/env defaults."""
-    shifts = [int(s) for s in patch_entry.get("shifts", DEFAULT_SHIFTS)]
+def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str, Any]:
+    """Resolve primary/Gate-2 model & pipeline config from CLI args + optional job JSON configs."""
+    cfg_path = job_dir / "pipeline_config.json"
+    file_cfg: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    custom_path_json = job_dir / "custom_model.json"
+    custom_cfg: dict[str, Any] = (
+        json.loads(custom_path_json.read_text(encoding="utf-8")) if custom_path_json.is_file() else {}
+    )
+
+    primary_ckpt = args.primary_checkpoint
+    if primary_ckpt is None:
+        raw_ckpt = file_cfg.get("primary_checkpoint") or custom_cfg.get("checkpoint_path")
+        if raw_ckpt:
+            primary_ckpt = Path(str(raw_ckpt))
+
+    primary_sha = args.primary_checkpoint_sha256
+    if primary_sha is None:
+        primary_sha = file_cfg.get("primary_checkpoint_sha256") or custom_cfg.get("checkpoint_sha256")
+    if primary_sha is not None:
+        primary_sha = str(primary_sha).strip().lower()
+        if not primary_sha:
+            primary_sha = None
+    if primary_sha is not None and primary_ckpt is None:
+        raise ValueError("--primary-checkpoint-sha256 was provided without --primary-checkpoint or custom_model.json")
+
+    primary_label = args.primary_label or file_cfg.get("primary_label") or custom_cfg.get("checkpoint_label")
+    if primary_ckpt is not None:
+        primary_label = str(primary_label or Path(primary_ckpt).stem)
+    else:
+        primary_label = str(primary_label or "reader_v3")
+
+    primary_weight_key = (
+        args.primary_weight_key or file_cfg.get("primary_weight_key") or custom_cfg.get("weight_key")
+    )
+
+    gate2_raw = args.gate2_models
+    if gate2_raw == "auto" and file_cfg.get("gate2_models"):
+        gate2_raw = str(file_cfg["gate2_models"])
+    if gate2_raw == "auto":
+        gate2_models = ["reader_v3", "argus_v3_ik_clean"] if primary_ckpt is not None else ["argus_v3_ik_clean"]
+    else:
+        gate2_models = [m.strip() for m in str(gate2_raw).split(",") if m.strip()]
+    if not gate2_models:
+        raise ValueError("gate2_models must name at least one verifier model")
+    for m_name in gate2_models:
+        if m_name not in vr.CHECKPOINT_SPECS:
+            raise ValueError(f"Unknown Gate-2 model {m_name!r}; expected subset of {sorted(vr.CHECKPOINT_SPECS)}")
+
+    save_opt_mode = str(file_cfg.get("save_optimal_shift_maps", args.save_optimal_shift_maps)).strip().lower()
+    if args.save_optimal_shift_maps != "pass":
+        save_opt_mode = args.save_optimal_shift_maps
+    if save_opt_mode not in ("pass", "all", "off"):
+        raise ValueError(f"save_optimal_shift_maps must be 'pass', 'all', or 'off', got {save_opt_mode!r}")
+
+    render_patch_opt = str(file_cfg.get("render_patch_optimal_shift", args.render_patch_optimal_shift)).strip().lower()
+    if args.render_patch_optimal_shift != "off":
+        render_patch_opt = args.render_patch_optimal_shift
+    if render_patch_opt not in ("off", "pass"):
+        raise ValueError(f"render_patch_optimal_shift must be 'off' or 'pass', got {render_patch_opt!r}")
+
+    gate2_at_best_shift = bool(args.gate2_at_best_shift or file_cfg.get("gate2_at_best_shift", False))
+    default_shifts = _parse_shifts_spec(args.shifts if args.shifts is not None else file_cfg.get("shifts"))
+
+    return {
+        "primary_checkpoint": primary_ckpt,
+        "primary_checkpoint_sha256": primary_sha,
+        "primary_label": primary_label,
+        "primary_slug": "reader-v3" if primary_ckpt is None else _sanitize_slug(primary_label),
+        "primary_weight_key": primary_weight_key,
+        "is_custom_primary": primary_ckpt is not None,
+        "gate2_models": gate2_models,
+        "save_optimal_shift_maps": save_opt_mode,
+        "render_patch_optimal_shift": render_patch_opt,
+        "gate2_at_best_shift": gate2_at_best_shift,
+        "default_shifts": default_shifts,
+        "custom_model_json_path": custom_path_json if custom_path_json.is_file() else None,
+        "pipeline_config_json_path": cfg_path if cfg_path.is_file() else None,
+    }
+
+
+def resolve_patch_options(
+    patch_entry: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    runtime_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge per-patch overrides from ``patches.json`` on top of CLI/env/config defaults."""
+    base_shifts = (
+        runtime_cfg["default_shifts"]
+        if runtime_cfg is not None
+        else _parse_shifts_spec(getattr(args, "shifts", None))
+    )
+    shifts = _parse_shifts_spec(patch_entry.get("shifts", base_shifts))
     pixel_um = float(patch_entry.get("pixel_um", 9.362))
     target_raw = patch_entry.get("target_pixel_um", args.target_pixel_um)
     target_pixel_um = float(target_raw) if target_raw is not None else None
@@ -126,6 +299,9 @@ def resolve_patch_options(patch_entry: dict[str, Any], args: argparse.Namespace)
     zpeak_target_offset = float(patch_entry.get("zpeak_target_offset", args.zpeak_target_offset))
     zpeak_block_px = int(patch_entry.get("zpeak_block_px", args.zpeak_block_px))
     dual_mode = _normalize_dual_mode(patch_entry.get("dual_polarity"), args.dual_polarity_mode)
+    default_save_opt = runtime_cfg["save_optimal_shift_maps"] if runtime_cfg is not None else getattr(args, "save_optimal_shift_maps", "pass")
+    default_render_patch_opt = runtime_cfg["render_patch_optimal_shift"] if runtime_cfg is not None else getattr(args, "render_patch_optimal_shift", "off")
+    default_g2_best = runtime_cfg["gate2_at_best_shift"] if runtime_cfg is not None else getattr(args, "gate2_at_best_shift", False)
     return {
         "shifts": shifts,
         "pixel_um": pixel_um,
@@ -135,19 +311,22 @@ def resolve_patch_options(patch_entry: dict[str, Any], args: argparse.Namespace)
         "zpeak_target_offset": zpeak_target_offset,
         "zpeak_block_px": zpeak_block_px,
         "dual_polarity_mode": dual_mode,
+        "save_optimal_shift_maps": str(patch_entry.get("save_optimal_shift_maps", default_save_opt)).strip().lower(),
+        "render_patch_optimal_shift": str(patch_entry.get("render_patch_optimal_shift", default_render_patch_opt)).strip().lower(),
+        "gate2_at_best_shift": bool(patch_entry.get("gate2_at_best_shift", default_g2_best)),
     }
 
 
 def compute_render_offsets(
-    shifts: list[int],
+    shifts: list[int | float],
     *,
     pixel_um: float,
     target_pixel_um: float | None,
     zpeak_refine: bool,
     zpeak_max_shift: int,
 ) -> tuple[list[int], list[int]]:
-    """Compute ``(render_offsets, working_offsets)`` with enough halo for z-peak & depth scaling."""
-    max_shift = max((abs(int(s)) for s in shifts), default=4)
+    """Compute ``(render_offsets, working_offsets)`` with enough halo for z-peak, shifts, & depth scaling."""
+    max_shift = math.ceil(max((abs(float(s)) for s in shifts), default=4.0))
     if target_pixel_um is not None and abs(target_pixel_um - pixel_um) > 1e-6 * max(target_pixel_um, pixel_um):
         inv_scale = float(target_pixel_um) / float(pixel_um)
     else:
@@ -239,6 +418,102 @@ def _write_gates_summary(out_dir: Path) -> dict[str, Any]:
     return summary
 
 
+def _load_primary_and_gate2_models(
+    runtime_cfg: dict[str, Any],
+    *,
+    job_dir: Path,
+    device: str,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    loaded_stock: dict[str, dict[str, Any]] = {}
+
+    def _get_stock(name: str) -> dict[str, Any]:
+        if name not in loaded_stock:
+            ckpt_path, ckpt_sha = vr.resolve_checkpoint(
+                name, data_root=job_dir, download_dir=job_dir, allow_download=True
+            )
+            loaded_stock[name] = vr.load_flat_model(ckpt_path, ckpt_sha, device=device)
+        return loaded_stock[name]
+
+    if runtime_cfg["is_custom_primary"]:
+        ckpt_path = Path(runtime_cfg["primary_checkpoint"])
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"Custom primary checkpoint not found: {ckpt_path}")
+        expected_sha = runtime_cfg["primary_checkpoint_sha256"]
+        obs_sha = vr.sha256_file(ckpt_path)
+        if expected_sha is not None and obs_sha != expected_sha:
+            raise RuntimeError(
+                f"Primary checkpoint SHA-256 mismatch for {ckpt_path}: actual={obs_sha} expected={expected_sha}"
+            )
+        load_kw: dict[str, Any] = {"device": device}
+        if runtime_cfg.get("primary_weight_key"):
+            load_kw["prefer_container"] = runtime_cfg["primary_weight_key"]
+        primary_model = vr.load_flat_model(ckpt_path, expected_sha, **load_kw)
+    else:
+        primary_model = _get_stock("reader_v3")
+
+    gate2_models: dict[str, dict[str, Any]] = {}
+    for g2_name in runtime_cfg["gate2_models"]:
+        gate2_models[g2_name] = _get_stock(g2_name)
+    return primary_model, gate2_models
+
+
+def _eval_gate2_models(
+    crop_dst: np.ndarray,
+    dst_sweep_offsets: list[int],
+    shift: float,
+    region_dst: np.ndarray,
+    region_native: np.ndarray,
+    px: np.ndarray,
+    gate2_models: dict[str, dict[str, Any]],
+    *,
+    dual_active: bool,
+    winning_polarity: str,
+    workers: int,
+    pixel_um: float,
+    dst_um: float,
+    crop_is_id: bool,
+    device: str,
+    batch: int,
+) -> dict[str, dict[str, Any]]:
+    checks: dict[str, dict[str, Any]] = {}
+    for g2_name, g2_model in gate2_models.items():
+        sub_crop = vr.slice_stack_at_shift(
+            crop_dst, dst_sweep_offsets, shift, model_depth=int(g2_model.get("depth", 17))
+        )
+        probs: dict[str, np.ndarray] = {}
+        shares: dict[str, float | None] = {}
+        for direction, key in (("forward", "fwd"), ("reverse", "rev")):
+            prob = _read_at_scale(
+                sub_crop,
+                region_dst,
+                region_native,
+                g2_model,
+                direction,
+                workers,
+                src_um=pixel_um,
+                dst_um=dst_um,
+                is_identity=crop_is_id,
+                device=device,
+                batch=batch,
+            )["probability"]
+            probs[key] = prob
+            shares[key] = float((prob[px] >= vr.DEFAULT_THRESHOLD).mean()) if px.any() else None
+        if dual_active:
+            g2_eval = vr.evaluate_gate2_dual(shares["fwd"], shares["rev"], polarity=winning_polarity)
+        else:
+            g2_eval = vr.evaluate_gate2(shares["fwd"], shares["rev"])
+            g2_eval["polarity"] = "fwd"
+        stats = vr.window_polarity_stats(probs["fwd"], probs["rev"], px, polarity=winning_polarity)
+        checks[g2_name] = {
+            "model": g2_name,
+            "model_sha256": g2_model.get("sha256"),
+            "shift": vr._canonical_shift_value(shift),
+            **g2_eval,
+            "window_stats": stats,
+        }
+    return checks
+
+
 def main(argv: list[str] | None = None) -> None:
     import torch
 
@@ -251,22 +526,28 @@ def main(argv: list[str] | None = None) -> None:
     if use_cuda:
         torch.backends.cudnn.allow_tf32 = False
         torch.backends.cuda.matmul.allow_tf32 = False
-    for sub in ("maps", "gate1", "gate2"):
+    for sub in ("maps", "maps/optimal_shift", "gate1", "gate2"):
         (OUT / sub).mkdir(parents=True, exist_ok=True)
 
-    reader_path, reader_sha = vr.resolve_checkpoint(
-        "reader_v3", data_root=JOB, download_dir=JOB, allow_download=True
-    )
-    argus_path, argus_sha = vr.resolve_checkpoint(
-        "argus_v3_ik_clean", data_root=JOB, download_dir=JOB, allow_download=True
-    )
-    reader = vr.load_flat_model(reader_path, reader_sha, device=device)
-    argus = vr.load_flat_model(argus_path, argus_sha, device=device)
+    runtime_cfg = resolve_runtime_config(args, JOB)
+    if runtime_cfg["custom_model_json_path"] is not None:
+        shutil.copyfile(runtime_cfg["custom_model_json_path"], OUT / "custom_model.json")
+    if runtime_cfg["pipeline_config_json_path"] is not None:
+        shutil.copyfile(runtime_cfg["pipeline_config_json_path"], OUT / "pipeline_config.json")
+
+    primary_model, gate2_models = _load_primary_and_gate2_models(runtime_cfg, job_dir=JOB, device=device)
+    primary_label = runtime_cfg["primary_label"]
+    primary_slug = runtime_cfg["primary_slug"]
+    primary_gate2_name = runtime_cfg["gate2_models"][0]
     workers = max(2, os.cpu_count() or 4)
     note(
         stage="models",
-        reader=reader["sha256"][:12],
-        argus=argus["sha256"][:12],
+        primary_model=primary_label,
+        primary_container=primary_model.get("container"),
+        primary_sha256=str(primary_model.get("sha256", ""))[:16],
+        gate2_models={k: str(m.get("sha256", ""))[:12] for k, m in gate2_models.items()},
+        save_optimal_shift_maps=runtime_cfg["save_optimal_shift_maps"],
+        render_patch_optimal_shift=runtime_cfg["render_patch_optimal_shift"],
         gpu=torch.cuda.get_device_name(0) if use_cuda else "cpu",
         cpus=os.cpu_count(),
         zpeak_refine=bool(args.zpeak_refine),
@@ -277,6 +558,10 @@ def main(argv: list[str] | None = None) -> None:
     patches = json.loads((JOB / "patches.json").read_text(encoding="utf-8"))
     results_path = OUT / "results.json"
     results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.is_file() else {}
+    stock_eval_path = OUT / "stock_windows_primary_eval.json"
+    stock_eval: dict[str, Any] = (
+        json.loads(stock_eval_path.read_text(encoding="utf-8")) if stock_eval_path.is_file() else {}
+    )
     volumes: dict[str, Any] = {}
     axes: dict[str, Any] = {}
     axis_published: dict[str, bool] = {}
@@ -286,9 +571,9 @@ def main(argv: list[str] | None = None) -> None:
         if name in results:
             continue
         tick = time.perf_counter()
-        opts = resolve_patch_options(p, args)
+        opts = resolve_patch_options(p, args, runtime_cfg=runtime_cfg)
         shifts = opts["shifts"]
-        max_shift = max((abs(s) for s in shifts), default=4)
+        max_shift = math.ceil(max((abs(float(s)) for s in shifts), default=4.0))
         pixel_um = opts["pixel_um"]
         dst_um = opts["target_pixel_um"] if opts["target_pixel_um"] is not None else pixel_um
         render_offsets, work_offsets = compute_render_offsets(
@@ -334,6 +619,11 @@ def main(argv: list[str] | None = None) -> None:
 
         entry: dict[str, Any] = {
             "scroll": p["scroll"],
+            "primary_model": primary_label,
+            "primary_model_sha256": primary_model.get("sha256"),
+            "primary_model_container": primary_model.get("container"),
+            "gate2_model": primary_gate2_name,
+            "gate2_models": list(gate2_models.keys()),
             "mesh_content_sha256": tifxyz.content_sha256(mesh),
             "grid": list(mesh.grid_shape),
             "pixel_um": pixel_um,
@@ -352,11 +642,15 @@ def main(argv: list[str] | None = None) -> None:
             "render_seconds": render_s,
             "route": "colab-gpu" if use_cuda else "cpu",
         }
+        if p.get("source_tag") is not None:
+            entry["source_tag"] = p["source_tag"]
         if support < MIN_SUPPORT:
             entry["excluded"] = f"CT measured on {support:.1%} of geometric pixels (< {MIN_SUPPORT:.0%})"
             results[name] = entry
             results_path.write_text(json.dumps(results, indent=1), encoding="utf-8")
             note(stage="excluded", patch=name, support=round(support, 4))
+            del stack, geometric, good
+            gc.collect()
             continue
 
         # Pre-read flat-sheet CT quality metrics & optional regularized local z-peak refinement
@@ -385,6 +679,7 @@ def main(argv: list[str] | None = None) -> None:
                 "delta_contrast_gt_4": ref["delta_contrast_gt_4"],
                 "delta_off_sheet_fraction": ref["delta_off_sheet_fraction"],
             }
+            del ref
         else:
             offsets = render_offsets
             entry["geometry"] = vr.flat_sheet_quality_metrics(
@@ -411,12 +706,14 @@ def main(argv: list[str] | None = None) -> None:
         is_scale_id = bool(screen_rs["meta"]["is_identity"])
 
         maps: dict[str, np.ndarray] = {}
+        map_paths: dict[str, str] = {}
+        map_sha256: dict[str, str] = {}
         for direction, label in (("forward", "forward"), ("reverse", "reversed")):
             res = _read_at_scale(
                 screen_stack_dst,
                 screen_villa_dst,
                 villa,
-                reader,
+                primary_model,
                 direction,
                 workers,
                 src_um=pixel_um,
@@ -426,7 +723,13 @@ def main(argv: list[str] | None = None) -> None:
                 batch=args.batch,
             )
             maps[label] = res["probability"]
-            tifffile.imwrite(OUT / "maps" / f"{name}_{label}_reader-v3_raw.tif", res["uint8"], compression="zlib")
+            fname = f"{name}_{label}_{primary_slug}_raw.tif"
+            out_tif = OUT / "maps" / fname
+            tifffile.imwrite(out_tif, res["uint8"], compression="zlib")
+            map_paths[label] = f"maps/{fname}"
+            map_sha256[label] = vr.sha256_file(out_tif)
+        entry["map_paths"] = map_paths
+        entry["map_sha256"] = map_sha256
 
         entry["statistics"] = vr.mesh_statistics(
             mesh,
@@ -461,6 +764,7 @@ def main(argv: list[str] | None = None) -> None:
         note(
             stage="read",
             patch=name,
+            primary=primary_label,
             geometry=[entry["geometry"].get("share_contrast_gt_4"), entry["geometry"].get("share_peak_within_2")],
             r384=[s["share_fwd"], s["share_rev"], s["ratio"], s["screen_pass"]],
             r96=[t["share_fwd"], t["share_rev"], t["ratio"], t["screen_pass"]],
@@ -468,8 +772,56 @@ def main(argv: list[str] | None = None) -> None:
             scale_id=is_scale_id,
         )
 
+        surface = reader_pack.surface_pixels(mesh)
+        inners = {m: stress_bench.interior(surface, m) for m in MARGINS}
+        height, width = villa.shape
+
+        # Optional apples-to-apples re-scoring of tracked stock windows at shift=0 (@0.35/@0.50/etc.)
+        tracked = list(p.get("stock_windows") or [])
+        for sw in tracked:
+            sw_label = str(sw["label"])
+            r_sw, c_sw = int(sw["row"]), int(sw["col"])
+            m_sw = int(sw.get("margin", vr.PRIMARY_MARGIN_PX))
+            win_mask = np.zeros((height, width), dtype=bool)
+            win_mask[r_sw : min(height, r_sw + window_px), c_sw : min(width, c_sw + window_px)] = True
+            px_sw = win_mask & inners[m_sw] & good
+            if not px_sw.any():
+                continue
+            pol_sw = str(sw.get("polarity", "fwd"))
+            r1_sw, c1_sw = min(height, r_sw + window_px), min(width, c_sw + window_px)
+            wstats_sw = vr.window_polarity_stats(
+                maps["forward"][r_sw:r1_sw, c_sw:c1_sw],
+                maps["reversed"][r_sw:r1_sw, c_sw:c1_sw],
+                px_sw[r_sw:r1_sw, c_sw:c1_sw],
+                polarity=pol_sw,
+            )
+            sf50 = float(wstats_sw["share_fwd@0.50"])
+            sr50 = float(wstats_sw["share_rev@0.50"])
+            g2_style = (
+                vr.evaluate_gate2_dual(sf50, sr50, polarity=pol_sw)
+                if dual_active
+                else {**vr.evaluate_gate2(sf50, sr50), "polarity": "fwd"}
+            )
+            stock_eval[sw_label] = {
+                "label": sw_label,
+                "mesh": name,
+                "scroll": p["scroll"],
+                "primary_model": primary_label,
+                "row": r_sw,
+                "col": c_sw,
+                "margin": m_sw,
+                "stock_polarity": pol_sw,
+                "stock_share_fwd": sw.get("share_fwd"),
+                "stock_share_rev": sw.get("share_rev"),
+                "stock_ratio": sw.get("ratio"),
+                **wstats_sw,
+                "primary_gate2_style": g2_style,
+            }
+        if tracked:
+            stock_eval_path.write_text(json.dumps(stock_eval, indent=1), encoding="utf-8")
+
         if p.get("windows") is not None:
-            chosen, margin = p["windows"], int(p["ranked_at_margin"])
+            chosen, margin = list(p["windows"]), int(p["ranked_at_margin"])
             entry["gate_windows_from"] = "given"
         else:
             src, margin = (s, vr.PRIMARY_MARGIN_PX) if s["windows_ranked"] else (t, vr.SECONDARY_MARGIN_PX)
@@ -493,20 +845,41 @@ def main(argv: list[str] | None = None) -> None:
                 ratio_ok = (min_ratio <= 0.0) or (prim > 0 and (ctrl == 0 or prim / ctrl >= min_ratio))
                 diff_ok = (min_diff <= 0.0) or (diff >= min_diff)
                 if ratio_ok and diff_ok:
-                    chosen.append(w)
+                    chosen.append(dict(w))
                 else:
                     skipped_g1.append(
                         {"row": w["row"], "col": w["col"], "share_fwd": sf, "share_rev": sr, "difference": diff}
                     )
             if skipped_g1:
                 entry["gate1_prefilter_skipped"] = skipped_g1
-            entry["gate_windows_from"] = "this_read"
+            if tracked:
+                seen_rc = {(int(w["row"]), int(w["col"])) for w in chosen}
+                for sw in tracked:
+                    rc = (int(sw["row"]), int(sw["col"]))
+                    if rc not in seen_rc:
+                        seen_rc.add(rc)
+                        ev = stock_eval.get(str(sw["label"]), {})
+                        sf50 = float(ev.get("share_fwd@0.50", 0.0))
+                        sr50 = float(ev.get("share_rev@0.50", 0.0))
+                        chosen.append(
+                            {
+                                "row": rc[0],
+                                "col": rc[1],
+                                "share_fwd": sf50,
+                                "share_rev": sr50,
+                                "difference": sf50 - sr50,
+                                "excess": abs(sf50 - sr50),
+                                "from_stock_tracked": True,
+                            }
+                        )
+                entry["gate_windows_from"] = "this_read_union_stock_tracked"
+            else:
+                entry["gate_windows_from"] = "this_read"
 
-        surface = reader_pack.surface_pixels(mesh)
-        inners = {m: stress_bench.interior(surface, m) for m in MARGINS}
-        height, width = villa.shape
         dst_sweep_offsets = list(range(-(8 + max_shift), 8 + max_shift + 1))
-        dst_sweep_centre = dst_sweep_offsets.index(0)
+        primary_depth = int(primary_model.get("depth", 17))
+        opt_windows_meta: dict[str, Any] = {}
+        passing_window_shifts: list[tuple[float, int | float, str]] = []
 
         for w in chosen:
             label = f"{name}_r{w['row']}_c{w['col']}"
@@ -535,16 +908,20 @@ def main(argv: list[str] | None = None) -> None:
             region_dst = crop_rs["masks"]["region"]
             crop_is_id = bool(crop_rs["meta"]["is_identity"])
 
-            rows = []
+            rows: list[dict[str, Any]] = []
+            best_by_pol: dict[str, tuple[float, int | float, dict[str, np.ndarray]]] = {}
+            shift0_probs: dict[str, np.ndarray] | None = None
             for shift in shifts:
-                sub = crop_dst[dst_sweep_centre - 8 + shift : dst_sweep_centre + 8 + shift + 1]
-                e: dict[str, Any] = {"shift": shift}
+                shift_val = vr._canonical_shift_value(shift)
+                sub = vr.slice_stack_at_shift(crop_dst, dst_sweep_offsets, shift_val, model_depth=primary_depth)
+                e: dict[str, Any] = {"shift": shift_val}
+                pair_probs: dict[str, np.ndarray] = {}
                 for direction, key in (("forward", "fwd"), ("reverse", "rev")):
                     prob = _read_at_scale(
                         sub,
                         region_dst,
                         region,
-                        reader,
+                        primary_model,
                         direction,
                         workers,
                         src_um=pixel_um,
@@ -553,11 +930,24 @@ def main(argv: list[str] | None = None) -> None:
                         device=device,
                         batch=args.batch,
                     )["probability"]
+                    pair_probs[key] = prob
                     for m, px in pixels.items():
-                        e[f"share_{key}_{m}"] = (
-                            round(float((prob[px] >= vr.DEFAULT_THRESHOLD).mean()), 6) if px.any() else None
-                        )
+                        if px.any():
+                            vals = prob[px]
+                            e[f"share_{key}_{m}"] = round(float((vals >= vr.DEFAULT_THRESHOLD).mean()), 6)
+                            e[f"share_{key}_0p35_{m}"] = round(float((vals >= 0.35).mean()), 6)
+                        else:
+                            e[f"share_{key}_{m}"] = None
+                            e[f"share_{key}_0p35_{m}"] = None
                 rows.append(e)
+                if abs(float(shift_val)) < 1e-6:
+                    shift0_probs = pair_probs
+                for pol in ("fwd", "rev"):
+                    sc = e.get(f"share_{pol}_{margin}")
+                    score_val = float(sc) if sc is not None else -1.0
+                    prev = best_by_pol.get(pol)
+                    if prev is None or (score_val, -abs(float(shift_val))) > (prev[0], -abs(float(prev[1]))):
+                        best_by_pol[pol] = (score_val, shift_val, pair_probs)
 
             if dual_active:
                 g1_evals = {str(m): vr.evaluate_gate1_dual(rows, m) for m in MARGINS}
@@ -570,11 +960,88 @@ def main(argv: list[str] | None = None) -> None:
                 winning_polarity = "fwd"
                 diff_rank = float(w["difference"])
 
+            opt_info = vr.select_optimal_shift(rows, margin, polarity=winning_polarity)
+            best_shift = (
+                opt_info["best_shift"]
+                if opt_info.get("evaluable")
+                else verdict.get("forward_peak_shift", 0)
+            )
+            best_pair = best_by_pol[winning_polarity][2] if winning_polarity in best_by_pol else None
+            prim_px = pixels[margin]
+            stats_shift0 = (
+                vr.window_polarity_stats(shift0_probs["fwd"], shift0_probs["rev"], prim_px, polarity=winning_polarity)
+                if shift0_probs is not None
+                else None
+            )
+            stats_best = (
+                vr.window_polarity_stats(best_pair["fwd"], best_pair["rev"], prim_px, polarity=winning_polarity)
+                if best_pair is not None
+                else None
+            )
+
+            opt_map_meta: dict[str, Any] | None = None
+            save_opt_mode = opts["save_optimal_shift_maps"]
+            should_save_opt = (
+                best_pair is not None
+                and (save_opt_mode == "all" or (save_opt_mode == "pass" and bool(verdict.get("pass"))))
+            )
+            if should_save_opt and best_pair is not None:
+                shift_tag = vr.format_shift_tag(best_shift)
+                pol_label = "forward" if winning_polarity == "fwd" else "reversed"
+                ctrl_label = "reversed" if winning_polarity == "fwd" else "forward"
+                prim_prob = best_pair[winning_polarity]
+                ctrl_prob = best_pair["rev" if winning_polarity == "fwd" else "fwd"]
+
+                prim_crop = vr.extract_window_crop(
+                    (np.clip(prim_prob, 0.0, 1.0) * 255.0).astype(np.uint8),
+                    row=row,
+                    col=col,
+                    region_r0=r0,
+                    region_c0=c0,
+                    window_px=window_px,
+                )
+                ctrl_crop = vr.extract_window_crop(
+                    (np.clip(ctrl_prob, 0.0, 1.0) * 255.0).astype(np.uint8),
+                    row=row,
+                    col=col,
+                    region_r0=r0,
+                    region_c0=c0,
+                    window_px=window_px,
+                )
+                prim_fname = f"{label}_shift{shift_tag}_{pol_label}_{primary_slug}_raw.tif"
+                ctrl_fname = f"{label}_shift{shift_tag}_{ctrl_label}_{primary_slug}_raw.tif"
+                prim_out = OUT / "maps" / "optimal_shift" / prim_fname
+                ctrl_out = OUT / "maps" / "optimal_shift" / ctrl_fname
+                tifffile.imwrite(prim_out, prim_crop, compression="zlib")
+                tifffile.imwrite(ctrl_out, ctrl_crop, compression="zlib")
+                opt_map_meta = {
+                    "best_shift": best_shift,
+                    "shift_tag": shift_tag,
+                    "polarity": winning_polarity,
+                    "model": primary_label,
+                    "model_sha256": primary_model.get("sha256"),
+                    "primary_map_path": f"maps/optimal_shift/{prim_fname}",
+                    "primary_map_sha256": vr.sha256_file(prim_out),
+                    "control_map_path": f"maps/optimal_shift/{ctrl_fname}",
+                    "control_map_sha256": vr.sha256_file(ctrl_out),
+                    "shift0_primary_map_path": map_paths[pol_label],
+                    "shift0_control_map_path": map_paths[ctrl_label],
+                    "crop_origin": [row, col],
+                    "window_px": window_px,
+                    "is_window_crop": True,
+                }
+                opt_windows_meta[label] = opt_map_meta
+
+            if verdict.get("pass"):
+                passing_window_shifts.append((float(opt_info.get("best_share") or 0.0), best_shift, winning_polarity))
+
             pol_verif = vr.verify_candidate_polarity(winning_polarity, consistency)
             g1_result: dict[str, Any] = {
                 "label": label,
                 "mesh": name,
                 "scroll": p["scroll"],
+                "primary_model": primary_label,
+                "primary_model_sha256": primary_model.get("sha256"),
                 "row": row,
                 "col": col,
                 "ranked_at_margin": margin,
@@ -588,59 +1055,175 @@ def main(argv: list[str] | None = None) -> None:
                 "region": [r0, r1, c0, c1],
                 "normal_sign": sign,
                 "shifts": shifts,
+                "best_shift": best_shift,
+                "optimal_shift": opt_info,
                 "interior_px": {str(m): int(px.sum()) for m, px in pixels.items()},
                 "sweep": rows,
                 "gate1": g1_evals,
+                "window_stats_shift0": stats_shift0,
+                "window_stats_best_shift": stats_best,
                 "seconds": round(time.perf_counter() - g_tick, 1),
             }
+            if opt_map_meta is not None:
+                g1_result["optimal_shift_map"] = opt_map_meta
             (OUT / "gate1" / f"{label}.json").write_text(json.dumps(g1_result, indent=1), encoding="utf-8")
-            note(stage="gate1", window=label, margin=margin, polarity=winning_polarity, verdict=verdict)
+            note(
+                stage="gate1",
+                window=label,
+                margin=margin,
+                polarity=winning_polarity,
+                best_shift=best_shift,
+                verdict=verdict,
+            )
             if not verdict.get("pass"):
+                del crop, crop_rs, crop_dst, best_by_pol, shift0_probs
                 continue
 
             px = pixels[margin]
-            center_crop = crop_dst[dst_sweep_centre - 8 : dst_sweep_centre + 9]
-            shares: dict[str, float | None] = {}
-            for direction, key in (("forward", "fwd"), ("reverse", "rev")):
-                prob = _read_at_scale(
-                    center_crop,
-                    region_dst,
-                    region,
-                    argus,
-                    direction,
-                    workers,
-                    src_um=pixel_um,
-                    dst_um=dst_um,
-                    is_identity=crop_is_id,
-                    device=device,
-                    batch=args.batch,
-                )["probability"]
-                shares[key] = float((prob[px] >= vr.DEFAULT_THRESHOLD).mean()) if px.any() else None
-
-            if dual_active:
-                g2_eval = vr.evaluate_gate2_dual(shares["fwd"], shares["rev"], polarity=winning_polarity)
-            else:
-                g2_eval = vr.evaluate_gate2(shares["fwd"], shares["rev"])
-                g2_eval["polarity"] = "fwd"
-
-            g2_result = {
+            g2_checks = _eval_gate2_models(
+                crop_dst,
+                dst_sweep_offsets,
+                0,
+                region_dst,
+                region,
+                px,
+                gate2_models,
+                dual_active=dual_active,
+                winning_polarity=winning_polarity,
+                workers=workers,
+                pixel_um=pixel_um,
+                dst_um=dst_um,
+                crop_is_id=crop_is_id,
+                device=device,
+                batch=args.batch,
+            )
+            primary_g2 = g2_checks[primary_gate2_name]
+            g2_result: dict[str, Any] = {
                 "label": label,
                 "mesh": name,
                 "scroll": p["scroll"],
+                "primary_model": primary_label,
+                "primary_model_sha256": primary_model.get("sha256"),
+                "gate2_model": primary_gate2_name,
+                "gate2_models": list(gate2_models.keys()),
                 "row": row,
                 "col": col,
                 "margin": margin,
                 "interior_px": int(px.sum()),
                 "dual_polarity": dual_active,
                 "polarity_verification": pol_verif,
-                **g2_eval,
+                "best_shift": best_shift,
+                "polarity": primary_g2["polarity"],
+                "share_fwd": primary_g2["share_fwd"],
+                "share_rev": primary_g2["share_rev"],
+                "ratio": primary_g2["ratio"],
+                "pass": primary_g2["pass"],
+                "crosschecks": g2_checks,
             }
+            for extra_k in ("primary_share", "control_share", "fwd", "rev"):
+                if extra_k in primary_g2:
+                    g2_result[extra_k] = primary_g2[extra_k]
+
+            if opts["gate2_at_best_shift"] and abs(float(best_shift)) > 1e-6:
+                g2_result["gate2_at_best_shift"] = _eval_gate2_models(
+                    crop_dst,
+                    dst_sweep_offsets,
+                    best_shift,
+                    region_dst,
+                    region,
+                    px,
+                    gate2_models,
+                    dual_active=dual_active,
+                    winning_polarity=winning_polarity,
+                    workers=workers,
+                    pixel_um=pixel_um,
+                    dst_um=dst_um,
+                    crop_is_id=crop_is_id,
+                    device=device,
+                    batch=args.batch,
+                )
+
             (OUT / "gate2" / f"{label}.json").write_text(json.dumps(g2_result, indent=1), encoding="utf-8")
-            note(stage="gate2", window=label, **g2_eval)
+            note(
+                stage="gate2",
+                window=label,
+                gate2_model=primary_gate2_name,
+                pass_flag=g2_result["pass"],
+                ratio=g2_result["ratio"],
+                crosschecks={k: {"ratio": v["ratio"], "pass": v["pass"]} for k, v in g2_checks.items()},
+            )
+            del crop, crop_rs, crop_dst, best_by_pol, shift0_probs
+
+        if opt_windows_meta:
+            entry["optimal_shift_windows"] = opt_windows_meta
+
+        # Optional whole-patch optimal-shift render for patches passing Gate 1 at shift != 0
+        if opts["render_patch_optimal_shift"] == "pass" and passing_window_shifts:
+            passing_window_shifts.sort(key=lambda item: (-item[0], abs(float(item[1]))))
+            _, patch_best_shift, patch_pol = passing_window_shifts[0]
+            if abs(float(patch_best_shift)) > 1e-6:
+                patch_rs = vr.resample_surface_stack(
+                    stack,
+                    src_um=pixel_um,
+                    dst_um=dst_um,
+                    masks={"villa": villa},
+                    offsets=offsets,
+                    out_offsets=dst_sweep_offsets,
+                    resample_depth=True,
+                )
+                sub_patch = vr.slice_stack_at_shift(
+                    patch_rs["stack"], dst_sweep_offsets, patch_best_shift, model_depth=primary_depth
+                )
+                shift_tag = vr.format_shift_tag(patch_best_shift)
+                opt_patch_paths: dict[str, str] = {}
+                opt_patch_sha: dict[str, str] = {}
+                opt_patch_maps: dict[str, np.ndarray] = {}
+                for direction, label in (("forward", "forward"), ("reverse", "reversed")):
+                    res = _read_at_scale(
+                        sub_patch,
+                        patch_rs["masks"]["villa"],
+                        villa,
+                        primary_model,
+                        direction,
+                        workers,
+                        src_um=pixel_um,
+                        dst_um=dst_um,
+                        is_identity=bool(patch_rs["meta"]["is_identity"]),
+                        device=device,
+                        batch=args.batch,
+                    )
+                    opt_patch_maps[label] = res["probability"]
+                    fname = f"{name}_shift{shift_tag}_{label}_{primary_slug}_raw.tif"
+                    out_tif = OUT / "maps" / fname
+                    tifffile.imwrite(out_tif, res["uint8"], compression="zlib")
+                    opt_patch_paths[label] = f"maps/{fname}"
+                    opt_patch_sha[label] = vr.sha256_file(out_tif)
+                ct_sub = vr.slice_stack_at_shift(stack, offsets, patch_best_shift, model_depth=1)[0]
+                small_opt = [ct_sub[::4, ::4]] + [
+                    (np.clip(opt_patch_maps[k], 0, 1)[::4, ::4] * 255).astype(np.uint8)
+                    for k in ("forward", "reversed")
+                ]
+                gap_opt = np.full((small_opt[0].shape[0], 8), 255, dtype=np.uint8)
+                q4_opt = f"{name}_shift{shift_tag}_q4.png"
+                Image.fromarray(np.concatenate([small_opt[0], gap_opt, small_opt[1], gap_opt, small_opt[2]], axis=1)).save(
+                    OUT / "maps" / q4_opt
+                )
+                entry["optimal_shift_patch_map"] = {
+                    "best_shift": patch_best_shift,
+                    "shift_tag": shift_tag,
+                    "polarity": patch_pol,
+                    "model": primary_label,
+                    "map_paths": opt_patch_paths,
+                    "map_sha256": opt_patch_sha,
+                    "q4_preview": f"maps/{q4_opt}",
+                }
+                del patch_rs, sub_patch, opt_patch_maps
 
         entry["seconds"] = round(time.perf_counter() - tick, 1)
         results[name] = entry
         results_path.write_text(json.dumps(results, indent=1), encoding="utf-8")
+        del stack, maps, screen_rs, screen_stack_dst, screen_villa_dst, villa, surface, inners
+        gc.collect()
 
     gates_summary = _write_gates_summary(OUT)
     (OUT / "DONE").write_text("done", encoding="utf-8")
