@@ -14,6 +14,7 @@ the awarded PHerc0846B surface, 100% of 20.8M pixels within 2 grey levels):
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import time
 import urllib.request
@@ -24,9 +25,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from PIL import Image
+from scipy import ndimage
 
 from . import ct_sampling as cs
 from . import reader_pack, storage, stress_bench, tifxyz
+
+Image.MAX_IMAGE_PIXELS = None
 
 S3_ANON = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
 OVERLAP = 0.5
@@ -370,6 +375,1033 @@ def measure_ct_papyrus_support(
     }
 
 
+def _default_offsets(depth: int) -> list[int]:
+    half = depth // 2
+    return list(range(-half, -half + depth))
+
+
+def _coarse_block_profiles(
+    stack: np.ndarray,
+    valid: np.ndarray,
+    block_px: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-block mean CT depth profiles ``[Bh, Bw, Z]`` and valid support ``[Bh, Bw]``."""
+    depth, height, width = stack.shape
+    bp = max(1, int(block_px))
+    bh = (height + bp - 1) // bp
+    bw = (width + bp - 1) // bp
+    profiles = np.zeros((bh, bw, depth), dtype=np.float32)
+    support = np.zeros((bh, bw), dtype=np.float32)
+    pad_w = bw * bp - width
+
+    for bi in range(bh):
+        r0 = bi * bp
+        r1 = min(height, r0 + bp)
+        rows_n = r1 - r0
+        v_strip = np.asarray(valid[r0:r1], dtype=bool)
+        if pad_w:
+            v_strip = np.pad(v_strip, ((0, 0), (0, pad_w)), constant_values=False)
+        v_blocks = v_strip.reshape(rows_n, bw, bp)
+        counts = v_blocks.sum(axis=(0, 2), dtype=np.int64)
+        # Actual (unpadded) pixel count per block in this strip
+        col_widths = np.full(bw, bp, dtype=np.int64)
+        if pad_w:
+            col_widths[-1] = width - (bw - 1) * bp
+        support[bi] = (counts / np.maximum(rows_n * col_widths, 1)).astype(np.float32)
+        if not counts.any():
+            continue
+        v_f32 = v_blocks.astype(np.float32)
+        denom = np.maximum(counts.astype(np.float32), 1.0)
+        for k in range(depth):
+            s_strip = np.asarray(stack[k, r0:r1], dtype=np.float32)
+            if pad_w:
+                s_strip = np.pad(s_strip, ((0, 0), (0, pad_w)), constant_values=0.0)
+            s_blocks = s_strip.reshape(rows_n, bw, bp)
+            sums = (s_blocks * v_f32).sum(axis=(0, 2))
+            profiles[bi, :, k] = np.where(counts > 0, sums / denom, 0.0)
+    return profiles, support
+
+
+def _smooth_profile_depth(profiles: np.ndarray) -> np.ndarray:
+    """3-tap ``[0.25, 0.5, 0.25]`` smoothing along the last (depth) axis with edge replication."""
+    if profiles.shape[-1] < 3:
+        return profiles.astype(np.float64, copy=True)
+    p = profiles.astype(np.float64, copy=False)
+    padded = np.pad(p, ((0, 0), (0, 0), (1, 1)), mode="edge")
+    return 0.25 * padded[..., :-2] + 0.5 * padded[..., 1:-1] + 0.25 * padded[..., 2:]
+
+
+def _upsample_block_field(coarse: np.ndarray, shape: tuple[int, int], block_px: int) -> np.ndarray:
+    """Smoothly bilinearly upsample a ``[Bh, Bw]`` block-center field to ``(H, W)`` float32."""
+    bh, bw = coarse.shape
+    height, width = int(shape[0]), int(shape[1])
+    bp = max(1, int(block_px))
+    if bh == 1 and bw == 1:
+        return np.full((height, width), float(coarse[0, 0]), dtype=np.float32)
+    r_pos = np.clip((np.arange(height, dtype=np.float64) + 0.5) / bp - 0.5, 0.0, max(bh - 1, 0))
+    c_pos = np.clip((np.arange(width, dtype=np.float64) + 0.5) / bp - 0.5, 0.0, max(bw - 1, 0))
+    r0 = np.floor(r_pos).astype(np.int64)
+    c0 = np.floor(c_pos).astype(np.int64)
+    r1 = np.minimum(r0 + 1, bh - 1)
+    c1 = np.minimum(c0 + 1, bw - 1)
+    fr = (r_pos - r0)[:, None]
+    fc = (c_pos - c0)[None, :]
+    f = coarse.astype(np.float64, copy=False)
+    top = f[r0[:, None], c0[None, :]] * (1.0 - fc) + f[r0[:, None], c1[None, :]] * fc
+    bot = f[r1[:, None], c0[None, :]] * (1.0 - fc) + f[r1[:, None], c1[None, :]] * fc
+    return (top * (1.0 - fr) + bot * fr).astype(np.float32)
+
+
+def _neighbor_step_stats(field: np.ndarray, active: np.ndarray, max_step: float) -> dict[str, Any]:
+    """Compute max/p99 4-neighbor jump magnitude and count of edges exceeding ``max_step``."""
+    diffs: list[np.ndarray] = []
+    if field.shape[0] > 1:
+        v_mask = active[:-1, :] & active[1:, :]
+        if v_mask.any():
+            diffs.append(np.abs(field[1:, :] - field[:-1, :])[v_mask])
+    if field.shape[1] > 1:
+        h_mask = active[:, :-1] & active[:, 1:]
+        if h_mask.any():
+            diffs.append(np.abs(field[:, 1:] - field[:, :-1])[h_mask])
+    if not diffs:
+        return {"max_step": 0.0, "p99_step": 0.0, "edges": 0, "jump_edges": 0}
+    all_d = np.concatenate(diffs)
+    return {
+        "max_step": float(all_d.max()),
+        "p99_step": float(np.percentile(all_d, 99.0)),
+        "edges": int(all_d.size),
+        "jump_edges": int((all_d > max_step + 1e-3).sum()),
+    }
+
+
+def _project_lipschitz_2d(
+    field: np.ndarray,
+    active: np.ndarray,
+    *,
+    max_step: float,
+    max_abs: float,
+    iterations: int = 32,
+) -> np.ndarray:
+    """Alternating red-black projection enforcing ``|f[u]-f[v]| <= max_step`` and ``|f| <= max_abs``."""
+    out = np.clip(field.astype(np.float64, copy=True), -max_abs, max_abs)
+    bh, bw = out.shape
+    if (bh <= 1 and bw <= 1) or not active.any():
+        return out
+    for _ in range(iterations):
+        changed = False
+        # 4 disjoint edge-pair phases: vertical even/odd, horizontal even/odd
+        for start in (0, 1):
+            if bh - start >= 2:
+                a_idx = slice(start, bh - 1, 2)
+                b_idx = slice(start + 1, bh, 2)
+                m = active[a_idx, :] & active[b_idx, :]
+                if m.any():
+                    d = out[b_idx, :] - out[a_idx, :]
+                    excess = np.abs(d) - max_step
+                    bad = m & (excess > 1e-6)
+                    if bad.any():
+                        corr = 0.5 * np.sign(d) * np.where(bad, excess, 0.0)
+                        out[a_idx, :] += corr
+                        out[b_idx, :] -= corr
+                        changed = True
+            if bw - start >= 2:
+                a_idx = slice(start, bw - 1, 2)
+                b_idx = slice(start + 1, bw, 2)
+                m = active[:, a_idx] & active[:, b_idx]
+                if m.any():
+                    d = out[:, b_idx] - out[:, a_idx]
+                    excess = np.abs(d) - max_step
+                    bad = m & (excess > 1e-6)
+                    if bad.any():
+                        corr = 0.5 * np.sign(d) * np.where(bad, excess, 0.0)
+                        out[:, a_idx] += corr
+                        out[:, b_idx] -= corr
+                        changed = True
+        np.clip(out, -max_abs, max_abs, out=out)
+        if not changed:
+            break
+    return out
+
+
+def flat_sheet_quality_metrics(
+    stack: np.ndarray,
+    good: np.ndarray,
+    *,
+    offsets: list[int] | None = None,
+    pixel_um: float = 9.362,
+    max_samples: int = 400_000,
+    block_px: int = 64,
+) -> dict[str, Any]:
+    """Pre/post-read flat-sheet CT quality diagnostics extending ``measure_ct_papyrus_support``."""
+    off = _default_offsets(stack.shape[0]) if offsets is None else [int(v) for v in offsets]
+    base = measure_ct_papyrus_support(
+        stack, good, offsets=off, pixel_um=pixel_um, max_samples=max_samples
+    )
+    n = int(base.get("good_px", 0))
+    if not n:
+        base.update(
+            {
+                "off_sheet_fraction": 1.0,
+                "off_sheet_gt3_fraction": 1.0,
+                "mean_abs_peak_offset_voxels": None,
+                "median_peak_offset_voxels": None,
+                "profile_peak_offset": None,
+                "profile_peak_prominence": 0.0,
+                "block_peak_std_voxels": None,
+            }
+        )
+        return base
+
+    rows, cols = np.nonzero(good)
+    pick = np.linspace(0, n - 1, min(n, max_samples)).astype(int)
+    r, c = rows[pick], cols[pick]
+    layers = np.stack([stack[k][r, c].astype(np.float32) for k in range(len(off))])
+    win_offs = [o for o in range(-9, 10) if o in off]
+    win_idx = [off.index(o) for o in win_offs]
+    window = layers[win_idx]
+    smooth = (window[:-2] + window[1:-1] + window[2:]) / 3.0
+    centre_offs = np.array(win_offs[1:-1], dtype=np.int32)
+    peak = centre_offs[np.argmax(smooth, axis=0)]
+
+    inner_offs = [o for o in range(-8, 9) if o in off]
+    prof_vals = [float(base["mean_profile"][str(o)]) for o in inner_offs]
+    prof_peak_off = inner_offs[int(np.argmax(prof_vals))] if prof_vals else None
+    prof_prom = round(float(max(prof_vals) - min(prof_vals)), 2) if prof_vals else 0.0
+
+    # Coarse block peak dispersion measures macro sheet drift/tilt
+    profiles, support = _coarse_block_profiles(stack, good, block_px=block_px)
+    prof_s = _smooth_profile_depth(profiles)
+    inner_idx = [off.index(o) for o in inner_offs]
+    block_std: float | None = None
+    if inner_idx:
+        sub_p = prof_s[:, :, inner_idx]
+        prom = sub_p.max(axis=-1) - sub_p.min(axis=-1)
+        ok_b = (support >= 0.25) & (prom >= 2.0)
+        if int(ok_b.sum()) >= 2:
+            b_peaks = np.array(inner_offs, dtype=np.float64)[np.argmax(sub_p, axis=-1)]
+            block_std = round(float(np.std(b_peaks[ok_b])), 3)
+
+    base.update(
+        {
+            "off_sheet_fraction": round(float((np.abs(peak) > 2).mean()), 4),
+            "off_sheet_gt3_fraction": round(float((np.abs(peak) > 3).mean()), 4),
+            "mean_abs_peak_offset_voxels": round(float(np.abs(peak).mean()), 3),
+            "median_peak_offset_voxels": round(float(np.median(peak)), 2),
+            "profile_peak_offset": int(prof_peak_off) if prof_peak_off is not None else None,
+            "profile_peak_prominence": prof_prom,
+            "block_peak_std_voxels": block_std,
+        }
+    )
+    return base
+
+
+def estimate_zpeak_offset_field(
+    stack: np.ndarray,
+    valid: np.ndarray,
+    *,
+    offsets: list[int] | None = None,
+    max_shift: int = 4,
+    target_peak_offset: float = 0.0,
+    block_px: int = 64,
+    min_block_support: float = 0.25,
+    smooth_lambda: float = 0.35,
+    anchor_lambda: float = 0.08,
+    barrier_lambda: float = 1.5,
+    max_block_step: float = 2.0,
+    jump_penalty: float = 10.0,
+    gaussian_sigma_blocks: float = 1.0,
+    bp_iterations: int = 24,
+) -> dict[str, Any]:
+    """Solve a smooth, bounded, anti-wrap-jump CT z-peak offset field on a coarse block grid.
+
+    Combines coarse-block CT profile aggregation, an explicit inter-wrap valley-crossing barrier
+    penalty, 2D damped min-sum belief propagation with spatial smoothness, sub-voxel parabolic
+    peak refinement, normalized Gaussian smoothing, and a red-black Lipschitz guard so the surface
+    tracks drifted papyrus ridges smoothly without jumping onto neighboring wraps or fitting noise.
+    """
+    if stack.ndim != 3:
+        raise ValueError(f"stack must be 3D [Z, H, W], got {stack.shape}")
+    depth, height, width = stack.shape
+    if valid.shape != (height, width):
+        raise ValueError(f"valid {valid.shape} vs stack {stack.shape}")
+    if max_shift < 0:
+        raise ValueError(f"max_shift must be >= 0, got {max_shift}")
+    if block_px < 1:
+        raise ValueError(f"block_px must be >= 1, got {block_px}")
+
+    off = _default_offsets(depth) if offsets is None else [int(v) for v in offsets]
+    if len(off) != depth:
+        raise ValueError(f"offsets length {len(off)} != stack depth {depth}")
+    off_to_idx = {o: idx for idx, o in enumerate(off)}
+
+    bp = int(block_px)
+    bh = (height + bp - 1) // bp
+    bw = (width + bp - 1) // bp
+    params = {
+        "max_shift": int(max_shift),
+        "target_peak_offset": float(target_peak_offset),
+        "block_px": bp,
+        "min_block_support": float(min_block_support),
+        "smooth_lambda": float(smooth_lambda),
+        "anchor_lambda": float(anchor_lambda),
+        "barrier_lambda": float(barrier_lambda),
+        "max_block_step": float(max_block_step),
+        "jump_penalty": float(jump_penalty),
+        "gaussian_sigma_blocks": float(gaussian_sigma_blocks),
+        "bp_iterations": int(bp_iterations),
+    }
+
+    if max_shift == 0 or not np.asarray(valid, dtype=bool).any():
+        dz_c = np.zeros((bh, bw), dtype=np.float32)
+        dz_f = np.zeros((height, width), dtype=np.float32)
+        return {
+            "dz_coarse": dz_c,
+            "dz_full": dz_f,
+            "block_support": np.zeros((bh, bw), dtype=np.float32),
+            "block_confidence": np.zeros((bh, bw), dtype=np.float32),
+            "params": params,
+            "guard": {
+                "valid_blocks": 0,
+                "total_blocks": bh * bw,
+                "mean_shift_voxels": 0.0,
+                "mean_abs_shift_voxels": 0.0,
+                "p95_abs_shift_voxels": 0.0,
+                "max_abs_shift_voxels": 0.0,
+                "max_neighbor_step_voxels": 0.0,
+                "p99_neighbor_step_voxels": 0.0,
+                "raw_wrap_jump_edges": 0,
+                "post_guard_wrap_jump_edges": 0,
+                "barrier_crossed_blocks": 0,
+                "guard_passed": True,
+            },
+        }
+
+    profiles, support = _coarse_block_profiles(stack, valid, block_px=bp)
+    prof_s = _smooth_profile_depth(profiles)
+
+    p_min = math.ceil(target_peak_offset - max_shift)
+    p_max = math.floor(target_peak_offset + max_shift)
+    p_vals = [o for o in off if p_min <= o <= p_max]
+    if not p_vals:
+        raise ValueError(
+            f"No candidate offsets inside [{p_min}, {p_max}] for stack offsets [{off[0]}, {off[-1]}]"
+        )
+    p_idx = np.array([off_to_idx[o] for o in p_vals], dtype=np.int64)
+    p_arr = np.array(p_vals, dtype=np.float64)
+    dz_cands = p_arr - float(target_peak_offset)
+    n_states = len(p_vals)
+
+    # Local contrast window (search range + 2-voxel shoulder for baseline/prominence)
+    win_lo = max(0, int(p_idx[0]) - 2)
+    win_hi = min(depth - 1, int(p_idx[-1]) + 2)
+    prof_win = prof_s[:, :, win_lo : win_hi + 1]
+    win_min = prof_win.min(axis=-1)
+    win_max = prof_win.max(axis=-1)
+    rng_ct = win_max - win_min
+    scale_ct = np.maximum(rng_ct, 4.0)
+
+    active = support >= float(min_block_support)
+    conf = np.where(active, np.clip((rng_ct - 1.0) / 4.0, 0.0, 1.0) * support, 0.0)
+
+    # Zero-shift anchor index for inter-wrap valley-barrier calculation
+    p0_off = round(target_peak_offset)
+    p0_idx = off_to_idx.get(p0_off, int(p_idx[int(np.argmin(np.abs(dz_cands)))]))
+    p0_val = prof_s[:, :, p0_idx]
+
+    cand_vals = prof_s[:, :, p_idx]  # [Bh, Bw, K]
+    norm_ridge = (cand_vals - win_min[:, :, None]) / scale_ct[:, :, None]
+
+    # Inter-wrap valley barrier: how deep CT dips below p0 along the path from p0 to candidate p
+    barriers = np.zeros((bh, bw, n_states), dtype=np.float64)
+    for s_i, idx_s in enumerate(p_idx):
+        lo_s, hi_s = (p0_idx, int(idx_s)) if p0_idx <= int(idx_s) else (int(idx_s), p0_idx)
+        seg_min = prof_s[:, :, lo_s : hi_s + 1].min(axis=-1)
+        barriers[:, :, s_i] = np.maximum(0.0, p0_val - seg_min)
+    barrier_norm = barriers / scale_ct[:, :, None]
+
+    anchor_term = float(anchor_lambda) * (dz_cands / max(float(max_shift), 1.0)) ** 2
+    unary = (
+        -conf[:, :, None] * norm_ridge
+        + np.where(active, 1.0, 0.2)[:, :, None] * anchor_term[None, None, :]
+        + float(barrier_lambda) * conf[:, :, None] * barrier_norm
+    )
+
+    # Pairwise smoothness + steep wrap-jump penalty
+    delta_mat = np.abs(p_arr[:, None] - p_arr[None, :])
+    over = np.maximum(0.0, delta_mat - float(max_block_step))
+    pairwise = float(smooth_lambda) * (delta_mat**2) + float(jump_penalty) * (over**2)
+
+    # 2D damped min-sum belief propagation on [Bh, Bw, K]
+    msg_up = np.zeros((bh, bw, n_states), dtype=np.float64)     # message from (r+1, c) -> (r, c)
+    msg_down = np.zeros((bh, bw, n_states), dtype=np.float64)   # message from (r-1, c) -> (r, c)
+    msg_left = np.zeros((bh, bw, n_states), dtype=np.float64)   # message from (r, c+1) -> (r, c)
+    msg_right = np.zeros((bh, bw, n_states), dtype=np.float64)  # message from (r, c-1) -> (r, c)
+
+    if bh > 1 or bw > 1:
+        for _ in range(max(1, int(bp_iterations))):
+            if bh > 1:
+                # From r-1 -> r (downward)
+                src = unary[:-1] + msg_down[:-1] + msg_left[:-1] + msg_right[:-1]
+                nxt = (src[:, :, :, None] + pairwise[None, None, :, :]).min(axis=2)
+                nxt -= nxt.min(axis=-1, keepdims=True)
+                msg_down[1:] = 0.5 * msg_down[1:] + 0.5 * nxt
+                # From r+1 -> r (upward)
+                src = unary[1:] + msg_up[1:] + msg_left[1:] + msg_right[1:]
+                nxt = (src[:, :, :, None] + pairwise[None, None, :, :]).min(axis=2)
+                nxt -= nxt.min(axis=-1, keepdims=True)
+                msg_up[:-1] = 0.5 * msg_up[:-1] + 0.5 * nxt
+            if bw > 1:
+                # From c-1 -> c (rightward)
+                src = unary[:, :-1] + msg_up[:, :-1] + msg_down[:, :-1] + msg_right[:, :-1]
+                nxt = (src[:, :, :, None] + pairwise[None, None, :, :]).min(axis=2)
+                nxt -= nxt.min(axis=-1, keepdims=True)
+                msg_right[:, 1:] = 0.5 * msg_right[:, 1:] + 0.5 * nxt
+                # From c+1 -> c (leftward)
+                src = unary[:, 1:] + msg_up[:, 1:] + msg_down[:, 1:] + msg_left[:, 1:]
+                nxt = (src[:, :, :, None] + pairwise[None, None, :, :]).min(axis=2)
+                nxt -= nxt.min(axis=-1, keepdims=True)
+                msg_left[:, :-1] = 0.5 * msg_left[:, :-1] + 0.5 * nxt
+
+    belief = unary + msg_up + msg_down + msg_left + msg_right
+    best_s = np.argmin(belief, axis=-1)
+    chosen_idx = p_idx[best_s]
+    chosen_p = p_arr[best_s]
+
+    # Measure raw unsmoothed argmax jumps vs chosen barrier crossings for diagnostics
+    raw_best_s = np.argmax(cand_vals, axis=-1)
+    raw_dz = p_arr[raw_best_s] - float(target_peak_offset)
+    raw_step_stats = _neighbor_step_stats(raw_dz, active, max_step=float(max_block_step))
+
+    rr_b, cc_b = np.indices((bh, bw))
+    chosen_barrier = barrier_norm[rr_b, cc_b, best_s]
+    barrier_crossed = int((active & (conf > 0.1) & (chosen_barrier > 0.35)).sum())
+
+    # Parabolic sub-voxel peak refinement where chosen_p is a strict interior local maximum
+    sub = np.zeros((bh, bw), dtype=np.float64)
+    interior_p = active & (conf > 0.1) & (chosen_idx > 0) & (chosen_idx < depth - 1)
+    if interior_p.any():
+        ir, ic = np.nonzero(interior_p)
+        ik = chosen_idx[ir, ic]
+        ym = prof_s[ir, ic, ik - 1]
+        y0 = prof_s[ir, ic, ik]
+        yp = prof_s[ir, ic, ik + 1]
+        denom = ym - 2.0 * y0 + yp
+        is_peak = (y0 >= ym) & (y0 >= yp) & (denom < -1e-6)
+        delta_sub = np.where(is_peak, 0.5 * (ym - yp) / np.where(is_peak, denom, -1.0), 0.0)
+        sub[ir, ic] = np.clip(delta_sub, -0.5, 0.5)
+
+    dz_raw = np.clip((chosen_p + sub) - float(target_peak_offset), -float(max_shift), float(max_shift))
+    dz_raw = np.where(active, dz_raw, 0.0)
+
+    # Confidence-weighted normalized 2D Gaussian smooth across valid blocks
+    if float(gaussian_sigma_blocks) > 0.0 and (bh > 1 or bw > 1):
+        w_field = np.where(active, 0.2 + 0.8 * conf, 0.0)
+        num = ndimage.gaussian_filter(dz_raw * w_field, sigma=float(gaussian_sigma_blocks), mode="nearest")
+        den = ndimage.gaussian_filter(w_field, sigma=float(gaussian_sigma_blocks), mode="nearest")
+        dz_smooth = np.divide(num, den, out=np.zeros_like(num), where=den > 1e-6)
+    else:
+        dz_smooth = dz_raw
+
+    # Hard anti-wrap-jump Lipschitz projection on active blocks
+    dz_guarded = _project_lipschitz_2d(
+        dz_smooth, active, max_step=float(max_block_step), max_abs=float(max_shift)
+    )
+    dz_coarse = dz_guarded.astype(np.float32)
+    dz_full = _upsample_block_field(dz_coarse, (height, width), block_px=bp)
+
+    post_step_stats = _neighbor_step_stats(dz_guarded, active, max_step=float(max_block_step))
+    valid_vals = dz_guarded[active]
+    max_abs_obs = float(np.abs(valid_vals).max()) if valid_vals.size else 0.0
+    guard_passed = bool(
+        post_step_stats["jump_edges"] == 0
+        and post_step_stats["max_step"] <= float(max_block_step) + 1e-3
+        and max_abs_obs <= float(max_shift) + 1e-3
+    )
+    guard = {
+        "valid_blocks": int(active.sum()),
+        "total_blocks": int(bh * bw),
+        "mean_shift_voxels": round(float(valid_vals.mean()), 3) if valid_vals.size else 0.0,
+        "mean_abs_shift_voxels": round(float(np.abs(valid_vals).mean()), 3) if valid_vals.size else 0.0,
+        "p95_abs_shift_voxels": round(float(np.percentile(np.abs(valid_vals), 95.0)), 3) if valid_vals.size else 0.0,
+        "max_abs_shift_voxels": round(max_abs_obs, 3),
+        "max_neighbor_step_voxels": round(post_step_stats["max_step"], 4),
+        "p99_neighbor_step_voxels": round(post_step_stats["p99_step"], 4),
+        "raw_wrap_jump_edges": int(raw_step_stats["jump_edges"]),
+        "post_guard_wrap_jump_edges": int(post_step_stats["jump_edges"]),
+        "barrier_crossed_blocks": barrier_crossed,
+        "guard_passed": guard_passed,
+    }
+    return {
+        "dz_coarse": dz_coarse,
+        "dz_full": dz_full,
+        "block_support": support,
+        "block_confidence": conf.astype(np.float32),
+        "params": params,
+        "guard": guard,
+    }
+
+
+def _resample_stack_along_z_offsets(
+    stack: np.ndarray,
+    in_offsets: list[int],
+    out_offsets: list[int] | list[float],
+    dz_full: np.ndarray | None = None,
+    *,
+    band_rows: int = BAND_ROWS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resample ``stack[Z, H, W]`` along depth at ``out_off + dz_full`` using linear interpolation.
+
+    Returns ``(resampled_uint8_stack, in_bounds_all_layers_mask)``.
+    """
+    depth, height, width = stack.shape
+    if depth < 1:
+        raise ValueError("stack must have depth >= 1")
+    off0 = float(in_offsets[0])
+    if depth > 1:
+        steps = np.diff(in_offsets)
+        if not np.all(steps == 1):
+            raise ValueError(f"in_offsets must be contiguous unit-step integers, got {in_offsets}")
+    out_z = len(out_offsets)
+    out = np.zeros((out_z, height, width), dtype=np.uint8)
+    in_bounds = np.ones((height, width), dtype=bool)
+    max_idx = float(depth - 1)
+    dz_arr = None if dz_full is None else np.asarray(dz_full, dtype=np.float32)
+
+    for r0 in range(0, height, max(1, int(band_rows))):
+        r1 = min(height, r0 + max(1, int(band_rows)))
+        strip = np.asarray(stack[:, r0:r1, :], dtype=np.float32)
+        dz_strip = None if dz_arr is None else dz_arr[r0:r1]
+        for k_out, o_val in enumerate(out_offsets):
+            pos = (float(o_val) - off0) if dz_strip is None else ((float(o_val) - off0) + dz_strip)
+            if dz_strip is None:
+                if pos < 0.0 or pos > max_idx:
+                    in_bounds[r0:r1] = False
+                pos_c = min(max(pos, 0.0), max_idx)
+                i0 = math.floor(pos_c)
+                i1 = min(i0 + 1, depth - 1)
+                frac = pos_c - i0
+                val = strip[i0] if frac == 0.0 else (strip[i0] * (1.0 - frac) + strip[i1] * frac)
+            else:
+                in_bounds[r0:r1] &= (pos >= -1e-5) & (pos <= max_idx + 1e-5)
+                pos_c = np.clip(pos, 0.0, max_idx)
+                i0 = np.floor(pos_c).astype(np.int64)
+                i1 = np.minimum(i0 + 1, depth - 1)
+                frac = (pos_c - i0).astype(np.float32)
+                rr = np.arange(r1 - r0)[:, None]
+                cc = np.arange(width)[None, :]
+                val = strip[i0, rr, cc] * (1.0 - frac) + strip[i1, rr, cc] * frac
+            out[k_out, r0:r1, :] = np.rint(np.clip(val, 0.0, 255.0)).astype(np.uint8)
+    return out, in_bounds
+
+
+def refine_surface_stack(
+    stack: np.ndarray,
+    good: np.ndarray,
+    *,
+    offsets: list[int] | None = None,
+    out_offsets: list[int] | None = None,
+    max_shift: int = 4,
+    target_peak_offset: float = 0.0,
+    block_px: int = 64,
+    min_block_support: float = 0.25,
+    smooth_lambda: float = 0.35,
+    anchor_lambda: float = 0.08,
+    barrier_lambda: float = 1.5,
+    max_block_step: float = 2.0,
+    jump_penalty: float = 10.0,
+    gaussian_sigma_blocks: float = 1.0,
+    bp_iterations: int = 24,
+    band_rows: int = BAND_ROWS,
+    pixel_um: float = 9.362,
+) -> dict[str, Any]:
+    """Refine a rendered CT surface stack by snapping smoothly onto the local papyrus z-peak."""
+    in_off = _default_offsets(stack.shape[0]) if offsets is None else [int(v) for v in offsets]
+    dst_off = list(in_off) if out_offsets is None else [int(v) for v in out_offsets]
+    pre_metrics = flat_sheet_quality_metrics(
+        stack, good, offsets=in_off, pixel_um=pixel_um, block_px=block_px
+    )
+    est = estimate_zpeak_offset_field(
+        stack,
+        good,
+        offsets=in_off,
+        max_shift=max_shift,
+        target_peak_offset=target_peak_offset,
+        block_px=block_px,
+        min_block_support=min_block_support,
+        smooth_lambda=smooth_lambda,
+        anchor_lambda=anchor_lambda,
+        barrier_lambda=barrier_lambda,
+        max_block_step=max_block_step,
+        jump_penalty=jump_penalty,
+        gaussian_sigma_blocks=gaussian_sigma_blocks,
+        bp_iterations=bp_iterations,
+    )
+    if max_shift == 0 and dst_off == in_off:
+        refined = np.asarray(stack, dtype=np.uint8).copy()
+        in_bounds = np.ones(good.shape, dtype=bool)
+    else:
+        refined, in_bounds = _resample_stack_along_z_offsets(
+            stack, in_off, dst_off, est["dz_full"], band_rows=band_rows
+        )
+    refined_good = np.asarray(good, dtype=bool) & in_bounds
+    good_n = int(np.asarray(good, dtype=bool).sum())
+    clamped_frac = (
+        round(float((np.asarray(good, dtype=bool) & ~in_bounds).sum()) / good_n, 6) if good_n else 0.0
+    )
+    post_metrics = flat_sheet_quality_metrics(
+        refined, good, offsets=dst_off, pixel_um=pixel_um, block_px=block_px
+    )
+    pre_pk = float(pre_metrics.get("share_peak_within_2") or 0.0)
+    post_pk = float(post_metrics.get("share_peak_within_2") or 0.0)
+    pre_ct = float(pre_metrics.get("share_contrast_gt_4") or 0.0)
+    post_ct = float(post_metrics.get("share_contrast_gt_4") or 0.0)
+    pre_off = float(pre_metrics.get("off_sheet_fraction") or 0.0)
+    post_off = float(post_metrics.get("off_sheet_fraction") or 0.0)
+    return {
+        "stack": refined,
+        "offsets": dst_off,
+        "good": refined_good,
+        "clamped_pixel_fraction": clamped_frac,
+        "dz_coarse": est["dz_coarse"],
+        "dz_full": est["dz_full"],
+        "guard": est["guard"],
+        "params": est["params"],
+        "pre_metrics": pre_metrics,
+        "post_metrics": post_metrics,
+        "delta_peak_within_2": round(post_pk - pre_pk, 4),
+        "delta_contrast_gt_4": round(post_ct - pre_ct, 4),
+        "delta_off_sheet_fraction": round(post_off - pre_off, 4),
+    }
+
+
+# ------------------------------------------------------------------------------------------
+# Voxel-size scale-matched resampling (exact physical pixel-center mapping & mask preservation)
+# ------------------------------------------------------------------------------------------
+
+
+def map_pixel_src_to_dst(
+    row: Any,
+    col: Any,
+    src_um: float,
+    dst_um: float,
+) -> tuple[Any, Any]:
+    """Map source pixel-center coordinates ``(row, col)`` at ``src_um`` to ``dst_um``."""
+    ratio = float(src_um) / float(dst_um)
+    return (row + 0.5) * ratio - 0.5, (col + 0.5) * ratio - 0.5
+
+
+def map_pixel_dst_to_src(
+    row: Any,
+    col: Any,
+    src_um: float,
+    dst_um: float,
+) -> tuple[Any, Any]:
+    """Exact inverse: map destination pixel-center coordinates at ``dst_um`` back to ``src_um``."""
+    ratio = float(dst_um) / float(src_um)
+    return (row + 0.5) * ratio - 0.5, (col + 0.5) * ratio - 0.5
+
+
+def scale_matched_shape(
+    src_shape: tuple[int, int],
+    src_um: float,
+    dst_um: float,
+    *,
+    identity_rtol: float = 1e-6,
+) -> tuple[tuple[int, int], tuple[float, float], bool]:
+    """Return ``((H_dst, W_dst), (src_box_h, src_box_w), is_identity)`` for exact physical scaling."""
+    src_f, dst_f = float(src_um), float(dst_um)
+    if not (src_f > 0.0 and dst_f > 0.0):
+        raise ValueError(f"voxel sizes must be positive, got src_um={src_um!r}, dst_um={dst_um!r}")
+    h_src, w_src = int(src_shape[0]), int(src_shape[1])
+    if abs(src_f - dst_f) <= identity_rtol * max(src_f, dst_f):
+        return (h_src, w_src), (float(h_src), float(w_src)), True
+    scale = src_f / dst_f
+    h_dst = max(1, math.floor(h_src * scale + 1e-9))
+    w_dst = max(1, math.floor(w_src * scale + 1e-9))
+    inv_scale = dst_f / src_f
+    box_h = min(float(h_src), h_dst * inv_scale)
+    box_w = min(float(w_src), w_dst * inv_scale)
+    return (h_dst, w_dst), (box_h, box_w), False
+
+
+def resample_mask_to_voxel_size(
+    mask: np.ndarray,
+    src_um: float,
+    dst_um: float,
+    *,
+    identity_rtol: float = 1e-6,
+) -> np.ndarray:
+    """Conservatively resample a 2D boolean mask from ``src_um`` to ``dst_um``.
+
+    Preserves ``villa@b29f310`` validity boundaries: a destination pixel is valid only if its
+    entire filter footprint in ``mask`` is valid (no invalid edge leakage). Exact identity when
+    ``src_um == dst_um``.
+    """
+    m = np.asarray(mask, dtype=bool)
+    if m.ndim != 2:
+        raise ValueError(f"mask must be 2D, got {m.shape}")
+    (h_dst, w_dst), (box_h, box_w), is_id = scale_matched_shape(
+        m.shape, src_um, dst_um, identity_rtol=identity_rtol
+    )
+    if is_id:
+        return m.copy()
+    mode = Image.Resampling.BOX if float(dst_um) > float(src_um) else Image.Resampling.BILINEAR
+    img = Image.fromarray(m.astype(np.float32), mode="F")
+    resized = img.resize((w_dst, h_dst), resample=mode, box=(0.0, 0.0, box_w, box_h))
+    return np.asarray(resized, dtype=np.float32) >= 0.999
+
+
+def resample_surface_stack(
+    stack: np.ndarray,
+    *,
+    src_um: float,
+    dst_um: float,
+    masks: dict[str, np.ndarray] | None = None,
+    offsets: list[int] | None = None,
+    out_offsets: list[int] | None = None,
+    resample_depth: bool = True,
+    identity_rtol: float = 1e-6,
+) -> dict[str, Any]:
+    """Resample a ``uint8 [Z, H, W]`` surface stack and masks from ``src_um`` to ``dst_um``.
+
+    Resamples both in-plane ``(Y, X)`` (anti-aliased bicubic with exact pixel-center physical box)
+    and along the normal axis ``Z`` (preserving normal orientation and physical depth spacing
+    ``k_dst * dst_um``). Returns bit-exact identity when ``src_um == dst_um`` and offsets match.
+    """
+    if stack.ndim != 3:
+        raise ValueError(f"stack must be 3D [Z, H, W], got {stack.shape}")
+    depth, h_src, w_src = stack.shape
+    in_off = _default_offsets(depth) if offsets is None else [int(v) for v in offsets]
+    dst_off = list(in_off) if out_offsets is None else [int(v) for v in out_offsets]
+    (h_dst, w_dst), (box_h, box_w), is_id = scale_matched_shape(
+        (h_src, w_src), src_um, dst_um, identity_rtol=identity_rtol
+    )
+    inv_scale = float(dst_um) / float(src_um)
+    src_sampled_offsets = (
+        [round(float(o) * inv_scale, 6) for o in dst_off] if (resample_depth and not is_id) else [float(o) for o in dst_off]
+    )
+    depth_in_bounds = all(in_off[0] - 1e-5 <= o <= in_off[-1] + 1e-5 for o in src_sampled_offsets)
+
+    if is_id:
+        if dst_off == in_off:
+            z_stack = np.asarray(stack, dtype=np.uint8).copy()
+        elif all(o in in_off for o in dst_off):
+            idx = [in_off.index(o) for o in dst_off]
+            z_stack = np.ascontiguousarray(stack[idx], dtype=np.uint8)
+        else:
+            z_stack, _ = _resample_stack_along_z_offsets(stack, in_off, dst_off)
+        out_masks = {k: np.asarray(v, dtype=bool).copy() for k, v in (masks or {}).items()}
+        return {
+            "stack": z_stack,
+            "masks": out_masks,
+            "offsets": dst_off,
+            "meta": {
+                "src_um": float(src_um),
+                "dst_um": float(dst_um),
+                "scale_factor": 1.0,
+                "src_shape": [h_src, w_src],
+                "dst_shape": [h_dst, w_dst],
+                "src_box_hw": [box_h, box_w],
+                "out_offsets": dst_off,
+                "src_sampled_offsets": src_sampled_offsets,
+                "resample_depth": bool(resample_depth),
+                "depth_in_bounds": bool(depth_in_bounds),
+                "is_identity": True,
+            },
+        }
+
+    # Step 1: depth resampling along normal axis (preserving normal orientation)
+    if resample_depth and not is_id:
+        z_stack, _ = _resample_stack_along_z_offsets(stack, in_off, src_sampled_offsets)
+    elif dst_off != in_off:
+        z_stack, _ = _resample_stack_along_z_offsets(stack, in_off, dst_off)
+    else:
+        z_stack = np.asarray(stack, dtype=np.uint8)
+
+    # Step 2: in-plane (Y, X) scale-matched resampling
+    if is_id:
+        xy_stack = z_stack
+    else:
+        xy_stack = np.empty((z_stack.shape[0], h_dst, w_dst), dtype=np.uint8)
+        crop_box = (0.0, 0.0, box_w, box_h)
+        for k in range(z_stack.shape[0]):
+            im = Image.fromarray(z_stack[k], mode="L")
+            xy_stack[k] = np.asarray(
+                im.resize((w_dst, h_dst), resample=Image.Resampling.BICUBIC, box=crop_box),
+                dtype=np.uint8,
+            )
+
+    out_masks = {
+        k: resample_mask_to_voxel_size(v, src_um, dst_um, identity_rtol=identity_rtol)
+        for k, v in (masks or {}).items()
+    }
+    return {
+        "stack": xy_stack,
+        "masks": out_masks,
+        "offsets": dst_off,
+        "meta": {
+            "src_um": float(src_um),
+            "dst_um": float(dst_um),
+            "scale_factor": round(float(src_um) / float(dst_um), 8),
+            "src_shape": [h_src, w_src],
+            "dst_shape": [h_dst, w_dst],
+            "src_box_hw": [round(box_h, 6), round(box_w, 6)],
+            "out_offsets": dst_off,
+            "src_sampled_offsets": src_sampled_offsets,
+            "resample_depth": bool(resample_depth),
+            "depth_in_bounds": bool(depth_in_bounds),
+            "is_identity": False,
+        },
+    }
+
+
+def resample_map_to_source(
+    prob_dst: np.ndarray,
+    src_shape: tuple[int, int],
+    *,
+    src_um: float,
+    dst_um: float,
+    src_mask: np.ndarray | None = None,
+    identity_rtol: float = 1e-6,
+) -> np.ndarray:
+    """Map a float probability raster at ``dst_um`` back onto native ``src_shape`` at ``src_um``."""
+    arr = np.asarray(prob_dst, dtype=np.float32)
+    h_src, w_src = int(src_shape[0]), int(src_shape[1])
+    _, _, is_id = scale_matched_shape((h_src, w_src), src_um, dst_um, identity_rtol=identity_rtol)
+    if is_id and arr.shape == (h_src, w_src):
+        out = arr.copy()
+    else:
+        h_dst, w_dst = arr.shape
+        r_dst, c_dst = map_pixel_src_to_dst(
+            np.arange(h_src, dtype=np.float64),
+            np.arange(w_src, dtype=np.float64),
+            src_um,
+            dst_um,
+        )
+        r_dst = np.clip(r_dst, 0.0, max(h_dst - 1, 0))
+        c_dst = np.clip(c_dst, 0.0, max(w_dst - 1, 0))
+        r0 = np.floor(r_dst).astype(np.int64)
+        c0 = np.floor(c_dst).astype(np.int64)
+        r1 = np.minimum(r0 + 1, h_dst - 1)
+        c1 = np.minimum(c0 + 1, w_dst - 1)
+        fr = (r_dst - r0).astype(np.float32)[:, None]
+        fc = (c_dst - c0).astype(np.float32)[None, :]
+        # Separable 1D-then-1D bilinear keeps peak RAM small for large rasters
+        interp_c = arr[:, c0] * (1.0 - fc) + arr[:, c1] * fc
+        out = (interp_c[r0, :] * (1.0 - fr) + interp_c[r1, :] * fr).astype(np.float32)
+    np.clip(out, 0.0, 1.0, out=out)
+    if src_mask is not None:
+        out *= np.asarray(src_mask, dtype=bool)
+    return out
+
+
+# ------------------------------------------------------------------------------------------
+# Local sheet curvature & umbilicus/centroid normal-orientation consistency
+# ------------------------------------------------------------------------------------------
+
+
+def is_published_umbilicus_payload(payload: dict[str, Any]) -> bool:
+    """Return False when an umbilicus JSON was estimated from a level-5 outline centroid."""
+    meta = payload.get("metadata")
+    if isinstance(meta, dict):
+        src = str(meta.get("source") or "").lower()
+        if "centroid" in src or "no published umbilicus" in src:
+            return False
+    return bool(payload.get("control_points"))
+
+
+def analyze_normal_consistency(
+    mesh: tifxyz.Tifxyz,
+    axis,
+    *,
+    sign: int | None = None,
+    has_published_umbilicus: bool | None = None,
+    uncertain_axis_threshold: float = 0.85,
+    curvature_step: int | None = None,
+) -> dict[str, Any]:
+    """Assess normal orientation consistency against both scroll axis and local sheet curvature.
+
+    Positive Weingarten mean curvature ``H > 0`` means the sheet is concave toward ``+normal``
+    (the expected inner/recto side of a cylindrically rolled papyrus wrap).
+    """
+    eff_sign = normal_sign(mesh, axis) if sign is None else int(sign)
+    if eff_sign not in (1, -1):
+        raise ValueError(f"sign must be +1 or -1, got {eff_sign!r}")
+
+    xyz = np.asarray(mesh.xyz, dtype=np.float64)
+    valid = np.asarray(mesh.valid, dtype=bool)
+    gh, gw = valid.shape
+    t_r, t_c, known = tifxyz.node_tangents(mesh.xyz, valid)
+    n = np.cross(t_r, t_c, axis=0) * eff_sign
+    n_len = np.linalg.norm(n, axis=0)
+    n_ok = known & (n_len > 1e-9)
+    n = np.divide(n, n_len, out=np.zeros_like(n), where=n_ok)
+
+    if n_ok.any():
+        px, py, pz = xyz[0, n_ok], xyz[1, n_ok], xyz[2, n_ok]
+        nx, ny = n[0, n_ok], n[1, n_ok]
+        ax, ay = axis(pz)
+        dx, dy = ax - px, ay - py
+        r_len = np.hypot(dx, dy)
+        n_xy_len = np.hypot(nx, ny)
+        dot_xy = dx * nx + dy * ny
+        towards_frac = float((dot_xy > 0.0).mean())
+        cos_ok = (r_len > 1e-6) & (n_xy_len > 1e-6)
+        mean_cos = (
+            float((dot_xy[cos_ok] / (r_len[cos_ok] * n_xy_len[cos_ok])).mean())
+            if cos_ok.any()
+            else 0.0
+        )
+    else:
+        towards_frac = 0.0
+        mean_cos = 0.0
+
+    # Macro-scale finite-difference step captures scroll winding curvature rather than grid noise
+    step = (
+        int(curvature_step)
+        if curvature_step is not None
+        else max(2, min(12, min(gh, gw) // 16))
+    )
+    if gh <= 2 * step or gw <= 2 * step:
+        step = max(1, min(gh - 1, gw - 1) // 2)
+
+    h_vals = np.zeros(0, dtype=np.float64)
+    if step >= 1 and gh > 2 * step and gw > 2 * step:
+        sc = (slice(step, gh - step), slice(step, gw - step))
+        valid2 = (
+            n_ok[sc]
+            & valid[: gh - 2 * step, step : gw - step]
+            & valid[2 * step :, step : gw - step]
+            & valid[step : gh - step, : gw - 2 * step]
+            & valid[step : gh - step, 2 * step :]
+            & valid[: gh - 2 * step, : gw - 2 * step]
+            & valid[: gh - 2 * step, 2 * step :]
+            & valid[2 * step :, : gw - 2 * step]
+            & valid[2 * step :, 2 * step :]
+        )
+        # Compute macro tangents and second derivatives at the same stride
+        tr_m = (xyz[:, 2 * step :, step : gw - step] - xyz[:, : gh - 2 * step, step : gw - step]) / (2.0 * step)
+        tc_m = (xyz[:, step : gh - step, 2 * step :] - xyz[:, step : gh - step, : gw - 2 * step]) / (2.0 * step)
+        p_rr = (
+            xyz[:, 2 * step :, step : gw - step]
+            - 2.0 * xyz[:, sc[0], sc[1]]
+            + xyz[:, : gh - 2 * step, step : gw - step]
+        ) / float(step * step)
+        p_cc = (
+            xyz[:, step : gh - step, 2 * step :]
+            - 2.0 * xyz[:, sc[0], sc[1]]
+            + xyz[:, step : gh - step, : gw - 2 * step]
+        ) / float(step * step)
+        p_rc = (
+            xyz[:, 2 * step :, 2 * step :]
+            - xyz[:, 2 * step :, : gw - 2 * step]
+            - xyz[:, : gh - 2 * step, 2 * step :]
+            + xyz[:, : gh - 2 * step, : gw - 2 * step]
+        ) / float(4 * step * step)
+        nc = n[:, sc[0], sc[1]]
+        e_f = np.sum(tr_m * tr_m, axis=0)
+        f_f = np.sum(tr_m * tc_m, axis=0)
+        g_f = np.sum(tc_m * tc_m, axis=0)
+        l_s = np.sum(p_rr * nc, axis=0)
+        m_s = np.sum(p_rc * nc, axis=0)
+        n_s = np.sum(p_cc * nc, axis=0)
+        denom = 2.0 * (e_f * g_f - f_f * f_f)
+        ok_h = valid2 & (denom > 1e-6)
+        if ok_h.any():
+            h_grid = np.divide(e_f * n_s - 2.0 * f_f * m_s + g_f * l_s, denom, out=np.zeros_like(denom), where=ok_h)
+            h_vals = h_grid[ok_h]
+
+    if h_vals.size:
+        h_med = float(np.median(h_vals))
+        lo_q, hi_q = np.percentile(h_vals, [10.0, 90.0])
+        trimmed = h_vals[(h_vals >= lo_q) & (h_vals <= hi_q)]
+        h_tmean = float(trimmed.mean()) if trimmed.size else h_med
+        concave_frac = float((h_vals > 0.0).mean())
+        r_eff: float | None = round(1.0 / (2.0 * abs(h_med)), 1) if abs(h_med) > 1e-8 else None
+        if abs(h_med) < 5e-5 or 0.42 <= concave_frac <= 0.58:
+            curv_pref = "flat_ambiguous"
+        elif h_med > 0.0 and concave_frac > 0.58:
+            curv_pref = "fwd"
+        elif h_med < 0.0 and concave_frac < 0.42:
+            curv_pref = "rev"
+        else:
+            curv_pref = "ambiguous"
+    else:
+        h_med = 0.0
+        h_tmean = 0.0
+        concave_frac = 0.5
+        r_eff = None
+        curv_pref = "ambiguous"
+
+    reasons: list[str] = []
+    if has_published_umbilicus is False:
+        reasons.append("no_published_umbilicus")
+    if towards_frac < float(uncertain_axis_threshold):
+        reasons.append(f"axis_towards_fraction={towards_frac:.3f}<{uncertain_axis_threshold:.2f}")
+    if curv_pref == "rev":
+        reasons.append("curvature_prefers_reversed_normal")
+
+    return {
+        "normal_sign": eff_sign,
+        "has_published_umbilicus": has_published_umbilicus,
+        "axis_towards_fraction": round(towards_frac, 4),
+        "axis_mean_cos": round(mean_cos, 4),
+        "curvature_step_nodes": int(step),
+        "curvature_nodes_evaluated": int(h_vals.size),
+        "mean_curvature_median": round(h_med, 7),
+        "mean_curvature_trimmed_mean": round(h_tmean, 7),
+        "effective_radius_voxels": r_eff,
+        "concave_towards_normal_fraction": round(concave_frac, 4),
+        "curvature_preferred_polarity": curv_pref,
+        "normal_uncertain": bool(reasons),
+        "uncertainty_reasons": reasons,
+    }
+
+
+def verify_candidate_polarity(
+    polarity: str,
+    consistency: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Cross-check a candidate window's passing polarity against axis and local sheet curvature."""
+    if polarity not in ("fwd", "rev"):
+        raise ValueError(f"polarity must be 'fwd' or 'rev', got {polarity!r}")
+    if not consistency:
+        return {
+            "candidate_polarity": polarity,
+            "agrees_with_axis": polarity == "fwd",
+            "agrees_with_curvature": None,
+            "curvature_preferred_polarity": "unknown",
+            "status": "unchecked",
+        }
+    curv_pref = str(consistency.get("curvature_preferred_polarity", "ambiguous"))
+    agrees_axis = polarity == "fwd"
+    agrees_curv: bool | None = (curv_pref == polarity) if curv_pref in ("fwd", "rev") else None
+
+    if agrees_axis and agrees_curv is True:
+        status = "consistent_both"
+    elif (not agrees_axis) and agrees_curv is True:
+        status = "curvature_flip_recovered"
+    elif agrees_axis and agrees_curv is None:
+        status = "consistent_axis_only"
+    elif (not agrees_axis) and agrees_curv is None:
+        status = "flat_axis_reversed"
+    else:
+        status = "axis_curvature_conflict"
+
+    return {
+        "candidate_polarity": polarity,
+        "agrees_with_axis": agrees_axis,
+        "agrees_with_curvature": agrees_curv,
+        "curvature_preferred_polarity": curv_pref,
+        "axis_towards_fraction": consistency.get("axis_towards_fraction"),
+        "concave_towards_normal_fraction": consistency.get("concave_towards_normal_fraction"),
+        "mean_curvature_median": consistency.get("mean_curvature_median"),
+        "has_published_umbilicus": consistency.get("has_published_umbilicus"),
+        "normal_uncertain": consistency.get("normal_uncertain"),
+        "status": status,
+    }
+
+
 # ------------------------------------------------------------------------------------------
 # Screening statistics & Gate 1 / Gate 2 rules (pure NumPy)
 # ------------------------------------------------------------------------------------------
@@ -406,6 +1438,7 @@ def mesh_statistics(
     threshold: float = DEFAULT_THRESHOLD,
     screen_ratio: float = SCREEN_RATIO,
     min_interior_share: float = MIN_INTERIOR_SHARE,
+    dual_polarity: bool = False,
 ) -> dict[str, Any]:
     """Compute whole-patch interior fwd/rev shares, ratio, and ranked 2x2 cm windows."""
     surface = reader_pack.surface_pixels(mesh)
@@ -420,6 +1453,7 @@ def mesh_statistics(
     share_f = round(cf / n, 6) if n else None
     share_r = round(cr / n, 6) if n else None
     ratio: float | str | None = None if not n else (round(cf / cr, 4) if cr else ("inf" if cf else None))
+    screen_fwd = bool(n) and (cr == 0 and cf > 0 or (cr > 0 and cf / cr >= screen_ratio))
     out: dict[str, Any] = {
         "margin_px": int(margin),
         "surface_px": int(surface.sum()),
@@ -432,7 +1466,7 @@ def mesh_statistics(
         "share_fwd": share_f,
         "share_rev": share_r,
         "ratio": ratio,
-        "screen_pass": bool(n) and (cr == 0 and cf > 0 or (cr > 0 and cf / cr >= screen_ratio)),
+        "screen_pass": screen_fwd,
         "mean_probability_fwd": round(float(forward[inner].mean()), 6) if n else None,
         "mean_probability_rev": round(float(reversed_[inner].mean()), 6) if n else None,
     }
@@ -464,6 +1498,42 @@ def mesh_statistics(
     out["window_lattice_px"] = lattice_px
     out["window_min_interior_share"] = min_interior_share
     out["best_windows"] = windows[:10]
+    if dual_polarity:
+        ratio_rev: float | str | None = (
+            None if not n else (round(cr / cf, 4) if cf else ("inf" if cr else None))
+        )
+        screen_rev = bool(n) and (cf == 0 and cr > 0 or (cf > 0 and cr / cf >= screen_ratio))
+        out["dominant_polarity"] = "fwd" if cf >= cr else "rev"
+        out["ratio_rev"] = ratio_rev
+        out["screen_pass_rev"] = screen_rev
+        out["screen_pass_dual"] = bool(screen_fwd or screen_rev)
+        win_rev = [
+            {
+                **w,
+                "polarity": "rev",
+                "primary_share": w["share_rev"],
+                "control_share": w["share_fwd"],
+                "excess": round(w["share_rev"] - w["share_fwd"], 6),
+            }
+            for w in sorted(windows, key=lambda w: (-(w["share_rev"] - w["share_fwd"]), w["row"], w["col"]))[:10]
+        ]
+        win_dual = []
+        for w in windows:
+            pol = "fwd" if w["share_fwd"] >= w["share_rev"] else "rev"
+            prim = w["share_fwd"] if pol == "fwd" else w["share_rev"]
+            ctrl = w["share_rev"] if pol == "fwd" else w["share_fwd"]
+            win_dual.append(
+                {
+                    **w,
+                    "polarity": pol,
+                    "primary_share": prim,
+                    "control_share": ctrl,
+                    "excess": round(prim - ctrl, 6),
+                }
+            )
+        win_dual.sort(key=lambda w: (-w["excess"], w["row"], w["col"]))
+        out["best_windows_rev"] = win_rev
+        out["best_windows_dual"] = win_dual[:10]
     return out
 
 
@@ -472,22 +1542,95 @@ def evaluate_gate1(
     margin: int,
     *,
     max_abs_peak_shift: int = 2,
+    polarity: str = "fwd",
 ) -> dict[str, Any]:
-    """Gate 1: forward depth-sweep peak lies within ``+-max_abs_peak_shift`` and beats max reversed."""
+    """Gate 1: primary-polarity depth-sweep peak lies within ``+-max_abs_peak_shift`` and beats max opposite."""
+    if polarity not in ("fwd", "rev"):
+        raise ValueError(f"polarity must be 'fwd' or 'rev', got {polarity!r}")
     fwd = [row.get(f"share_fwd_{margin}") for row in sweep_rows]
     rev = [row.get(f"share_rev_{margin}") for row in sweep_rows]
     if not sweep_rows or any(v is None for v in fwd + rev):
-        return {"evaluable": False, "pass": False}
-    best = int(np.argmax(fwd))
+        base = {"evaluable": False, "pass": False}
+        if polarity == "rev":
+            base["polarity"] = "rev"
+        return base
+    prim = fwd if polarity == "fwd" else rev
+    ctrl = rev if polarity == "fwd" else fwd
+    best = int(np.argmax(prim))
     peak_shift = int(sweep_rows[best]["shift"])
-    peak_fwd = float(fwd[best])
-    max_rev = float(max(rev))
+    peak_prim = float(prim[best])
+    max_ctrl = float(max(ctrl))
+    passed = abs(peak_shift) <= max_abs_peak_shift and max_ctrl < peak_prim
+    if polarity == "fwd":
+        return {
+            "evaluable": True,
+            "forward_peak_shift": peak_shift,
+            "forward_peak_share": peak_prim,
+            "reversed_max_share": max_ctrl,
+            "pass": passed,
+        }
     return {
         "evaluable": True,
+        "polarity": "rev",
         "forward_peak_shift": peak_shift,
-        "forward_peak_share": peak_fwd,
-        "reversed_max_share": max_rev,
-        "pass": abs(peak_shift) <= max_abs_peak_shift and max_rev < peak_fwd,
+        "forward_peak_share": peak_prim,
+        "reversed_max_share": max_ctrl,
+        "primary_peak_shift": peak_shift,
+        "polarity_peak_shift": -peak_shift,
+        "primary_peak_share": peak_prim,
+        "control_max_share": max_ctrl,
+        "pass": passed,
+    }
+
+
+def evaluate_gate1_dual(
+    sweep_rows: list[dict[str, Any]],
+    margin: int,
+    *,
+    max_abs_peak_shift: int = 2,
+) -> dict[str, Any]:
+    """Evaluate Gate 1 symmetrically on both ``fwd/rev`` and ``rev/fwd`` polarities.
+
+    Because ``peak_fwd <= max_fwd`` and ``peak_rev <= max_rev``, at most one polarity can ever
+    pass Gate 1 on a given window. Returns backward-compatible top-level keys alongside explicit
+    ``polarity``, ``fwd``, and ``rev`` evaluations.
+    """
+    g1_fwd = evaluate_gate1(sweep_rows, margin, max_abs_peak_shift=max_abs_peak_shift, polarity="fwd")
+    g1_rev = evaluate_gate1(sweep_rows, margin, max_abs_peak_shift=max_abs_peak_shift, polarity="rev")
+    if not g1_fwd.get("evaluable"):
+        return {
+            "evaluable": False,
+            "pass": False,
+            "polarity": "fwd",
+            "fwd": g1_fwd,
+            "rev": g1_rev,
+        }
+    if g1_fwd["pass"]:
+        winning = "fwd"
+    elif g1_rev["pass"]:
+        winning = "rev"
+    else:
+        ex_f = float(g1_fwd["forward_peak_share"]) - float(g1_fwd["reversed_max_share"])
+        ex_r = float(g1_rev["primary_peak_share"]) - float(g1_rev["control_max_share"])
+        winning = "fwd" if ex_f >= ex_r else "rev"
+
+    active = g1_fwd if winning == "fwd" else g1_rev
+    peak_shift = int(active["forward_peak_shift"])
+    peak_prim = float(active["forward_peak_share"])
+    max_ctrl = float(active["reversed_max_share"])
+    return {
+        "evaluable": True,
+        "polarity": winning,
+        "forward_peak_shift": peak_shift,
+        "forward_peak_share": peak_prim,
+        "reversed_max_share": max_ctrl,
+        "primary_peak_shift": peak_shift,
+        "polarity_peak_shift": peak_shift if winning == "fwd" else -peak_shift,
+        "primary_peak_share": peak_prim,
+        "control_max_share": max_ctrl,
+        "pass": bool(active["pass"]),
+        "fwd": g1_fwd,
+        "rev": g1_rev,
     }
 
 
@@ -505,6 +1648,82 @@ def evaluate_gate2(
     )
     passed = bool(share_fwd > 0) and (share_rev == 0 or share_fwd / share_rev >= min_ratio)
     return {"share_fwd": share_fwd, "share_rev": share_rev, "ratio": ratio, "pass": passed}
+
+
+def evaluate_gate2_dual(
+    share_fwd: float | None,
+    share_rev: float | None,
+    *,
+    polarity: str = "fwd",
+    min_ratio: float = GATE2_RATIO,
+) -> dict[str, Any]:
+    """Evaluate Gate 2 symmetrically on both polarities, requiring pass on ``polarity``."""
+    if polarity not in ("fwd", "rev"):
+        raise ValueError(f"polarity must be 'fwd' or 'rev', got {polarity!r}")
+    g2_fwd = evaluate_gate2(share_fwd, share_rev, min_ratio=min_ratio)
+    g2_rev = evaluate_gate2(share_rev, share_fwd, min_ratio=min_ratio)
+    active = g2_fwd if polarity == "fwd" else g2_rev
+    prim = share_fwd if polarity == "fwd" else share_rev
+    ctrl = share_rev if polarity == "fwd" else share_fwd
+    return {
+        "polarity": polarity,
+        "share_fwd": share_fwd,
+        "share_rev": share_rev,
+        "primary_share": prim,
+        "control_share": ctrl,
+        "ratio": active["ratio"],
+        "pass": bool(active["pass"]),
+        "fwd": g2_fwd,
+        "rev": g2_rev,
+    }
+
+
+def build_gates_summary(
+    gate1_by_label: dict[str, dict[str, Any]],
+    gate2_by_label: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build backward-compatible ``gates_summary.json`` payload with polarity & curvature metadata."""
+    summary: dict[str, Any] = {
+        "windows": len(gate1_by_label),
+        "gate1_pass": 0,
+        "gate2_pass": 0,
+        "gate1_pass_fwd": 0,
+        "gate1_pass_rev": 0,
+        "gate2_pass_fwd": 0,
+        "gate2_pass_rev": 0,
+        "rows": [],
+    }
+    ordered = sorted(
+        gate1_by_label.items(),
+        key=lambda kv: (-float(kv[1].get("excess", kv[1].get("difference", 0.0))), kv[0]),
+    )
+    for label, g1_doc in ordered:
+        margin = int(g1_doc["ranked_at_margin"])
+        verdict = g1_doc["gate1"][str(margin)]
+        polarity = str(verdict.get("polarity", g1_doc.get("polarity", "fwd")))
+        passed1 = bool(verdict.get("pass"))
+        summary["gate1_pass"] += int(passed1)
+        if passed1:
+            summary[f"gate1_pass_{polarity}"] += 1
+        g2_doc = gate2_by_label.get(label)
+        passed2 = bool(g2_doc and g2_doc.get("pass"))
+        summary["gate2_pass"] += int(passed2)
+        if passed2:
+            g2_pol = str(g2_doc.get("polarity", polarity))
+            summary[f"gate2_pass_{g2_pol}"] += 1
+        row: dict[str, Any] = {
+            "label": label,
+            "margin": margin,
+            "polarity": polarity,
+            "gate1": verdict,
+            "gate2": g2_doc,
+        }
+        if "polarity_verification" in g1_doc:
+            row["polarity_verification"] = g1_doc["polarity_verification"]
+        elif g2_doc and "polarity_verification" in g2_doc:
+            row["polarity_verification"] = g2_doc["polarity_verification"]
+        summary["rows"].append(row)
+    return summary
 
 
 # ------------------------------------------------------------------------------------------
