@@ -1,0 +1,2319 @@
+"""Track A Cross-Scroll Ink Detector Trainer with Hard-Negative Mining & Anti-Silent-Drift Receipts.
+
+Production PyTorch fine-tuning / training script for Google Colab Pro+ (L4 / A100) and local CPU
+smoke-testing (via ``D:\\vesuvius_data`` cached CPU PyTorch + ``vesuvius-lab torch-env``).
+
+Key capabilities:
+- Drop-in ``Local3DStem2DUNet`` (``vesuvius_unet_3d_stem_2d``) training & checkpoint export 100%
+  compatible with ``vesuvius_lab.villa_reader.load_flat_model`` (``weights_only=True`` safe).
+- Programmatic holdout / rescan / eligible-scroll guards that ALWAYS refuse:
+    * ``PHerc1447`` (sealed holdout) and ``PHerc0841`` (final quantitative evaluation holdout)
+    * ``PHerc0846A`` / ``PHerc0846B`` in training (keeps ``PHerc0846B`` strictly unseen for eval)
+    * ``2.4 um`` non-prize rescans (``20260319130212``, ``20260319102732``) & non-native CT inputs
+    * ANY First Letters eligible scroll in positive training labels
+- Hard-negative mining directly from Wave-1 (and pluggable Wave-2+) blind-rejected Gate-2 FP
+  windows (``PHerc1203`` + ``PHerc0813``) with mesh-disjoint train/val splits and online top-k
+  hard-example mining (OHEM) loss.
+- Reversed-depth suppression & polarity-contrast margin loss so symmetric papyrus cracks/fibers
+  and depth-agnostic artifacts are penalized directly.
+- Multi-scale physical voxel augmentation (``7.91-9.36 um``), continuous single-pass affine
+  rotation/shear + D4 dihedral, z-jitter, and z-snapped surface slab augmentation.
+- Mandatory machine-readable ``training_receipt.json`` logging resolved hyperparameters,
+  trainable/frozen parameter inventories, post-step weight-update proof (zero accidental freezing),
+  dataset manifest SHA-256, init & exported checkpoint SHA-256, and raw un-censored cross-scroll
+  evaluation against stock ``reader_v3`` and ``argus_v3_ik_clean``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import math
+import os
+import platform
+import random
+import re
+import subprocess
+import tarfile
+import time
+from collections.abc import Sequence
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy import ndimage
+
+from vesuvius_lab import ct_sampling as cs
+from vesuvius_lab import flat_inference as fi
+from vesuvius_lab import metrics, prizes, storage, tifxyz
+from vesuvius_lab import stress_bench as sb
+from vesuvius_lab import villa_reader as vr
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+S3_ANON = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
+
+# ------------------------------------------------------------------------------------------
+# Non-negotiable holdout, rescan, and eligibility guards
+# ------------------------------------------------------------------------------------------
+
+FORBIDDEN_EVERYWHERE_SCROLLS: dict[str, str] = {
+    "PHerc1447": "sealed holdout — zero reads, zero training, zero evaluation",
+    "PHerc0841": "reserved strictly for final quantitative evaluation — zero tuning/training/selection",
+}
+
+FORBIDDEN_TRAINING_SCROLLS: dict[str, str] = {
+    "PHerc0846A": "awarded First Letters scroll — excluded from training",
+    "PHerc0846B": "unseen known-answer evaluation anchor — zero training overlap",
+}
+
+FORBIDDEN_RESCAN_VOLUMES: dict[str, str] = {
+    "20260319130212": "PHerc1203 2.4 um non-prize rescan",
+    "20260319102732": "PHerc0846A 2.4 um non-prize rescan",
+}
+
+FORBIDDEN_CT_RES_PATTERNS = (
+    re.compile(r"(?<![0-9])2\.40?[0-9]?um", re.IGNORECASE),
+    re.compile(r"(?<![0-9])2\.39[0-9]?um", re.IGNORECASE),
+    re.compile(r"(?<![0-9])2\.215um", re.IGNORECASE),
+    re.compile(r"(?<![0-9])1\.129um", re.IGNORECASE),
+)
+
+FIRST_LETTERS_ELIGIBLE_KEYS: frozenset[str] = frozenset(
+    k for k in (sb.scroll_key(s) for s in prizes.FIRST_LETTERS_ELIGIBLE_VOLUMES) if k is not None
+)
+
+# Additional protected OOD / zero-shot / Grand Prize anchors from CLEAN_TRAIN_CORPUS_v1
+PROTECTED_ANCHOR_SCROLLS: dict[str, str] = {
+    "PHerc0211": "Grand Prize / OOD anchor — excluded from positive training",
+    "PHerc0306B": "OOD evaluation anchor — excluded from positive training",
+    "PHerc0343": "zero-shot evaluation anchor — excluded from positive training",
+    "PHerc0343P": "fragment of PHerc0343 protected family — excluded from positive training",
+}
+
+
+class TrainingGuardError(ValueError):
+    """Raised when a dataset, scroll, volume, or training configuration violates project guards."""
+
+
+def _canonical_sha256(obj: Any) -> str:
+    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 22), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def validate_source_guards(
+    *,
+    scroll: str,
+    role: str,
+    surface_volume_uri: str = "",
+    labels_uri: str = "",
+    extra_texts: Sequence[str] = (),
+    excluded_hardneg_scrolls: frozenset[str] = frozenset(),
+) -> None:
+    """Enforce holdout, rescan, unseen-anchor, and First Letters overlap guards.
+
+    ``role`` must be one of ``"positive_train"``, ``"positive_val"``, ``"hard_neg_train"``,
+    ``"hard_neg_val"``, or ``"unseen_eval_anchor"``.
+    """
+    valid_roles = {"positive_train", "positive_val", "hard_neg_train", "hard_neg_val", "unseen_eval_anchor"}
+    if role not in valid_roles:
+        raise TrainingGuardError(f"unknown source role {role!r}; expected one of {sorted(valid_roles)}")
+
+    all_texts = [scroll, surface_volume_uri, labels_uri, *extra_texts]
+    named_keys: set[str] = set()
+    for txt in all_texts:
+        if txt:
+            named_keys |= sb.scrolls_named(str(txt))
+    primary_key = sb.scroll_key(scroll)
+    if primary_key is None:
+        raise TrainingGuardError(f"cannot parse canonical scroll id from {scroll!r}")
+    named_keys.add(primary_key)
+
+    # 1. Refused everywhere (PHerc1447, PHerc0841)
+    forbidden_everywhere = {sb.scroll_key(k): (k, v) for k, v in FORBIDDEN_EVERYWHERE_SCROLLS.items()}
+    for key in sorted(named_keys):
+        if key in forbidden_everywhere:
+            name, reason = forbidden_everywhere[key]
+            raise TrainingGuardError(f"REFUSED ({role}): {name} is forbidden everywhere ({reason})")
+
+    # 2. Refused 2.4 um rescan volume IDs anywhere in URIs/metadata
+    for txt in all_texts:
+        for vol_id, reason in FORBIDDEN_RESCAN_VOLUMES.items():
+            if vol_id in str(txt):
+                raise TrainingGuardError(f"REFUSED ({role}): volume {vol_id} ({reason}) detected in {txt!r}")
+
+    # 3. Refused higher-resolution CT surface-volume inputs (2.4 um / 2.215 um / 1.129 um)
+    if surface_volume_uri:
+        for pat in FORBIDDEN_CT_RES_PATTERNS:
+            if pat.search(surface_volume_uri):
+                raise TrainingGuardError(
+                    f"REFUSED ({role}): high-res non-native CT surface_volume_uri {surface_volume_uri!r} is forbidden"
+                )
+
+    # 4. PHerc0846A / PHerc0846B strictly excluded from training (positive or hard-negative)
+    if role in {"positive_train", "hard_neg_train"}:
+        forbidden_train = {sb.scroll_key(k): (k, v) for k, v in FORBIDDEN_TRAINING_SCROLLS.items()}
+        for key in sorted(named_keys):
+            if key in forbidden_train:
+                name, reason = forbidden_train[key]
+                raise TrainingGuardError(f"REFUSED ({role}): {name} cannot appear in training ({reason})")
+
+    # 5. ZERO positive training overlap with ANY First Letters eligible scroll or protected anchor
+    if role == "positive_train":
+        hit = sorted(named_keys & FIRST_LETTERS_ELIGIBLE_KEYS)
+        if hit:
+            raise TrainingGuardError(
+                f"REFUSED ({role}): First Letters eligible scroll(s) {hit} cannot be used for positive training"
+            )
+        protected_anchors = {sb.scroll_key(k): (k, v) for k, v in PROTECTED_ANCHOR_SCROLLS.items()}
+        for key in sorted(named_keys):
+            if key in protected_anchors:
+                name, reason = protected_anchors[key]
+                raise TrainingGuardError(f"REFUSED ({role}): {name} cannot be used for positive training ({reason})")
+
+    # 6. Optional leave-scroll-out exclusion for hard negatives (e.g. before formal prize submission)
+    if role == "hard_neg_train" and excluded_hardneg_scrolls:
+        excluded_keys = {sb.scroll_key(s) for s in excluded_hardneg_scrolls if sb.scroll_key(s)}
+        hit = sorted(named_keys & excluded_keys)
+        if hit:
+            raise TrainingGuardError(
+                f"REFUSED ({role}): scroll(s) {hit} excluded via --exclude-hardneg-scrolls"
+            )
+
+
+# ------------------------------------------------------------------------------------------
+# Curated open labeled dev training segments & Wave-1 hard-negative manifest
+# ------------------------------------------------------------------------------------------
+
+DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
+    # PHerc0139 (9.362 um, 28 layers): 6 training segments (4 native + 2 transferred) + w040 held out for val
+    {
+        "id": "PHerc0139-w035",
+        "scroll": "PHerc0139",
+        "split": "train",
+        "pixel_size_um": 9.362,
+        "label_registration": "native",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260317000000-w035_2026031718/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260317000000-w035_2026031718/ink-labels/9.362um-volume-20250728140407/20260918",
+        "label_level": "0",
+    },
+    {
+        "id": "PHerc0139-w039",
+        "scroll": "PHerc0139",
+        "split": "train",
+        "pixel_size_um": 9.362,
+        "label_registration": "native",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260302000000-w039_2026030210/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260302000000-w039_2026030210/ink-labels/9.362um-volume-20250728140407/20260918",
+        "label_level": "0",
+    },
+    {
+        "id": "PHerc0139-w041",
+        "scroll": "PHerc0139",
+        "split": "train",
+        "pixel_size_um": 9.362,
+        "label_registration": "native",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260108000000-w041_2026010816/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260108000000-w041_2026010816/ink-labels/9.362um-volume-20250728140407/20260918",
+        "label_level": "0",
+    },
+    {
+        "id": "PHerc0139-w044",
+        "scroll": "PHerc0139",
+        "split": "train",
+        "pixel_size_um": 9.362,
+        "label_registration": "native",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260115000000-w044_2026011522/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260115000000-w044_2026011522/ink-labels/9.362um-volume-20250728140407/20260918",
+        "label_level": "0",
+    },
+    {
+        "id": "PHerc0139-w030",
+        "scroll": "PHerc0139",
+        "split": "train",
+        "pixel_size_um": 9.362,
+        "label_registration": "transferred",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250108000005-w030_2025010818/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250108000005-w030_2025010818/ink-labels/2.399um-volume-20260102150214/20260918",
+        "label_level": "2",
+    },
+    {
+        "id": "PHerc0139-w043",
+        "scroll": "PHerc0139",
+        "split": "train",
+        "pixel_size_um": 9.362,
+        "label_registration": "transferred",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260112000000-w043_2026011217/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260112000000-w043_2026011217/ink-labels/2.399um-volume-20260102150214/20260918",
+        "label_level": "2",
+    },
+    {
+        "id": "PHerc0139-w040",
+        "scroll": "PHerc0139",
+        "split": "val",
+        "pixel_size_um": 9.362,
+        "label_registration": "native",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/ink-labels/9.362um-volume-20250728140407/20260918",
+        "label_level": "0",
+        "roi": {"rows": [768, 2816], "cols": [1280, 3328]},
+    },
+    # PHerc0009B (8.64 um, 31 layers): uses official validation.zarr split (train = sup & ~val, val = sup & val)
+    {
+        "id": "PHerc0009B-20250919125754",
+        "scroll": "PHerc0009B",
+        "split": "spatial_validation_mask",
+        "pixel_size_um": 8.64,
+        "label_registration": "transferred",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/surface-volumes/8.64um-1.2m-116keV-volume-20250521125136.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/ink-labels/2.401um-volume-20250820154339/20260918",
+        "label_level": "2",
+    },
+    # PHerc0814 (9.362 um, 28 layers): held out for dev evaluation (keeps clean cross-scroll val check)
+    {
+        "id": "PHerc0814-20260226000000",
+        "scroll": "PHerc0814",
+        "split": "val",
+        "pixel_size_um": 9.362,
+        "label_registration": "transferred",
+        "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/surface-volumes/9.362um-1.2m-113keV-volume-20250804134230.zarr",
+        "surface_volume_level": "0",
+        "labels_uri": "s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/ink-labels/2.399um-volume-20260309142202/20260918",
+        "label_level": "2",
+    },
+]
+
+# Wave-1 confirmed blank hard negatives (blind-rejected 0/12 by 2 calibrated model families: Claude + Codex).
+# Disjoint mesh-level split:
+#   train = 3 meshes / 8 windows (PHerc1203: 165041633, 231446965; PHerc0813: z11800_f70)
+#   val   = 2 disjoint meshes / 4 windows spanning BOTH scrolls (PHerc1203: 230830031; PHerc0813: z6800_f70)
+DEFAULT_WAVE1_HARD_NEGATIVES: list[dict[str, Any]] = [
+    # --- Train split (PHerc1203, 6 windows) ---
+    {
+        "source_id": "20250925165041633_r512_c0",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20250925165041633",
+        "split": "train",
+        "row": 512,
+        "col": 0,
+        "window_px": 2136,
+        "margin_px": 96,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20250925165041633",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 0.0,
+    },
+    {
+        "source_id": "20250925165041633_r512_c512",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20250925165041633",
+        "split": "train",
+        "row": 512,
+        "col": 512,
+        "window_px": 2136,
+        "margin_px": 96,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20250925165041633",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 0.0,
+    },
+    {
+        "source_id": "20250925165041633_r0_c512",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20250925165041633",
+        "split": "train",
+        "row": 0,
+        "col": 512,
+        "window_px": 2136,
+        "margin_px": 96,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20250925165041633",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 0.0,
+    },
+    {
+        "source_id": "20251005231446965_r2048_c0",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20251005231446965",
+        "split": "train",
+        "row": 2048,
+        "col": 0,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20251005231446965",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 1.0,
+    },
+    {
+        "source_id": "20251005231446965_r2048_c512",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20251005231446965",
+        "split": "train",
+        "row": 2048,
+        "col": 512,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20251005231446965",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 1.0,
+    },
+    {
+        "source_id": "20251005231446965_r2048_c1024",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20251005231446965",
+        "split": "train",
+        "row": 2048,
+        "col": 1024,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20251005231446965",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 1.0,
+    },
+    # --- Train split (PHerc0813, 2 windows) ---
+    {
+        "source_id": "PHerc0813_z11800_f70_r0_c0",
+        "scroll": "PHerc0813",
+        "mesh": "PHerc0813_z11800_f70",
+        "split": "train",
+        "row": 0,
+        "col": 0,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/0",
+        "local_mesh_relpath": "outputs/eligible-growth-batch2-pherc0813-pherc0358-20261127/colab_out/patches/PHerc0813_z11800_f70",
+        "local_umbilicus_relpath": "cache/growth2-inputs/PHerc0813-umbilicus.json",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 1.0,
+    },
+    {
+        "source_id": "PHerc0813_z11800_f70_r512_c0",
+        "scroll": "PHerc0813",
+        "mesh": "PHerc0813_z11800_f70",
+        "split": "train",
+        "row": 512,
+        "col": 0,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/0",
+        "local_mesh_relpath": "outputs/eligible-growth-batch2-pherc0813-pherc0358-20261127/colab_out/patches/PHerc0813_z11800_f70",
+        "local_umbilicus_relpath": "cache/growth2-inputs/PHerc0813-umbilicus.json",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 1.0,
+    },
+    # --- Held-out validation split (disjoint meshes on BOTH PHerc1203 & PHerc0813, 4 windows) ---
+    {
+        "source_id": "20251005230830031_r2048_c0",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20251005230830031",
+        "split": "val",
+        "row": 2048,
+        "col": 0,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20251005230830031",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 0.5,
+    },
+    {
+        "source_id": "20251005230830031_r1536_c0",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20251005230830031",
+        "split": "val",
+        "row": 1536,
+        "col": 0,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20251005230830031",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 0.5,
+    },
+    {
+        "source_id": "20251005230830031_r512_c0",
+        "scroll": "PHerc1203",
+        "mesh": "auto_grown_20251005230830031",
+        "split": "val",
+        "row": 512,
+        "col": 0,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0",
+        "s3_mesh_uri": "s3://vesuvius-challenge-open-data/PHerc1203/segments/raw/auto_grown_20251005230830031",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 1.0,
+    },
+    {
+        "source_id": "PHerc0813_z6800_f70_r512_c512",
+        "scroll": "PHerc0813",
+        "mesh": "PHerc0813_z6800_f70",
+        "split": "val",
+        "row": 512,
+        "col": 512,
+        "window_px": 2136,
+        "margin_px": 384,
+        "pixel_size_um": 9.362,
+        "volume_uri": "s3://vesuvius-challenge-open-data/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/0",
+        "local_mesh_relpath": "outputs/eligible-growth-batch2-pherc0813-pherc0358-20261127/colab_out/patches/PHerc0813_z6800_f70",
+        "local_umbilicus_relpath": "cache/growth2-inputs/PHerc0813-umbilicus.json",
+        "blind_pack_id": "fast_triage_20261127",
+        "blind_decision": "REJECT_EXPLORATORY",
+        "blind_mean_score": 0.5,
+    },
+]
+
+
+def load_blind_rejected_hard_negatives(
+    key_path: Path,
+    scored_verdict_path: Path,
+    *,
+    max_allowed_vote: int = 1,
+    val_meshes: frozenset[str] = frozenset(),
+    excluded_scrolls: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Extract verified blank hard negatives from any Fast Blind Triage ``key.json`` + ``scored_verdict.json``.
+
+    Enforces 2-family calibration, ``decision == "REJECT_EXPLORATORY"``, ``max_vote <= max_allowed_vote``,
+    and all holdout/unseen-anchor guards. Works seamlessly for Wave-1, Wave-2, and future waves.
+    """
+    key_doc = json.loads(Path(key_path).read_text(encoding="utf-8"))
+    verdict_doc = json.loads(Path(scored_verdict_path).read_text(encoding="utf-8"))
+    if key_doc.get("pack_id") != verdict_doc.get("pack_id"):
+        raise TrainingGuardError(
+            f"pack_id mismatch: key={key_doc.get('pack_id')!r} vs verdict={verdict_doc.get('pack_id')!r}"
+        )
+    if int(verdict_doc.get("calibrated_reader_count", 0)) < 2 or len(verdict_doc.get("calibrated_families", [])) < 2:
+        raise TrainingGuardError(
+            f"blind pack {key_doc.get('pack_id')!r} lacks >=2 calibrated model families; refusing hard-negative mining"
+        )
+
+    # Index candidate_forward panel metadata from the first reader slot (identical metadata across slots)
+    first_slot = next(iter(key_doc["readers"].values()))
+    panel_meta_by_sid: dict[str, dict[str, Any]] = {}
+    for meta in first_slot["panels"].values():
+        if meta.get("category") == "candidate_forward":
+            panel_meta_by_sid[str(meta["source_id"])] = meta
+
+    entries: list[dict[str, Any]] = []
+    excluded_keys = {sb.scroll_key(s) for s in excluded_scrolls if sb.scroll_key(s)}
+    for sid, cand in sorted((verdict_doc.get("candidates") or {}).items()):
+        if cand.get("decision") != "REJECT_EXPLORATORY":
+            continue
+        votes = cand.get("votes") or []
+        if not votes or max(int(v["score"]) for v in votes) > int(max_allowed_vote):
+            continue
+        meta = panel_meta_by_sid.get(sid)
+        if meta is None:
+            continue
+        scroll = str(meta.get("scroll") or "")
+        mesh = str(meta.get("mesh") or "")
+        if sb.scroll_key(scroll) in excluded_keys:
+            continue
+        split = "val" if mesh in val_meshes else "train"
+        role = "hard_neg_val" if split == "val" else "hard_neg_train"
+        validate_source_guards(scroll=scroll, role=role, extra_texts=[sid, mesh])
+        entries.append(
+            {
+                "source_id": sid,
+                "scroll": scroll,
+                "mesh": mesh,
+                "split": split,
+                "row": int(meta["row"]),
+                "col": int(meta["col"]),
+                "window_px": int(meta.get("window_px", 2136)),
+                "margin_px": 384,
+                "pixel_size_um": 9.362,
+                "blind_pack_id": str(key_doc["pack_id"]),
+                "blind_decision": str(cand["decision"]),
+                "blind_mean_score": float(cand.get("mean_score", 0.0)),
+            }
+        )
+    return entries
+
+
+# ------------------------------------------------------------------------------------------
+# Physics-driven cross-scroll augmentation (scale 7.91-9.36 um, affine, z-jitter, z-snap)
+# ------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AugConfig:
+    patch_size: int = 384
+    input_depth: int = 17
+    scale_min_um: float = 7.91
+    scale_max_um: float = 9.362
+    scale_prob: float = 0.75
+    rot_deg: float = 15.0
+    shear_deg: float = 4.0
+    affine_prob: float = 0.75
+    d4_prob: float = 1.0
+    z_jitter: int = 3
+    z_snap_prob: float = 0.35
+    z_snap_max_shift: int = 3
+    gain_range: tuple[float, float] = (0.92, 1.08)
+    bias_range: tuple[float, float] = (-6.0, 6.0)
+    noise_std_max: float = 3.0
+    photometric_prob: float = 0.5
+
+
+def compute_local_z_peak_offset(slab: np.ndarray, *, max_shift: int = 3) -> int:
+    """Estimate the 3-layer smoothed CT papyrus peak offset relative to the slab center."""
+    depth = slab.shape[0]
+    if depth < 5:
+        return 0
+    # Subsample spatially for speed; ignore zero-masked columns
+    sub = slab[:, ::4, ::4].astype(np.float32)
+    valid = sub.max(axis=0) > 0
+    if not valid.any():
+        return 0
+    profile = sub[:, valid].mean(axis=1)
+    smooth = (profile[:-2] + profile[1:-1] + profile[2:]) / 3.0
+    center_idx = (depth - 2) // 2
+    lo = max(0, center_idx - int(max_shift))
+    hi = min(smooth.size - 1, center_idx + int(max_shift))
+    best = lo + int(np.argmax(smooth[lo : hi + 1]))
+    return int(best - center_idx)
+
+
+def _resample_slab_scale(
+    slab: np.ndarray,
+    masks: list[np.ndarray],
+    scale_factor: float,
+    *,
+    resample_z: bool = True,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Resample ``slab`` ([Z, H, W]) and 2D binary ``masks`` by isotropic physical ``scale_factor``."""
+    if abs(scale_factor - 1.0) < 1e-3:
+        return slab, masks
+    z_in, h_in, w_in = slab.shape
+    new_h = max(16, round(h_in * scale_factor))
+    new_w = max(16, round(w_in * scale_factor))
+    new_z = max(17, round(z_in * scale_factor)) if resample_z else z_in
+    zoom_factors = (new_z / z_in, new_h / h_in, new_w / w_in)
+    slab_out = ndimage.zoom(slab.astype(np.float32), zoom_factors, order=1, mode="nearest")
+    slab_out = np.clip(np.rint(slab_out), 0.0, 255.0).astype(np.uint8)
+    mask_zoom = (new_h / h_in, new_w / w_in)
+    masks_out = [
+        (ndimage.zoom(m.astype(np.uint8), mask_zoom, order=0, mode="constant", cval=0) > 0)
+        for m in masks
+    ]
+    return slab_out, masks_out
+
+
+def _center_crop_or_pad(
+    slab: np.ndarray,
+    masks: list[np.ndarray],
+    target_hw: int,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Center-crop or zero-pad ``[Z, H, W]`` and 2D masks to exact ``(target_hw, target_hw)``."""
+    z, h, w = slab.shape
+    out_slab = np.zeros((z, target_hw, target_hw), dtype=slab.dtype)
+    out_masks = [np.zeros((target_hw, target_hw), dtype=bool) for _ in masks]
+    src_r0 = max(0, (h - target_hw) // 2)
+    src_c0 = max(0, (w - target_hw) // 2)
+    dst_r0 = max(0, (target_hw - h) // 2)
+    dst_c0 = max(0, (target_hw - w) // 2)
+    copy_h = min(h, target_hw)
+    copy_w = min(w, target_hw)
+    out_slab[:, dst_r0 : dst_r0 + copy_h, dst_c0 : dst_c0 + copy_w] = slab[
+        :, src_r0 : src_r0 + copy_h, src_c0 : src_c0 + copy_w
+    ]
+    for dst_m, src_m in zip(out_masks, masks, strict=True):
+        dst_m[dst_r0 : dst_r0 + copy_h, dst_c0 : dst_c0 + copy_w] = src_m[
+            src_r0 : src_r0 + copy_h, src_c0 : src_c0 + copy_w
+        ]
+    return out_slab, out_masks
+
+
+def augment_training_sample(
+    slab_zyx: np.ndarray,
+    ink_yx: np.ndarray,
+    sup_yx: np.ndarray,
+    valid_yx: np.ndarray,
+    *,
+    src_pixel_um: float,
+    cfg: AugConfig,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Apply cross-scroll voxel-scale, single-pass affine, D4, z-snap/z-jitter, and robust_mad norm.
+
+    Input ``slab_zyx`` should be an oversized crop (e.g., ``>= patch_size * 1.35``) of ``uint8 [Z, H, W]``
+    with ``Z >= cfg.input_depth``. Returns ``(norm_patch [1, input_depth, P, P], ink [P, P], sup [P, P], valid [P, P])``.
+    """
+    slab = np.asarray(slab_zyx, dtype=np.uint8)
+    masks = [
+        np.asarray(ink_yx, dtype=bool),
+        np.asarray(sup_yx, dtype=bool),
+        np.asarray(valid_yx, dtype=bool),
+    ]
+
+    # 1. Multi-scale physical voxel spacing augmentation (7.91 - 9.362 um)
+    if rng.random() < cfg.scale_prob and cfg.scale_max_um > cfg.scale_min_um:
+        target_um = float(rng.uniform(cfg.scale_min_um, cfg.scale_max_um))
+        scale_factor = float(src_pixel_um) / target_um
+        slab, masks = _resample_slab_scale(slab, masks, scale_factor, resample_z=(slab.shape[0] >= cfg.input_depth + 4))
+
+    # 2. Single-pass continuous small-angle rotation + shear about crop center
+    if rng.random() < cfg.affine_prob and (cfg.rot_deg > 0 or cfg.shear_deg > 0):
+        angle = math.radians(float(rng.uniform(-cfg.rot_deg, cfg.rot_deg)))
+        shear = math.tan(math.radians(float(rng.uniform(-cfg.shear_deg, cfg.shear_deg))))
+        rot = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]], dtype=np.float64)
+        sh = np.array([[1.0, 0.0], [shear, 1.0]], dtype=np.float64)
+        mat = rot @ sh
+        centre = np.array([(slab.shape[1] - 1) / 2.0, (slab.shape[2] - 1) / 2.0], dtype=np.float64)
+        offset = centre - mat @ centre
+        warped_slab = np.empty_like(slab)
+        for z_idx in range(slab.shape[0]):
+            plane = ndimage.affine_transform(
+                slab[z_idx].astype(np.float32), mat, offset=offset, order=1, mode="constant", cval=0.0
+            )
+            warped_slab[z_idx] = np.clip(np.rint(plane), 0.0, 255.0).astype(np.uint8)
+        slab = warped_slab
+        masks = [
+            ndimage.affine_transform(m.astype(np.uint8), mat, offset=offset, order=0, mode="constant", cval=0) > 0
+            for m in masks
+        ]
+
+    # 3. Center crop/pad to target patch_size
+    slab, masks = _center_crop_or_pad(slab, masks, cfg.patch_size)
+    ink_m, sup_m, valid_m = masks
+
+    # 4. Full D4 dihedral augmentation
+    if rng.random() < cfg.d4_prob:
+        k = int(rng.integers(0, 4))
+        if k:
+            slab = np.rot90(slab, k, axes=(1, 2))
+            ink_m = np.rot90(ink_m, k)
+            sup_m = np.rot90(sup_m, k)
+            valid_m = np.rot90(valid_m, k)
+        if rng.random() < 0.5:
+            slab = slab[:, :, ::-1]
+            ink_m = ink_m[:, ::-1]
+            sup_m = sup_m[:, ::-1]
+            valid_m = valid_m[:, ::-1]
+
+    # 5. Depth selection: optional local z-peak snap + z-jitter (clamped inside slab, never padded)
+    depth = slab.shape[0]
+    lo_off, hi_off = fi.feasible_offset_range(depth, cfg.input_depth)
+    z_offset = 0
+    if rng.random() < cfg.z_snap_prob:
+        z_offset += compute_local_z_peak_offset(slab, max_shift=cfg.z_snap_max_shift)
+    if cfg.z_jitter > 0:
+        z_offset += int(rng.integers(-cfg.z_jitter, cfg.z_jitter + 1))
+    z_offset = max(lo_off, min(hi_off, z_offset))
+    z_indices = fi.select_layer_indices(depth, cfg.input_depth, offset=z_offset, direction="forward")
+    sub = np.ascontiguousarray(slab[z_indices]).astype(np.float32)
+
+    # 6. Mild CT photometric jitter (strictly before robust_mad normalization)
+    if rng.random() < cfg.photometric_prob:
+        gain = float(rng.uniform(*cfg.gain_range))
+        bias = float(rng.uniform(*cfg.bias_range))
+        sigma = float(rng.uniform(0.0, cfg.noise_std_max))
+        nz = sub > 0.0
+        sub = sub * gain + bias
+        if sigma > 0.0:
+            sub += rng.normal(0.0, sigma, size=sub.shape).astype(np.float32)
+        sub = np.where(nz, np.clip(sub, 0.0, 255.0), 0.0)
+
+    # 7. Exact villa robust_mad (1/99 percentile clip + median / 1.4826*MAD)
+    norm = vr.normalize_robust(sub)
+    valid_m = valid_m & (slab[z_indices].max(axis=0) > 0)
+    sup_m = sup_m & valid_m
+    ink_m = ink_m & sup_m
+    return (
+        np.ascontiguousarray(norm[None], dtype=np.float32),
+        np.ascontiguousarray(ink_m, dtype=np.float32),
+        np.ascontiguousarray(sup_m, dtype=np.float32),
+        np.ascontiguousarray(valid_m, dtype=np.float32),
+    )
+
+
+# ------------------------------------------------------------------------------------------
+# Data loading & caching (S3 streaming with disk cache + synthetic smoke generator)
+# ------------------------------------------------------------------------------------------
+
+
+@dataclass
+class LabeledVolume:
+    seg_id: str
+    scroll: str
+    pixel_size_um: float
+    stack: np.ndarray  # uint8 [Z, H, W]
+    ink: np.ndarray  # bool [H, W]
+    supervision: np.ndarray  # bool [H, W]
+    valid: np.ndarray  # bool [H, W]
+    ink_coords: np.ndarray  # int32 [N, 2] subsampled centers
+    blank_coords: np.ndarray  # int32 [M, 2] subsampled centers
+
+
+@dataclass
+class HardNegWindow:
+    source_id: str
+    scroll: str
+    mesh: str
+    split: str
+    pixel_size_um: float
+    row: int
+    col: int
+    window_px: int
+    margin_px: int
+    stack: np.ndarray  # uint8 [Z, H, W] (full mesh or cropped region)
+    valid: np.ndarray  # bool [H, W]
+    origin_rc: tuple[int, int]  # offset of stack relative to full mesh
+    sample_coords: np.ndarray  # int32 [K, 2] interior centers inside stack
+
+
+def _subsample_coords(mask: np.ndarray, *, max_points: int = 200_000, step: int = 4) -> np.ndarray:
+    ys, xs = np.nonzero(mask[::step, ::step])
+    if ys.size == 0:
+        ys, xs = np.nonzero(mask)
+        if ys.size == 0:
+            return np.zeros((0, 2), dtype=np.int32)
+        coords = np.column_stack([ys, xs]).astype(np.int32)
+    else:
+        coords = np.column_stack([ys * step, xs * step]).astype(np.int32)
+    if coords.shape[0] > max_points:
+        pick = np.linspace(0, coords.shape[0] - 1, max_points).astype(int)
+        coords = coords[pick]
+    return coords
+
+
+def _load_or_cache_labeled_segment(
+    spec: dict[str, Any],
+    *,
+    cache_dir: Path,
+    role_train: bool,
+    role_val: bool,
+) -> tuple[LabeledVolume | None, LabeledVolume | None]:
+    """Load an open labeled segment from S3 (caching its tight supervised crop under ``cache_dir``)."""
+    seg_id = str(spec["id"])
+    scroll = str(spec["scroll"])
+    sv_uri = str(spec["surface_volume_uri"])
+    lbl_uri = str(spec["labels_uri"])
+    split = str(spec.get("split", "train"))
+    if role_train:
+        validate_source_guards(scroll=scroll, role="positive_train", surface_volume_uri=sv_uri, labels_uri=lbl_uri)
+    if role_val:
+        validate_source_guards(scroll=scroll, role="positive_val", surface_volume_uri=sv_uri, labels_uri=lbl_uri)
+
+    seg_cache = cache_dir / "labeled" / seg_id
+    seg_cache.mkdir(parents=True, exist_ok=True)
+    meta_file = seg_cache / "meta.json"
+    stack_file = seg_cache / "stack.npy"
+    ink_file = seg_cache / "ink.npy"
+    sup_file = seg_cache / "sup.npy"
+    val_file = seg_cache / "val_mask.npy"
+
+    if meta_file.is_file() and stack_file.is_file() and ink_file.is_file() and sup_file.is_file():
+        stack = np.load(stack_file, mmap_mode="r")
+        ink = np.load(ink_file) > 0
+        sup = np.load(sup_file) > 0
+        val_mask = (np.load(val_file) > 0) if val_file.is_file() else None
+    else:
+        import zarr
+
+        sv_level = str(spec.get("surface_volume_level", "0"))
+        sv_arr = zarr.open_array(f"{sv_uri.rstrip('/')}/{sv_level}", mode="r", storage_options=S3_ANON)
+        _, full_h, full_w = (int(v) for v in sv_arr.shape)
+        lbl_level = str(spec.get("label_level", "0"))
+        lbl_cache = cache_dir / "zarr_v3_labels"
+        ink_raw = sb.read_s3_zarr_array(f"{lbl_uri.rstrip('/')}/inklabels.zarr", lbl_level, cache_dir=lbl_cache) > 0
+        sup_raw = sb.read_s3_zarr_array(f"{lbl_uri.rstrip('/')}/supervision.zarr", lbl_level, cache_dir=lbl_cache) > 0
+        ink_full = fi.resample_nearest(ink_raw, (full_h, full_w))
+        sup_full = fi.resample_nearest(sup_raw, (full_h, full_w))
+        ink_full = ink_full & sup_full
+
+        val_full = None
+        if split == "spatial_validation_mask":
+            try:
+                val_raw = sb.read_s3_zarr_array(f"{lbl_uri.rstrip('/')}/validation.zarr", lbl_level, cache_dir=lbl_cache) > 0
+                val_full = fi.resample_nearest(val_raw, (full_h, full_w)) & sup_full
+            except (sb.StressError, KeyError, ValueError, OSError):
+                val_full = None
+
+        roi = spec.get("roi")
+        if roi is not None:
+            r0, r1 = int(roi["rows"][0]), int(roi["rows"][1])
+            c0, c1 = int(roi["cols"][0]), int(roi["cols"][1])
+            inside = np.zeros((full_h, full_w), dtype=bool)
+            inside[r0:r1, c0:c1] = True
+            sup_full &= inside
+            ink_full &= inside
+            if val_full is not None:
+                val_full &= inside
+
+        ys, xs = np.nonzero(sup_full)
+        if ys.size == 0:
+            raise TrainingGuardError(f"{seg_id}: zero supervised pixels found")
+        pad = 512
+        r0, r1 = max(0, int(ys.min()) - pad), min(full_h, int(ys.max()) + 1 + pad)
+        c0, c1 = max(0, int(xs.min()) - pad), min(full_w, int(xs.max()) + 1 + pad)
+        stack_arr = np.ascontiguousarray(np.asarray(sv_arr[:, r0:r1, c0:c1], dtype=np.uint8))
+        ink = np.ascontiguousarray(ink_full[r0:r1, c0:c1])
+        sup = np.ascontiguousarray(sup_full[r0:r1, c0:c1])
+        val_mask = np.ascontiguousarray(val_full[r0:r1, c0:c1]) if val_full is not None else None
+        np.save(stack_file, stack_arr)
+        np.save(ink_file, ink.astype(np.uint8))
+        np.save(sup_file, sup.astype(np.uint8))
+        if val_mask is not None:
+            np.save(val_file, val_mask.astype(np.uint8))
+        meta_file.write_text(
+            json.dumps({"seg_id": seg_id, "scroll": scroll, "crop_bounds": [r0, r1, c0, c1], "shape": list(stack_arr.shape)}, indent=2),
+            encoding="utf-8",
+        )
+        stack = np.load(stack_file, mmap_mode="r")
+
+    valid = np.asarray(stack.max(axis=0) > 0, dtype=bool)
+    pixel_um = float(spec.get("pixel_size_um", 9.362))
+
+    def _pack(sub_sup: np.ndarray, tag: str) -> LabeledVolume | None:
+        sub_sup = sub_sup & valid
+        sub_ink = ink & sub_sup
+        if not sub_ink.any() or not (sub_sup & ~sub_ink).any():
+            return None
+        return LabeledVolume(
+            seg_id=f"{seg_id}{tag}",
+            scroll=scroll,
+            pixel_size_um=pixel_um,
+            stack=stack,
+            ink=sub_ink,
+            supervision=sub_sup,
+            valid=valid,
+            ink_coords=_subsample_coords(sub_ink),
+            blank_coords=_subsample_coords(sub_sup & ~sub_ink),
+        )
+
+    if split == "spatial_validation_mask":
+        if val_mask is None or not (val_mask & ink).any():
+            # Deterministic 80/20 spatial block fallback (bottom 20% rows held out)
+            ys = np.nonzero(sup)[0]
+            cut = int(np.percentile(ys, 80))
+            val_mask = np.zeros_like(sup)
+            val_mask[cut:, :] = True
+            val_mask &= sup
+        tr_vol = _pack(sup & ~val_mask, ":train") if role_train else None
+        va_vol = _pack(sup & val_mask, ":val") if role_val else None
+        return tr_vol, va_vol
+    if split == "train":
+        return (_pack(sup, "") if role_train else None), None
+    if split == "val":
+        return None, (_pack(sup, "") if role_val else None)
+    raise TrainingGuardError(f"{seg_id}: unknown split {split!r}")
+
+
+def _resolve_or_render_hardneg_stack(
+    spec: dict[str, Any],
+    *,
+    data_root: Path | None,
+    cache_dir: Path,
+    hard_neg_stacks_dir: Path | None = None,
+    hard_neg_meshes_dir: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Locate a pre-rendered ``[25, H, W]`` stack for a hard-negative mesh, or render & cache from S3."""
+    mesh_name = str(spec["mesh"])
+    scroll = str(spec["scroll"])
+    candidates: list[Path] = []
+    if hard_neg_stacks_dir is not None:
+        candidates.append(Path(hard_neg_stacks_dir) / f"{mesh_name}.npy")
+    if data_root is not None:
+        candidates.append(Path(data_root) / "cache" / "pherc1203-grown-stacks" / f"{mesh_name}.npy")
+        candidates.append(Path(data_root) / "outputs" / "detector-ml-20261127" / "hardneg_stacks" / f"{mesh_name}.npy")
+    cached_stack = cache_dir / "hardneg_stacks" / f"{mesh_name}.npy"
+    cached_valid = cache_dir / "hardneg_stacks" / f"{mesh_name}.valid.npy"
+    candidates.append(cached_stack)
+
+    for cand in candidates:
+        if cand.is_file():
+            stack = np.load(cand, mmap_mode="r")
+            v_cand = cand.with_suffix(".valid.npy")
+            valid = (np.load(v_cand) > 0) if v_cand.is_file() else (np.asarray(stack.max(axis=0) > 0, dtype=bool))
+            return stack, valid
+
+    # Need to render from tifxyz mesh + S3 CT volume
+    mesh_dir: Path | None = None
+    if hard_neg_meshes_dir is not None and (Path(hard_neg_meshes_dir) / mesh_name).is_dir():
+        mesh_dir = Path(hard_neg_meshes_dir) / mesh_name
+    elif data_root is not None and spec.get("local_mesh_relpath"):
+        cand_m = Path(data_root) / str(spec["local_mesh_relpath"])
+        if cand_m.is_dir():
+            mesh_dir = cand_m
+    if mesh_dir is None and spec.get("s3_mesh_uri"):
+        import s3fs
+
+        mesh_dir = cache_dir / "hardneg_meshes" / mesh_name
+        mesh_dir.mkdir(parents=True, exist_ok=True)
+        fs = s3fs.S3FileSystem(**S3_ANON)
+        s3_prefix = str(spec["s3_mesh_uri"]).removeprefix("s3://").rstrip("/")
+        for fname in ("x.tif", "y.tif", "z.tif", "meta.json"):
+            dst = mesh_dir / fname
+            if not dst.is_file():
+                dst.write_bytes(bytes(fs.cat(f"{s3_prefix}/{fname}")))
+    if mesh_dir is None or not mesh_dir.is_dir():
+        raise FileNotFoundError(
+            f"Hard-negative mesh {mesh_name!r} ({scroll}) not found locally or on S3. "
+            "Pass --hard-neg-stacks-dir or --hard-neg-meshes-dir."
+        )
+
+    vol_uri = str(spec.get("volume_uri") or "")
+    validate_source_guards(scroll=scroll, role="hard_neg_val", surface_volume_uri=vol_uri)
+    mesh = tifxyz.read_tifxyz(mesh_dir)
+
+    # Resolve scroll umbilicus axis (explicit file, or scroll volume XY centroid fallback)
+    umb_path: Path | None = None
+    if hard_neg_meshes_dir is not None and (Path(hard_neg_meshes_dir) / f"{scroll}-umbilicus.json").is_file():
+        umb_path = Path(hard_neg_meshes_dir) / f"{scroll}-umbilicus.json"
+    elif data_root is not None and spec.get("local_umbilicus_relpath"):
+        cand_u = Path(data_root) / str(spec["local_umbilicus_relpath"])
+        if cand_u.is_file():
+            umb_path = cand_u
+    if umb_path is not None:
+        axis = vr.axis_from_control_points(json.loads(umb_path.read_text(encoding="utf-8"))["control_points"])
+    else:
+        # Use volume center XY if umbilicus file is not bundled
+        import zarr
+
+        vol_meta = zarr.open_array(vol_uri, mode="r", storage_options=S3_ANON)
+        cx, cy = vol_meta.shape[2] / 2.0, vol_meta.shape[1] / 2.0
+        axis = lambda z, cx=cx, cy=cy: (np.full_like(z, cx, dtype=float), np.full_like(z, cy, dtype=float))
+
+    ct_cache = (
+        (Path(data_root) / "cache" / "growth2-inputs" / f"{scroll}-ct-L0")
+        if (data_root is not None and (Path(data_root) / "cache" / "growth2-inputs" / f"{scroll}-ct-L0").is_dir())
+        else (cache_dir / "ct_cache" / scroll)
+    )
+    volume = cs.open_s3_volume(vol_uri, S3_ANON, cache_dir=ct_cache, max_cached_chunks=1024, prefetch_workers=16)
+    stack_arr, _geom, good, _sign = vr.render_surface_stack(mesh, volume, axis, offsets=list(range(-12, 13)))
+    valid_mask = vr.villa_valid_mask(mesh, stack_arr.shape[1:]) & good
+    cached_stack.parent.mkdir(parents=True, exist_ok=True)
+    np.save(cached_stack, stack_arr)
+    np.save(cached_valid, valid_mask.astype(np.uint8))
+    return np.load(cached_stack, mmap_mode="r"), valid_mask
+
+
+def load_hard_negative_windows(
+    specs: Sequence[dict[str, Any]],
+    *,
+    data_root: Path | None,
+    cache_dir: Path,
+    hard_neg_stacks_dir: Path | None = None,
+    hard_neg_meshes_dir: Path | None = None,
+    excluded_scrolls: frozenset[str] = frozenset(),
+) -> tuple[list[HardNegWindow], list[HardNegWindow]]:
+    """Load and validate train/val hard-negative windows, sharing memory-mapped mesh stacks."""
+    stack_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    train_windows: list[HardNegWindow] = []
+    val_windows: list[HardNegWindow] = []
+    excluded_keys = {sb.scroll_key(s) for s in excluded_scrolls if sb.scroll_key(s)}
+
+    for spec in specs:
+        scroll = str(spec["scroll"])
+        split = str(spec.get("split", "train"))
+        if split == "train" and sb.scroll_key(scroll) in excluded_keys:
+            continue
+        role = "hard_neg_val" if split == "val" else "hard_neg_train"
+        validate_source_guards(
+            scroll=scroll,
+            role=role,
+            surface_volume_uri=str(spec.get("volume_uri", "")),
+            extra_texts=[str(spec.get("source_id", "")), str(spec.get("mesh", ""))],
+            excluded_hardneg_scrolls=excluded_scrolls,
+        )
+        mesh_name = str(spec["mesh"])
+        if mesh_name not in stack_cache:
+            stack_cache[mesh_name] = _resolve_or_render_hardneg_stack(
+                spec,
+                data_root=data_root,
+                cache_dir=cache_dir,
+                hard_neg_stacks_dir=hard_neg_stacks_dir,
+                hard_neg_meshes_dir=hard_neg_meshes_dir,
+            )
+        stack, valid = stack_cache[mesh_name]
+        h, w = stack.shape[1:]
+        row, col = int(spec["row"]), int(spec["col"])
+        win_px = int(spec.get("window_px", 2136))
+        margin_px = int(spec.get("margin_px", 384))
+        inner = sb.interior(valid, min(margin_px, 128))
+        win_mask = np.zeros((h, w), dtype=bool)
+        win_mask[max(0, row) : min(h, row + win_px), max(0, col) : min(w, col + win_px)] = True
+        eligible = win_mask & inner
+        if not eligible.any():
+            eligible = win_mask & valid
+        item = HardNegWindow(
+            source_id=str(spec["source_id"]),
+            scroll=scroll,
+            mesh=mesh_name,
+            split=split,
+            pixel_size_um=float(spec.get("pixel_size_um", 9.362)),
+            row=row,
+            col=col,
+            window_px=win_px,
+            margin_px=margin_px,
+            stack=stack,
+            valid=valid,
+            origin_rc=(0, 0),
+            sample_coords=_subsample_coords(eligible, max_points=100_000, step=8),
+        )
+        if split == "val":
+            val_windows.append(item)
+        else:
+            train_windows.append(item)
+    return train_windows, val_windows
+
+
+def build_synthetic_smoke_data(
+    seed: int = 0,
+    *,
+    hw: int = 256,
+) -> tuple[list[LabeledVolume], list[LabeledVolume], list[HardNegWindow], list[HardNegWindow]]:
+    """Deterministic synthetic 25-layer stacks for offline CPU smoke tests & unit tests."""
+    rng = np.random.default_rng(int(seed))
+    depth, height, width = 25, int(hw), int(hw)
+    yy, xx = np.indices((height, width))
+    layers = np.arange(depth, dtype=np.float32)[:, None, None]
+
+    def _make_labeled(seg_id: str, scroll: str, pixel_um: float, ink_shift: int) -> LabeledVolume:
+        fibre = ndimage.gaussian_filter(rng.normal(size=(height, width)), (1.5, 5.0))
+        ink = np.zeros((height, width), dtype=bool)
+        for frac_r in (0.30, 0.50, 0.70):
+            r = round(height * frac_r)
+            for frac_c in (0.30, 0.50, 0.70):
+                c = round(width * frac_c) + ink_shift
+                rad = max(6, round(height * 0.045))
+                ink[(yy - r) ** 2 + (xx - c) ** 2 <= rad**2] = True
+        margin = max(16, height // 8)
+        sup = np.zeros((height, width), dtype=bool)
+        sup[margin : height - margin, margin : width - margin] = True
+        valid = np.ones((height, width), dtype=bool)
+        # Directional micro-relief: brighter on later layers where ink sits
+        base = 115.0 + 12.0 * fibre / max(float(fibre.std()), 1e-6) + rng.normal(0.0, 3.0, size=(depth, height, width))
+        signal = 42.0 * ((layers >= 12) & (layers <= 16)) * ink[None]
+        stack = np.clip(np.rint(base + signal), 1, 255).astype(np.uint8)
+        return LabeledVolume(
+            seg_id=seg_id,
+            scroll=scroll,
+            pixel_size_um=pixel_um,
+            stack=stack,
+            ink=ink & sup,
+            supervision=sup,
+            valid=valid,
+            ink_coords=_subsample_coords(ink & sup, step=2),
+            blank_coords=_subsample_coords(sup & ~ink, step=2),
+        )
+
+    def _make_hardneg(sid: str, scroll: str, mesh: str, split: str) -> HardNegWindow:
+        # Symmetric crease artifact (same forward and reversed) — should be suppressed!
+        fibre = ndimage.gaussian_filter(rng.normal(size=(height, width)), (2.0, 8.0))
+        crease = np.exp(-0.5 * ((layers - 12.0) / 2.5) ** 2) * (np.abs(yy - height // 2) < max(6, height // 24))[None] * 28.0
+        base = 110.0 + 15.0 * fibre / max(float(fibre.std()), 1e-6) + rng.normal(0.0, 3.5, size=(depth, height, width))
+        stack = np.clip(np.rint(base + crease), 1, 255).astype(np.uint8)
+        valid = np.ones((height, width), dtype=bool)
+        return HardNegWindow(
+            source_id=sid,
+            scroll=scroll,
+            mesh=mesh,
+            split=split,
+            pixel_size_um=9.362,
+            row=0,
+            col=0,
+            window_px=height,
+            margin_px=max(8, height // 10),
+            stack=stack,
+            valid=valid,
+            origin_rc=(0, 0),
+            sample_coords=_subsample_coords(valid, step=4),
+        )
+
+    tr_lbl = [_make_labeled("PHerc0139-synth-train", "PHerc0139", 9.362, 0), _make_labeled("PHerc0009B-synth-train", "PHerc0009B", 8.64, 4)]
+    va_lbl = [_make_labeled("PHerc0814-synth-val", "PHerc0814", 9.362, -4)]
+    tr_hn = [_make_hardneg("synth_1203_tr", "PHerc1203", "synth_mesh_1", "train")]
+    va_hn = [_make_hardneg("synth_0813_va", "PHerc0813", "synth_mesh_2", "val")]
+    return tr_lbl, va_lbl, tr_hn, va_hn
+
+
+# ------------------------------------------------------------------------------------------
+# Patch sampling & composite cross-scroll hard-negative / polarity loss
+# ------------------------------------------------------------------------------------------
+
+
+def _extract_centered_crop(
+    stack: np.ndarray,
+    arrays_2d: Sequence[np.ndarray],
+    center_rc: tuple[int, int],
+    crop_hw: int,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Extract a ``[Z, crop_hw, crop_hw]`` crop centered at ``center_rc`` with zero padding at borders."""
+    depth, h, w = stack.shape
+    r0 = int(center_rc[0]) - crop_hw // 2
+    c0 = int(center_rc[1]) - crop_hw // 2
+    r1, c1 = r0 + crop_hw, c0 + crop_hw
+    sr0, sr1 = max(0, r0), min(h, r1)
+    sc0, sc1 = max(0, c0), min(w, c1)
+    dr0, dc0 = sr0 - r0, sc0 - c0
+    dr1, dc1 = dr0 + (sr1 - sr0), dc0 + (sc1 - sc0)
+
+    out_stack = np.zeros((depth, crop_hw, crop_hw), dtype=np.uint8)
+    out_stack[:, dr0:dr1, dc0:dc1] = stack[:, sr0:sr1, sc0:sc1]
+    out_2d: list[np.ndarray] = []
+    for arr in arrays_2d:
+        buf = np.zeros((crop_hw, crop_hw), dtype=bool)
+        buf[dr0:dr1, dc0:dc1] = arr[sr0:sr1, sc0:sc1]
+        out_2d.append(buf)
+    return out_stack, out_2d
+
+
+def sample_labeled_batch(
+    volumes: Sequence[LabeledVolume],
+    batch_size: int,
+    *,
+    aug_cfg: AugConfig,
+    rng: np.random.Generator,
+    ink_center_prob: float = 0.70,
+) -> dict[str, np.ndarray]:
+    """Sample a scroll-balanced batch of augmented labeled training tiles."""
+    by_scroll: dict[str, list[LabeledVolume]] = {}
+    for vol in volumes:
+        by_scroll.setdefault(vol.scroll, []).append(vol)
+    scroll_names = sorted(by_scroll)
+    oversize = math.ceil(aug_cfg.patch_size * 1.40)
+
+    xs, inks, sups, valids = [], [], [], []
+    for _ in range(int(batch_size)):
+        scroll = scroll_names[int(rng.integers(0, len(scroll_names)))]
+        vol = by_scroll[scroll][int(rng.integers(0, len(by_scroll[scroll])))]
+        use_ink = (rng.random() < ink_center_prob) and vol.ink_coords.shape[0] > 0
+        pool = vol.ink_coords if use_ink else vol.blank_coords
+        if pool.shape[0] == 0:
+            pool = vol.ink_coords if vol.ink_coords.shape[0] > 0 else np.array([[vol.stack.shape[1] // 2, vol.stack.shape[2] // 2]])
+        center = pool[int(rng.integers(0, pool.shape[0]))]
+        jitter = aug_cfg.patch_size // 4
+        cr = int(center[0]) + int(rng.integers(-jitter, jitter + 1))
+        cc = int(center[1]) + int(rng.integers(-jitter, jitter + 1))
+        slab, [ink_c, sup_c, val_c] = _extract_centered_crop(
+            vol.stack, [vol.ink, vol.supervision, vol.valid], (cr, cc), oversize
+        )
+        x_p, ink_p, sup_p, val_p = augment_training_sample(
+            slab, ink_c, sup_c, val_c, src_pixel_um=vol.pixel_size_um, cfg=aug_cfg, rng=rng
+        )
+        xs.append(x_p)
+        inks.append(ink_p)
+        sups.append(sup_p)
+        valids.append(val_p)
+    return {
+        "image": np.stack(xs, axis=0),
+        "ink": np.stack(inks, axis=0),
+        "supervision": np.stack(sups, axis=0),
+        "valid": np.stack(valids, axis=0),
+    }
+
+
+def sample_hardneg_batch(
+    windows: Sequence[HardNegWindow],
+    batch_size: int,
+    *,
+    aug_cfg: AugConfig,
+    rng: np.random.Generator,
+) -> dict[str, np.ndarray]:
+    """Sample a scroll-balanced batch of augmented hard-negative blank tiles."""
+    by_scroll: dict[str, list[HardNegWindow]] = {}
+    for win in windows:
+        by_scroll.setdefault(win.scroll, []).append(win)
+    scroll_names = sorted(by_scroll)
+    oversize = math.ceil(aug_cfg.patch_size * 1.40)
+
+    xs, valids = [], []
+    for _ in range(int(batch_size)):
+        scroll = scroll_names[int(rng.integers(0, len(scroll_names)))]
+        win = by_scroll[scroll][int(rng.integers(0, len(by_scroll[scroll])))]
+        if win.sample_coords.shape[0] > 0:
+            center = win.sample_coords[int(rng.integers(0, win.sample_coords.shape[0]))]
+            cr, cc = int(center[0]), int(center[1])
+        else:
+            cr = win.row + win.window_px // 2
+            cc = win.col + win.window_px // 2
+        zeros = np.zeros(win.valid.shape, dtype=bool)
+        slab, [_ink_c, _sup_c, val_c] = _extract_centered_crop(
+            win.stack, [zeros, zeros, win.valid], (cr, cc), oversize
+        )
+        x_p, _ink_p, _sup_p, val_p = augment_training_sample(
+            slab, _ink_c, _sup_c, val_c, src_pixel_um=win.pixel_size_um, cfg=aug_cfg, rng=rng
+        )
+        xs.append(x_p)
+        valids.append(val_p)
+    return {"image": np.stack(xs, axis=0), "valid": np.stack(valids, axis=0)}
+
+
+@dataclass(frozen=True)
+class LossConfig:
+    bce_label_smoothing: float = 0.25
+    dice_weight: float = 0.5
+    hard_neg_weight: float = 0.8
+    hard_neg_ohem_frac: float = 0.15
+    hard_neg_target: float = 0.05
+    rev_suppression_weight: float = 0.4
+    rev_target: float = 0.05
+    polarity_margin_weight: float = 0.3
+    polarity_margin: float = 1.5
+    l2sp_weight: float = 1e-4
+
+
+def compute_composite_loss(
+    logits_sup_fwd,
+    ink_target,
+    sup_mask,
+    *,
+    logits_sup_rev=None,
+    logits_hn_fwd=None,
+    hn_valid_mask=None,
+    logits_hn_rev=None,
+    model=None,
+    init_params: dict[str, Any] | None = None,
+    cfg: LossConfig,
+) -> tuple[Any, dict[str, float]]:
+    """Compute composite supervised + hard-negative OHEM + reversed-depth + polarity + L2-SP loss."""
+    import torch
+    import torch.nn.functional as F
+
+    eps = 1e-6
+    logits_f = logits_sup_fwd[:, 0].float()
+    mask = sup_mask.float()
+    mask_sum = mask.sum().clamp_min(1.0)
+    y_raw = ink_target.float()
+    smooth = float(cfg.bce_label_smoothing)
+    y_smooth = y_raw * (1.0 - smooth) + 0.5 * smooth
+
+    # 1. Supervised masked BCE + Soft Dice
+    bce_map = F.binary_cross_entropy_with_logits(logits_f, y_smooth, reduction="none")
+    loss_sup_bce = (bce_map * mask).sum() / mask_sum
+
+    probs_f = torch.sigmoid(logits_f)
+    inter = (probs_f * y_raw * mask).sum()
+    denom = ((probs_f + y_raw) * mask).sum()
+    loss_sup_dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+    total = loss_sup_bce + cfg.dice_weight * loss_sup_dice
+
+    parts: dict[str, float] = {
+        "loss_sup_bce": float(loss_sup_bce.detach().item()),
+        "loss_sup_dice": float(loss_sup_dice.detach().item()),
+        "loss_hardneg": 0.0,
+        "loss_rev": 0.0,
+        "loss_pol": 0.0,
+        "loss_l2sp": 0.0,
+    }
+
+    # 2. Hard-negative OHEM + full-patch suppression loss
+    if logits_hn_fwd is not None and hn_valid_mask is not None and cfg.hard_neg_weight > 0.0:
+        hn_logits = logits_hn_fwd[:, 0].float()
+        hn_mask = hn_valid_mask.float()
+        hn_target = torch.full_like(hn_logits, float(cfg.hard_neg_target))
+        hn_bce_map = F.binary_cross_entropy_with_logits(hn_logits, hn_target, reduction="none")
+        hn_valid_bool = hn_mask > 0.5
+        if hn_valid_bool.any():
+            valid_losses = hn_bce_map[hn_valid_bool]
+            full_mean = valid_losses.mean()
+            k = max(1, math.ceil(valid_losses.numel() * float(cfg.hard_neg_ohem_frac)))
+            ohem_mean = torch.topk(valid_losses, k=k, sorted=False).values.mean()
+            loss_hn = 0.5 * full_mean + 0.5 * ohem_mean
+        else:
+            loss_hn = hn_logits.sum() * 0.0
+        total = total + cfg.hard_neg_weight * loss_hn
+        parts["loss_hardneg"] = float(loss_hn.detach().item())
+
+    # 3. Reversed-depth suppression loss (penalize firing on z-reversed slabs)
+    if cfg.rev_suppression_weight > 0.0 and (logits_sup_rev is not None or logits_hn_rev is not None):
+        rev_terms = []
+        if logits_sup_rev is not None:
+            r_log = logits_sup_rev[:, 0].float()
+            r_tgt = torch.full_like(r_log, float(cfg.rev_target))
+            r_bce = (F.binary_cross_entropy_with_logits(r_log, r_tgt, reduction="none") * mask).sum() / mask_sum
+            r_hinge = (F.relu(torch.sigmoid(r_log) - 0.35).pow(2) * mask).sum() / mask_sum
+            rev_terms.append(r_bce + 2.0 * r_hinge)
+        if logits_hn_rev is not None and hn_valid_mask is not None:
+            hr_log = logits_hn_rev[:, 0].float()
+            hr_mask = hn_valid_mask.float()
+            hr_sum = hr_mask.sum().clamp_min(1.0)
+            hr_tgt = torch.full_like(hr_log, float(cfg.rev_target))
+            hr_bce = (F.binary_cross_entropy_with_logits(hr_log, hr_tgt, reduction="none") * hr_mask).sum() / hr_sum
+            rev_terms.append(hr_bce)
+        loss_rev = sum(rev_terms) / max(len(rev_terms), 1)
+        total = total + cfg.rev_suppression_weight * loss_rev
+        parts["loss_rev"] = float(loss_rev.detach().item())
+
+    # 4. Polarity-contrast margin loss on true supervised ink pixels (logit_fwd - logit_rev >= margin)
+    if logits_sup_rev is not None and cfg.polarity_margin_weight > 0.0:
+        ink_only = (y_raw > 0.5) & (mask > 0.5)
+        if ink_only.any():
+            r_log = logits_sup_rev[:, 0].float()
+            margin_hinge = F.relu(float(cfg.polarity_margin) - (logits_f[ink_only] - r_log[ink_only]))
+            loss_pol = margin_hinge.mean()
+        else:
+            loss_pol = logits_f.sum() * 0.0
+        total = total + cfg.polarity_margin_weight * loss_pol
+        parts["loss_pol"] = float(loss_pol.detach().item())
+
+    # 5. Anchor L2-SP weight regularization toward initialization checkpoint
+    if model is not None and init_params and cfg.l2sp_weight > 0.0:
+        sq_diff = logits_f.new_tensor(0.0)
+        n_el = 0
+        for name, param in model.named_parameters():
+            if param.requires_grad and name in init_params:
+                ref = init_params[name]
+                sq_diff = sq_diff + (param.float() - ref).pow(2).sum()
+                n_el += param.numel()
+        loss_l2sp = sq_diff / max(n_el, 1)
+        total = total + cfg.l2sp_weight * loss_l2sp
+        parts["loss_l2sp"] = float(loss_l2sp.detach().item())
+
+    parts["loss_total"] = float(total.detach().item())
+    if not math.isfinite(parts["loss_total"]):
+        raise RuntimeError(f"non-finite training loss encountered: {parts} (eps={eps})")
+    return total, parts
+
+
+# ------------------------------------------------------------------------------------------
+# Model loading, parameter inventory, EMA, and villa_reader drop-in export
+# ------------------------------------------------------------------------------------------
+
+
+def load_init_checkpoint(
+    init_spec: str,
+    *,
+    data_root: Path | None,
+    download_dir: Path | None,
+    allow_download: bool,
+    device: str,
+) -> dict[str, Any]:
+    """Load stock ``argus_v3_ik_clean`` / ``reader_v3`` or a custom ``.pth`` for fine-tuning."""
+    import torch
+
+    if init_spec in vr.CHECKPOINT_SPECS:
+        ckpt_path, expected_sha = vr.resolve_checkpoint(
+            init_spec, data_root=data_root, download_dir=download_dir, allow_download=allow_download
+        )
+    else:
+        ckpt_path = Path(init_spec).resolve()
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"init checkpoint not found: {ckpt_path}")
+        expected_sha = None
+    loaded = vr.load_flat_model(ckpt_path, expected_sha, device=device)
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    loaded["checkpoint_path"] = str(ckpt_path)
+    loaded["raw_config"] = copy.deepcopy(payload.get("config", {}))
+    return loaded
+
+
+def collect_parameter_audit(model) -> dict[str, Any]:
+    """Collect exact trainable/frozen parameter counts, names, and module-group breakdown."""
+    trainable_names: list[str] = []
+    frozen_names: list[str] = []
+    trainable_params = 0
+    frozen_params = 0
+    group_counts: dict[str, dict[str, int]] = {}
+    for name, p in model.named_parameters():
+        n = int(p.numel())
+        prefix = ".".join(name.split(".")[:2]) if "." in name else name
+        grp = group_counts.setdefault(prefix, {"trainable": 0, "frozen": 0})
+        if p.requires_grad:
+            trainable_names.append(name)
+            trainable_params += n
+            grp["trainable"] += n
+        else:
+            frozen_names.append(name)
+            frozen_params += n
+            grp["frozen"] += n
+    return {
+        "total_param_count": trainable_params + frozen_params,
+        "trainable_param_count": trainable_params,
+        "frozen_param_count": frozen_params,
+        "trainable_tensor_count": len(trainable_names),
+        "frozen_tensor_count": len(frozen_names),
+        "trainable_param_groups": group_counts,
+        "trainable_param_names": trainable_names,
+        "frozen_param_names": frozen_names,
+    }
+
+
+def compute_weight_update_proof(model, initial_cpu_state: dict[str, Any]) -> dict[str, Any]:
+    """Verify mathematically which trainable parameters changed after optimizer steps."""
+    updated = 0
+    unchanged: list[str] = []
+    total_sq = 0.0
+    per_group_sq: dict[str, float] = {}
+    for name, p in model.named_parameters():
+        if not p.requires_grad or name not in initial_cpu_state:
+            continue
+        diff = p.detach().float().cpu() - initial_cpu_state[name]
+        sq = float(diff.pow(2).sum().item())
+        total_sq += sq
+        prefix = ".".join(name.split(".")[:2]) if "." in name else name
+        per_group_sq[prefix] = per_group_sq.get(prefix, 0.0) + sq
+        if sq > 0.0:
+            updated += 1
+        else:
+            unchanged.append(name)
+    total_trainable = updated + len(unchanged)
+    return {
+        "updated_trainable_tensors": updated,
+        "total_trainable_tensors": total_trainable,
+        "unchanged_trainable_tensors": unchanged,
+        "all_trainable_updated": len(unchanged) == 0 and total_trainable > 0,
+        "total_param_delta_l2": round(math.sqrt(total_sq), 8),
+        "per_module_delta_l2": {k: round(math.sqrt(v), 8) for k, v in sorted(per_group_sq.items())},
+    }
+
+
+def export_villa_compatible_checkpoint(
+    model,
+    export_path: Path,
+    *,
+    step: int,
+    base_config: dict[str, Any],
+    training_meta: dict[str, Any],
+    ema_state: dict[str, Any] | None = None,
+    verify_reload: bool = True,
+) -> dict[str, Any]:
+    """Export a ``villa_reader.load_flat_model`` drop-in checkpoint and self-verify reload."""
+    import torch
+
+    export_path = Path(export_path)
+    export_path.parent.mkdir(parents=True, exist_ok=True)
+    model_state = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
+
+    # Build strictly weights_only=True-safe config matching villa_reader contract
+    cfg = copy.deepcopy(base_config) if isinstance(base_config, dict) else {}
+    cfg["model_type"] = "vesuvius_unet_3d_stem_2d"
+    cfg["crop_size"] = [17, 384, 384]
+    cfg["image_normalization"] = {
+        "mode": "robust_mad",
+        "percentile_lower": 1.0,
+        "percentile_upper": 99.0,
+    }
+    cfg.setdefault("mixed_precision", "fp16")
+    # Strip any non-primitive entries if present, then attach pure-JSON training provenance
+    cfg = json.loads(json.dumps(cfg, default=str))
+    cfg["vesuvius_lab_training"] = json.loads(json.dumps(training_meta, default=str))
+
+    payload: dict[str, Any] = {
+        "model": model_state,
+        "config": cfg,
+        "step": int(step),
+    }
+    if ema_state is not None:
+        payload["ema_model"] = {k: v.detach().float().cpu() for k, v in ema_state.items()}
+
+    tmp = export_path.with_suffix(".pth.tmp")
+    torch.save(payload, tmp)
+    tmp.replace(export_path)
+    digest = _sha256_file(export_path)
+
+    reload_info: dict[str, Any] = {"verified": False}
+    if verify_reload:
+        reloaded = vr.load_flat_model(export_path, expected_sha256=digest, device="cpu")
+        reload_info = {
+            "verified": True,
+            "container": reloaded["container"],
+            "patch": reloaded["patch"],
+            "depth": reloaded["depth"],
+            "aliases_ignored": reloaded["aliases_ignored"],
+            "arch": reloaded["arch"],
+        }
+    return {
+        "path": str(export_path),
+        "sha256": digest,
+        "size_bytes": export_path.stat().st_size,
+        "villa_reader_reload": reload_info,
+    }
+
+
+# ------------------------------------------------------------------------------------------
+# Post-train cross-scroll evaluation (PHerc0846B + dev val + held-out Wave-1 hard negatives)
+# ------------------------------------------------------------------------------------------
+
+
+def _make_detector_from_reader(name: str, reader: dict[str, Any], *, device: str, batch_size: int = 4) -> sb.Detector:
+    import torch
+
+    model = reader["model"]
+    patch_size = int(reader["patch"])
+    depth = int(reader["depth"])
+    use_cuda = str(device).startswith("cuda")
+
+    def predict_batch(batch_np: np.ndarray) -> np.ndarray:
+        x = torch.from_numpy(batch_np).to(device, non_blocking=use_cuda)
+        amp = torch.autocast("cuda", dtype=torch.float16) if use_cuda else nullcontext()
+        with torch.inference_mode(), amp:
+            logits = model(x).float()
+            probs = torch.sigmoid(logits)[:, 0]
+        return probs.cpu().numpy()
+
+    return sb.unet_detector(
+        name,
+        lambda _tta: predict_batch,
+        patch_size=patch_size,
+        stride=max(1, patch_size // 2),
+        batch_size=batch_size,
+        context_px=patch_size,
+        input_depth=depth,
+        workers=2,
+    )
+
+
+def evaluate_reader_on_suite(
+    name: str,
+    reader: dict[str, Any],
+    *,
+    device: str,
+    val_labeled: Sequence[LabeledVolume],
+    val_hardneg: Sequence[HardNegWindow],
+    pherc0846b_stack_path: Path | None = None,
+    pherc0846b_claim_boxes_path: Path | None = None,
+    batch_size: int = 4,
+) -> dict[str, Any]:
+    """Run raw un-censored evaluation of one ``villa_reader`` model on dev val, hard-neg val, and PHerc0846B."""
+    det = _make_detector_from_reader(name, reader, device=device, batch_size=batch_size)
+    report: dict[str, Any] = {"model": name, "labeled_val": {}, "hard_neg_val": {}, "pherc0846b_anchor": None}
+
+    # 1. Held-out open labeled dev validation segments
+    aucs = []
+    for vol in val_labeled:
+        validate_source_guards(scroll=vol.scroll, role="positive_val")
+        wanted = sb.grow(vol.supervision, 8)
+        fwd, cov_f = det.predict(vol.stack, vol.valid, reverse=False, eval_hw=wanted, tta=1)
+        rev, cov_r = det.predict(vol.stack, vol.valid, reverse=True, eval_hw=wanted, tta=1)
+        scored = vol.supervision & cov_f & cov_r
+        if not scored.any():
+            report["labeled_val"][vol.seg_id] = {"evaluable": False, "scored_px": 0}
+            continue
+        f_v = fwd[scored]
+        r_v = rev[scored]
+        y = vol.ink[scored]
+        auc_f = metrics.roc_auc(f_v, y) if (y.any() and not y.all()) else None
+        auc_r = metrics.roc_auc(r_v, y) if (y.any() and not y.all()) else None
+        if auc_f is not None:
+            aucs.append(float(auc_f))
+        recall50 = float((f_v[y] >= 0.50).mean()) if y.any() else None
+        fpr50 = float((f_v[~y] >= 0.50).mean()) if (~y).any() else None
+        bacc50 = (0.5 * (recall50 + (1.0 - fpr50))) if (recall50 is not None and fpr50 is not None) else None
+        bg80 = metrics.background_at_recall(f_v, y, 0.80)[0] if (y.any() and not y.all()) else None
+        rec_at_05 = sb.recall_at_blank_rate(f_v[y], f_v[~y], 0.05) if (y.any() and not y.all()) else None
+        pos_f = float((f_v >= 0.50).mean())
+        pos_r = float((r_v >= 0.50).mean())
+        report["labeled_val"][vol.seg_id] = {
+            "scroll": vol.scroll,
+            "pixel_size_um": vol.pixel_size_um,
+            "scored_px": int(scored.sum()),
+            "ink_px": int(y.sum()),
+            "blank_px": int((~y).sum()),
+            "roc_auc": round(float(auc_f), 6) if auc_f is not None else None,
+            "reverse_depth_auc": round(float(auc_r), 6) if auc_r is not None else None,
+            "bacc@0.50": round(float(bacc50), 6) if bacc50 is not None else None,
+            "recall@0.50": round(float(recall50), 6) if recall50 is not None else None,
+            "blank_fpr@0.50": round(float(fpr50), 6) if fpr50 is not None else None,
+            "bg_at_80_oracle": round(float(bg80), 6) if bg80 is not None else None,
+            "recall_at_0.05_blank_rate": round(float(rec_at_05), 6) if rec_at_05 is not None else None,
+            "positive_rate@0.50_fwd": round(pos_f, 6),
+            "positive_rate@0.50_rev": round(pos_r, 6),
+            "fwd_rev_ratio@0.50": round(pos_f / pos_r, 4) if pos_r > 0 else ("inf" if pos_f > 0 else None),
+        }
+    report["labeled_val_macro_auc"] = round(float(np.mean(aucs)), 6) if aucs else None
+
+    # 2. Held-out Wave-1 hard-negative windows (disjoint meshes)
+    hn_rows: dict[str, Any] = {}
+    hn_rates_50 = []
+    hn_g2_passes = 0
+    for win in val_hardneg:
+        row_metrics = sb.evaluate_hard_negative_window(
+            win.stack,
+            win.valid,
+            det,
+            row=win.row,
+            col=win.col,
+            window_px=win.window_px,
+            margin_px=win.margin_px,
+            scroll=win.scroll,
+        )
+        hn_rows[win.source_id] = {"scroll": win.scroll, "mesh": win.mesh, **row_metrics}
+        if row_metrics.get("positive_rate@0.50") is not None:
+            hn_rates_50.append(float(row_metrics["positive_rate@0.50"]))
+        if row_metrics.get("gate2_style_pass"):
+            hn_g2_passes += 1
+    report["hard_neg_val"] = {
+        "windows": hn_rows,
+        "count": len(hn_rows),
+        "mean_positive_rate@0.50": round(float(np.mean(hn_rates_50)), 6) if hn_rates_50 else None,
+        "gate2_style_false_passes": hn_g2_passes,
+    }
+
+    # 3. Unseen PHerc0846B awarded anchor (claim boxes — strictly never trained on!)
+    if pherc0846b_stack_path is not None and pherc0846b_stack_path.is_file():
+        validate_source_guards(scroll="PHerc0846B", role="unseen_eval_anchor")
+        st = np.load(pherc0846b_stack_path, mmap_mode="r")
+        valid_path = pherc0846b_stack_path.with_suffix(".valid.npy")
+        valid_0846 = (np.load(valid_path) > 0) if valid_path.is_file() else (np.asarray(st.max(axis=0) > 0, dtype=bool))
+        if pherc0846b_claim_boxes_path is not None and pherc0846b_claim_boxes_path.is_file():
+            region = sb.load_claim_boxes_mask(pherc0846b_claim_boxes_path, st.shape[1:]) & valid_0846
+        else:
+            region = sb.interior(valid_0846, 384)
+        wanted = sb.grow(region, 8)
+        ys, xs = np.nonzero(wanted)
+        pad = int(det.context_px)
+        r0, r1 = max(0, int(ys.min()) - pad), min(st.shape[1], int(ys.max()) + 1 + pad)
+        c0, c1 = max(0, int(xs.min()) - pad), min(st.shape[2], int(xs.max()) + 1 + pad)
+        crop = np.ascontiguousarray(st[:, r0:r1, c0:c1])
+        c_val = valid_0846[r0:r1, c0:c1]
+        c_reg = region[r0:r1, c0:c1]
+        c_want = wanted[r0:r1, c0:c1]
+        fwd, cov_f = det.predict(crop, c_val, reverse=False, eval_hw=c_want, tta=1)
+        rev, cov_r = det.predict(crop, c_val, reverse=True, eval_hw=c_want, tta=1)
+        scored = c_reg & cov_f & cov_r
+        f_v, r_v = fwd[scored], rev[scored]
+        f50, r50 = float((f_v >= 0.50).mean()), float((r_v >= 0.50).mean())
+        f65, r65 = float((f_v >= 0.65).mean()), float((r_v >= 0.65).mean())
+        report["pherc0846b_anchor"] = {
+            "claim_box_px": int(scored.sum()),
+            "positive_rate@0.50_fwd": round(f50, 6),
+            "positive_rate@0.50_rev": round(r50, 6),
+            "fwd_rev_ratio@0.50": round(f50 / r50, 4) if r50 > 0 else ("inf" if f50 > 0 else None),
+            "positive_rate@0.65_fwd": round(f65, 6),
+            "positive_rate@0.65_rev": round(r65, 6),
+            "fwd_rev_ratio@0.65": round(f65 / r65, 4) if r65 > 0 else ("inf" if f65 > 0 else None),
+            "mean_prob_fwd": round(float(f_v.mean()), 6),
+            "mean_prob_rev": round(float(r_v.mean()), 6),
+        }
+    return report
+
+
+# ------------------------------------------------------------------------------------------
+# CLI & main training loop
+# ------------------------------------------------------------------------------------------
+
+
+def _git_head() -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, check=False, capture_output=True, text=True, timeout=5
+        )
+        return out.stdout.strip() if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--init-checkpoint", default="argus_v3_ik_clean", help="argus_v3_ik_clean | reader_v3 | /path/to.pth")
+    p.add_argument("--out-dir", type=Path, required=True, help="output directory (MUST be on D: locally or /content on Colab)")
+    p.add_argument("--run-id", default=None)
+    p.add_argument("--data-root", type=Path, default=None, help="local D:\\vesuvius_data root (optional on Colab)")
+    p.add_argument("--cache-dir", type=Path, default=None, help="training slab/label cache dir (default: <out-dir>/cache)")
+    p.add_argument("--train-manifest", type=Path, default=None, help="optional custom JSON list of labeled training/val segments")
+    p.add_argument("--hard-neg-manifest", type=Path, default=None, help="optional custom JSON list of hard-negative windows")
+    p.add_argument("--blind-key", type=Path, action="append", default=[], help="fast_blind key.json to mine rejected hard negatives")
+    p.add_argument("--blind-verdict", type=Path, action="append", default=[], help="matching scored_verdict.json (paired with --blind-key)")
+    p.add_argument("--hard-neg-stacks-dir", type=Path, default=None, help="dir of pre-rendered <mesh>.npy hard-negative stacks")
+    p.add_argument("--hard-neg-meshes-dir", type=Path, default=None, help="dir of tifxyz meshes + <scroll>-umbilicus.json")
+    p.add_argument("--hard-neg-meshes-tar", type=Path, default=None, help="tar.gz bundle of tifxyz meshes + umbilicus JSONs (for Colab)")
+    p.add_argument("--exclude-hardneg-scrolls", default="", help="comma-separated scrolls to exclude from hard-neg training")
+    p.add_argument(
+        "--native-labels-only",
+        action="store_true",
+        help="restrict positive training segments to native-resolution labels only (excludes transferred 2.4um-mapped labels from train)",
+    )
+    p.add_argument("--pherc0846b-stack", type=Path, default=None, help="optional unseen PHerc0846B 25-layer .npy for post-train eval")
+    p.add_argument("--pherc0846b-claim-boxes", type=Path, default=None, help="optional PHerc0846B claim boxes JSON")
+
+    # Optimization & schedule
+    p.add_argument("--device", choices=("cuda", "cpu", "auto"), default="auto")
+    p.add_argument("--optimizer", choices=("adamw", "sgd"), default="adamw")
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--min-lr-ratio", type=float, default=0.05)
+    p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--momentum", type=float, default=0.99, help="SGD momentum (used when --optimizer sgd)")
+    p.add_argument("--steps", type=int, default=2000)
+    p.add_argument("--warmup-steps", type=int, default=150)
+    p.add_argument("--batch-size", type=int, default=4, help="labeled positive/blank micro-batch size")
+    p.add_argument("--hard-neg-batch-size", type=int, default=2, help="hard-negative micro-batch size per step")
+    p.add_argument("--grad-accum", type=int, default=2)
+    p.add_argument("--patch-size", type=int, default=384)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--amp", choices=("bf16", "fp16", "off"), default="bf16")
+    p.add_argument("--ema-decay", type=float, default=0.995, help="EMA decay (0 disables EMA)")
+    p.add_argument("--freeze-prefix", action="append", default=[], help="explicitly freeze parameter prefixes (default: NONE)")
+    p.add_argument("--seed", type=int, default=42)
+
+    # Loss hyperparameters
+    p.add_argument("--bce-label-smoothing", type=float, default=0.25)
+    p.add_argument("--dice-weight", type=float, default=0.5)
+    p.add_argument("--hard-neg-weight", type=float, default=0.8)
+    p.add_argument("--hard-neg-ohem-frac", type=float, default=0.15)
+    p.add_argument("--hard-neg-target", type=float, default=0.05)
+    p.add_argument("--rev-suppression-weight", type=float, default=0.4)
+    p.add_argument("--rev-target", type=float, default=0.05)
+    p.add_argument("--polarity-margin-weight", type=float, default=0.3)
+    p.add_argument("--polarity-margin", type=float, default=1.5)
+    p.add_argument("--l2sp-weight", type=float, default=1e-4)
+
+    # Augmentation hyperparameters
+    p.add_argument("--scale-min-um", type=float, default=7.91)
+    p.add_argument("--scale-max-um", type=float, default=9.362)
+    p.add_argument("--scale-prob", type=float, default=0.75)
+    p.add_argument("--rot-deg", type=float, default=15.0)
+    p.add_argument("--shear-deg", type=float, default=4.0)
+    p.add_argument("--z-jitter", type=int, default=3)
+    p.add_argument("--z-snap-prob", type=float, default=0.35)
+
+    # Logging, eval, and smoke-test switches
+    p.add_argument("--log-every", type=int, default=25)
+    p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--allow-download", action="store_true", help="allow downloading stock checkpoints (e.g. on Colab)")
+    p.add_argument("--skip-post-eval", action="store_true")
+    p.add_argument("--compare-baselines", action="store_true", help="also score stock reader_v3 & argus_v3_ik_clean post-train")
+    p.add_argument("--smoke-test", action="store_true", help="fast 3-step end-to-end verification (real fwd/bwd/update/export/receipt)")
+    p.add_argument("--synthetic-smoke", action="store_true", help="use deterministic synthetic stacks (offline CPU smoke/unit test)")
+    return p.parse_args(argv)
+
+
+def _lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_lr_ratio: float) -> float:
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(step + 1) / float(warmup_steps)
+    denom = max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return float(min_lr_ratio) + (1.0 - float(min_lr_ratio)) * cosine
+
+
+def run_training(args: argparse.Namespace) -> dict[str, Any]:
+    """Execute full or smoke training, self-verify export, run eval, and write ``training_receipt.json``."""
+    import torch
+
+    started_utc = datetime.now(UTC).isoformat()
+    wall_start = time.perf_counter()
+
+    # Check Windows disk guard if local storage config is available
+    try:
+        disk = storage.check_disk_guards(storage.load_storage_config())
+        if not disk["ok"]:
+            raise RuntimeError(f"Disk guard tripped (refusing execution): {disk}")
+    except FileNotFoundError:
+        pass
+
+    # Apply smoke-test overrides cleanly and record exact resolved values in the receipt
+    steps = 3 if args.smoke_test and args.steps == 2000 else int(args.steps)
+    warmup_steps = min(1, steps) if args.smoke_test else int(args.warmup_steps)
+    batch_size = 1 if args.smoke_test else int(args.batch_size)
+    hn_batch_size = 1 if args.smoke_test else int(args.hard_neg_batch_size)
+    grad_accum = 1 if args.smoke_test else int(args.grad_accum)
+    patch_size = 128 if (args.smoke_test and args.patch_size == 384) else int(args.patch_size)
+    ema_decay = 0.0 if args.smoke_test else float(args.ema_decay)
+    log_every = 1 if args.smoke_test else max(1, int(args.log_every))
+
+    use_cuda = (args.device == "cuda") or (args.device == "auto" and torch.cuda.is_available())
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("CUDA requested (--device cuda) but torch.cuda.is_available() is False")
+    device_str = "cuda" if use_cuda else "cpu"
+    device = torch.device(device_str)
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if use_cuda:
+        torch.cuda.manual_seed_all(args.seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+    run_id = args.run_id or f"train-hardneg-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    run_dir = (Path(args.out_dir).resolve() / run_id).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(args.cache_dir).resolve() if args.cache_dir else (Path(args.out_dir).resolve() / "train_cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load model and enforce zero accidental freezing
+    loaded_init = load_init_checkpoint(
+        args.init_checkpoint,
+        data_root=args.data_root,
+        download_dir=cache_dir / "checkpoints",
+        allow_download=bool(args.allow_download),
+        device=device_str,
+    )
+    model = loaded_init["model"]
+    freeze_prefixes = tuple(p.strip() for p in args.freeze_prefix if p.strip())
+    for name, p in model.named_parameters():
+        p.requires_grad = not any(name.startswith(pref) for pref in freeze_prefixes)
+    param_audit = collect_parameter_audit(model)
+    if param_audit["trainable_param_count"] == 0:
+        raise TrainingGuardError("zero trainable parameters after applying --freeze-prefix")
+
+    initial_cpu_state = {name: p.detach().float().cpu().clone() for name, p in model.named_parameters() if p.requires_grad}
+    init_params_dev = (
+        {name: tensor.to(device) for name, tensor in initial_cpu_state.items()}
+        if float(args.l2sp_weight) > 0.0
+        else None
+    )
+
+    # 2. Assemble and guard datasets
+    excluded_hn_scrolls = frozenset(s.strip() for s in str(args.exclude_hardneg_scrolls).split(",") if s.strip())
+    extracted_tar_dir: Path | None = None
+    if args.synthetic_smoke:
+        smoke_hw = max(128, patch_size * 2)
+        tr_labeled, va_labeled, tr_hardneg, va_hardneg = build_synthetic_smoke_data(seed=args.seed, hw=smoke_hw)
+        labeled_specs_manifest = [{"id": v.seg_id, "scroll": v.scroll, "split": "train"} for v in tr_labeled] + [
+            {"id": v.seg_id, "scroll": v.scroll, "split": "val"} for v in va_labeled
+        ]
+        hardneg_specs_manifest = [
+            {"source_id": w.source_id, "scroll": w.scroll, "mesh": w.mesh, "split": w.split}
+            for w in (*tr_hardneg, *va_hardneg)
+        ]
+        for v in tr_labeled:
+            validate_source_guards(scroll=v.scroll, role="positive_train")
+        for v in va_labeled:
+            validate_source_guards(scroll=v.scroll, role="positive_val")
+        for w in tr_hardneg:
+            validate_source_guards(scroll=w.scroll, role="hard_neg_train", excluded_hardneg_scrolls=excluded_hn_scrolls)
+        for w in va_hardneg:
+            validate_source_guards(scroll=w.scroll, role="hard_neg_val")
+    else:
+        labeled_specs_manifest = (
+            json.loads(Path(args.train_manifest).read_text(encoding="utf-8"))
+            if args.train_manifest is not None
+            else copy.deepcopy(DEFAULT_OPEN_LABELED_SEGMENTS)
+        )
+        hardneg_specs_manifest = (
+            json.loads(Path(args.hard_neg_manifest).read_text(encoding="utf-8"))
+            if args.hard_neg_manifest is not None
+            else copy.deepcopy(DEFAULT_WAVE1_HARD_NEGATIVES)
+        )
+        if args.blind_key or args.blind_verdict:
+            if len(args.blind_key) != len(args.blind_verdict):
+                raise TrainingGuardError("--blind-key and --blind-verdict must be passed in matching pairs")
+            existing_sids = {str(item["source_id"]) for item in hardneg_specs_manifest}
+            for kp, vp in zip(args.blind_key, args.blind_verdict, strict=True):
+                mined = load_blind_rejected_hard_negatives(kp, vp, excluded_scrolls=excluded_hn_scrolls)
+                for item in mined:
+                    if item["source_id"] not in existing_sids:
+                        hardneg_specs_manifest.append(item)
+                        existing_sids.add(item["source_id"])
+
+        tr_labeled, va_labeled = [], []
+        for spec in labeled_specs_manifest:
+            split = str(spec.get("split", "train"))
+            is_native = str(spec.get("label_registration", "native")).lower() == "native"
+            allow_train = (not args.native_labels_only) or is_native
+            role_train = (split in ("train", "spatial_validation_mask")) and allow_train
+            role_val = split in ("val", "spatial_validation_mask")
+            if not (role_train or role_val):
+                continue
+            t_vol, v_vol = _load_or_cache_labeled_segment(
+                spec,
+                cache_dir=cache_dir,
+                role_train=role_train,
+                role_val=role_val,
+            )
+            if t_vol is not None:
+                tr_labeled.append(t_vol)
+            if v_vol is not None:
+                va_labeled.append(v_vol)
+        hard_neg_meshes_dir = args.hard_neg_meshes_dir
+        if args.hard_neg_meshes_tar is not None:
+            tar_path = Path(args.hard_neg_meshes_tar).resolve()
+            if not tar_path.is_file():
+                raise FileNotFoundError(f"--hard-neg-meshes-tar not found: {tar_path}")
+            extract_dir = cache_dir / "hardneg_meshes_tar"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tar_path, "r:*") as tf:
+                tf.extractall(extract_dir, filter="data")
+            hard_neg_meshes_dir = extract_dir
+            extracted_tar_dir = extract_dir
+
+        tr_hardneg, va_hardneg = load_hard_negative_windows(
+            hardneg_specs_manifest,
+            data_root=args.data_root,
+            cache_dir=cache_dir,
+            hard_neg_stacks_dir=args.hard_neg_stacks_dir,
+            hard_neg_meshes_dir=hard_neg_meshes_dir,
+            excluded_scrolls=excluded_hn_scrolls,
+        )
+
+    if not tr_labeled:
+        raise TrainingGuardError("no labeled training segments resolved")
+
+    reg_by_id = {str(spec["id"]): str(spec.get("label_registration", "unknown")) for spec in labeled_specs_manifest if "id" in spec}
+    dataset_manifest = {
+        "synthetic_smoke": bool(args.synthetic_smoke),
+        "native_labels_only": bool(args.native_labels_only),
+        "positive_train_segments": [
+            {"id": v.seg_id, "scroll": v.scroll, "pixel_size_um": v.pixel_size_um, "label_registration": reg_by_id.get(v.seg_id, "synthetic")}
+            for v in tr_labeled
+        ],
+        "positive_val_segments": [
+            {"id": v.seg_id, "scroll": v.scroll, "pixel_size_um": v.pixel_size_um, "label_registration": reg_by_id.get(v.seg_id, "synthetic")}
+            for v in va_labeled
+        ],
+        "hard_neg_train_windows": [
+            {"source_id": w.source_id, "scroll": w.scroll, "mesh": w.mesh, "row": w.row, "col": w.col, "window_px": w.window_px}
+            for w in tr_hardneg
+        ],
+        "hard_neg_val_windows": [
+            {"source_id": w.source_id, "scroll": w.scroll, "mesh": w.mesh, "row": w.row, "col": w.col, "window_px": w.window_px}
+            for w in va_hardneg
+        ],
+        "excluded_hardneg_scrolls": sorted(excluded_hn_scrolls),
+    }
+    dataset_manifest_sha256 = _canonical_sha256(dataset_manifest)
+
+    # 3. Optimizer, AMP, EMA, augmentation & loss configs
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    if args.optimizer == "adamw":
+        optimizer = torch.optim.AdamW(trainable_params, lr=float(args.lr), weight_decay=float(args.weight_decay))
+    else:
+        optimizer = torch.optim.SGD(
+            trainable_params,
+            lr=float(args.lr),
+            momentum=float(args.momentum),
+            weight_decay=float(args.weight_decay),
+            nesterov=True,
+        )
+
+    amp_enabled = use_cuda and args.amp != "off"
+    amp_dtype = torch.bfloat16 if args.amp == "bf16" else (torch.float16 if args.amp == "fp16" else None)
+    use_grad_scaler = amp_enabled and args.amp == "fp16"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if use_cuda else None
+
+    ema_state: dict[str, Any] | None = (
+        {k: v.detach().float().clone() for k, v in model.state_dict().items()} if ema_decay > 0.0 else None
+    )
+
+    aug_cfg = AugConfig(
+        patch_size=patch_size,
+        input_depth=int(loaded_init["depth"]),
+        scale_min_um=float(args.scale_min_um),
+        scale_max_um=float(args.scale_max_um),
+        scale_prob=float(args.scale_prob),
+        rot_deg=float(args.rot_deg),
+        shear_deg=float(args.shear_deg),
+        z_jitter=int(args.z_jitter),
+        z_snap_prob=float(args.z_snap_prob),
+    )
+    loss_cfg = LossConfig(
+        bce_label_smoothing=float(args.bce_label_smoothing),
+        dice_weight=float(args.dice_weight),
+        hard_neg_weight=float(args.hard_neg_weight),
+        hard_neg_ohem_frac=float(args.hard_neg_ohem_frac),
+        hard_neg_target=float(args.hard_neg_target),
+        rev_suppression_weight=float(args.rev_suppression_weight),
+        rev_target=float(args.rev_target),
+        polarity_margin_weight=float(args.polarity_margin_weight),
+        polarity_margin=float(args.polarity_margin),
+        l2sp_weight=float(args.l2sp_weight),
+    )
+
+    rng = np.random.default_rng(int(args.seed))
+    history: list[dict[str, Any]] = []
+    model.train()
+
+    for step in range(steps):
+        lr_now = float(args.lr) * _lr_multiplier(step, steps, warmup_steps, float(args.min_lr_ratio))
+        for group in optimizer.param_groups:
+            group["lr"] = lr_now
+        optimizer.zero_grad(set_to_none=True)
+
+        step_parts: dict[str, float] = {}
+        for _micro in range(grad_accum):
+            sup_batch = sample_labeled_batch(tr_labeled, batch_size, aug_cfg=aug_cfg, rng=rng)
+            x_sup = torch.from_numpy(sup_batch["image"]).to(device, non_blocking=use_cuda)
+            y_ink = torch.from_numpy(sup_batch["ink"]).to(device, non_blocking=use_cuda)
+            y_sup = torch.from_numpy(sup_batch["supervision"]).to(device, non_blocking=use_cuda)
+
+            use_hn = bool(tr_hardneg) and hn_batch_size > 0 and loss_cfg.hard_neg_weight > 0.0
+            if use_hn:
+                hn_batch = sample_hardneg_batch(tr_hardneg, hn_batch_size, aug_cfg=aug_cfg, rng=rng)
+                x_hn = torch.from_numpy(hn_batch["image"]).to(device, non_blocking=use_cuda)
+                m_hn = torch.from_numpy(hn_batch["valid"]).to(device, non_blocking=use_cuda)
+            else:
+                x_hn = m_hn = None
+
+            amp_ctx = torch.autocast("cuda", dtype=amp_dtype) if amp_enabled else nullcontext()
+            with amp_ctx:
+                logits_sup_fwd = model(x_sup)
+                logits_sup_rev = (
+                    model(torch.flip(x_sup, dims=[2]))
+                    if (loss_cfg.rev_suppression_weight > 0.0 or loss_cfg.polarity_margin_weight > 0.0)
+                    else None
+                )
+                logits_hn_fwd = model(x_hn) if x_hn is not None else None
+                logits_hn_rev = (
+                    model(torch.flip(x_hn, dims=[2]))
+                    if (x_hn is not None and loss_cfg.rev_suppression_weight > 0.0)
+                    else None
+                )
+                loss, parts = compute_composite_loss(
+                    logits_sup_fwd,
+                    y_ink,
+                    y_sup,
+                    logits_sup_rev=logits_sup_rev,
+                    logits_hn_fwd=logits_hn_fwd,
+                    hn_valid_mask=m_hn,
+                    logits_hn_rev=logits_hn_rev,
+                    model=model,
+                    init_params=init_params_dev,
+                    cfg=loss_cfg,
+                )
+                scaled_loss = loss / float(grad_accum)
+
+            if scaler is not None and use_grad_scaler:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+
+            for k, v in parts.items():
+                step_parts[k] = step_parts.get(k, 0.0) + v / float(grad_accum)
+
+        if scaler is not None and use_grad_scaler:
+            scaler.unscale_(optimizer)
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, float(args.grad_clip)).item())
+        if not math.isfinite(grad_norm):
+            raise RuntimeError(f"non-finite grad_norm={grad_norm} at step {step + 1}")
+
+        if scaler is not None and use_grad_scaler:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+
+        if ema_state is not None:
+            with torch.no_grad():
+                for k, v in model.state_dict().items():
+                    ema_state[k].mul_(ema_decay).add_(v.detach().float(), alpha=1.0 - ema_decay)
+
+        if (step + 1) % log_every == 0 or (step + 1) == steps:
+            row = {
+                "step": step + 1,
+                "lr": round(lr_now, 8),
+                "grad_norm": round(grad_norm, 6),
+                **{k: round(v, 6) for k, v in step_parts.items()},
+            }
+            history.append(row)
+            print(
+                f"[train] step {step + 1}/{steps} lr={lr_now:.2e} "
+                f"total={row['loss_total']:.4f} bce={row['loss_sup_bce']:.4f} "
+                f"dice={row['loss_sup_dice']:.4f} hn={row['loss_hardneg']:.4f} "
+                f"rev={row['loss_rev']:.4f} pol={row['loss_pol']:.4f} gnorm={grad_norm:.3f}",
+                flush=True,
+            )
+
+    # 4. Mathematical weight-update proof (anti-silent-freeze check)
+    weight_proof = compute_weight_update_proof(model, initial_cpu_state)
+    if args.smoke_test and not weight_proof["all_trainable_updated"]:
+        raise RuntimeError(
+            f"SMOKE TEST FAILED: {len(weight_proof['unchanged_trainable_tensors'])} trainable tensors did not update: "
+            f"{weight_proof['unchanged_trainable_tensors'][:5]}"
+        )
+
+    # 5. Export drop-in villa_reader-compatible checkpoint + self-verify reload
+    hyperparameters = {
+        "optimizer": args.optimizer,
+        "lr": float(args.lr),
+        "min_lr_ratio": float(args.min_lr_ratio),
+        "weight_decay": float(args.weight_decay),
+        "momentum": float(args.momentum) if args.optimizer == "sgd" else None,
+        "scheduler": "linear_warmup_cosine",
+        "warmup_steps": warmup_steps,
+        "total_steps": steps,
+        "batch_size": batch_size,
+        "hard_neg_batch_size": hn_batch_size,
+        "grad_accum": grad_accum,
+        "effective_labeled_batch_size": batch_size * grad_accum,
+        "effective_hard_neg_batch_size": hn_batch_size * grad_accum,
+        "patch_size": patch_size,
+        "input_depth": int(loaded_init["depth"]),
+        "grad_clip": float(args.grad_clip),
+        "mixed_precision": args.amp if amp_enabled else "fp32",
+        "ema_decay": ema_decay,
+        "seed": int(args.seed),
+        "freeze_prefixes": list(freeze_prefixes),
+        "loss": asdict(loss_cfg),
+        "augmentation": asdict(aug_cfg),
+    }
+
+    export_path = run_dir / "final_model.pth"
+    export_report = export_villa_compatible_checkpoint(
+        model,
+        export_path,
+        step=steps,
+        base_config=loaded_init["raw_config"],
+        training_meta={
+            "run_id": run_id,
+            "init_checkpoint": args.init_checkpoint,
+            "init_checkpoint_sha256": loaded_init["sha256"],
+            "dataset_manifest_sha256": dataset_manifest_sha256,
+            "hyperparameters": hyperparameters,
+        },
+        ema_state=ema_state,
+        verify_reload=True,
+    )
+
+    # 6. Post-train cross-scroll evaluation (raw un-censored metrics)
+    eval_comparison: dict[str, Any] = {}
+    if not args.skip_post_eval:
+        p0846_stack = args.pherc0846b_stack
+        p0846_cb = args.pherc0846b_claim_boxes
+        if p0846_cb is None and extracted_tar_dir is not None:
+            tar_cb = extracted_tar_dir / "PHerc0846B_awarded_claim_boxes.json"
+            if tar_cb.is_file():
+                p0846_cb = tar_cb
+        if p0846_stack is None and args.data_root is not None and not args.synthetic_smoke:
+            cand_st = Path(args.data_root) / "cache" / "p1_stress" / "PHerc0846B_awarded_surface_stack.npy"
+            cand_cb = Path(args.data_root) / "cache" / "p1_stress" / "PHerc0846B_awarded_claim_boxes.json"
+            if cand_st.is_file():
+                p0846_stack = cand_st
+                if p0846_cb is None and cand_cb.is_file():
+                    p0846_cb = cand_cb
+
+        eval_batch = 8 if use_cuda else 4
+        trained_reader = vr.load_flat_model(export_path, expected_sha256=export_report["sha256"], device=device_str)
+        if args.synthetic_smoke:
+            trained_reader["patch"] = patch_size
+        eval_comparison["trained"] = evaluate_reader_on_suite(
+            "trained",
+            trained_reader,
+            device=device_str,
+            val_labeled=va_labeled,
+            val_hardneg=va_hardneg,
+            pherc0846b_stack_path=p0846_stack,
+            pherc0846b_claim_boxes_path=p0846_cb,
+            batch_size=eval_batch,
+        )
+        if args.compare_baselines:
+            for base_name in ("reader_v3", "argus_v3_ik_clean"):
+                b_loaded = load_init_checkpoint(
+                    base_name,
+                    data_root=args.data_root,
+                    download_dir=cache_dir / "checkpoints",
+                    allow_download=bool(args.allow_download),
+                    device=device_str,
+                )
+                if args.synthetic_smoke:
+                    b_loaded["patch"] = patch_size
+                eval_comparison[base_name] = evaluate_reader_on_suite(
+                    base_name,
+                    b_loaded,
+                    device=device_str,
+                    val_labeled=va_labeled,
+                    val_hardneg=va_hardneg,
+                    pherc0846b_stack_path=p0846_stack,
+                    pherc0846b_claim_boxes_path=p0846_cb,
+                    batch_size=eval_batch,
+                )
+        (run_dir / "eval_comparison.json").write_text(json.dumps(eval_comparison, indent=2), encoding="utf-8")
+
+    # 7. Emit mandatory anti-silent-drift training_receipt.json + SHA256SUMS.json
+    finished_utc = datetime.now(UTC).isoformat()
+    receipt: dict[str, Any] = {
+        "schema": "vesuvius_training_receipt_v1",
+        "run_id": run_id,
+        "smoke_test": bool(args.smoke_test),
+        "started_utc": started_utc,
+        "finished_utc": finished_utc,
+        "wall_seconds": round(time.perf_counter() - wall_start, 2),
+        "git_commit": _git_head(),
+        "environment": {
+            "device": device_str,
+            "gpu_name": torch.cuda.get_device_name(0) if use_cuda else None,
+            "torch_version": torch.__version__,
+            "platform": platform.platform(),
+            "cpu_count": os.cpu_count(),
+        },
+        "hyperparameters": hyperparameters,
+        "model_audit": {
+            "init_checkpoint": args.init_checkpoint,
+            "init_checkpoint_path": loaded_init["checkpoint_path"],
+            "init_checkpoint_sha256": loaded_init["sha256"],
+            "exported_checkpoint": export_report,
+            "parameters": param_audit,
+            "weight_update_proof": weight_proof,
+        },
+        "dataset_manifest": {
+            "manifest_sha256": dataset_manifest_sha256,
+            "holdout_guards": {
+                "refused_everywhere_scrolls": sorted(FORBIDDEN_EVERYWHERE_SCROLLS),
+                "refused_training_scrolls": sorted(FORBIDDEN_TRAINING_SCROLLS),
+                "refused_positive_anchor_scrolls": sorted(PROTECTED_ANCHOR_SCROLLS),
+                "refused_rescan_volumes": sorted(FORBIDDEN_RESCAN_VOLUMES),
+                "first_letters_positive_overlap_blocked": True,
+                "guards_passed": True,
+            },
+            **dataset_manifest,
+        },
+        "training_history": history,
+        "raw_metrics": eval_comparison,
+    }
+    receipt_path = run_dir / "training_receipt.json"
+    receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+
+    sha_sums = {
+        "final_model.pth": export_report["sha256"],
+        "training_receipt.json": _sha256_file(receipt_path),
+    }
+    if (run_dir / "eval_comparison.json").is_file():
+        sha_sums["eval_comparison.json"] = _sha256_file(run_dir / "eval_comparison.json")
+    (run_dir / "SHA256SUMS.json").write_text(json.dumps(sha_sums, indent=2), encoding="utf-8")
+    print(
+        f"[done] run_id={run_id} wall={receipt['wall_seconds']}s "
+        f"updated={weight_proof['updated_trainable_tensors']}/{weight_proof['total_trainable_tensors']} "
+        f"delta_l2={weight_proof['total_param_delta_l2']} receipt={receipt_path}",
+        flush=True,
+    )
+    return receipt
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    run_training(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

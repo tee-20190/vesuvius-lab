@@ -41,6 +41,7 @@ try:
     from vesuvius_lab import diverse_models as dm
     from vesuvius_lab import flat_inference as fi
     from vesuvius_lab import stress_bench as sb
+    from vesuvius_lab import villa_reader as vr
 except ImportError as exc:  # pragma: no cover
     raise SystemExit(
         "Run as `python scripts/colab_p1_stress_audit.py` from the repository root after "
@@ -76,6 +77,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--census-valid", action="append", default=[], metavar="TARGET=FILE.npy",
                    help="a boolean footprint raster to use in the census instead of reading the stack")
     p.add_argument("--checkpoint-dir", type=Path, default=Path("/content/checkpoints"))
+    p.add_argument(
+        "--custom-unet",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="register a custom local Local3DStem2DUNet checkpoint for side-by-side P1-01 evaluation",
+    )
     p.add_argument("--out-dir", type=Path, default=Path("/content/outputs"))
     p.add_argument("--run-id", default=None)
     p.add_argument("--workers", type=int, default=4)
@@ -138,8 +146,15 @@ def open_target(target: dict[str, Any], data_root: Path | None, *, with_stack: b
             stack = baseline.open_s3_array(source["surface_volume_uri"], str(source.get("surface_volume_level", "")))
         if "labels_uri" in source:
             level = str(source["label_level"])
-            ink = np.asarray(baseline.open_s3_array(f"{source['labels_uri'].rstrip('/')}/inklabels.zarr", level)[:]) > 0
-            supervised = np.asarray(baseline.open_s3_array(f"{source['labels_uri'].rstrip('/')}/supervision.zarr", level)[:]) > 0
+            lbl_cache = (data_root / "cache" / "zarr_v3_labels") if data_root is not None else None
+            ink_uri = f"{source['labels_uri'].rstrip('/')}/inklabels.zarr"
+            sup_uri = f"{source['labels_uri'].rstrip('/')}/supervision.zarr"
+            try:
+                ink = np.asarray(baseline.open_s3_array(ink_uri, level)[:]) > 0
+                supervised = np.asarray(baseline.open_s3_array(sup_uri, level)[:]) > 0
+            except (KeyError, ValueError, OSError, NotImplementedError, RuntimeError):
+                ink = sb.read_s3_zarr_array(ink_uri, level, cache_dir=lbl_cache) > 0
+                supervised = sb.read_s3_zarr_array(sup_uri, level, cache_dir=lbl_cache) > 0
     raster = tuple(int(v) for v in (stack.shape[1:] if stack is not None else source["native_shape_yx"]))
     depth = int(stack.shape[0]) if stack is not None else source.get("depth")
     sb._require(
@@ -210,16 +225,80 @@ def crops_of(opened: dict[str, Any], perturbations, context_px: int, settings: s
 # ------------------------------------------------------------------------------------------
 
 
-def load_models(names: list[str], study: dict[str, Any], registry: dict[str, Any], args: argparse.Namespace, device) -> dict[str, Any]:
+def _parse_custom_unets(items: list[str]) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    for raw in items:
+        name, sep, path_text = raw.partition("=")
+        sb._require(bool(sep and name.strip() and path_text.strip()), f"bad --custom-unet {raw!r}; expected NAME=PATH")
+        out[name.strip()] = Path(path_text.strip()).resolve()
+    return out
+
+
+def _resolve_local_unet_record(
+    name: str,
+    spec: dict[str, Any],
+    *,
+    data_root: Path | None,
+    checkpoint_dir: Path,
+) -> dict[str, Any] | None:
+    """Resolve an already-present pinned UNet checkpoint locally without requiring huggingface_hub."""
+    candidates: list[Path] = []
+    if data_root is not None and name in vr.CHECKPOINT_SPECS:
+        candidates.append(Path(data_root) / vr.CHECKPOINT_SPECS[name]["relpath"])
+    candidates.append(checkpoint_dir / name / str(spec["filename"]))
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        observed = baseline.sha256_file(cand)
+        expected = spec.get("sha256")
+        if expected is not None and observed != expected:
+            raise RuntimeError(f"{name}: local checkpoint {cand} SHA-256 {observed} != pinned {expected}")
+        return {
+            "path": str(cand),
+            "hf_repo": spec.get("hf_repo"),
+            "filename": spec.get("filename"),
+            "revision": spec.get("revision"),
+            "sha256": observed,
+            "sha256_verified_against_freeze": expected is not None,
+            "size_bytes": cand.stat().st_size,
+        }
+    return None
+
+
+def load_models(
+    names: list[str],
+    study: dict[str, Any],
+    registry: dict[str, Any],
+    args: argparse.Namespace,
+    device,
+    *,
+    custom_unets: dict[str, Path] | None = None,
+) -> dict[str, Any]:
     """Every checkpoint the plan needs, loaded once."""
     manifest, _ = benchmark.load_frozen_manifest(_repo(study["checkpoint_manifest"]))
     root = args.checkpoint_dir.resolve()
+    custom = custom_unets or {}
     loaded: dict[str, Any] = {}
     for name in names:
         kind = study["models"][name]["kind"]
         if kind == "unet":
-            record = baseline.fetch_checkpoint(name, manifest["checkpoints"][name], root)
+            if name in custom:
+                path = custom[name]
+                sb._require(path.is_file(), f"{name}: custom checkpoint {path} not found")
+                record = {
+                    "path": str(path),
+                    "sha256": baseline.sha256_file(path),
+                    "sha256_verified_against_freeze": False,
+                    "size_bytes": path.stat().st_size,
+                    "source": "custom_unet",
+                }
+            else:
+                spec = manifest["checkpoints"][name]
+                record = _resolve_local_unet_record(
+                    name, spec, data_root=args.data_root, checkpoint_dir=root
+                ) or baseline.fetch_checkpoint(name, spec, root)
             entry = baseline.load_model(name, record, manifest, argparse.Namespace(patch_size=None, allow_unexpected_keys=False, amp="auto"), device)
+            entry["record"] = record
             entry["batch_size"] = max(1, min(32, (8 * 384 * 384) // entry["patch_size"] ** 2))
             loaded[name] = entry
         elif kind != "reference":
@@ -404,6 +483,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     study = sb.load_study(_repo(args.study))
     registry = dm.load_diverse_registry(_repo(study["registry"]))
+    custom_unets = _parse_custom_unets(args.custom_unet)
+    if custom_unets:
+        import copy
+
+        study = copy.deepcopy(study)
+        registry = copy.deepcopy(registry)
+        for cname in custom_unets:
+            study["models"][cname] = {"kind": "unet", "context_px": 384, "input_depth": 17}
+            study["training_exposure"]["models"][cname] = {
+                "seen": [],
+                "list_is_documented": False,
+                "basis": "custom checkpoint supplied via --custom-unet",
+            }
+            registry.setdefault("models", {})[cname] = {"kind": "unet", "source": "custom_unet"}
     settings = sb.Settings.from_study(study)
     if args.report_all or args.fast:
         from dataclasses import replace
@@ -479,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
         torch.backends.cudnn.benchmark = False
     args.checkpoint_dir.resolve().mkdir(parents=True, exist_ok=True)
     needed = sorted({entry["model"] for row in plan["targets"] for entry in row["models"]})
-    loaded = load_models(needed, study, registry, args, device)
+    loaded = load_models(needed, study, registry, args, device, custom_unets=custom_unets)
     targets: dict[str, Any] = {}
     for position, row in enumerate(plan["targets"]):
         tick = time.perf_counter()
@@ -489,6 +582,28 @@ def main(argv: list[str] | None = None) -> int:
         if use_cuda:
             torch.cuda.empty_cache()
     hypotheses = sb.describe_hypotheses(targets, study, perturbations, settings)
+    model_receipts: dict[str, Any] = {}
+    for name in needed:
+        if name == study["reference_detector"]:
+            model_receipts[name] = {"kind": "reference", "total_params": 0, "trainable_params": 0, "frozen_params": 0}
+            continue
+        handle = loaded.get(name)
+        if isinstance(handle, dict) and "model" in handle:
+            net = handle["model"]
+            params = list(net.parameters()) if hasattr(net, "parameters") else []
+            total_p = sum(int(p.numel()) for p in params)
+            train_p = sum(int(p.numel()) for p in params if getattr(p, "requires_grad", False))
+            model_receipts[name] = {
+                "kind": study["models"][name]["kind"],
+                "checkpoint_path": (handle.get("record") or {}).get("path"),
+                "checkpoint_sha256": (handle.get("record") or {}).get("sha256"),
+                "total_params": total_p,
+                "trainable_params": train_p,
+                "frozen_params": total_p - train_p,
+                "info": handle.get("info"),
+            }
+        else:
+            model_receipts[name] = {"kind": study["models"][name]["kind"]}
     summary = {
         "run_id": run_id,
         **plan,
@@ -502,7 +617,28 @@ def main(argv: list[str] | None = None) -> int:
         "finished_utc": datetime.now(UTC).isoformat(),
         "wall_seconds": round(time.perf_counter() - wall_start, 1),
     }
+    receipt = {
+        "schema": "vesuvius_p1_benchmark_receipt_v1",
+        "run_id": run_id,
+        "started_utc": started_utc,
+        "finished_utc": summary["finished_utc"],
+        "wall_seconds": summary["wall_seconds"],
+        "device": "cuda" if use_cuda else "cpu",
+        "gpu": summary["gpu"],
+        "seed": int(args.seed),
+        "fast": bool(args.fast),
+        "report_all": bool(args.report_all or args.fast),
+        "skip_unbuilt": bool(args.skip_unbuilt or args.fast),
+        "warn_only_floors": bool(settings.warn_only_floors),
+        "refused_scrolls": plan["refused_scrolls"],
+        "refused_volumes": plan["refused_volumes"],
+        "models": model_receipts,
+        "targets": [row["id"] for row in plan["targets"]],
+        "arms": [p.id for p in perturbations],
+        "summary_path": str(run_dir / "summary.json"),
+    }
     stage1.write_json(run_dir / "summary.json", summary)
+    stage1.write_json(run_dir / "benchmark_receipt.json", receipt)
     build_report_zip(run_dir, out_root / f"{run_id}_report.zip")
     print("=" * 96, flush=True)
     print(f"[P1-01 STRESS AUDIT, {sb.STATUS}, DESCRIPTIVE, NO REGISTERED VERDICT] {run_id}", flush=True)

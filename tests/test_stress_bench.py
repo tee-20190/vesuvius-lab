@@ -849,3 +849,107 @@ def test_skip_unbuilt_warn_only_floors_and_claim_boxes_unblock_exploratory_runs(
     cb_path.write_text(json.dumps({"boxes": {"a": {"rows": [10, 20], "cols": [5, 15]}}}), encoding="utf-8")
     mask = sb.load_claim_boxes_mask(cb_path, (40, 40))
     assert mask.shape == (40, 40) and int(mask.sum()) == 100
+
+
+def test_unet_detector_eval_hw_matches_full_read_and_skips_unused_tiles(scene) -> None:
+    calls_full: list[int] = []
+    calls_roi: list[int] = []
+
+    def make_batch(counter: list[int]):
+        def fn(batch: np.ndarray) -> np.ndarray:
+            counter.append(int(batch.shape[0]))
+            return pointwise_batch(batch)
+
+        return fn
+
+    stack = scene["stack"][:, :160, :160]
+    valid = np.ones((160, 160), dtype=bool)
+    wanted = np.zeros((160, 160), dtype=bool)
+    wanted[64:96, 64:96] = True
+
+    det_full = sb.unet_detector("u_full", lambda _tta: make_batch(calls_full), patch_size=32, stride=16, batch_size=8, context_px=32, workers=1)
+    det_roi = sb.unet_detector("u_roi", lambda _tta: make_batch(calls_roi), patch_size=32, stride=16, batch_size=8, context_px=32, workers=1)
+
+    for reverse in (False, True):
+        full_map, _ = det_full.predict(stack, valid, reverse=reverse, eval_hw=None, tta=1)
+        roi_map, _ = det_roi.predict(stack, valid, reverse=reverse, eval_hw=wanted, tta=1)
+        assert np.array_equal(full_map[wanted], roi_map[wanted])
+    assert sum(calls_roi) < sum(calls_full)
+
+
+def test_decode_zarr_v3_sharded_2d_and_hard_negative_window_eval(scene) -> None:
+    from numcodecs import blosc
+
+    # Build a synthetic 2D Zarr v3 sharded uint8 array (2x2 inner chunks in 1 shard + CRC32C trailer)
+    arr = np.zeros((12, 14), dtype=np.uint8)
+    arr[2:6, 3:9] = 1
+    arr[9:11, 10:13] = 255
+    chunk_h, chunk_w = 8, 8
+    shard_h, shard_w = 16, 16
+    ny, nx = shard_h // chunk_h, shard_w // chunk_w
+    sentinel = (1 << 64) - 1
+    offsets = np.full((ny, nx, 2), sentinel, dtype="<u8")
+    blobs = bytearray()
+    for iy in range(ny):
+        for ix in range(nx):
+            tile = np.zeros((chunk_h, chunk_w), dtype=np.uint8)
+            r0, c0 = iy * chunk_h, ix * chunk_w
+            rh, cw = max(0, min(chunk_h, arr.shape[0] - r0)), max(0, min(chunk_w, arr.shape[1] - c0))
+            if rh > 0 and cw > 0:
+                tile[:rh, :cw] = arr[r0 : r0 + rh, c0 : c0 + cw]
+            if tile.any():
+                comp = bytes(blosc.compress(tile.tobytes(), cname=b"zstd", clevel=3, shuffle=blosc.BITSHUFFLE))
+                offsets[iy, ix] = (len(blobs), len(comp))
+                blobs.extend(comp)
+    index_bytes = offsets.tobytes()
+    crc = sb._crc32c(index_bytes).to_bytes(4, "little")
+    shard_bytes = bytes(blobs) + index_bytes + crc
+    meta = {
+        "zarr_format": 3,
+        "shape": list(arr.shape),
+        "data_type": "uint8",
+        "fill_value": 0,
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [shard_h, shard_w]}},
+        "codecs": [
+            {
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [chunk_h, chunk_w],
+                    "codecs": [{"name": "bytes"}, {"name": "blosc"}],
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
+                    "index_location": "end",
+                },
+            }
+        ],
+    }
+    decoded = sb.decode_zarr_v3_sharded_2d(meta, lambda sy, sx: shard_bytes if (sy, sx) == (0, 0) else None)
+    assert np.array_equal(decoded, arr)
+
+    # Hard-negative window evaluator computes raw metrics and refuses PHerc1447 / PHerc0841
+    det = sb.unet_detector("pointwise", lambda _tta: pointwise_batch, patch_size=32, stride=32, batch_size=32, context_px=32, workers=1)
+    hn = sb.evaluate_hard_negative_window(
+        scene["stack"], scene["valid"], det, row=60, col=60, window_px=160, margin_px=32, scroll="PHerc1203"
+    )
+    assert hn["evaluable"] is True and hn["interior_px"] > 0
+    assert hn["positive_rate@0.50"] is not None and hn["reversed_positive_rate@0.50"] is not None
+    with pytest.raises(sb.StressError, match="sealed holdout"):
+        sb.evaluate_hard_negative_window(
+            scene["stack"], scene["valid"], det, row=60, col=60, window_px=160, margin_px=32, scroll="PHerc1447"
+        )
+    with pytest.raises(sb.StressError, match="taken out"):
+        sb.evaluate_hard_negative_window(
+            scene["stack"], scene["valid"], det, row=60, col=60, window_px=160, margin_px=32, scroll="PHerc0841"
+        )
+
+
+def test_benchmark_receipt_is_emitted_with_model_audit(runner, monkeypatch, tmp_path) -> None:
+    argv = stand_in_run(runner, monkeypatch, tmp_path, "--run-id", "receipt_check", "--fast", "--no-maps")
+    assert runner.main(argv) == 0
+    receipt_path = tmp_path / "out" / "receipt_check" / "benchmark_receipt.json"
+    assert receipt_path.is_file()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["schema"] == "vesuvius_p1_benchmark_receipt_v1"
+    assert receipt["fast"] is True and receipt["report_all"] is True and receipt["warn_only_floors"] is True
+    assert "PHerc1447" in receipt["refused_scrolls"] and "PHerc0841" in receipt["refused_scrolls"]
+    assert "argus_v3_ik_clean" in receipt["models"]
+

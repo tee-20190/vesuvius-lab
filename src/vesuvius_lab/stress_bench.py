@@ -871,11 +871,64 @@ def unet_detector(
 
     def predict(stack, valid, *, reverse=False, eval_hw=None, tta=1):
         window = dm.select_central_layers(stack, input_depth, reverse=False)
-        maps, _ = fi.sliding_window_predict(
-            window, predict_batch_for(int(tta)), patch_size=patch_size, stride=stride, batch_size=batch_size,
-            reverse=bool(reverse), workers=workers,
+        valid_mask = np.asarray(valid, dtype=bool).copy()
+        if eval_hw is None:
+            maps, _ = fi.sliding_window_predict(
+                window, predict_batch_for(int(tta)), patch_size=patch_size, stride=stride, batch_size=batch_size,
+                reverse=bool(reverse), workers=workers,
+            )
+            return maps["reverse" if reverse else "forward"], valid_mask
+        wanted = np.asarray(eval_hw, dtype=bool)
+        full_h, full_w = stack.shape[1:]
+        if not wanted.any():
+            return np.zeros((full_h, full_w), dtype=np.float32), valid_mask
+        all_origins = fi.tile_origins((full_h, full_w), patch_size, stride)
+        kept_origins = [
+            (y0, x0)
+            for y0, x0 in all_origins
+            if wanted[y0 : min(full_h, y0 + patch_size), x0 : min(full_w, x0 + patch_size)].any()
+        ]
+        if len(kept_origins) == len(all_origins):
+            maps, _ = fi.sliding_window_predict(
+                window, predict_batch_for(int(tta)), patch_size=patch_size, stride=stride, batch_size=batch_size,
+                reverse=bool(reverse), workers=workers,
+            )
+            return maps["reverse" if reverse else "forward"], valid_mask
+        if not kept_origins:
+            return np.zeros((full_h, full_w), dtype=np.float32), valid_mask
+        from concurrent.futures import ThreadPoolExecutor
+
+        weight_map = (
+            fi.hann_importance_map(patch_size)
+            if stride < patch_size
+            else np.ones((patch_size, patch_size), dtype=np.float32)
         )
-        return maps["reverse" if reverse else "forward"], np.asarray(valid, dtype=bool).copy()
+        accumulator = fi.BlendAccumulator((full_h, full_w), weight_map)
+        predict_fn = predict_batch_for(int(tta))
+
+        def prepare(origin: tuple[int, int]) -> np.ndarray | None:
+            y0, x0 = origin
+            raw = fi.read_padded_patch(window, y0, x0, patch_size)
+            return fi.robust_mad_normalize(raw) if raw.any() else None
+
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            for first in range(0, len(kept_origins), max(1, int(batch_size))):
+                chunk = kept_origins[first : first + max(1, int(batch_size))]
+                prepared = list(pool.map(prepare, chunk))
+                ready = [(origin, patch) for origin, patch in zip(chunk, prepared) if patch is not None]
+                if not ready:
+                    continue
+                batch = np.stack([patch for _, patch in ready])[:, None]
+                if reverse:
+                    batch = np.ascontiguousarray(batch[:, :, ::-1])
+                probs = np.asarray(predict_fn(batch))
+                if probs.shape != (len(ready), patch_size, patch_size):
+                    raise ValueError(f"predict returned shape {probs.shape}, expected {(len(ready), patch_size, patch_size)}")
+                if not np.isfinite(probs).all():
+                    raise ValueError("predict returned non-finite probabilities")
+                for (y0, x0), tile in zip((origin for origin, _ in ready), probs):
+                    accumulator.add(y0, x0, tile)
+        return accumulator.finalize(), valid_mask
 
     return Detector(name, "unet", int(context_px), predict, lambda depth: unet_layer_span(depth, input_depth))
 
@@ -2484,4 +2537,300 @@ def build_plan(
         "stack_spline_order": Settings.from_study(study).stack_order,
         "geometry_check": {"max_abs_delta_auc": study["geometry_check"]["max_abs_delta_auc"]},
         "reading_the_scramble_rows": READING_THE_SCRAMBLE_ROWS,
+    }
+
+
+# ------------------------------------------------------------------------------------------
+# Zarr v3 sharded 2D fallback (enables S3 label streaming under zarr 2.x on Windows CPU)
+# ------------------------------------------------------------------------------------------
+
+
+def _crc32c(data: bytes) -> int:
+    """Castagnoli CRC-32C checksum (used by Zarr v3 sharding_indexed trailers)."""
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if (crc & 1) else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def _decompress_zarr_v3_inner(raw: bytes, codecs: Sequence[dict[str, Any]]) -> bytes:
+    """Apply inverse of Zarr v3 bytes-to-bytes codecs (blosc / gzip)."""
+    payload = raw
+    for codec in reversed(list(codecs)):
+        name = codec.get("name")
+        if name == "bytes":
+            continue
+        if name == "blosc":
+            from numcodecs import blosc
+
+            payload = bytes(blosc.decompress(payload))
+        elif name == "gzip":
+            import gzip
+
+            payload = gzip.decompress(payload)
+        else:
+            raise StressError(f"unsupported Zarr v3 inner codec: {name!r}")
+    return payload
+
+
+def decode_zarr_v3_sharded_2d(
+    meta: dict[str, Any],
+    shard_loader: Callable[[int, int], bytes | None],
+) -> np.ndarray:
+    """Decode a 2D Zarr v3 ``sharding_indexed`` array from ``zarr.json`` + shard bytes."""
+    _require(int(meta.get("zarr_format", 0)) == 3, f"expected zarr_format=3, got {meta.get('zarr_format')!r}")
+    shape = tuple(int(v) for v in meta["shape"])
+    _require(len(shape) == 2, f"decode_zarr_v3_sharded_2d expects 2D shape, got {shape}")
+    height, width = shape
+    dtype = np.dtype(str(meta["data_type"]))
+    fill = meta.get("fill_value", 0)
+    shard_h, shard_w = (int(v) for v in meta["chunk_grid"]["configuration"]["chunk_shape"])
+    codecs = meta.get("codecs") or []
+    _require(bool(codecs) and codecs[0].get("name") == "sharding_indexed", "expected sharding_indexed codec")
+    cfg = codecs[0]["configuration"]
+    chunk_h, chunk_w = (int(v) for v in cfg["chunk_shape"])
+    _require(shard_h % chunk_h == 0 and shard_w % chunk_w == 0, "shard shape must be divisible by inner chunk shape")
+    inner_codecs = cfg.get("codecs") or []
+    index_codecs = cfg.get("index_codecs") or []
+    index_names = [c.get("name") for c in index_codecs]
+    has_crc32c = "crc32c" in index_names
+    index_loc = str(cfg.get("index_location", "end"))
+    ny, nx = shard_h // chunk_h, shard_w // chunk_w
+    index_bytes_len = ny * nx * 16
+    trailer_len = index_bytes_len + (4 if has_crc32c else 0)
+    endian = "<u8"
+    for c in index_codecs:
+        if c.get("name") == "bytes" and (c.get("configuration") or {}).get("endian") == "big":
+            endian = ">u8"
+
+    out = np.full((height, width), fill, dtype=dtype)
+    n_sy = math.ceil(height / shard_h)
+    n_sx = math.ceil(width / shard_w)
+    sentinel = (1 << 64) - 1
+
+    for sy in range(n_sy):
+        for sx in range(n_sx):
+            raw_shard = shard_loader(sy, sx)
+            if not raw_shard:
+                continue
+            _require(len(raw_shard) >= trailer_len, f"shard ({sy}, {sx}) truncated ({len(raw_shard)} < {trailer_len})")
+            if index_loc == "end":
+                index_block = raw_shard[-trailer_len : -4] if has_crc32c else raw_shard[-trailer_len:]
+                crc_bytes = raw_shard[-4:] if has_crc32c else b""
+            else:
+                index_block = raw_shard[:index_bytes_len]
+                crc_bytes = raw_shard[index_bytes_len : index_bytes_len + 4] if has_crc32c else b""
+            if has_crc32c:
+                expected_crc = int.from_bytes(crc_bytes, "little")
+                observed_crc = _crc32c(index_block)
+                _require(observed_crc == expected_crc, f"shard ({sy}, {sx}) crc32c mismatch")
+            offsets = np.frombuffer(index_block, dtype=endian).reshape(ny, nx, 2)
+            for iy in range(ny):
+                r0 = sy * shard_h + iy * chunk_h
+                if r0 >= height:
+                    continue
+                rh = min(chunk_h, height - r0)
+                for ix in range(nx):
+                    c0 = sx * shard_w + ix * chunk_w
+                    if c0 >= width:
+                        continue
+                    cw = min(chunk_w, width - c0)
+                    off, length = int(offsets[iy, ix, 0]), int(offsets[iy, ix, 1])
+                    if off == sentinel and length == sentinel:
+                        continue
+                    _require(off + length <= len(raw_shard), f"inner chunk ({iy}, {ix}) out of bounds")
+                    raw_chunk = _decompress_zarr_v3_inner(raw_shard[off : off + length], inner_codecs)
+                    tile = np.frombuffer(raw_chunk, dtype=dtype).reshape(chunk_h, chunk_w)
+                    out[r0 : r0 + rh, c0 : c0 + cw] = tile[:rh, :cw]
+    return out
+
+
+def read_s3_zarr_array(
+    uri: str,
+    component: str = "",
+    *,
+    cache_dir: Path | None = None,
+) -> np.ndarray:
+    """Read an anonymous S3 Zarr v2 or Zarr v3 (sharded 2D) array, even under ``zarr 2.x``."""
+    import hashlib
+    import json
+
+    import s3fs
+    import zarr
+
+    s3_opts = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
+    url = uri.rstrip("/") + (f"/{component}" if component else "")
+    zarr_major = int(str(getattr(zarr, "__version__", "2")).split(".", 1)[0])
+    zarr_err = getattr(getattr(zarr, "errors", None), "ZarrError", OSError)
+    try:
+        arr = zarr.open_array(url, mode="r", storage_options=s3_opts)
+        return np.asarray(arr[:])
+    except (zarr_err, KeyError, ValueError, OSError, NotImplementedError):
+        if zarr_major >= 3:
+            raise
+
+    prefix = url.removeprefix("s3://").rstrip("/")
+    fs = s3fs.S3FileSystem(**s3_opts)
+    local_base: Path | None = None
+    if cache_dir is not None:
+        digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:16]
+        local_base = Path(cache_dir) / digest
+        local_base.mkdir(parents=True, exist_ok=True)
+
+    def fetch_bytes(rel_path: str) -> bytes | None:
+        if local_base is not None:
+            cached = local_base / rel_path.replace("/", "__")
+            if cached.is_file():
+                return cached.read_bytes()
+        s3_key = f"{prefix}/{rel_path}"
+        if not fs.exists(s3_key):
+            return None
+        data = bytes(fs.cat(s3_key))
+        if local_base is not None:
+            cached = local_base / rel_path.replace("/", "__")
+            tmp = cached.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(cached)
+        return data
+
+    raw_meta = fetch_bytes("zarr.json")
+    _require(raw_meta is not None, f"cannot open {url} as Zarr v2 or Zarr v3 (missing zarr.json)")
+    meta = json.loads(raw_meta.decode("utf-8"))
+    return decode_zarr_v3_sharded_2d(meta, lambda sy, sx: fetch_bytes(f"c/{sy}/{sx}"))
+
+
+def list_s3_zarr_levels(uri: str) -> dict[str, tuple[int, ...]]:
+    """Return ``{level: shape}`` for an S3 Zarr v2 or Zarr v3 pyramid group."""
+    import json
+
+    import s3fs
+
+    s3_opts = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
+    fs = s3fs.S3FileSystem(**s3_opts)
+    prefix = uri.removeprefix("s3://").rstrip("/")
+    levels: dict[str, tuple[int, ...]] = {}
+    for entry in fs.ls(prefix, detail=False):
+        name = entry.rstrip("/").rsplit("/", 1)[-1]
+        if not name.isdigit():
+            continue
+        for meta_name in ("zarr.json", ".zarray"):
+            meta_key = f"{prefix}/{name}/{meta_name}"
+            if fs.exists(meta_key):
+                meta = json.loads(bytes(fs.cat(meta_key)).decode("utf-8"))
+                levels[name] = tuple(int(v) for v in meta["shape"])
+                break
+    return levels
+
+
+# ------------------------------------------------------------------------------------------
+# Hard-negative blind-rejected window evaluation (Wave-1 / pluggable Wave-2)
+# ------------------------------------------------------------------------------------------
+
+
+def evaluate_hard_negative_window(
+    stack: np.ndarray,
+    valid: np.ndarray,
+    detector: Detector,
+    *,
+    row: int,
+    col: int,
+    window_px: int = 2136,
+    margin_px: int = 384,
+    settings: Settings | None = None,
+    surface_mask: np.ndarray | None = None,
+    scroll: str = "",
+) -> dict[str, Any]:
+    """Evaluate a detector forward and reversed on one blind-rejected hard-negative window.
+
+    Returns exact raw un-censored metrics on the interior pixels of ``[row:row+window_px, col:col+window_px]``.
+    Refuses sealed/reserved scrolls (PHerc1447, PHerc0841) outright.
+    """
+    if scroll:
+        skey = scroll_key(scroll)
+        refused = {scroll_key(k): v for k, v in REFUSED_SCROLLS.items()}
+        _require(skey not in refused, f"{scroll}: refused ({refused.get(skey)})")
+    cfg = settings or Settings()
+    _require(stack.ndim == 3 and stack.dtype == np.uint8, "stack must be uint8 [Z, H, W]")
+    valid_bool = np.asarray(valid, dtype=bool)
+    height, width = stack.shape[1:]
+    _require(valid_bool.shape == (height, width), "valid mask shape must match stack")
+    surf = valid_bool if surface_mask is None else np.asarray(surface_mask, dtype=bool)
+    inner_full = interior(surf, int(margin_px)) & valid_bool
+    r0_win, r1_win = max(0, int(row)), min(height, int(row) + int(window_px))
+    c0_win, c1_win = max(0, int(col)), min(width, int(col) + int(window_px))
+    pad = int(detector.context_px)
+    r0, r1 = max(0, r0_win - pad), min(height, r1_win + pad)
+    c0, c1 = max(0, c0_win - pad), min(width, c1_win + pad)
+
+    crop_stack = np.ascontiguousarray(stack[:, r0:r1, c0:c1])
+    crop_valid = valid_bool[r0:r1, c0:c1]
+    win_mask = np.zeros(crop_valid.shape, dtype=bool)
+    win_mask[r0_win - r0 : r1_win - r0, c0_win - c0 : c1_win - c0] = True
+    eval_mask = win_mask & inner_full[r0:r1, c0:c1]
+
+    if not eval_mask.any():
+        return {
+            "interior_px": 0,
+            "margin_px": int(margin_px),
+            "evaluable": False,
+            "positive_rate@0.50": None,
+            "positive_rate@0.65": None,
+            "reversed_positive_rate@0.50": None,
+            "reversed_positive_rate@0.65": None,
+            "fwd_rev_ratio@0.50": None,
+            "fwd_rev_ratio@0.65": None,
+            "fwd_minus_rev@0.50": None,
+            "mean_prob_fwd": None,
+            "mean_prob_rev": None,
+            "p95_prob_fwd": None,
+            "p99_prob_fwd": None,
+            "max_prob_fwd": None,
+            "components_500px@0.60_fwd": {"count": 0, "px": 0, "largest_px": 0},
+            "components_500px@0.60_rev": {"count": 0, "px": 0, "largest_px": 0},
+            "gate2_style_pass": False,
+        }
+
+    wanted = grow(eval_mask, cfg.eval_dilation_px)
+    fwd_map, fwd_cov = detector.predict(crop_stack, crop_valid, reverse=False, eval_hw=wanted, tta=1)
+    rev_map, rev_cov = detector.predict(crop_stack, crop_valid, reverse=True, eval_hw=wanted, tta=1)
+    scored = eval_mask & np.asarray(fwd_cov, dtype=bool) & np.asarray(rev_cov, dtype=bool)
+    n = int(scored.sum())
+    if n == 0:
+        return {"interior_px": 0, "margin_px": int(margin_px), "evaluable": False, "gate2_style_pass": False}
+    f_vals = np.clip(np.asarray(fwd_map, dtype=np.float32)[scored], 0.0, 1.0)
+    r_vals = np.clip(np.asarray(rev_map, dtype=np.float32)[scored], 0.0, 1.0)
+    f50 = float((f_vals >= 0.50).mean())
+    r50 = float((r_vals >= 0.50).mean())
+    f65 = float((f_vals >= 0.65).mean())
+    r65 = float((r_vals >= 0.65).mean())
+
+    def _ratio(num: float, den: float) -> float | str | None:
+        if den > 0.0:
+            return round(num / den, 4)
+        return "inf" if num > 0.0 else None
+
+    ratio50 = _ratio(f50, r50)
+    ratio65 = _ratio(f65, r65)
+    g2_pass = bool(f50 > 0.0 and (r50 == 0.0 or (f50 / r50) >= 2.0))
+    return {
+        "interior_px": n,
+        "margin_px": int(margin_px),
+        "evaluable": True,
+        "positive_rate@0.50": _rounded(f50),
+        "positive_rate@0.65": _rounded(f65),
+        "reversed_positive_rate@0.50": _rounded(r50),
+        "reversed_positive_rate@0.65": _rounded(r65),
+        "fwd_rev_ratio@0.50": ratio50,
+        "fwd_rev_ratio@0.65": ratio65,
+        "fwd_minus_rev@0.50": _rounded(f50 - r50),
+        "mean_prob_fwd": _rounded(float(f_vals.mean())),
+        "mean_prob_rev": _rounded(float(r_vals.mean())),
+        "p95_prob_fwd": _rounded(float(np.percentile(f_vals, 95))),
+        "p99_prob_fwd": _rounded(float(np.percentile(f_vals, 99))),
+        "max_prob_fwd": _rounded(float(f_vals.max())),
+        "components_500px@0.60_fwd": _components(np.asarray(fwd_map, dtype=np.float32), scored, cfg),
+        "components_500px@0.60_rev": _components(np.asarray(rev_map, dtype=np.float32), scored, cfg),
+        "gate2_style_pass": g2_pass,
     }
