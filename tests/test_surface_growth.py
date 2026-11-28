@@ -485,3 +485,51 @@ def test_pick_ct_guided_seeds_planned_protocol_dedup_and_priority_z_band(
     assert res["seeds"][seed_names[0]]["in_priority_z_band"] is True
     assert seed_names[1].startswith("PHerc0826_sc02_z60_")
     assert res["seeds"][seed_names[1]]["in_priority_z_band"] is False
+
+
+def test_http_zarr_reader_retries_permission_error_and_serializes_same_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = tmp_path / "zarr_cache"
+    cache_dir.mkdir()
+    (cache_dir / ".zarray").write_text(
+        '{"shape": [4, 4, 4], "chunks": [4, 4, 4], "dtype": "|u1", "compressor": null}',
+        encoding="utf-8",
+    )
+    chunk_path = cache_dir / "0" / "0" / "0"
+    chunk_path.parent.mkdir(parents=True)
+    payload = np.arange(64, dtype=np.uint8).tobytes()
+    chunk_path.write_bytes(payload)
+
+    reader = sg.HttpZarrReader("https://example.invalid/zarr", cache_dir)
+    calls = {"n": 0}
+    orig_read_bytes = Path.read_bytes
+
+    def _flaky_read_bytes(self: Path) -> bytes:
+        if self == chunk_path and calls["n"] < 2:
+            calls["n"] += 1
+            raise PermissionError("simulated Windows replace contention")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _flaky_read_bytes)
+    monkeypatch.setattr(sg.time, "sleep", lambda _s: None)
+    blk = reader.block((0, 0, 0))
+    assert calls["n"] == 2
+    assert blk.shape == (4, 4, 4)
+    assert int(blk[0, 1, 1]) == 5
+
+
+def test_partition_balanced_waves_avoids_runt_tail_waves() -> None:
+    waves_34 = sg.partition_balanced_waves(list(range(34)), 20)
+    assert [len(w) for w in waves_34] == [17, 17]
+    assert [x for w in waves_34 for x in w] == list(range(34))
+
+    waves_55 = sg.partition_balanced_waves(list(range(55)), 20)
+    assert [len(w) for w in waves_55] == [19, 18, 18]
+    assert [x for w in waves_55 for x in w] == list(range(55))
+
+    waves_70 = sg.partition_balanced_waves(list(range(70)), 24)
+    assert [len(w) for w in waves_70] == [24, 23, 23]
+
+    assert sg.partition_balanced_waves([], 20) == []
+    assert [len(w) for w in sg.partition_balanced_waves(list(range(8)), 20)] == [8]

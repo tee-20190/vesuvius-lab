@@ -219,6 +219,28 @@ class HttpZarrReader:
         self.shape = np.asarray(self.meta["shape"], dtype=np.int64)
         self.chunks = np.asarray(self.meta["chunks"], dtype=np.int64)
         self.dtype = np.dtype(self.meta["dtype"])
+        self._locks_guard = threading.Lock()
+        self._chunk_locks: dict[tuple[int, int, int], threading.Lock] = {}
+
+    def _chunk_lock(self, index: tuple[int, int, int]) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._chunk_locks.get(index)
+            if lock is None:
+                lock = threading.Lock()
+                self._chunk_locks[index] = lock
+            return lock
+
+    def _read_cached_bytes(self, path: Path) -> bytes | None:
+        for attempt in range(5):
+            try:
+                return path.read_bytes()
+            except FileNotFoundError:
+                return None
+            except PermissionError:
+                if attempt == 4:
+                    return None
+                time.sleep(0.05 * (attempt + 1))
+        return None
 
     def _fetch_bytes(self, rel: str) -> bytes:
         for attempt in range(5):
@@ -235,24 +257,29 @@ class HttpZarrReader:
 
     def block(self, index: tuple[int, int, int]) -> np.ndarray:
         path = self.cache_dir.joinpath(*map(str, index))
+        data: bytes | None = None
         if path.is_file():
-            data = path.read_bytes()
-        else:
-            sep = self.meta.get("dimension_separator", "/")
-            rel = sep.join(map(str, index))
-            try:
-                data = self._fetch_bytes(rel)
-            except urllib.error.HTTPError as err:
-                if err.code in (403, 404):
-                    return np.zeros(tuple(int(v) for v in self.chunks), dtype=self.dtype)
-                raise
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.part")
-            tmp.write_bytes(data)
-            try:
-                tmp.replace(path)
-            except OSError:
-                tmp.unlink(missing_ok=True)
+            data = self._read_cached_bytes(path)
+        if data is None:
+            with self._chunk_lock(index):
+                if path.is_file():
+                    data = self._read_cached_bytes(path)
+                if data is None:
+                    sep = self.meta.get("dimension_separator", "/")
+                    rel = sep.join(map(str, index))
+                    try:
+                        data = self._fetch_bytes(rel)
+                    except urllib.error.HTTPError as err:
+                        if err.code in (403, 404):
+                            return np.zeros(tuple(int(v) for v in self.chunks), dtype=self.dtype)
+                        raise
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.part")
+                    tmp.write_bytes(data)
+                    try:
+                        tmp.replace(path)
+                    except OSError:
+                        tmp.unlink(missing_ok=True)
         raw = self.codec.decode(data) if self.codec is not None else data
         return np.frombuffer(raw, dtype=self.dtype).reshape(tuple(int(v) for v in self.chunks))
 
@@ -1224,6 +1251,28 @@ def pick_ct_guided_seeds(
         "seeds": selected_seeds,
         "seed_params": seed_params,
     }
+
+
+def partition_balanced_waves(
+    items: Sequence[Any],
+    max_per_wave: int,
+) -> list[list[Any]]:
+    """Split ``items`` in order into balanced waves of at most ``max_per_wave`` items each."""
+    seq = list(items)
+    if not seq:
+        return []
+    cap = int(max_per_wave)
+    if cap <= 0 or len(seq) <= cap:
+        return [seq]
+    n_waves = math.ceil(len(seq) / cap)
+    base, rem = divmod(len(seq), n_waves)
+    waves: list[list[Any]] = []
+    cursor = 0
+    for idx in range(n_waves):
+        size = base + (1 if idx < rem else 0)
+        waves.append(seq[cursor : cursor + size])
+        cursor += size
+    return waves
 
 
 def build_growth_protocol(

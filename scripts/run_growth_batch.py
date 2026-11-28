@@ -236,7 +236,10 @@ def _cmd_plan_ct_guided(args: argparse.Namespace) -> int:
             max_seeds=args.max_seeds,
             min_seed_quality=args.min_seed_quality,
             fallback_min_seed_quality=args.fallback_min_seed_quality,
+            max_abs_nz=args.max_abs_nz,
+            min_m7_plan=args.min_m7_plan,
             prior_clearance_voxels=args.prior_clearance_voxels,
+            min_seed_euclidean_voxels=args.min_seed_euclidean_voxels,
             min_normal_wrap_voxels=args.min_normal_wrap_voxels,
             min_tangential_voxels=args.min_tangential_voxels,
             priority_z_range=priority_z_range,
@@ -271,10 +274,12 @@ def _cmd_plan_ct_guided(args: argparse.Namespace) -> int:
         if args.chunk_size > 0 and len(res["seeds"]) > args.chunk_size:
             chunks_dir = sc_dir / "waves"
             chunks_dir.mkdir(parents=True, exist_ok=True)
-            seed_items = list(res["seeds"].items())
-            for w_idx in range(0, len(seed_items), args.chunk_size):
-                wave_num = w_idx // args.chunk_size + 1
-                sub_seeds = dict(seed_items[w_idx : w_idx + args.chunk_size])
+            for old_wp in chunks_dir.glob("wave*_protocol.json"):
+                old_wp.unlink()
+            waves = sg.partition_balanced_waves(list(res["seeds"].items()), args.chunk_size)
+            for wave_idx, wave_items in enumerate(waves):
+                wave_num = wave_idx + 1
+                sub_seeds = dict(wave_items)
                 sub_params = {k: res["seed_params"][k] for k in sub_seeds if k in res["seed_params"]}
                 sub_proto = sg.build_growth_protocol(
                     f"{args.study_id}-{scroll.lower()}-wave{wave_num}",
@@ -403,7 +408,10 @@ def main(argv: list[str] | None = None) -> int:
     p_cg.add_argument("--max-seeds", type=int, default=36)
     p_cg.add_argument("--min-seed-quality", type=float, default=78.0)
     p_cg.add_argument("--fallback-min-seed-quality", type=float, default=70.0)
+    p_cg.add_argument("--max-abs-nz", type=float, default=0.42)
+    p_cg.add_argument("--min-m7-plan", type=float, default=0.90)
     p_cg.add_argument("--prior-clearance-voxels", type=float, default=120.0)
+    p_cg.add_argument("--min-seed-euclidean-voxels", type=float, default=220.0)
     p_cg.add_argument("--min-normal-wrap-voxels", type=float, default=120.0)
     p_cg.add_argument("--min-tangential-voxels", type=float, default=1600.0)
     p_cg.add_argument("--priority-z-min", type=float, default=None)
