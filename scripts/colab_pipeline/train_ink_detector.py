@@ -35,6 +35,7 @@ import os
 import platform
 import random
 import re
+import shutil
 import subprocess
 import tarfile
 import time
@@ -97,6 +98,27 @@ PROTECTED_ANCHOR_SCROLLS: dict[str, str] = {
     "PHerc0343P": "fragment of PHerc0343 protected family — excluded from positive training",
 }
 
+# Promoted / high-priority blind-review leads that must NEVER be admitted as hard negatives
+PROTECTED_LEAD_PATCH_PATTERNS: dict[str, str] = {
+    "PHerc0813_ct17": "Wave-6 2-family PROMOTE_TO_FORMAL_CANDIDATE (2+2) — NEVER admit as hard negative",
+    "PHerc0826_ct17": "Wave-6 blurred-writing spotlight (1+2) — NEVER admit as hard negative",
+}
+
+# Anchor Wave-1 validation meshes so multi-pack v2 runs stay comparable with v1
+DEFAULT_HARDNEG_VAL_MESHES: frozenset[str] = frozenset(
+    {
+        "auto_grown_20251005230830031",
+        "PHerc0813_z6800_f70",
+    }
+)
+
+
+def _matches_patch_pattern(texts: Sequence[str], pattern: str) -> bool:
+    needle = str(pattern).strip().lower()
+    if not needle:
+        return False
+    return any(needle in str(txt).lower() for txt in texts if txt)
+
 
 class TrainingGuardError(ValueError):
     """Raised when a dataset, scroll, volume, or training configuration violates project guards."""
@@ -123,8 +145,9 @@ def validate_source_guards(
     labels_uri: str = "",
     extra_texts: Sequence[str] = (),
     excluded_hardneg_scrolls: frozenset[str] = frozenset(),
+    excluded_patches: Sequence[str] = (),
 ) -> None:
-    """Enforce holdout, rescan, unseen-anchor, and First Letters overlap guards.
+    """Enforce holdout, rescan, unseen-anchor, protected-lead, and First Letters overlap guards.
 
     ``role`` must be one of ``"positive_train"``, ``"positive_val"``, ``"hard_neg_train"``,
     ``"hard_neg_val"``, or ``"unseen_eval_anchor"``.
@@ -193,6 +216,19 @@ def validate_source_guards(
             raise TrainingGuardError(
                 f"REFUSED ({role}): scroll(s) {hit} excluded via --exclude-hardneg-scrolls"
             )
+
+    # 7. Promoted/spotlight leads and explicit --exclude-patch guards are NEVER admitted as hard negatives
+    if role in {"hard_neg_train", "hard_neg_val"}:
+        for pat, reason in PROTECTED_LEAD_PATCH_PATTERNS.items():
+            if _matches_patch_pattern(all_texts, pat):
+                raise TrainingGuardError(
+                    f"REFUSED ({role}): protected lead patch {pat!r} cannot be admitted as hard negative ({reason})"
+                )
+        for pat in excluded_patches:
+            if _matches_patch_pattern(all_texts, pat):
+                raise TrainingGuardError(
+                    f"REFUSED ({role}): patch pattern {pat!r} excluded via --exclude-patch"
+                )
 
 
 # ------------------------------------------------------------------------------------------
@@ -538,24 +574,46 @@ def load_blind_rejected_hard_negatives(
     max_allowed_vote: int = 1,
     val_meshes: frozenset[str] = frozenset(),
     excluded_scrolls: frozenset[str] = frozenset(),
+    excluded_patches: Sequence[str] = (),
+    audit_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract verified blank hard negatives from any Fast Blind Triage ``key.json`` + ``scored_verdict.json``.
 
-    Enforces 2-family calibration, ``decision == "REJECT_EXPLORATORY"``, ``max_vote <= max_allowed_vote``,
-    all holdout/unseen-anchor guards, and resolves authoritative CT ``volume_uri``, ``pixel_size_um``,
-    and ``umbilicus_https_url`` from ``surface_growth.ELIGIBLE_VOLUME_SPECS`` + ``prizes.validate_prize_volume``.
-    Works seamlessly for Wave-1, Wave-2, and future waves across both ``9.362 um`` and ``8.640 um`` scrolls.
+    Enforces:
+    - >= 2 calibrated distinct model families (and verifies calibrated reader count).
+    - ``decision == "REJECT_EXPLORATORY"``, ``families_ge2 == []``, ``families_eq3 == []``,
+      and EVERY calibrated reader voted with ``score <= max_allowed_vote`` (capped at ``<= 1``).
+    - Strict protected-lead guards (``PHerc0813_ct17``, ``PHerc0826_ct17``) plus user ``--exclude-patch``,
+      holdout seals (``PHerc1447``, ``PHerc0841``), unseen-anchor seals (``PHerc0846A/B``), and ``2.4 um``
+      rescan guards via ``validate_source_guards``.
+    - Authoritative CT ``volume_uri``, ``pixel_size_um``, and ``umbilicus_https_url`` from
+      ``surface_growth.ELIGIBLE_VOLUME_SPECS`` + ``prizes.validate_prize_volume``.
     """
-    key_doc = json.loads(Path(key_path).read_text(encoding="utf-8"))
-    verdict_doc = json.loads(Path(scored_verdict_path).read_text(encoding="utf-8"))
+    if int(max_allowed_vote) > 1 or int(max_allowed_vote) < 0:
+        raise TrainingGuardError(
+            f"max_allowed_vote must be in [0, 1] for hard-negative mining (got {max_allowed_vote!r}); "
+            "windows with any reader score >= 2 can never be admitted as negatives."
+        )
+    key_p = Path(key_path)
+    verdict_p = Path(scored_verdict_path)
+    key_doc = json.loads(key_p.read_text(encoding="utf-8"))
+    verdict_doc = json.loads(verdict_p.read_text(encoding="utf-8"))
     if key_doc.get("pack_id") != verdict_doc.get("pack_id"):
         raise TrainingGuardError(
             f"pack_id mismatch: key={key_doc.get('pack_id')!r} vs verdict={verdict_doc.get('pack_id')!r}"
         )
-    if int(verdict_doc.get("calibrated_reader_count", 0)) < 2 or len(verdict_doc.get("calibrated_families", [])) < 2:
+    calibrated_count = int(verdict_doc.get("calibrated_reader_count", 0))
+    calibrated_families = list(verdict_doc.get("calibrated_families", []))
+    if calibrated_count < 2 or len(set(calibrated_families)) < 2:
         raise TrainingGuardError(
             f"blind pack {key_doc.get('pack_id')!r} lacks >=2 calibrated model families; refusing hard-negative mining"
         )
+    if "readers" in verdict_doc:
+        cal_readers = [r for r in (verdict_doc.get("readers") or []) if r.get("calibrated") is True]
+        if len(cal_readers) < 2:
+            raise TrainingGuardError(
+                f"blind pack {key_doc.get('pack_id')!r} has <2 calibrated readers in verdict['readers']; refusing"
+            )
 
     # Index candidate_forward panel metadata from the first reader slot (identical metadata across slots)
     first_slot = next(iter(key_doc["readers"].values()))
@@ -565,20 +623,67 @@ def load_blind_rejected_hard_negatives(
             panel_meta_by_sid[str(meta["source_id"])] = meta
 
     entries: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
     excluded_keys = {sb.scroll_key(s) for s in excluded_scrolls if sb.scroll_key(s)}
+    norm_excluded_patches = tuple(p.strip() for p in excluded_patches if str(p).strip())
+
     for sid, cand in sorted((verdict_doc.get("candidates") or {}).items()):
-        if cand.get("decision") != "REJECT_EXPLORATORY":
+        decision = str(cand.get("decision") or "")
+        families_ge2 = list(cand.get("families_ge2") or [])
+        families_eq3 = list(cand.get("families_eq3") or [])
+        votes = list(cand.get("votes") or [])
+        vote_scores = [int(v["score"]) for v in votes if "score" in v]
+
+        if decision != "REJECT_EXPLORATORY":
+            skipped.append({"source_id": sid, "reason": f"decision={decision}", "scores": vote_scores})
             continue
-        votes = cand.get("votes") or []
-        if not votes or max(int(v["score"]) for v in votes) > int(max_allowed_vote):
+        if families_ge2 or families_eq3:
+            skipped.append(
+                {
+                    "source_id": sid,
+                    "reason": f"families_ge2={families_ge2}",
+                    "scores": vote_scores,
+                }
+            )
             continue
+        if len(vote_scores) < calibrated_count:
+            skipped.append(
+                {
+                    "source_id": sid,
+                    "reason": f"incomplete_votes({len(vote_scores)}<{calibrated_count})",
+                    "scores": vote_scores,
+                }
+            )
+            continue
+        max_vote = max(vote_scores)
+        if max_vote > int(max_allowed_vote):
+            skipped.append(
+                {
+                    "source_id": sid,
+                    "reason": f"max_score={max_vote}>{int(max_allowed_vote)}",
+                    "scores": vote_scores,
+                }
+            )
+            continue
+
         meta = panel_meta_by_sid.get(sid)
         if meta is None:
+            skipped.append({"source_id": sid, "reason": "missing_candidate_forward_panel_meta", "scores": vote_scores})
             continue
         scroll = str(meta.get("scroll") or "")
         mesh = str(meta.get("mesh") or "")
         if sb.scroll_key(scroll) in excluded_keys:
+            skipped.append({"source_id": sid, "reason": f"excluded_scroll={scroll}", "scores": vote_scores})
             continue
+
+        # Explicit user --exclude-patch skips matching windows cleanly before guard validation
+        matched_user_pat = next((pat for pat in norm_excluded_patches if _matches_patch_pattern([sid, mesh], pat)), None)
+        if matched_user_pat is not None:
+            skipped.append(
+                {"source_id": sid, "reason": f"excluded_patch={matched_user_pat}", "scores": vote_scores}
+            )
+            continue
+
         split = "val" if mesh in val_meshes else "train"
         role = "hard_neg_val" if split == "val" else "hard_neg_train"
         vol_meta = resolve_hardneg_volume_metadata(scroll)
@@ -587,7 +692,11 @@ def load_blind_rejected_hard_negatives(
             role=role,
             surface_volume_uri=vol_meta["volume_uri"],
             extra_texts=[sid, mesh],
+            excluded_patches=norm_excluded_patches,
         )
+        note_text = str(meta.get("note") or "")
+        polarity = "rev" if "[polarity=rev]" in note_text.lower() else "fwd"
+        margin_px = 96 if mesh == "auto_grown_20250925165041633" else 384
         entries.append(
             {
                 "source_id": sid,
@@ -597,16 +706,231 @@ def load_blind_rejected_hard_negatives(
                 "row": int(meta["row"]),
                 "col": int(meta["col"]),
                 "window_px": int(meta.get("window_px", 2136)),
-                "margin_px": 384,
+                "margin_px": margin_px,
+                "polarity": polarity,
                 "pixel_size_um": float(vol_meta["pixel_size_um"]),
                 "volume_uri": str(vol_meta["volume_uri"]),
                 "umbilicus_https_url": vol_meta["umbilicus_https_url"],
                 "blind_pack_id": str(key_doc["pack_id"]),
-                "blind_decision": str(cand["decision"]),
+                "blind_decision": decision,
                 "blind_mean_score": float(cand.get("mean_score", 0.0)),
+                "blind_max_score": int(max_vote),
+                "blind_scores": vote_scores,
+            }
+        )
+
+    # Explicit post-condition safety invariant: protected leads & score>=2 windows NEVER admitted
+    for item in entries:
+        assert item["blind_decision"] == "REJECT_EXPLORATORY"
+        assert int(item["blind_max_score"]) <= 1
+        for pat in (*PROTECTED_LEAD_PATCH_PATTERNS, *norm_excluded_patches):
+            assert not _matches_patch_pattern([item["source_id"], item["mesh"]], pat), (
+                f"Invariant violation: protected/excluded patch {pat!r} admitted as {item['source_id']!r}"
+            )
+
+    if audit_out is not None:
+        audit_out.update(
+            {
+                "pack_id": str(key_doc["pack_id"]),
+                "key_path": str(key_p),
+                "verdict_path": str(verdict_p),
+                "key_sha256": _sha256_file(key_p),
+                "verdict_sha256": _sha256_file(verdict_p),
+                "calibrated_reader_count": calibrated_count,
+                "calibrated_families": sorted(set(calibrated_families)),
+                "admitted_count": len(entries),
+                "skipped_count": len(skipped),
+                "skipped_candidates": skipped,
             }
         )
     return entries
+
+
+def validate_hardneg_split_disjointness(
+    entries: Sequence[dict[str, Any]],
+    *,
+    excluded_patches: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Verify strict mesh-disjoint train/val split and protected-lead absence across hard-neg entries."""
+    train_meshes: set[str] = set()
+    val_meshes: set[str] = set()
+    train_by_scroll: dict[str, int] = {}
+    val_by_scroll: dict[str, int] = {}
+    for item in entries:
+        sid = str(item.get("source_id", ""))
+        mesh = str(item.get("mesh", ""))
+        scroll = str(item.get("scroll", ""))
+        split = str(item.get("split", "train"))
+        if split not in {"train", "val"}:
+            raise TrainingGuardError(f"hard-negative {sid!r} has invalid split {split!r}; expected 'train' or 'val'")
+        for pat in PROTECTED_LEAD_PATCH_PATTERNS:
+            if _matches_patch_pattern([sid, mesh], pat):
+                raise TrainingGuardError(
+                    f"REFUSED: protected lead patch {pat!r} present in hard-negative manifest ({sid!r})"
+                )
+        for pat in excluded_patches:
+            if _matches_patch_pattern([sid, mesh], pat):
+                raise TrainingGuardError(
+                    f"REFUSED: excluded patch pattern {pat!r} present in hard-negative manifest ({sid!r})"
+                )
+        if split == "val":
+            val_meshes.add(mesh)
+            val_by_scroll[scroll] = val_by_scroll.get(scroll, 0) + 1
+        else:
+            train_meshes.add(mesh)
+            train_by_scroll[scroll] = train_by_scroll.get(scroll, 0) + 1
+
+    overlap = sorted(train_meshes & val_meshes)
+    if overlap:
+        raise TrainingGuardError(
+            f"Hard-negative train/val split is NOT mesh-disjoint! Overlapping mesh(es): {overlap}"
+        )
+    all_meshes = train_meshes | val_meshes
+    if len(all_meshes) >= 2 and (not train_meshes or not val_meshes):
+        raise TrainingGuardError(
+            f"Hard-negative split must populate both train and val when >=2 meshes exist "
+            f"(got train_meshes={sorted(train_meshes)}, val_meshes={sorted(val_meshes)})"
+        )
+    return {
+        "total_windows": len(entries),
+        "total_unique_meshes": len(all_meshes),
+        "train_window_count": sum(train_by_scroll.values()),
+        "val_window_count": sum(val_by_scroll.values()),
+        "train_mesh_count": len(train_meshes),
+        "val_mesh_count": len(val_meshes),
+        "train_meshes": sorted(train_meshes),
+        "val_meshes": sorted(val_meshes),
+        "train_windows_by_scroll": dict(sorted(train_by_scroll.items())),
+        "val_windows_by_scroll": dict(sorted(val_by_scroll.items())),
+        "mesh_disjoint": True,
+    }
+
+
+def assign_mesh_disjoint_hardneg_splits(
+    entries: list[dict[str, Any]],
+    *,
+    val_meshes: frozenset[str] = frozenset(),
+    val_frac: float = 0.25,
+    anchor_val_meshes: frozenset[str] = DEFAULT_HARDNEG_VAL_MESHES,
+    excluded_patches: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Deterministically assign strictly mesh-disjoint train/val splits across hard-negative entries.
+
+    If ``val_meshes`` is non-empty, those exact meshes are assigned to ``"val"`` and all others to
+    ``"train"``. Otherwise, for every scroll with ``>= 2`` unique meshes, holds out
+    ``max(1, min(n - 1, round(n * val_frac)))`` meshes — prioritizing ``anchor_val_meshes`` (keeping
+    Wave-1 validation meshes anchored for apples-to-apples comparisons) and picking additional
+    disjoint meshes deterministically in sorted mesh-name order. Single-mesh scrolls stay in
+    ``"train"`` unless every scroll has only 1 mesh and ``>= 2`` total meshes exist.
+    """
+    if not (0.0 < float(val_frac) < 1.0):
+        raise TrainingGuardError(f"val_frac must lie in (0, 1), got {val_frac!r}")
+    if not entries:
+        return {
+            "total_windows": 0,
+            "total_unique_meshes": 0,
+            "train_window_count": 0,
+            "val_window_count": 0,
+            "train_mesh_count": 0,
+            "val_mesh_count": 0,
+            "train_meshes": [],
+            "val_meshes": [],
+            "train_windows_by_scroll": {},
+            "val_windows_by_scroll": {},
+            "mesh_disjoint": True,
+        }
+
+    meshes_by_scroll: dict[str, set[str]] = {}
+    all_meshes: set[str] = set()
+    for item in entries:
+        mesh = str(item["mesh"])
+        scroll = str(item["scroll"])
+        meshes_by_scroll.setdefault(scroll, set()).add(mesh)
+        all_meshes.add(mesh)
+
+    if val_meshes:
+        chosen_val = set(val_meshes) & all_meshes
+        unknown = sorted(set(val_meshes) - all_meshes)
+        if unknown:
+            raise TrainingGuardError(f"--hard-neg-val-meshes referenced unknown mesh(es): {unknown}")
+    else:
+        chosen_val = set()
+        for scroll in sorted(meshes_by_scroll):
+            s_meshes = sorted(meshes_by_scroll[scroll])
+            if len(s_meshes) < 2:
+                continue
+            target_val = max(1, min(len(s_meshes) - 1, round(len(s_meshes) * float(val_frac))))
+            s_val = [m for m in s_meshes if m in anchor_val_meshes]
+            # Never hold out all meshes of a scroll
+            s_val = s_val[: len(s_meshes) - 1]
+            remaining = [m for m in s_meshes if m not in s_val]
+            while len(s_val) < target_val and len(remaining) > 1:
+                s_val.append(remaining.pop())
+            chosen_val.update(s_val)
+        if len(all_meshes) >= 2 and not chosen_val:
+            chosen_val.add(max(all_meshes))
+
+    for item in entries:
+        item["split"] = "val" if str(item["mesh"]) in chosen_val else "train"
+        role = "hard_neg_val" if item["split"] == "val" else "hard_neg_train"
+        validate_source_guards(
+            scroll=str(item["scroll"]),
+            role=role,
+            surface_volume_uri=str(item.get("volume_uri", "")),
+            extra_texts=[str(item.get("source_id", "")), str(item.get("mesh", ""))],
+            excluded_patches=excluded_patches,
+        )
+
+    return validate_hardneg_split_disjointness(entries, excluded_patches=excluded_patches)
+
+
+def load_multi_pack_blind_hard_negatives(
+    blind_pairs: Sequence[tuple[Path, Path]],
+    *,
+    base_entries: Sequence[dict[str, Any]] = (),
+    val_meshes: frozenset[str] = frozenset(),
+    val_frac: float = 0.25,
+    excluded_scrolls: frozenset[str] = frozenset(),
+    excluded_patches: Sequence[str] = (),
+    max_allowed_vote: int = 1,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Ingest and combine multiple Fast Blind Triage packs into one mesh-disjoint hard-neg manifest."""
+    combined: list[dict[str, Any]] = [copy.deepcopy(item) for item in base_entries]
+    seen_sids: set[str] = {str(item["source_id"]) for item in combined}
+    pack_audits: list[dict[str, Any]] = []
+
+    for kp, vp in blind_pairs:
+        pack_audit: dict[str, Any] = {}
+        mined = load_blind_rejected_hard_negatives(
+            kp,
+            vp,
+            max_allowed_vote=max_allowed_vote,
+            val_meshes=val_meshes,
+            excluded_scrolls=excluded_scrolls,
+            excluded_patches=excluded_patches,
+            audit_out=pack_audit,
+        )
+        added = 0
+        for item in mined:
+            sid = str(item["source_id"])
+            if sid not in seen_sids:
+                combined.append(item)
+                seen_sids.add(sid)
+                added += 1
+        pack_audit["unique_added_count"] = added
+        pack_audits.append(pack_audit)
+
+    split_audit = assign_mesh_disjoint_hardneg_splits(
+        combined,
+        val_meshes=val_meshes,
+        val_frac=val_frac,
+        excluded_patches=excluded_patches,
+    )
+    split_audit["blind_packs_ingested"] = pack_audits
+    split_audit["excluded_patch_patterns"] = sorted(
+        {*PROTECTED_LEAD_PATCH_PATTERNS.keys(), *(p.strip() for p in excluded_patches if str(p).strip())}
+    )
+    return combined, split_audit
 
 
 # ------------------------------------------------------------------------------------------
@@ -839,6 +1163,7 @@ class HardNegWindow:
     valid: np.ndarray  # bool [H, W]
     origin_rc: tuple[int, int]  # offset of stack relative to full mesh
     sample_coords: np.ndarray  # int32 [K, 2] interior centers inside stack
+    polarity: str = "fwd"  # "fwd" or "rev" (firing polarity in blind pack)
 
 
 def _subsample_coords(mask: np.ndarray, *, max_points: int = 200_000, step: int = 4) -> np.ndarray:
@@ -1098,6 +1423,7 @@ def load_hard_negative_windows(
     hard_neg_stacks_dir: Path | None = None,
     hard_neg_meshes_dir: Path | None = None,
     excluded_scrolls: frozenset[str] = frozenset(),
+    excluded_patches: Sequence[str] = (),
 ) -> tuple[list[HardNegWindow], list[HardNegWindow]]:
     """Load and validate train/val hard-negative windows, sharing memory-mapped mesh stacks."""
     stack_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -1117,6 +1443,7 @@ def load_hard_negative_windows(
             surface_volume_uri=str(spec.get("volume_uri", "")),
             extra_texts=[str(spec.get("source_id", "")), str(spec.get("mesh", ""))],
             excluded_hardneg_scrolls=excluded_scrolls,
+            excluded_patches=excluded_patches,
         )
         mesh_name = str(spec["mesh"])
         if mesh_name not in stack_cache:
@@ -1132,10 +1459,15 @@ def load_hard_negative_windows(
         row, col = int(spec["row"]), int(spec["col"])
         win_px = int(spec.get("window_px", 2136))
         margin_px = int(spec.get("margin_px", 384))
+        polarity = str(spec.get("polarity", "fwd")).strip().lower()
+        if polarity not in {"fwd", "rev"}:
+            raise TrainingGuardError(f"hard-negative {spec.get('source_id')!r} has invalid polarity {polarity!r}")
         inner = sb.interior(valid, min(margin_px, 128))
         win_mask = np.zeros((h, w), dtype=bool)
         win_mask[max(0, row) : min(h, row + win_px), max(0, col) : min(w, col + win_px)] = True
         eligible = win_mask & inner
+        if not eligible.any():
+            eligible = win_mask & sb.interior(valid, min(margin_px, 96))
         if not eligible.any():
             eligible = win_mask & valid
         item = HardNegWindow(
@@ -1152,11 +1484,20 @@ def load_hard_negative_windows(
             valid=valid,
             origin_rc=(0, 0),
             sample_coords=_subsample_coords(eligible, max_points=100_000, step=8),
+            polarity=polarity,
         )
         if split == "val":
             val_windows.append(item)
         else:
             train_windows.append(item)
+
+    # Final mesh-disjointness assertion across loaded train/val windows
+    tr_meshes = {w.mesh for w in train_windows}
+    va_meshes = {w.mesh for w in val_windows}
+    if not tr_meshes.isdisjoint(va_meshes):
+        raise TrainingGuardError(
+            f"Loaded hard-negative train/val windows share mesh(es): {sorted(tr_meshes & va_meshes)}"
+        )
     return train_windows, val_windows
 
 
@@ -1261,6 +1602,89 @@ def _extract_centered_crop(
     return out_stack, out_2d
 
 
+def parse_scroll_sample_weights(
+    spec: str = "",
+    *,
+    pherc0009b_weight: float | None = None,
+) -> dict[str, float]:
+    """Parse ``--scroll-sample-weights`` (``SCROLL=WEIGHT,...``) and optional ``--pherc0009b-weight``.
+
+    Returns canonical scroll-name -> non-negative weight mapping. Raises ``TrainingGuardError`` on
+    malformed entries, negative/non-finite weights, or conflicting ``PHerc0009B`` overrides.
+    """
+    weights: dict[str, float] = {}
+    keys_seen: dict[str, str] = {}
+    for raw_part in str(spec or "").split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise TrainingGuardError(
+                f"malformed --scroll-sample-weights entry {part!r}; expected SCROLL=WEIGHT (e.g. PHerc0009B=0.25)"
+            )
+        raw_scroll, raw_val = part.split("=", 1)
+        scroll = raw_scroll.strip()
+        skey = sb.scroll_key(scroll)
+        if skey is None:
+            raise TrainingGuardError(f"cannot parse scroll name {scroll!r} in --scroll-sample-weights")
+        try:
+            val = float(raw_val.strip())
+        except ValueError as exc:
+            raise TrainingGuardError(f"non-numeric weight {raw_val!r} for {scroll!r}") from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise TrainingGuardError(f"weight for {scroll!r} must be finite and >= 0 (got {val!r})")
+        if skey in keys_seen:
+            raise TrainingGuardError(f"duplicate scroll {scroll!r} in --scroll-sample-weights")
+        keys_seen[skey] = scroll
+        weights[scroll] = val
+
+    if pherc0009b_weight is not None:
+        w09 = float(pherc0009b_weight)
+        if not math.isfinite(w09) or w09 < 0.0:
+            raise TrainingGuardError(f"--pherc0009b-weight must be finite and >= 0 (got {pherc0009b_weight!r})")
+        k09 = sb.scroll_key("PHerc0009B")
+        assert k09 is not None
+        if k09 in keys_seen:
+            existing_name = keys_seen[k09]
+            if not math.isclose(weights[existing_name], w09, rel_tol=1e-9, abs_tol=1e-12):
+                raise TrainingGuardError(
+                    f"conflicting PHerc0009B weights: --scroll-sample-weights sets {weights[existing_name]} "
+                    f"while --pherc0009b-weight sets {w09}"
+                )
+        else:
+            weights["PHerc0009B"] = w09
+    return weights
+
+
+def resolve_scroll_sample_probs(
+    scroll_names: Sequence[str],
+    scroll_weights: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Resolve normalized sampling probabilities over ``scroll_names`` from optional per-scroll weights."""
+    if not scroll_names:
+        raise TrainingGuardError("cannot resolve scroll sampling probabilities over empty scroll list")
+    weights_by_key: dict[str, float] = {}
+    for name, val in (scroll_weights or {}).items():
+        skey = sb.scroll_key(name)
+        if skey is None:
+            raise TrainingGuardError(f"cannot parse scroll name {name!r} in scroll_weights")
+        fval = float(val)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise TrainingGuardError(f"invalid weight {val!r} for {name!r}")
+        weights_by_key[skey] = fval
+
+    raw = []
+    for scroll in scroll_names:
+        skey = sb.scroll_key(scroll)
+        raw.append(weights_by_key.get(skey, 1.0) if skey is not None else 1.0)
+    total = float(sum(raw))
+    if total <= 0.0 or not math.isfinite(total):
+        raise TrainingGuardError(
+            f"scroll sampling weights sum to {total} across {list(scroll_names)}; at least one scroll must have weight > 0"
+        )
+    return {scroll: float(w) / total for scroll, w in zip(scroll_names, raw, strict=True)}
+
+
 def sample_labeled_batch(
     volumes: Sequence[LabeledVolume],
     batch_size: int,
@@ -1268,17 +1692,24 @@ def sample_labeled_batch(
     aug_cfg: AugConfig,
     rng: np.random.Generator,
     ink_center_prob: float = 0.70,
+    scroll_weights: dict[str, float] | None = None,
+    scroll_draw_counts: dict[str, int] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Sample a scroll-balanced batch of augmented labeled training tiles."""
+    """Sample a scroll-weighted (default scroll-balanced) batch of augmented labeled training tiles."""
     by_scroll: dict[str, list[LabeledVolume]] = {}
     for vol in volumes:
         by_scroll.setdefault(vol.scroll, []).append(vol)
     scroll_names = sorted(by_scroll)
+    prob_map = resolve_scroll_sample_probs(scroll_names, scroll_weights)
+    probs = np.asarray([prob_map[s] for s in scroll_names], dtype=np.float64)
+    probs = probs / probs.sum()
     oversize = math.ceil(aug_cfg.patch_size * 1.40)
 
     xs, inks, sups, valids = [], [], [], []
     for _ in range(int(batch_size)):
-        scroll = scroll_names[int(rng.integers(0, len(scroll_names)))]
+        scroll = scroll_names[int(rng.choice(len(scroll_names), p=probs))]
+        if scroll_draw_counts is not None:
+            scroll_draw_counts[scroll] = scroll_draw_counts.get(scroll, 0) + 1
         vol = by_scroll[scroll][int(rng.integers(0, len(by_scroll[scroll])))]
         use_ink = (rng.random() < ink_center_prob) and vol.ink_coords.shape[0] > 0
         pool = vol.ink_coords if use_ink else vol.blank_coords
@@ -1312,8 +1743,15 @@ def sample_hardneg_batch(
     *,
     aug_cfg: AugConfig,
     rng: np.random.Generator,
+    scroll_draw_counts: dict[str, int] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Sample a scroll-balanced batch of augmented hard-negative blank tiles."""
+    """Sample a scroll-balanced batch of augmented hard-negative blank tiles.
+
+    For windows whose blind-rejected false positive occurred on the reversed z-orientation
+    (``polarity == "rev"``), the extracted slab is flipped along z so the firing orientation
+    receives the primary OHEM hard-negative loss while the opposite orientation still receives
+    reversed-depth suppression.
+    """
     by_scroll: dict[str, list[HardNegWindow]] = {}
     for win in windows:
         by_scroll.setdefault(win.scroll, []).append(win)
@@ -1323,6 +1761,8 @@ def sample_hardneg_batch(
     xs, valids = [], []
     for _ in range(int(batch_size)):
         scroll = scroll_names[int(rng.integers(0, len(scroll_names)))]
+        if scroll_draw_counts is not None:
+            scroll_draw_counts[scroll] = scroll_draw_counts.get(scroll, 0) + 1
         win = by_scroll[scroll][int(rng.integers(0, len(by_scroll[scroll])))]
         if win.sample_coords.shape[0] > 0:
             center = win.sample_coords[int(rng.integers(0, win.sample_coords.shape[0]))]
@@ -1334,6 +1774,8 @@ def sample_hardneg_batch(
         slab, [_ink_c, _sup_c, val_c] = _extract_centered_crop(
             win.stack, [zeros, zeros, win.valid], (cr, cc), oversize
         )
+        if win.polarity == "rev":
+            slab = np.ascontiguousarray(slab[::-1])
         x_p, _ink_p, _sup_p, val_p = augment_training_sample(
             slab, _ink_c, _sup_c, val_c, src_pixel_um=win.pixel_size_um, cfg=aug_cfg, rng=rng
         )
@@ -1721,8 +2163,9 @@ def evaluate_reader_on_suite(
     hn_rates_50 = []
     hn_g2_passes = 0
     for win in val_hardneg:
+        win_stack = win.stack[::-1] if win.polarity == "rev" else win.stack
         row_metrics = sb.evaluate_hard_negative_window(
-            win.stack,
+            win_stack,
             win.valid,
             det,
             row=win.row,
@@ -1731,7 +2174,7 @@ def evaluate_reader_on_suite(
             margin_px=win.margin_px,
             scroll=win.scroll,
         )
-        hn_rows[win.source_id] = {"scroll": win.scroll, "mesh": win.mesh, **row_metrics}
+        hn_rows[win.source_id] = {"scroll": win.scroll, "mesh": win.mesh, "polarity": win.polarity, **row_metrics}
         if row_metrics.get("positive_rate@0.50") is not None:
             hn_rates_50.append(float(row_metrics["positive_rate@0.50"]))
         if row_metrics.get("gate2_style_pass"):
@@ -1813,6 +2256,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hard-neg-meshes-tar", type=Path, default=None, help="tar.gz bundle of tifxyz meshes + umbilicus JSONs (for Colab)")
     p.add_argument("--exclude-hardneg-scrolls", default="", help="comma-separated scrolls to exclude from hard-neg training")
     p.add_argument(
+        "--exclude-patch",
+        action="append",
+        default=[],
+        help="patch/mesh substring(s) to exclude from hard-negative mining (repeatable; PHerc0813_ct17 & PHerc0826_ct17 always protected)",
+    )
+    p.add_argument(
+        "--hard-neg-val-meshes",
+        default="",
+        help="comma-separated explicit mesh names to hold out for mesh-disjoint hard-negative validation",
+    )
+    p.add_argument(
+        "--hard-neg-val-frac",
+        type=float,
+        default=0.25,
+        help="fraction of meshes per multi-mesh scroll held out for hard-negative validation when auto-splitting (default: 0.25)",
+    )
+    p.add_argument(
+        "--pherc0009b-weight",
+        type=float,
+        default=None,
+        help="relative sampling weight for PHerc0009B vs native PHerc0139 (e.g. 0.25 -> 20%% PHerc0009B / 80%% PHerc0139)",
+    )
+    p.add_argument(
+        "--scroll-sample-weights",
+        default="",
+        help="comma-separated SCROLL=WEIGHT pairs for labeled batch sampling (e.g. PHerc0139=1.0,PHerc0009B=0.25)",
+    )
+    p.add_argument(
         "--native-labels-only",
         action="store_true",
         help="restrict positive training segments to native-resolution labels only (excludes transferred 2.4um-mapped labels from train)",
@@ -1869,6 +2340,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--smoke-test", action="store_true", help="fast 3-step end-to-end verification (real fwd/bwd/update/export/receipt)")
     p.add_argument("--synthetic-smoke", action="store_true", help="use deterministic synthetic stacks (offline CPU smoke/unit test)")
     return p.parse_args(argv)
+
+
+def detect_native_bf16_support(use_cuda: bool, cuda_module: Any | None = None) -> bool:
+    """Return True iff CUDA is enabled and hardware supports native (non-emulated) bf16.
+
+    PyTorch >= 2.3 defaults ``torch.cuda.is_bf16_supported()`` to ``including_emulation=True``,
+    which returns True on pre-Ampere GPUs such as Tesla T4 (``sm_75``). Explicitly pass
+    ``including_emulation=False`` with a safe ``TypeError`` fallback for older PyTorch builds.
+    """
+    if not use_cuda:
+        return False
+    if cuda_module is None:
+        import torch
+
+        cuda_module = torch.cuda
+    fn = getattr(cuda_module, "is_bf16_supported", None)
+    if fn is None:
+        return False
+    try:
+        return bool(fn(including_emulation=False))
+    except TypeError:
+        return bool(fn())
 
 
 def resolve_amp_runtime(
@@ -2034,7 +2527,18 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     # 2. Assemble and guard datasets
     excluded_hn_scrolls = frozenset(s.strip() for s in str(args.exclude_hardneg_scrolls).split(",") if s.strip())
+    excluded_patches = tuple(p.strip() for p in (getattr(args, "exclude_patch", None) or []) if str(p).strip())
+    explicit_hn_val_meshes = frozenset(
+        m.strip() for m in str(getattr(args, "hard_neg_val_meshes", "") or "").split(",") if m.strip()
+    )
+    hn_val_frac = float(getattr(args, "hard_neg_val_frac", 0.25))
+    scroll_sample_weights = parse_scroll_sample_weights(
+        str(getattr(args, "scroll_sample_weights", "") or ""),
+        pherc0009b_weight=getattr(args, "pherc0009b_weight", None),
+    )
+
     extracted_tar_dir: Path | None = None
+    hard_neg_split_audit: dict[str, Any] = {}
     if args.synthetic_smoke:
         smoke_hw = max(128, patch_size * 2)
         tr_labeled, va_labeled, tr_hardneg, va_hardneg = build_synthetic_smoke_data(seed=args.seed, hw=smoke_hw)
@@ -2050,30 +2554,95 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         for v in va_labeled:
             validate_source_guards(scroll=v.scroll, role="positive_val")
         for w in tr_hardneg:
-            validate_source_guards(scroll=w.scroll, role="hard_neg_train", excluded_hardneg_scrolls=excluded_hn_scrolls)
+            validate_source_guards(
+                scroll=w.scroll,
+                role="hard_neg_train",
+                extra_texts=[w.source_id, w.mesh],
+                excluded_hardneg_scrolls=excluded_hn_scrolls,
+                excluded_patches=excluded_patches,
+            )
         for w in va_hardneg:
-            validate_source_guards(scroll=w.scroll, role="hard_neg_val")
+            validate_source_guards(
+                scroll=w.scroll,
+                role="hard_neg_val",
+                extra_texts=[w.source_id, w.mesh],
+                excluded_patches=excluded_patches,
+            )
+        hard_neg_split_audit = validate_hardneg_split_disjointness(
+            hardneg_specs_manifest, excluded_patches=excluded_patches
+        )
+        hard_neg_split_audit["blind_packs_ingested"] = []
+        hard_neg_split_audit["excluded_patch_patterns"] = sorted(
+            {*PROTECTED_LEAD_PATCH_PATTERNS.keys(), *excluded_patches}
+        )
     else:
+        hard_neg_meshes_dir = args.hard_neg_meshes_dir
+        if args.hard_neg_meshes_tar is not None:
+            tar_path = Path(args.hard_neg_meshes_tar).resolve()
+            if not tar_path.is_file():
+                raise FileNotFoundError(f"--hard-neg-meshes-tar not found: {tar_path}")
+            extract_dir = cache_dir / "hardneg_meshes_tar"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tar_path, "r:*") as tf:
+                tf.extractall(extract_dir, filter="data")
+            hard_neg_meshes_dir = extract_dir
+            extracted_tar_dir = extract_dir
+
         labeled_specs_manifest = (
             json.loads(Path(args.train_manifest).read_text(encoding="utf-8"))
             if args.train_manifest is not None
             else copy.deepcopy(DEFAULT_OPEN_LABELED_SEGMENTS)
         )
-        hardneg_specs_manifest = (
-            json.loads(Path(args.hard_neg_manifest).read_text(encoding="utf-8"))
-            if args.hard_neg_manifest is not None
-            else copy.deepcopy(DEFAULT_WAVE1_HARD_NEGATIVES)
-        )
+
         if args.blind_key or args.blind_verdict:
             if len(args.blind_key) != len(args.blind_verdict):
                 raise TrainingGuardError("--blind-key and --blind-verdict must be passed in matching pairs")
-            existing_sids = {str(item["source_id"]) for item in hardneg_specs_manifest}
-            for kp, vp in zip(args.blind_key, args.blind_verdict, strict=True):
-                mined = load_blind_rejected_hard_negatives(kp, vp, excluded_scrolls=excluded_hn_scrolls)
-                for item in mined:
-                    if item["source_id"] not in existing_sids:
-                        hardneg_specs_manifest.append(item)
-                        existing_sids.add(item["source_id"])
+
+            def _resolve_blind_path(raw_p: Path) -> Path:
+                if raw_p.is_file():
+                    return raw_p
+                if hard_neg_meshes_dir is not None and (Path(hard_neg_meshes_dir) / raw_p).is_file():
+                    return Path(hard_neg_meshes_dir) / raw_p
+                return raw_p
+
+            blind_pairs = [
+                (_resolve_blind_path(kp), _resolve_blind_path(vp))
+                for kp, vp in zip(args.blind_key, args.blind_verdict, strict=True)
+            ]
+            base_hn = (
+                json.loads(Path(args.hard_neg_manifest).read_text(encoding="utf-8"))
+                if args.hard_neg_manifest is not None
+                else []
+            )
+            hardneg_specs_manifest, hard_neg_split_audit = load_multi_pack_blind_hard_negatives(
+                blind_pairs,
+                base_entries=base_hn,
+                val_meshes=explicit_hn_val_meshes,
+                val_frac=hn_val_frac,
+                excluded_scrolls=excluded_hn_scrolls,
+                excluded_patches=excluded_patches,
+            )
+        else:
+            hardneg_specs_manifest = (
+                json.loads(Path(args.hard_neg_manifest).read_text(encoding="utf-8"))
+                if args.hard_neg_manifest is not None
+                else copy.deepcopy(DEFAULT_WAVE1_HARD_NEGATIVES)
+            )
+            if explicit_hn_val_meshes:
+                hard_neg_split_audit = assign_mesh_disjoint_hardneg_splits(
+                    hardneg_specs_manifest,
+                    val_meshes=explicit_hn_val_meshes,
+                    val_frac=hn_val_frac,
+                    excluded_patches=excluded_patches,
+                )
+            else:
+                hard_neg_split_audit = validate_hardneg_split_disjointness(
+                    hardneg_specs_manifest, excluded_patches=excluded_patches
+                )
+            hard_neg_split_audit["blind_packs_ingested"] = []
+            hard_neg_split_audit["excluded_patch_patterns"] = sorted(
+                {*PROTECTED_LEAD_PATCH_PATTERNS.keys(), *excluded_patches}
+            )
 
         tr_labeled, va_labeled = [], []
         for spec in labeled_specs_manifest:
@@ -2094,17 +2663,6 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 tr_labeled.append(t_vol)
             if v_vol is not None:
                 va_labeled.append(v_vol)
-        hard_neg_meshes_dir = args.hard_neg_meshes_dir
-        if args.hard_neg_meshes_tar is not None:
-            tar_path = Path(args.hard_neg_meshes_tar).resolve()
-            if not tar_path.is_file():
-                raise FileNotFoundError(f"--hard-neg-meshes-tar not found: {tar_path}")
-            extract_dir = cache_dir / "hardneg_meshes_tar"
-            extract_dir.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(tar_path, "r:*") as tf:
-                tf.extractall(extract_dir, filter="data")
-            hard_neg_meshes_dir = extract_dir
-            extracted_tar_dir = extract_dir
 
         tr_hardneg, va_hardneg = load_hard_negative_windows(
             hardneg_specs_manifest,
@@ -2113,10 +2671,14 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             hard_neg_stacks_dir=args.hard_neg_stacks_dir,
             hard_neg_meshes_dir=hard_neg_meshes_dir,
             excluded_scrolls=excluded_hn_scrolls,
+            excluded_patches=excluded_patches,
         )
 
     if not tr_labeled:
         raise TrainingGuardError("no labeled training segments resolved")
+
+    labeled_train_scrolls = sorted({v.scroll for v in tr_labeled})
+    labeled_scroll_sampling_probs = resolve_scroll_sample_probs(labeled_train_scrolls, scroll_sample_weights)
 
     reg_by_id = {str(spec["id"]): str(spec.get("label_registration", "unknown")) for spec in labeled_specs_manifest if "id" in spec}
     dataset_manifest = {
@@ -2141,14 +2703,32 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             for v in va_labeled
         ],
         "hard_neg_train_windows": [
-            {"source_id": w.source_id, "scroll": w.scroll, "mesh": w.mesh, "row": w.row, "col": w.col, "window_px": w.window_px}
+            {
+                "source_id": w.source_id,
+                "scroll": w.scroll,
+                "mesh": w.mesh,
+                "row": w.row,
+                "col": w.col,
+                "window_px": w.window_px,
+                "polarity": w.polarity,
+            }
             for w in tr_hardneg
         ],
         "hard_neg_val_windows": [
-            {"source_id": w.source_id, "scroll": w.scroll, "mesh": w.mesh, "row": w.row, "col": w.col, "window_px": w.window_px}
+            {
+                "source_id": w.source_id,
+                "scroll": w.scroll,
+                "mesh": w.mesh,
+                "row": w.row,
+                "col": w.col,
+                "window_px": w.window_px,
+                "polarity": w.polarity,
+            }
             for w in va_hardneg
         ],
+        "hard_neg_split_audit": hard_neg_split_audit,
         "excluded_hardneg_scrolls": sorted(excluded_hn_scrolls),
+        "excluded_patches": list(excluded_patches),
     }
     dataset_manifest_sha256 = _canonical_sha256(dataset_manifest)
 
@@ -2165,7 +2745,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             nesterov=True,
         )
 
-    bf16_ok = bool(use_cuda and torch.cuda.is_bf16_supported())
+    bf16_ok = detect_native_bf16_support(use_cuda)
     amp_enabled, resolved_amp, use_grad_scaler = resolve_amp_runtime(
         args.amp, use_cuda=use_cuda, bf16_supported=bf16_ok
     )
@@ -2203,6 +2783,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     rng = np.random.default_rng(int(args.seed))
     history: list[dict[str, Any]] = []
     periodic_evals: list[dict[str, Any]] = []
+    periodic_checkpoints: list[dict[str, Any]] = []
+    labeled_scroll_draw_counts: dict[str, int] = {}
+    hardneg_scroll_draw_counts: dict[str, int] = {}
     amp_overflow_skips = 0
     consecutive_overflows = 0
     max_consecutive_overflows_seen = 0
@@ -2216,14 +2799,27 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
         step_parts: dict[str, float] = {}
         for _micro in range(grad_accum):
-            sup_batch = sample_labeled_batch(tr_labeled, batch_size, aug_cfg=aug_cfg, rng=rng)
+            sup_batch = sample_labeled_batch(
+                tr_labeled,
+                batch_size,
+                aug_cfg=aug_cfg,
+                rng=rng,
+                scroll_weights=scroll_sample_weights,
+                scroll_draw_counts=labeled_scroll_draw_counts,
+            )
             x_sup = torch.from_numpy(sup_batch["image"]).to(device, non_blocking=use_cuda)
             y_ink = torch.from_numpy(sup_batch["ink"]).to(device, non_blocking=use_cuda)
             y_sup = torch.from_numpy(sup_batch["supervision"]).to(device, non_blocking=use_cuda)
 
             use_hn = bool(tr_hardneg) and hn_batch_size > 0 and loss_cfg.hard_neg_weight > 0.0
             if use_hn:
-                hn_batch = sample_hardneg_batch(tr_hardneg, hn_batch_size, aug_cfg=aug_cfg, rng=rng)
+                hn_batch = sample_hardneg_batch(
+                    tr_hardneg,
+                    hn_batch_size,
+                    aug_cfg=aug_cfg,
+                    rng=rng,
+                    scroll_draw_counts=hardneg_scroll_draw_counts,
+                )
                 x_hn = torch.from_numpy(hn_batch["image"]).to(device, non_blocking=use_cuda)
                 m_hn = torch.from_numpy(hn_batch["valid"]).to(device, non_blocking=use_cuda)
             else:
@@ -2301,7 +2897,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 flush=True,
             )
 
-        if eval_every > 0 and (step + 1) % eval_every == 0 and (step + 1) < steps and not args.skip_post_eval:
+        if eval_every > 0 and (step + 1) % eval_every == 0 and (step + 1) < steps:
             ckpt_step_path = run_dir / f"checkpoint_step{step + 1}.pth"
             step_export = export_villa_compatible_checkpoint(
                 model,
@@ -2317,38 +2913,51 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 ema_state=ema_state,
                 verify_reload=False,
             )
-            model.eval()
-            periodic_reader = {
-                "model": model,
-                "patch": patch_size if args.synthetic_smoke else int(loaded_init["patch"]),
-                "depth": int(loaded_init["depth"]),
-            }
-            pe = evaluate_reader_on_suite(
-                f"step_{step + 1}",
-                periodic_reader,
-                device=device_str,
-                val_labeled=va_labeled,
-                val_hardneg=va_hardneg,
-                pherc0846b_stack_path=None,
-                pherc0846b_claim_boxes_path=None,
-                batch_size=8 if use_cuda else 4,
-            )
-            model.train()
-            periodic_evals.append(
+            periodic_checkpoints.append(
                 {
                     "step": step + 1,
-                    "checkpoint_path": str(ckpt_step_path),
-                    "checkpoint_sha256": step_export["sha256"],
-                    "labeled_val_macro_auc": pe.get("labeled_val_macro_auc"),
-                    "hard_neg_val": pe.get("hard_neg_val"),
+                    "filename": ckpt_step_path.name,
+                    "path": str(ckpt_step_path),
+                    "sha256": step_export["sha256"],
+                    "size_bytes": step_export["size_bytes"],
+                    "has_ema_model": ema_state is not None,
                 }
             )
-            print(
-                f"[eval] step {step + 1}/{steps} macro_auc={pe.get('labeled_val_macro_auc')} "
-                f"hn_rate@0.50={pe.get('hard_neg_val', {}).get('mean_positive_rate@0.50')} "
-                f"hn_g2_fp={pe.get('hard_neg_val', {}).get('gate2_style_false_passes')} ckpt={ckpt_step_path.name}",
-                flush=True,
-            )
+            if not args.skip_post_eval:
+                model.eval()
+                periodic_reader = {
+                    "model": model,
+                    "patch": patch_size if args.synthetic_smoke else int(loaded_init["patch"]),
+                    "depth": int(loaded_init["depth"]),
+                }
+                pe = evaluate_reader_on_suite(
+                    f"step_{step + 1}",
+                    periodic_reader,
+                    device=device_str,
+                    val_labeled=va_labeled,
+                    val_hardneg=va_hardneg,
+                    pherc0846b_stack_path=None,
+                    pherc0846b_claim_boxes_path=None,
+                    batch_size=8 if use_cuda else 4,
+                )
+                model.train()
+                periodic_evals.append(
+                    {
+                        "step": step + 1,
+                        "eval_container": "model",
+                        "has_ema_model": ema_state is not None,
+                        "checkpoint_path": str(ckpt_step_path),
+                        "checkpoint_sha256": step_export["sha256"],
+                        "labeled_val_macro_auc": pe.get("labeled_val_macro_auc"),
+                        "hard_neg_val": pe.get("hard_neg_val"),
+                    }
+                )
+                print(
+                    f"[eval] step {step + 1}/{steps} macro_auc={pe.get('labeled_val_macro_auc')} "
+                    f"hn_rate@0.50={pe.get('hard_neg_val', {}).get('mean_positive_rate@0.50')} "
+                    f"hn_g2_fp={pe.get('hard_neg_val', {}).get('gate2_style_false_passes')} ckpt={ckpt_step_path.name}",
+                    flush=True,
+                )
 
     # 4. Mathematical weight-update proof (anti-silent-freeze check)
     weight_proof = compute_weight_update_proof(model, initial_cpu_state)
@@ -2379,10 +2988,14 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "grad_clip": float(args.grad_clip),
         "requested_mixed_precision": str(args.amp),
         "mixed_precision": resolved_amp,
+        "native_bf16_supported": bool(bf16_ok),
         "use_grad_scaler": bool(use_grad_scaler),
         "ema_decay": ema_decay,
         "seed": int(args.seed),
         "freeze_prefixes": list(freeze_prefixes),
+        "pherc0009b_weight": getattr(args, "pherc0009b_weight", None),
+        "scroll_sample_weights": scroll_sample_weights,
+        "labeled_scroll_sampling_probs": {k: round(v, 6) for k, v in sorted(labeled_scroll_sampling_probs.items())},
         "loss": asdict(loss_cfg),
         "augmentation": asdict(aug_cfg),
     }
@@ -2403,6 +3016,21 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         ema_state=ema_state,
         verify_reload=True,
     )
+    if eval_every > 0 and steps % eval_every == 0:
+        final_step_path = run_dir / f"checkpoint_step{steps}.pth"
+        tmp_step = final_step_path.with_suffix(".pth.tmp")
+        shutil.copy2(export_path, tmp_step)
+        tmp_step.replace(final_step_path)
+        periodic_checkpoints.append(
+            {
+                "step": steps,
+                "filename": final_step_path.name,
+                "path": str(final_step_path),
+                "sha256": export_report["sha256"],
+                "size_bytes": export_report["size_bytes"],
+                "has_ema_model": ema_state is not None,
+            }
+        )
 
     # 6. Post-train cross-scroll evaluation (raw un-censored metrics)
     eval_comparison: dict[str, Any] = {}
@@ -2481,6 +3109,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "init_checkpoint_path": loaded_init["checkpoint_path"],
             "init_checkpoint_sha256": loaded_init["sha256"],
             "exported_checkpoint": export_report,
+            "periodic_checkpoints": periodic_checkpoints,
             "parameters": param_audit,
             "weight_update_proof": weight_proof,
         },
@@ -2491,6 +3120,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "refused_training_scrolls": sorted(FORBIDDEN_TRAINING_SCROLLS),
                 "refused_positive_anchor_scrolls": sorted(PROTECTED_ANCHOR_SCROLLS),
                 "refused_rescan_volumes": sorted(FORBIDDEN_RESCAN_VOLUMES),
+                "protected_lead_patch_patterns": sorted(PROTECTED_LEAD_PATCH_PATTERNS),
+                "excluded_patch_patterns": list(excluded_patches),
                 "first_letters_positive_overlap_blocked": True,
                 "guards_passed": True,
             },
@@ -2499,6 +3130,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "training_stats": {
             "amp_overflow_skips": amp_overflow_skips,
             "max_consecutive_amp_overflows": max_consecutive_overflows_seen,
+            "labeled_samples_by_scroll": dict(sorted(labeled_scroll_draw_counts.items())),
+            "hard_neg_samples_by_scroll": dict(sorted(hardneg_scroll_draw_counts.items())),
         },
         "training_history": history,
         "periodic_evals": periodic_evals,
@@ -2509,6 +3142,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     sha_sums = {
         "final_model.pth": export_report["sha256"],
+        **{pc["filename"]: pc["sha256"] for pc in periodic_checkpoints},
         "training_receipt.json": _sha256_file(receipt_path),
     }
     if (run_dir / "eval_comparison.json").is_file():

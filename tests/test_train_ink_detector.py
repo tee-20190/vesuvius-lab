@@ -498,3 +498,392 @@ def test_l2sp_active_scale_and_periodic_eval_and_split_registration(
     assert trainer._label_registration_for("PHerc0009B-20250919125754:val", reg_by_id) == "transferred"
     assert trainer._label_registration_for("PHerc0139-w035", reg_by_id) == "native"
     assert trainer._label_registration_for("PHerc0139-synth-train", reg_by_id) == "synthetic"
+
+
+# ------------------------------------------------------------------------------------------
+# Track A v2: T4 including_emulation=False, multi-pack 35-window ingestion, protected leads,
+# PHerc0009B down-weighting, and periodic checkpoint preservation
+# ------------------------------------------------------------------------------------------
+
+
+def test_detect_native_bf16_support_checks_including_emulation_false_with_fallback(trainer) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class _T4Cuda:
+        def is_bf16_supported(self, *, including_emulation: bool = True) -> bool:
+            calls.append({"device": "t4", "including_emulation": including_emulation})
+            # PyTorch 2.14.1 on T4: True with emulation, False without emulation
+            return bool(including_emulation)
+
+    class _L4Cuda:
+        def is_bf16_supported(self, *, including_emulation: bool = True) -> bool:
+            calls.append({"device": "l4", "including_emulation": including_emulation})
+            return True
+
+    class _LegacyCuda:
+        def is_bf16_supported(self) -> bool:
+            calls.append({"device": "legacy", "including_emulation": None})
+            return True
+
+    # CPU never queries CUDA
+    assert trainer.detect_native_bf16_support(False, cuda_module=_L4Cuda()) is False
+    assert calls == []
+
+    # T4: including_emulation=False returns False -> clean FP16 + GradScaler fallback
+    t4_ok = trainer.detect_native_bf16_support(True, cuda_module=_T4Cuda())
+    assert t4_ok is False
+    assert calls[-1] == {"device": "t4", "including_emulation": False}
+    assert trainer.resolve_amp_runtime("bf16", use_cuda=True, bf16_supported=t4_ok) == (True, "fp16", True)
+
+    # L4/A100: native bf16 supported -> bf16 without GradScaler
+    l4_ok = trainer.detect_native_bf16_support(True, cuda_module=_L4Cuda())
+    assert l4_ok is True
+    assert calls[-1] == {"device": "l4", "including_emulation": False}
+    assert trainer.resolve_amp_runtime("bf16", use_cuda=True, bf16_supported=l4_ok) == (True, "bf16", False)
+
+    # Older PyTorch without including_emulation kwarg -> TypeError fallback works cleanly
+    leg_ok = trainer.detect_native_bf16_support(True, cuda_module=_LegacyCuda())
+    assert leg_ok is True
+    assert calls[-1] == {"device": "legacy", "including_emulation": None}
+
+
+def _write_mock_blind_pack(
+    directory: Path,
+    pack_id: str,
+    candidates: list[dict[str, Any]],
+) -> tuple[Path, Path]:
+    panels: dict[str, Any] = {}
+    cand_verdicts: dict[str, Any] = {}
+    for idx, c in enumerate(candidates, start=1):
+        sid = c["source_id"]
+        panels[f"p{idx:02d}"] = {
+            "source_id": sid,
+            "category": "candidate_forward",
+            "scroll": c["scroll"],
+            "mesh": c["mesh"],
+            "row": c.get("row", 0),
+            "col": c.get("col", 0),
+            "window_px": 2136,
+            "note": c.get("note", ""),
+        }
+        scores = c["scores"]
+        families = ["claude", "codex"][: len(scores)]
+        f_ge2 = [fam for fam, sc in zip(families, scores, strict=True) if sc >= 2]
+        f_eq3 = [fam for fam, sc in zip(families, scores, strict=True) if sc == 3]
+        cand_verdicts[sid] = {
+            "votes": [
+                {"reader_slot": f"reader_{i}", "model_family": fam, "score": sc}
+                for i, (fam, sc) in enumerate(zip(families, scores, strict=True))
+            ],
+            "mean_score": float(sum(scores)) / max(len(scores), 1),
+            "families_ge2": c.get("families_ge2", f_ge2),
+            "families_eq3": f_eq3,
+            "decision": c.get("decision", "REJECT_EXPLORATORY"),
+        }
+    key_doc = {"pack_id": pack_id, "readers": {"reader_a": {"panels": panels}}}
+    verdict_doc = {
+        "pack_id": pack_id,
+        "readers": [
+            {"reader_slot": "reader_a", "model_family": "claude", "calibrated": True},
+            {"reader_slot": "reader_b", "model_family": "codex", "calibrated": True},
+        ],
+        "calibrated_reader_count": 2,
+        "calibrated_families": ["claude", "codex"],
+        "candidates": cand_verdicts,
+    }
+    kp = directory / f"{pack_id}_key.json"
+    vp = directory / f"{pack_id}_verdict.json"
+    kp.write_text(json.dumps(key_doc), encoding="utf-8")
+    vp.write_text(json.dumps(verdict_doc), encoding="utf-8")
+    return kp, vp
+
+
+def test_multipack_wave146_ingestion_35_windows_disjoint_split_and_ct17_protection(
+    trainer, tmp_path: Path
+) -> None:
+    # Wave-1: 12 windows (9 PHerc1203 across 3 meshes + 3 PHerc0813 across 2 meshes)
+    w1_cands = [
+        {"source_id": f"20250925165041633_w{i}", "scroll": "PHerc1203", "mesh": "auto_grown_20250925165041633", "scores": [0, 0]}
+        for i in range(3)
+    ] + [
+        {"source_id": f"20251005231446965_w{i}", "scroll": "PHerc1203", "mesh": "auto_grown_20251005231446965", "scores": [1, 1]}
+        for i in range(3)
+    ] + [
+        {"source_id": f"20251005230830031_w{i}", "scroll": "PHerc1203", "mesh": "auto_grown_20251005230830031", "scores": [0, 1]}
+        for i in range(3)
+    ] + [
+        {"source_id": f"PHerc0813_z11800_f70_w{i}", "scroll": "PHerc0813", "mesh": "PHerc0813_z11800_f70", "scores": [1, 1]}
+        for i in range(2)
+    ] + [
+        {"source_id": "PHerc0813_z6800_f70_r512_c512", "scroll": "PHerc0813", "mesh": "PHerc0813_z6800_f70", "scores": [0, 1]}
+    ]
+
+    # Wave-4: 14 PHerc0358 windows across 6 meshes
+    w4_meshes = [
+        ("PHerc0358_ct14_z3007_f52_b23", 3),
+        ("PHerc0358_ct17_z4288_f76_b83", 3),
+        ("PHerc0358_ct19_z5567_f28_b344", 1),
+        ("PHerc0358_ct24_z9407_f76_b291", 3),
+        ("PHerc0358_ct26_z4287_f52_b60", 1),
+        ("PHerc0358_ct27_z6848_f52_b62", 3),
+    ]
+    w4_cands = [
+        {"source_id": f"{m}_w{i}", "scroll": "PHerc0358", "mesh": m, "scores": [0, 1]}
+        for m, cnt in w4_meshes
+        for i in range(cnt)
+    ]
+
+    # Wave-6: 9 unanimously rejected + 2 promoted (PHerc0813_ct17, 2+2) + 3 spotlight (PHerc0826_ct17, 1+2)
+    w6_cands = [
+        {"source_id": f"PHerc0826_ct15_z6848_f76_b180_w{i}", "scroll": "PHerc0826", "mesh": "PHerc0826_ct15_z6848_f76_b180", "scores": [1, 1]}
+        for i in range(3)
+    ] + [
+        {"source_id": f"PHerc0826_z6700_f35_w{i}", "scroll": "PHerc0826", "mesh": "PHerc0826_z6700_f35", "scores": [1, 1]}
+        for i in range(2)
+    ] + [
+        {
+            "source_id": f"PHerc0826_ct03_z4029_f28_b90_w{i}",
+            "scroll": "PHerc0826",
+            "mesh": "PHerc0826_ct03_z4029_f28_b90",
+            "scores": [1, 1],
+            "note": "Gate2 PASS [polarity=rev]",
+        }
+        for i in range(2)
+    ] + [
+        {
+            "source_id": f"PHerc0175A_ct20_z10431_f28_b169_w{i}",
+            "scroll": "PHerc0175A",
+            "mesh": "PHerc0175A_ct20_z10431_f28_b169",
+            "scores": [1, 1],
+            "note": "Gate2 PASS [polarity=rev]",
+        }
+        for i in range(2)
+    ] + [
+        # Promoted 2+2: MUST NEVER be admitted
+        {
+            "source_id": f"PHerc0813_ct17_z11455_f28_b5_w{i}",
+            "scroll": "PHerc0813",
+            "mesh": "PHerc0813_ct17_z11455_f28_b5",
+            "scores": [2, 2],
+            "decision": "PROMOTE_TO_FORMAL_CANDIDATE",
+        }
+        for i in range(2)
+    ] + [
+        # Spotlight 1+2 (single reader 2, decision REJECT_EXPLORATORY): MUST NEVER be admitted
+        {
+            "source_id": f"PHerc0826_ct17_z12607_f28_b132_w{i}",
+            "scroll": "PHerc0826",
+            "mesh": "PHerc0826_ct17_z12607_f28_b132",
+            "scores": [1, 2],
+            "decision": "REJECT_EXPLORATORY",
+        }
+        for i in range(3)
+    ]
+
+    p1 = _write_mock_blind_pack(tmp_path, "wave1", w1_cands)
+    p4 = _write_mock_blind_pack(tmp_path, "wave4", w4_cands)
+    p6 = _write_mock_blind_pack(tmp_path, "wave6", w6_cands)
+
+    entries, split_audit = trainer.load_multi_pack_blind_hard_negatives([p1, p4, p6])
+    assert len(entries) == 35
+    assert split_audit["total_windows"] == 35
+    assert split_audit["total_unique_meshes"] == 15
+    assert split_audit["mesh_disjoint"] is True
+    assert split_audit["train_mesh_count"] == 10
+    assert split_audit["val_mesh_count"] == 5
+    assert set(split_audit["train_meshes"]).isdisjoint(set(split_audit["val_meshes"]))
+    # Wave-1 val anchors stay anchored in val
+    assert "auto_grown_20251005230830031" in split_audit["val_meshes"]
+    assert "PHerc0813_z6800_f70" in split_audit["val_meshes"]
+    # Neither PHerc0813_ct17 nor PHerc0826_ct17 may EVER be admitted
+    all_sids = {e["source_id"] for e in entries}
+    all_meshes = {e["mesh"] for e in entries}
+    assert not any("PHerc0813_ct17" in s or "PHerc0826_ct17" in s for s in all_sids | all_meshes)
+    # Polarity parsing preserved for [polarity=rev] Wave-6 windows
+    by_sid = {e["source_id"]: e for e in entries}
+    assert by_sid["PHerc0175A_ct20_z10431_f28_b169_w0"]["polarity"] == "rev"
+    assert by_sid["PHerc0826_ct03_z4029_f28_b90_w0"]["polarity"] == "rev"
+    assert by_sid["PHerc0826_ct15_z6848_f76_b180_w0"]["polarity"] == "fwd"
+
+    # Explicit --exclude-patch excludes matching windows cleanly
+    entries_ex, audit_ex = trainer.load_multi_pack_blind_hard_negatives(
+        [p1, p4, p6], excluded_patches=["PHerc0358_ct19"]
+    )
+    assert len(entries_ex) == 34
+    assert not any("PHerc0358_ct19" in e["source_id"] for e in entries_ex)
+    assert "PHerc0358_ct19" in audit_ex["excluded_patch_patterns"]
+
+    # Forged 0+0 verdict attempting to sneak PHerc0813_ct17 or PHerc0826_ct17 in MUST raise TrainingGuardError
+    for bad_scroll, bad_mesh in (
+        ("PHerc0813", "PHerc0813_ct17_z11455_f28_b5"),
+        ("PHerc0826", "PHerc0826_ct17_z12607_f28_b132"),
+    ):
+        forged = _write_mock_blind_pack(
+            tmp_path,
+            f"forged_{bad_scroll}",
+            [{"source_id": f"{bad_mesh}_r0_c0", "scroll": bad_scroll, "mesh": bad_mesh, "scores": [0, 0]}],
+        )
+        with pytest.raises(trainer.TrainingGuardError, match="protected lead patch"):
+            trainer.load_blind_rejected_hard_negatives(forged[0], forged[1])
+
+    # Attempting max_allowed_vote=2 is refused outright
+    with pytest.raises(trainer.TrainingGuardError, match="max_allowed_vote"):
+        trainer.load_blind_rejected_hard_negatives(p6[0], p6[1], max_allowed_vote=2)
+
+    # Single-reader score>=2 or non-empty families_ge2 is strictly refused
+    sneaky = _write_mock_blind_pack(
+        tmp_path,
+        "sneaky_ge2",
+        [
+            {"source_id": "PHerc0826_fake_ge2", "scroll": "PHerc0826", "mesh": "m_fake", "scores": [1, 1], "families_ge2": ["codex"]},
+            {"source_id": "PHerc0826_one_vote", "scroll": "PHerc0826", "mesh": "m_one", "scores": [0]},
+        ],
+    )
+    assert trainer.load_blind_rejected_hard_negatives(sneaky[0], sneaky[1]) == []
+
+    # Non-disjoint manual hard-neg manifest is refused
+    overlapping = [
+        {"source_id": "a_tr", "scroll": "PHerc0358", "mesh": "same_mesh", "split": "train"},
+        {"source_id": "a_va", "scroll": "PHerc0358", "mesh": "same_mesh", "split": "val"},
+    ]
+    with pytest.raises(trainer.TrainingGuardError, match="NOT mesh-disjoint"):
+        trainer.validate_hardneg_split_disjointness(overlapping)
+
+
+def test_pherc0009b_downweighting_and_rev_polarity_hardneg_flip(trainer) -> None:
+    # 1. Weight parsing & normalization: PHerc0009B=0.25 vs PHerc0139=1.0 -> 20% / 80%
+    w = trainer.parse_scroll_sample_weights("", pherc0009b_weight=0.25)
+    probs = trainer.resolve_scroll_sample_probs(["PHerc0009B", "PHerc0139"], w)
+    assert probs["PHerc0009B"] == pytest.approx(0.20)
+    assert probs["PHerc0139"] == pytest.approx(0.80)
+
+    # Conflicting --scroll-sample-weights and --pherc0009b-weight fails fast
+    with pytest.raises(trainer.TrainingGuardError, match="conflicting PHerc0009B weights"):
+        trainer.parse_scroll_sample_weights("PHerc0009B=0.5", pherc0009b_weight=0.25)
+
+    # Negative weights refused
+    with pytest.raises(trainer.TrainingGuardError, match=">= 0"):
+        trainer.parse_scroll_sample_weights("", pherc0009b_weight=-0.1)
+
+    # Empirical sampling respects PHerc0009B down-weighting closely
+    tr_lbl, _va_lbl, _tr_hn, _va_hn = trainer.build_synthetic_smoke_data(seed=11, hw=96)
+    cfg = trainer.AugConfig(patch_size=64, input_depth=17, scale_prob=0.0, affine_prob=0.0, d4_prob=0.0, z_jitter=0, z_snap_prob=0.0, photometric_prob=0.0)
+    counts: dict[str, int] = {}
+    rng = np.random.default_rng(2026)
+    trainer.sample_labeled_batch(tr_lbl, 200, aug_cfg=cfg, rng=rng, scroll_weights=w, scroll_draw_counts=counts)
+    frac_0009b = counts.get("PHerc0009B", 0) / 200.0
+    assert 0.12 <= frac_0009b <= 0.28, f"Expected ~0.20 PHerc0009B share, got {frac_0009b} ({counts})"
+
+    # 2. Polarity="rev" hard-negative window flips slab along z so firing polarity enters primary branch
+    depth = 25
+    ramp = (np.arange(depth, dtype=np.uint8) * 10 + 5)[:, None, None] * np.ones((1, 96, 96), dtype=np.uint8)
+    valid = np.ones((96, 96), dtype=bool)
+    win_fwd = trainer.HardNegWindow(
+        "s_fwd", "PHerc0826", "m_fwd", "train", 9.362, 0, 0, 96, 8, ramp, valid, (0, 0), np.array([[48, 48]], dtype=np.int32), polarity="fwd"
+    )
+    win_rev = trainer.HardNegWindow(
+        "s_rev", "PHerc0826", "m_rev", "train", 9.362, 0, 0, 96, 8, ramp, valid, (0, 0), np.array([[48, 48]], dtype=np.int32), polarity="rev"
+    )
+    b_fwd = trainer.sample_hardneg_batch([win_fwd], 1, aug_cfg=cfg, rng=np.random.default_rng(0))
+    b_rev = trainer.sample_hardneg_batch([win_rev], 1, aug_cfg=cfg, rng=np.random.default_rng(0))
+    # Depth profile of rev-polarity hard-neg is reversed relative to fwd-polarity
+    assert b_fwd["image"][0, 0, -1, 32, 32] > b_fwd["image"][0, 0, 0, 32, 32]
+    assert b_rev["image"][0, 0, -1, 32, 32] < b_rev["image"][0, 0, 0, 32, 32]
+
+
+def test_periodic_checkpoints_save_all_intervals_including_final_with_ema_and_receipt(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+    init_ckpt = _tiny_villa_checkpoint(tmp_path)
+    out_dir = tmp_path / "runs_v2_periodic"
+
+    args = trainer.parse_args(
+        [
+            "--init-checkpoint", str(init_ckpt),
+            "--out-dir", str(out_dir),
+            "--run-id", "v2_periodic_ema",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "4",
+            "--eval-every", "2",
+            "--batch-size", "2",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--ema-decay", "0.9",
+            "--pherc0009b-weight", "0.25",
+            "--seed", "42",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    run_dir = out_dir / "v2_periodic_ema"
+
+    # Both step2 and step4 periodic checkpoints AND final_model.pth exist with model + ema_model
+    for fname in ("checkpoint_step2.pth", "checkpoint_step4.pth", "final_model.pth"):
+        p = run_dir / fname
+        assert p.is_file(), f"missing {fname}"
+        payload = torch.load(p, map_location="cpu", weights_only=True)
+        assert "model" in payload and "ema_model" in payload
+
+    sums = json.loads((run_dir / "SHA256SUMS.json").read_text(encoding="utf-8"))
+    assert "checkpoint_step2.pth" in sums
+    assert "checkpoint_step4.pth" in sums
+    assert sums["checkpoint_step4.pth"] == sums["final_model.pth"]
+
+    # Anti-silent-drift receipt logs scroll down-weighting, split audit, and protected leads
+    assert receipt["hyperparameters"]["pherc0009b_weight"] == 0.25
+    assert receipt["hyperparameters"]["labeled_scroll_sampling_probs"] == {"PHerc0009B": 0.2, "PHerc0139": 0.8}
+    assert receipt["hyperparameters"]["native_bf16_supported"] is False
+    assert [pc["step"] for pc in receipt["model_audit"]["periodic_checkpoints"]] == [2, 4]
+    assert all(pc["has_ema_model"] is True for pc in receipt["model_audit"]["periodic_checkpoints"])
+    assert receipt["dataset_manifest"]["hard_neg_split_audit"]["mesh_disjoint"] is True
+    assert "PHerc0813_ct17" in receipt["dataset_manifest"]["holdout_guards"]["protected_lead_patch_patterns"]
+    assert "PHerc0826_ct17" in receipt["dataset_manifest"]["holdout_guards"]["protected_lead_patch_patterns"]
+    assert sum(receipt["training_stats"]["labeled_samples_by_scroll"].values()) == 8
+    assert sum(receipt["training_stats"]["hard_neg_samples_by_scroll"].values()) == 4
+
+
+def test_parse_args_accepts_full_v2_colab_training_command(trainer) -> None:
+    args = trainer.parse_args(
+        [
+            "--init-checkpoint", "argus_v3_ik_clean",
+            "--out-dir", "/content/detector_runs",
+            "--run-id", "argus_hardneg_v2",
+            "--hard-neg-meshes-tar", "/content/wave146_hardneg_meshes.tar.gz",
+            "--blind-key", "blind_packs/wave1/key.json",
+            "--blind-verdict", "blind_packs/wave1/scored_verdict.json",
+            "--blind-key", "blind_packs/wave4/key.json",
+            "--blind-verdict", "blind_packs/wave4/scored_verdict.json",
+            "--blind-key", "blind_packs/wave6/key.json",
+            "--blind-verdict", "blind_packs/wave6/scored_verdict.json",
+            "--exclude-patch", "PHerc0813_ct17",
+            "--exclude-patch", "PHerc0826_ct17",
+            "--device", "cuda",
+            "--amp", "bf16",
+            "--optimizer", "adamw",
+            "--lr", "5e-5",
+            "--weight-decay", "1e-4",
+            "--steps", "800",
+            "--warmup-steps", "100",
+            "--eval-every", "200",
+            "--batch-size", "4",
+            "--hard-neg-batch-size", "2",
+            "--grad-accum", "2",
+            "--patch-size", "384",
+            "--ema-decay", "0.995",
+            "--hard-neg-weight", "0.4",
+            "--l2sp-weight", "5e-4",
+            "--bce-label-smoothing", "0.15",
+            "--pherc0009b-weight", "0.25",
+            "--seed", "42",
+            "--allow-download",
+            "--compare-baselines",
+        ]
+    )
+    assert len(args.blind_key) == 3 and len(args.blind_verdict) == 3
+    assert args.exclude_patch == ["PHerc0813_ct17", "PHerc0826_ct17"]
+    assert args.lr == 5e-5 and args.steps == 800 and args.eval_every == 200
+    assert args.hard_neg_weight == 0.4 and args.l2sp_weight == 5e-4
+    assert args.bce_label_smoothing == 0.15 and args.pherc0009b_weight == 0.25
