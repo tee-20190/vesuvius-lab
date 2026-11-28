@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import hashlib
 import json
 import math
@@ -59,6 +60,9 @@ from vesuvius_lab import villa_reader as vr
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 S3_ANON = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
+PHERC0846B_VOLUME_URI = (
+    "s3://vesuvius-challenge-open-data/PHerc0846B/volumes/20250804142305-9.362um-1.2m-113keV-masked.zarr/0"
+)
 
 # ------------------------------------------------------------------------------------------
 # Non-negotiable holdout, rescan, and eligibility guards
@@ -950,12 +954,34 @@ class AugConfig:
     affine_prob: float = 0.75
     d4_prob: float = 1.0
     z_jitter: int = 3
+    z_jitter_prob: float = 1.0
     z_snap_prob: float = 0.35
     z_snap_max_shift: int = 3
     gain_range: tuple[float, float] = (0.92, 1.08)
     bias_range: tuple[float, float] = (-6.0, 6.0)
     noise_std_max: float = 3.0
     photometric_prob: float = 0.5
+
+
+def resolve_z_jitter_config(
+    z_jitter: int | None,
+    z_jitter_max: int | None,
+    z_jitter_prob: float = 1.0,
+) -> tuple[int, float]:
+    """Resolve and validate ``(z_jitter_max, z_jitter_prob)`` without silent flag drift."""
+    if z_jitter is not None and z_jitter_max is not None and int(z_jitter) != int(z_jitter_max):
+        raise TrainingGuardError(
+            f"conflicting Z-jitter flags: --z-jitter={z_jitter} vs --z-jitter-max={z_jitter_max}"
+        )
+    resolved_max = 3 if (z_jitter is None and z_jitter_max is None) else int(
+        z_jitter_max if z_jitter_max is not None else z_jitter
+    )
+    if resolved_max < 0:
+        raise TrainingGuardError(f"z_jitter_max must be >= 0 (got {resolved_max!r})")
+    prob = float(z_jitter_prob)
+    if not math.isfinite(prob) or not (0.0 <= prob <= 1.0):
+        raise TrainingGuardError(f"--z-jitter-prob must lie in [0.0, 1.0] (got {z_jitter_prob!r})")
+    return resolved_max, prob
 
 
 def compute_local_z_peak_offset(slab: np.ndarray, *, max_shift: int = 3) -> int:
@@ -1094,14 +1120,21 @@ def augment_training_sample(
             sup_m = sup_m[:, ::-1]
             valid_m = valid_m[:, ::-1]
 
-    # 5. Depth selection: optional local z-peak snap + z-jitter (clamped inside slab, never padded)
+    # 5. Depth selection: optional local z-peak snap + configurable z-shift jitter (clamped inside slab, never padded)
     depth = slab.shape[0]
     lo_off, hi_off = fi.feasible_offset_range(depth, cfg.input_depth)
     z_offset = 0
     if rng.random() < cfg.z_snap_prob:
         z_offset += compute_local_z_peak_offset(slab, max_shift=cfg.z_snap_max_shift)
-    if cfg.z_jitter > 0:
-        z_offset += int(rng.integers(-cfg.z_jitter, cfg.z_jitter + 1))
+    if cfg.z_jitter > 0 and cfg.z_jitter_prob > 0.0 and rng.random() < cfg.z_jitter_prob:
+        if cfg.z_jitter_prob < 1.0:
+            # Sample an explicit non-zero shift in [-z_jitter..-1, +1..+z_jitter] so z_jitter_prob
+            # directly controls the fraction of defocused/shifted tiles vs exact-center tiles.
+            mag = int(rng.integers(1, cfg.z_jitter + 1))
+            sign = -1 if int(rng.integers(0, 2)) == 0 else 1
+            z_offset += sign * mag
+        else:
+            z_offset += int(rng.integers(-cfg.z_jitter, cfg.z_jitter + 1))
     z_offset = max(lo_off, min(hi_off, z_offset))
     z_indices = fi.select_layer_indices(depth, cfg.input_depth, offset=z_offset, direction="forward")
     sub = np.ascontiguousarray(slab[z_indices]).astype(np.float32)
@@ -1164,6 +1197,7 @@ class HardNegWindow:
     origin_rc: tuple[int, int]  # offset of stack relative to full mesh
     sample_coords: np.ndarray  # int32 [K, 2] interior centers inside stack
     polarity: str = "fwd"  # "fwd" or "rev" (firing polarity in blind pack)
+    blind_pack_id: str = ""  # source blind pack id (for wave-subset reporting)
 
 
 def _subsample_coords(mask: np.ndarray, *, max_points: int = 200_000, step: int = 4) -> np.ndarray:
@@ -1485,6 +1519,7 @@ def load_hard_negative_windows(
             origin_rc=(0, 0),
             sample_coords=_subsample_coords(eligible, max_points=100_000, step=8),
             polarity=polarity,
+            blind_pack_id=str(spec.get("blind_pack_id") or ""),
         )
         if split == "val":
             val_windows.append(item)
@@ -1940,6 +1975,7 @@ def load_init_checkpoint(
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     loaded["checkpoint_path"] = str(ckpt_path)
     loaded["raw_config"] = copy.deepcopy(payload.get("config", {}))
+    loaded["step"] = payload.get("step")
     return loaded
 
 
@@ -2020,17 +2056,25 @@ def export_villa_compatible_checkpoint(
     export_path.parent.mkdir(parents=True, exist_ok=True)
     model_state = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
 
-    # Build strictly weights_only=True-safe config matching villa_reader contract
-    cfg = copy.deepcopy(base_config) if isinstance(base_config, dict) else {}
-    cfg["model_type"] = "vesuvius_unet_3d_stem_2d"
-    cfg["crop_size"] = [17, 384, 384]
-    cfg["image_normalization"] = {
-        "mode": "robust_mad",
-        "percentile_lower": 1.0,
-        "percentile_upper": 99.0,
+    # Build strictly weights_only=True-safe minimal config matching villa_reader contract.
+    # Strip stale upstream fields (e.g. reader_v3's 60 KB upstream datasets/optimizer/loss config)
+    # so exported checkpoints carry only accurate inference specs and vesuvius_lab_training provenance.
+    cfg: dict[str, Any] = {
+        "model_type": "vesuvius_unet_3d_stem_2d",
+        "crop_size": [17, 384, 384],
+        "image_normalization": {
+            "mode": "robust_mad",
+            "percentile_lower": 1.0,
+            "percentile_upper": 99.0,
+        },
+        "mixed_precision": str((base_config or {}).get("mixed_precision", "fp16")),
     }
-    cfg.setdefault("mixed_precision", "fp16")
-    # Strip any non-primitive entries if present, then attach pure-JSON training provenance
+    if isinstance(base_config, dict):
+        if isinstance(base_config.get("model_config"), dict):
+            cfg["model_config"] = copy.deepcopy(base_config["model_config"])
+        if isinstance(base_config.get("description"), str):
+            cfg["init_checkpoint_description"] = base_config["description"]
+    # Ensure pure-JSON primitives only, then attach training provenance
     cfg = json.loads(json.dumps(cfg, default=str))
     cfg["vesuvius_lab_training"] = json.loads(json.dumps(training_meta, default=str))
 
@@ -2158,10 +2202,14 @@ def evaluate_reader_on_suite(
         }
     report["labeled_val_macro_auc"] = round(float(np.mean(aucs)), 6) if aucs else None
 
-    # 2. Held-out Wave-1 hard-negative windows (disjoint meshes)
+    # 2. Held-out hard-negative windows (disjoint meshes, with Wave-1 & Wave-4+6 subsets)
     hn_rows: dict[str, Any] = {}
     hn_rates_50 = []
     hn_g2_passes = 0
+    w1_rates_50: list[float] = []
+    w1_g2_passes = 0
+    w46_rates_50: list[float] = []
+    w46_g2_passes = 0
     for win in val_hardneg:
         win_stack = win.stack[::-1] if win.polarity == "rev" else win.stack
         row_metrics = sb.evaluate_hard_negative_window(
@@ -2174,16 +2222,47 @@ def evaluate_reader_on_suite(
             margin_px=win.margin_px,
             scroll=win.scroll,
         )
-        hn_rows[win.source_id] = {"scroll": win.scroll, "mesh": win.mesh, "polarity": win.polarity, **row_metrics}
-        if row_metrics.get("positive_rate@0.50") is not None:
-            hn_rates_50.append(float(row_metrics["positive_rate@0.50"]))
-        if row_metrics.get("gate2_style_pass"):
+        hn_rows[win.source_id] = {
+            "scroll": win.scroll,
+            "mesh": win.mesh,
+            "polarity": win.polarity,
+            "blind_pack_id": win.blind_pack_id or None,
+            **row_metrics,
+        }
+        rate = row_metrics.get("positive_rate@0.50")
+        passed_g2 = bool(row_metrics.get("gate2_style_pass"))
+        if rate is not None:
+            hn_rates_50.append(float(rate))
+        if passed_g2:
             hn_g2_passes += 1
+        if win.blind_pack_id == "fast_triage_20261127":
+            if rate is not None:
+                w1_rates_50.append(float(rate))
+            if passed_g2:
+                w1_g2_passes += 1
+        elif win.blind_pack_id:
+            if rate is not None:
+                w46_rates_50.append(float(rate))
+            if passed_g2:
+                w46_g2_passes += 1
     report["hard_neg_val"] = {
         "windows": hn_rows,
         "count": len(hn_rows),
         "mean_positive_rate@0.50": round(float(np.mean(hn_rates_50)), 6) if hn_rates_50 else None,
+        "max_positive_rate@0.50": round(float(np.max(hn_rates_50)), 6) if hn_rates_50 else None,
         "gate2_style_false_passes": hn_g2_passes,
+        "wave1_subset": {
+            "count": len(w1_rates_50),
+            "mean_positive_rate@0.50": round(float(np.mean(w1_rates_50)), 6) if w1_rates_50 else None,
+            "max_positive_rate@0.50": round(float(np.max(w1_rates_50)), 6) if w1_rates_50 else None,
+            "gate2_style_false_passes": w1_g2_passes,
+        },
+        "wave46_subset": {
+            "count": len(w46_rates_50),
+            "mean_positive_rate@0.50": round(float(np.mean(w46_rates_50)), 6) if w46_rates_50 else None,
+            "max_positive_rate@0.50": round(float(np.max(w46_rates_50)), 6) if w46_rates_50 else None,
+            "gate2_style_false_passes": w46_g2_passes,
+        },
     }
 
     # 3. Unseen PHerc0846B awarded anchor (claim boxes — strictly never trained on!)
@@ -2288,8 +2367,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="restrict positive training segments to native-resolution labels only (excludes transferred 2.4um-mapped labels from train)",
     )
-    p.add_argument("--pherc0846b-stack", type=Path, default=None, help="optional unseen PHerc0846B 25-layer .npy for post-train eval")
+    p.add_argument("--pherc0846b-stack", type=Path, default=None, help="optional unseen PHerc0846B 25-layer .npy for post-train/Pareto eval")
     p.add_argument("--pherc0846b-claim-boxes", type=Path, default=None, help="optional PHerc0846B claim boxes JSON")
+    p.add_argument("--pherc0846b-mesh-dir", type=Path, default=None, help="optional PHerc0846B awarded tifxyz dir (renders anchor from S3 on Colab)")
+    p.add_argument("--pherc0846b-mesh-tar", type=Path, default=None, help="optional <1 MB tar.gz containing PHerc0846B awarded mesh + umbilicus + claim boxes")
+
+    # Fast GPU/CPU Pareto evaluation mode
+    p.add_argument("--pareto-eval-only", action="store_true", help="run head-to-head EMA Pareto evaluation across checkpoints (no training)")
+    p.add_argument(
+        "--eval-checkpoint",
+        action="append",
+        default=[],
+        help="checkpoint to evaluate in --pareto-eval-only mode: NAME=SPEC or NAME=PATH::SHA256 (repeatable; SPEC may be reader_v3, argus_v3_ik_clean, or .pth path)",
+    )
+    p.add_argument("--eval-batch-size", type=int, default=None, help="inference tile batch size for Pareto eval (default: 16 CUDA / 4 CPU)")
+    p.add_argument("--eval-val-segments", default="", help="comma-separated subset of labeled val segment IDs for Pareto eval (default: all val segments)")
+    p.add_argument("--save-pareto-panels", action="store_true", help="save 0.5x linear grayscale PHerc0846B inspection PNGs during Pareto eval")
 
     # Optimization & schedule
     p.add_argument("--device", choices=("cuda", "cpu", "auto"), default="auto")
@@ -2328,7 +2421,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--scale-prob", type=float, default=0.75)
     p.add_argument("--rot-deg", type=float, default=15.0)
     p.add_argument("--shear-deg", type=float, default=4.0)
-    p.add_argument("--z-jitter", type=int, default=3)
+    p.add_argument("--z-jitter", type=int, default=None, help="max Z-layer shift jitter in voxels (default: 3)")
+    p.add_argument("--z-jitter-max", type=int, default=None, help="max Z-layer shift jitter in voxels (e.g. 1 or 2; alias for --z-jitter)")
+    p.add_argument(
+        "--z-jitter-prob",
+        type=float,
+        default=1.0,
+        help="probability of applying Z-layer shift jitter (0.0-1.0, default: 1.0; e.g. 0.5 for 50%% shifted / 50%% centered)",
+    )
     p.add_argument("--z-snap-prob", type=float, default=0.35)
 
     # Logging, eval, and smoke-test switches
@@ -2756,6 +2856,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         {k: v.detach().float().clone() for k, v in model.state_dict().items()} if ema_decay > 0.0 else None
     )
 
+    z_jitter_max, z_jitter_prob = resolve_z_jitter_config(
+        getattr(args, "z_jitter", None),
+        getattr(args, "z_jitter_max", None),
+        float(getattr(args, "z_jitter_prob", 1.0)),
+    )
     aug_cfg = AugConfig(
         patch_size=patch_size,
         input_depth=int(loaded_init["depth"]),
@@ -2764,7 +2869,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         scale_prob=float(args.scale_prob),
         rot_deg=float(args.rot_deg),
         shear_deg=float(args.shear_deg),
-        z_jitter=int(args.z_jitter),
+        z_jitter=z_jitter_max,
+        z_jitter_prob=z_jitter_prob,
         z_snap_prob=float(args.z_snap_prob),
     )
     loss_cfg = LossConfig(
@@ -2997,7 +3103,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "scroll_sample_weights": scroll_sample_weights,
         "labeled_scroll_sampling_probs": {k: round(v, 6) for k, v in sorted(labeled_scroll_sampling_probs.items())},
         "loss": asdict(loss_cfg),
-        "augmentation": asdict(aug_cfg),
+        "augmentation": {**asdict(aug_cfg), "z_jitter_max": aug_cfg.z_jitter},
     }
 
     export_path = run_dir / "final_model.pth"
@@ -3108,6 +3214,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "init_checkpoint": args.init_checkpoint,
             "init_checkpoint_path": loaded_init["checkpoint_path"],
             "init_checkpoint_sha256": loaded_init["sha256"],
+            "init_checkpoint_container": loaded_init["container"],
+            "init_checkpoint_aliases_ignored": loaded_init["aliases_ignored"],
+            "init_checkpoint_arch": loaded_init["arch"],
             "exported_checkpoint": export_report,
             "periodic_checkpoints": periodic_checkpoints,
             "parameters": param_audit,
@@ -3157,9 +3266,686 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     return receipt
 
 
+# ------------------------------------------------------------------------------------------
+# Fast Colab GPU / Local CPU Head-to-Head Checkpoint Pareto Evaluation (--pareto-eval-only)
+# ------------------------------------------------------------------------------------------
+
+
+def parse_eval_checkpoint_specs(raw_specs: Sequence[str]) -> list[dict[str, Any]]:
+    """Parse ``--eval-checkpoint`` entries of form ``NAME=SPEC`` or ``NAME=PATH::SHA256``."""
+    parsed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_specs:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if "=" not in text:
+            raise TrainingGuardError(
+                f"malformed --eval-checkpoint {text!r}; expected NAME=SPEC or NAME=PATH::SHA256"
+            )
+        name, rhs = text.split("=", 1)
+        name = name.strip()
+        rhs = rhs.strip()
+        if not name or not rhs:
+            raise TrainingGuardError(f"empty name or spec in --eval-checkpoint {text!r}")
+        if name in seen:
+            raise TrainingGuardError(f"duplicate checkpoint name {name!r} in --eval-checkpoint")
+        seen.add(name)
+        expected_sha: str | None = None
+        if "::" in rhs:
+            spec_str, sha_part = rhs.rsplit("::", 1)
+            spec_str = spec_str.strip()
+            expected_sha = sha_part.strip().lower()
+            if len(expected_sha) != 64 or any(ch not in "0123456789abcdef" for ch in expected_sha):
+                raise TrainingGuardError(f"invalid SHA-256 digest {sha_part!r} for --eval-checkpoint {name!r}")
+        else:
+            spec_str = rhs
+        parsed.append({"name": name, "spec": spec_str, "expected_sha256": expected_sha})
+    if not parsed:
+        raise TrainingGuardError("--pareto-eval-only requires at least one --eval-checkpoint NAME=SPEC entry")
+    return parsed
+
+
+def _save_pareto_panel_png(prob_map: np.ndarray, out_path: Path, scale: float = 0.5) -> None:
+    from PIL import Image
+
+    arr = np.clip(np.rint(np.nan_to_num(prob_map, nan=0.0) * 255.0), 0, 255).astype(np.uint8)
+    img = Image.fromarray(arr, mode="L")
+    if scale != 1.0:
+        w, h = img.size
+        img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.BILINEAR)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path)
+
+
+def _resolve_or_render_pherc0846b_anchor(
+    *,
+    stack_path: Path | None,
+    claim_boxes_path: Path | None,
+    mesh_dir: Path | None,
+    mesh_tar: Path | None,
+    data_root: Path | None,
+    cache_dir: Path,
+    extracted_hn_tar_dir: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict[str, dict[str, Any]] | None] | None:
+    """Resolve unseen PHerc0846B anchor stack, valid mask, and claim boxes (never used in training)."""
+    validate_source_guards(scroll="PHerc0846B", role="unseen_eval_anchor")
+
+    anchor_extract_dir: Path | None = None
+    if mesh_tar is not None:
+        tar_p = Path(mesh_tar).resolve()
+        if not tar_p.is_file():
+            raise FileNotFoundError(f"--pherc0846b-mesh-tar not found: {tar_p}")
+        anchor_extract_dir = cache_dir / "pherc0846b_mesh_tar"
+        anchor_extract_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tar_p, "r:*") as tf:
+            tf.extractall(anchor_extract_dir, filter="data")
+
+    # Resolve claim boxes JSON
+    cb_candidates: list[Path] = []
+    if claim_boxes_path is not None:
+        cb_candidates.append(Path(claim_boxes_path))
+    if anchor_extract_dir is not None:
+        cb_candidates.append(anchor_extract_dir / "PHerc0846B_awarded_claim_boxes.json")
+    if extracted_hn_tar_dir is not None:
+        cb_candidates.append(extracted_hn_tar_dir / "PHerc0846B_awarded_claim_boxes.json")
+    if data_root is not None:
+        cb_candidates.append(Path(data_root) / "cache" / "p1_stress" / "PHerc0846B_awarded_claim_boxes.json")
+    cb_found = next((p for p in cb_candidates if p.is_file()), None)
+    claim_boxes = json.loads(cb_found.read_text(encoding="utf-8")).get("boxes") if cb_found is not None else None
+
+    # Resolve stack: explicit path -> local data_root -> cached render -> render from mesh + S3
+    st_candidates: list[Path] = []
+    if stack_path is not None:
+        st_candidates.append(Path(stack_path))
+    if data_root is not None:
+        st_candidates.append(Path(data_root) / "cache" / "p1_stress" / "PHerc0846B_awarded_surface_stack.npy")
+    cached_st = cache_dir / "pherc0846b_anchor" / "PHerc0846B_awarded_surface_stack.npy"
+    cached_va = cache_dir / "pherc0846b_anchor" / "PHerc0846B_awarded_surface_stack.valid.npy"
+    st_candidates.append(cached_st)
+
+    for cand in st_candidates:
+        if cand.is_file():
+            st = np.load(cand, mmap_mode="r")
+            va_p = cand.with_suffix(".valid.npy")
+            va = (np.load(va_p) > 0) if va_p.is_file() else (np.asarray(st.max(axis=0) > 0, dtype=bool))
+            return st, va, claim_boxes
+
+    # Render from PHerc0846B awarded tifxyz + umbilicus + S3 CT
+    resolved_mesh: Path | None = None
+    mesh_cands: list[Path] = []
+    if mesh_dir is not None:
+        mesh_cands.append(Path(mesh_dir))
+    if anchor_extract_dir is not None:
+        mesh_cands.append(anchor_extract_dir / "PHerc0846B_awarded_mesh")
+        mesh_cands.append(anchor_extract_dir)
+    for mc in mesh_cands:
+        if mc.is_dir() and (mc / "x.tif").is_file():
+            resolved_mesh = mc
+            break
+    if resolved_mesh is None:
+        return None
+
+    umb_cands: list[Path] = []
+    if anchor_extract_dir is not None:
+        umb_cands.append(anchor_extract_dir / "PHerc0846B-umbilicus.json")
+    if mesh_dir is not None:
+        umb_cands.append(Path(mesh_dir).parent / "PHerc0846B-umbilicus.json")
+    if data_root is not None:
+        umb_cands.append(Path(data_root) / "cache" / "growth2-inputs" / "PHerc0846B-umbilicus.json")
+    umb_found = next((p for p in umb_cands if p.is_file()), None)
+    if umb_found is None:
+        raise FileNotFoundError("PHerc0846B-umbilicus.json not found beside PHerc0846B awarded mesh")
+
+    validate_source_guards(scroll="PHerc0846B", role="unseen_eval_anchor", surface_volume_uri=PHERC0846B_VOLUME_URI)
+    mesh = tifxyz.read_tifxyz(resolved_mesh)
+    axis = vr.axis_from_control_points(json.loads(umb_found.read_text(encoding="utf-8"))["control_points"])
+    ct_cache = cache_dir / "ct_cache" / "PHerc0846B"
+    volume = cs.open_s3_volume(
+        PHERC0846B_VOLUME_URI, S3_ANON, cache_dir=ct_cache, max_cached_chunks=1024, prefetch_workers=16
+    )
+    print("[pareto] rendering unseen PHerc0846B awarded anchor 25-layer stack from S3...", flush=True)
+    stack_arr, _geom, good, _sign = vr.render_surface_stack(mesh, volume, axis, offsets=list(range(-12, 13)))
+    valid_mask = vr.villa_valid_mask(mesh, stack_arr.shape[1:]) & good
+    cached_st.parent.mkdir(parents=True, exist_ok=True)
+    np.save(cached_st, stack_arr)
+    np.save(cached_va, valid_mask.astype(np.uint8))
+    return np.load(cached_st, mmap_mode="r"), valid_mask, claim_boxes
+
+
+def _evaluate_pherc0846b_anchor_detailed(
+    name: str,
+    reader: dict[str, Any],
+    det: sb.Detector,
+    stack: np.ndarray,
+    valid: np.ndarray,
+    claim_boxes: dict[str, dict[str, Any]] | None,
+    *,
+    device: str,
+    panel_dir: Path | None = None,
+) -> tuple[dict[str, Any], tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]]:
+    """Evaluate one model on unseen PHerc0846B (claim boxes, per-box stats, Gate-1 core sweep, Gate-2)."""
+    import torch
+
+    t0 = time.perf_counter()
+    h, w = valid.shape
+    if claim_boxes:
+        union_boxes = np.zeros((h, w), dtype=bool)
+        for b in claim_boxes.values():
+            r0_b, r1_b = int(b["rows"][0]), int(b["rows"][1])
+            c0_b, c1_b = int(b["cols"][0]), int(b["cols"][1])
+            union_boxes[r0_b:r1_b, c0_b:c1_b] = True
+        region = union_boxes & valid
+    else:
+        region = sb.interior(valid, min(384, min(h, w) // 8))
+    ys, xs = np.nonzero(region)
+    pad = int(det.context_px)
+    r0, r1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + 1 + pad)
+    c0, c1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + 1 + pad)
+
+    crop = np.ascontiguousarray(stack[:, r0:r1, c0:c1])
+    c_val = valid[r0:r1, c0:c1]
+    c_reg = region[r0:r1, c0:c1]
+    c_want = sb.grow(c_reg, 8)
+
+    fwd_map, cov_f = det.predict(crop, c_val, reverse=False, eval_hw=c_want, tta=1)
+    rev_map, cov_r = det.predict(crop, c_val, reverse=True, eval_hw=c_want, tta=1)
+    scored = c_reg & np.asarray(cov_f, dtype=bool) & np.asarray(cov_r, dtype=bool)
+    fv = np.clip(np.asarray(fwd_map, dtype=np.float32)[scored], 0.0, 1.0)
+    rv = np.clip(np.asarray(rev_map, dtype=np.float32)[scored], 0.0, 1.0)
+    f35, f50, f65 = float((fv >= 0.35).mean()), float((fv >= 0.50).mean()), float((fv >= 0.65).mean())
+    r35, r50, r65 = float((rv >= 0.35).mean()), float((rv >= 0.50).mean()), float((rv >= 0.65).mean())
+
+    def _rat(num: float, den: float) -> float | str | None:
+        return round(num / den, 4) if den > 0.0 else ("inf" if num > 0.0 else None)
+
+    summary: dict[str, Any] = {
+        "scored_px": int(scored.sum()),
+        "positive_rate@0.35_fwd": round(f35, 6),
+        "positive_rate@0.50_fwd": round(f50, 6),
+        "positive_rate@0.65_fwd": round(f65, 6),
+        "positive_rate@0.35_rev": round(r35, 6),
+        "positive_rate@0.50_rev": round(r50, 6),
+        "positive_rate@0.65_rev": round(r65, 6),
+        "fwd_rev_ratio@0.35": _rat(f35, r35),
+        "fwd_rev_ratio@0.50": _rat(f50, r50),
+        "fwd_rev_ratio@0.65": _rat(f65, r65),
+        "mean_prob_fwd": round(float(fv.mean()), 6),
+        "mean_prob_rev": round(float(rv.mean()), 6),
+        "p95_prob_fwd": round(float(np.percentile(fv, 95)), 6),
+        "p99_prob_fwd": round(float(np.percentile(fv, 99)), 6),
+        "max_prob_fwd": round(float(fv.max()), 6),
+        "gate2_claim_boxes_pass": bool(f50 > 0.0 and (r50 == 0.0 or f50 / r50 >= 2.0)),
+    }
+
+    per_box: dict[str, Any] = {}
+    for bname, b in (claim_boxes or {}).items():
+        br0, br1 = int(b["rows"][0]) - r0, int(b["rows"][1]) - r0
+        bc0, bc1 = int(b["cols"][0]) - c0, int(b["cols"][1]) - c0
+        bmask = np.zeros_like(scored)
+        bmask[max(0, br0) : min(scored.shape[0], br1), max(0, bc0) : min(scored.shape[1], bc1)] = True
+        bm = bmask & scored
+        if not bm.any():
+            continue
+        bf = np.clip(np.asarray(fwd_map, dtype=np.float32)[bm], 0.0, 1.0)
+        br = np.clip(np.asarray(rev_map, dtype=np.float32)[bm], 0.0, 1.0)
+        bf50, br50 = float((bf >= 0.50).mean()), float((br >= 0.50).mean())
+        per_box[bname] = {
+            "px": int(bm.sum()),
+            "fwd@0.35": round(float((bf >= 0.35).mean()), 6),
+            "fwd@0.50": round(bf50, 6),
+            "fwd@0.65": round(float((bf >= 0.65).mean()), 6),
+            "rev@0.50": round(br50, 6),
+            "ratio@0.50": _rat(bf50, br50),
+            "mean_fwd": round(float(bf.mean()), 6),
+            "p99_fwd": round(float(np.percentile(bf, 99)), 6),
+            "gate2_pass": bool(bf50 > 0.0 and (br50 == 0.0 or bf50 / br50 >= 2.0)),
+        }
+    summary["per_box"] = per_box
+
+    if panel_dir is not None and h >= 4250 and w >= 4250:
+        mr0, mr1 = max(0, 2600 - r0), min(fwd_map.shape[0], 4250 - r0)
+        mc0, mc1 = max(0, 2650 - c0), min(fwd_map.shape[1], 4250 - c0)
+        _save_pareto_panel_png(fwd_map[mr0:mr1, mc0:mc1], panel_dir / f"{name}_magenta_orange_blue_fwd.png", scale=0.5)
+        _save_pareto_panel_png(rev_map[mr0:mr1, mc0:mc1], panel_dir / f"{name}_magenta_orange_blue_rev.png", scale=0.5)
+        yr0, yr1 = max(0, 840 - r0), min(fwd_map.shape[0], 1960 - r0)
+        yc0, yc1 = max(0, 1640 - c0), min(fwd_map.shape[1], 4060 - c0)
+        _save_pareto_panel_png(fwd_map[yr0:yr1, yc0:yc1], panel_dir / f"{name}_yellow_green_fwd.png", scale=0.5)
+
+    # Fast Gate-1 depth sweep (-4..+4) on the 384x384 magenta core when full-sized anchor is loaded
+    if h >= 3100 and w >= 3500 and stack.shape[0] >= 25:
+        gr0, gr1, gc0, gc1 = 2680, 3064, 3080, 3464
+        gstack = np.ascontiguousarray(stack[:, gr0:gr1, gc0:gc1])
+        model = reader["model"]
+        model.eval()
+        use_cuda = str(device).startswith("cuda")
+        sweep_rows = []
+        for sh in range(-4, 5):
+            lo = 4 + sh
+            hi = lo + int(reader["depth"])
+            if lo < 0 or hi > gstack.shape[0]:
+                continue
+            sub_f = vr.normalize_robust(gstack[lo:hi]).astype(np.float32)
+            sub_r = vr.normalize_robust(gstack[lo:hi][::-1].copy()).astype(np.float32)
+            x_pair = torch.from_numpy(np.stack([sub_f[None], sub_r[None]], axis=0)).to(device)
+            amp = torch.autocast("cuda", dtype=torch.float16) if use_cuda else nullcontext()
+            with torch.inference_mode(), amp:
+                probs = torch.sigmoid(model(x_pair).float())[:, 0].cpu().numpy()
+            pf = probs[0, 48:-48, 48:-48]
+            pr = probs[1, 48:-48, 48:-48]
+            sweep_rows.append(
+                {
+                    "shift": sh,
+                    "share_fwd_384": round(float((pf >= 0.50).mean()), 6),
+                    "share_rev_384": round(float((pr >= 0.50).mean()), 6),
+                }
+            )
+        summary["gate1_magenta_core"] = {
+            "region": [gr0, gr1, gc0, gc1],
+            "sweep": sweep_rows,
+            "gate1": vr.evaluate_gate1(sweep_rows, margin=384),
+        }
+
+    summary["wall_seconds"] = round(time.perf_counter() - t0, 2)
+    return summary, (np.asarray(fwd_map, dtype=np.float32), scored, (r0, r1, c0, c1))
+
+
+def _attach_consensus_stroke_preservation(
+    pherc0846b_by_model: dict[str, dict[str, Any]],
+    maps_by_model: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]],
+    claim_boxes: dict[str, dict[str, Any]] | None,
+) -> None:
+    """Attach stroke-preservation AUC/recall vs reader_v3 & argus consensus when both baselines are present."""
+    if "reader_v3" not in maps_by_model or "argus_v3_ik_clean" not in maps_by_model:
+        return
+    r3_map, scored, (r0, _r1, c0, _c1) = maps_by_model["reader_v3"]
+    ag_map, _, _ = maps_by_model["argus_v3_ik_clean"]
+    ref_r3 = (r3_map >= 0.50) & scored
+    ref_cons = (r3_map >= 0.50) & (ag_map >= 0.50) & scored
+    y_r3 = ref_r3[scored]
+    y_cons = ref_cons[scored]
+    r3_v = r3_map[scored].astype(np.float64)
+    ag_v = ag_map[scored].astype(np.float64)
+
+    def _safe_auc(vals: np.ndarray, labels: np.ndarray) -> float | None:
+        return round(float(metrics.roc_auc(vals, labels)), 6) if (labels.any() and not labels.all()) else None
+
+    def _safe_corr(a: np.ndarray, b: np.ndarray) -> float | None:
+        if a.std() <= 0 or b.std() <= 0:
+            return None
+        return round(float(np.corrcoef(a, b)[0, 1]), 6)
+
+    for mname, (fmap, _, _) in maps_by_model.items():
+        mv = np.clip(fmap[scored].astype(np.float32), 0.0, 1.0)
+        entry = pherc0846b_by_model[mname]
+        entry["stroke_preservation"] = {
+            "vs_reader_v3_ge_0p50": {
+                "ref_px": int(y_r3.sum()),
+                "roc_auc": _safe_auc(mv, y_r3),
+                "recall@0.50": round(float((mv[y_r3] >= 0.50).mean()), 6) if y_r3.any() else None,
+                "recall@0.35": round(float((mv[y_r3] >= 0.35).mean()), 6) if y_r3.any() else None,
+                "blank_fpr@0.50": round(float((mv[~y_r3] >= 0.50).mean()), 6) if (~y_r3).any() else None,
+                "pearson_r": _safe_corr(mv, r3_v),
+            },
+            "vs_consensus_r3_and_argus_ge_0p50": {
+                "ref_px": int(y_cons.sum()),
+                "roc_auc": _safe_auc(mv, y_cons),
+                "recall@0.50": round(float((mv[y_cons] >= 0.50).mean()), 6) if y_cons.any() else None,
+                "recall@0.35": round(float((mv[y_cons] >= 0.35).mean()), 6) if y_cons.any() else None,
+                "blank_fpr@0.50": round(float((mv[~y_cons] >= 0.50).mean()), 6) if (~y_cons).any() else None,
+                "pearson_r_vs_argus": _safe_corr(mv, ag_v),
+            },
+        }
+        for bname, b in (claim_boxes or {}).items():
+            if bname not in entry.get("per_box", {}):
+                continue
+            br0, br1 = int(b["rows"][0]) - r0, int(b["rows"][1]) - r0
+            bc0, bc1 = int(b["cols"][0]) - c0, int(b["cols"][1]) - c0
+            bmask = np.zeros_like(scored)
+            bmask[max(0, br0) : min(scored.shape[0], br1), max(0, bc0) : min(scored.shape[1], bc1)] = True
+            bm = bmask & scored
+            by_cons = ref_cons[bm]
+            bmv = np.clip(fmap[bm].astype(np.float32), 0.0, 1.0)
+            entry["per_box"][bname]["consensus_stroke_auc"] = _safe_auc(bmv, by_cons)
+            entry["per_box"][bname]["consensus_stroke_recall@0.50"] = (
+                round(float((bmv[by_cons] >= 0.50).mean()), 6) if by_cons.any() else None
+            )
+            entry["per_box"][bname]["consensus_stroke_recall@0.35"] = (
+                round(float((bmv[by_cons] >= 0.35).mean()), 6) if by_cons.any() else None
+            )
+
+
+def _format_pareto_markdown(report: dict[str, Any]) -> str:
+    lines = [
+        f"# Track A Checkpoint Pareto Evaluation (`{report['run_id']}`)",
+        "",
+        f"- **Generated UTC:** `{report['created_utc']}`",
+        f"- **Device:** `{report['environment']['device']}` (`{report['environment'].get('gpu_name') or 'CPU'}`)",
+        "- **Holdout integrity:** `PHerc1447` sealed (0 reads), `PHerc0841` untouched (0 reads), `PHerc0846B` strictly unseen anchor",
+        "",
+    ]
+    model_order = list(report["models"].keys())
+    has_0846 = any(report["models"][m].get("pherc0846b_anchor") for m in model_order)
+    if has_0846:
+        lines.extend(
+            [
+                "## 1. Unseen `PHerc0846B` Awarded Anchor & Disjoint Hard-Negative Validation",
+                "",
+                "| Model | Container | 0846B fwd@0.50 | 0846B rev@0.50 | 0846B ratio | 0846B Cons-AUC | 0846B Rec@0.50/@0.35 | 0846B G1/G2 | All HN mean@0.50 (G2 FP) | W1 (G2 FP) | W4+6 (G2 FP) |",
+                "|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|",
+            ]
+        )
+        for m in model_order:
+            md = report["models"][m]
+            r846 = md.get("pherc0846b_anchor") or {}
+            sp = (r846.get("stroke_preservation") or {}).get("vs_consensus_r3_and_argus_ge_0p50") or {}
+            g1 = (r846.get("gate1_magenta_core") or {}).get("gate1")
+            if g1:
+                sh_s = f"{g1['forward_peak_shift']:+d}" if g1.get("forward_peak_shift") is not None else "?"
+                g1_s = f"{'PASS' if g1['pass'] else 'FAIL'}({sh_s})"
+            else:
+                g1_s = "n/a"
+            g2_s = "PASS" if r846.get("gate2_claim_boxes_pass") else "FAIL"
+            hn = md.get("hard_neg_val") or {}
+            w1 = hn.get("wave1_subset") or {}
+            w46 = hn.get("wave46_subset") or {}
+            cons_auc = f"{sp['roc_auc']:.4f}" if sp.get("roc_auc") is not None else "n/a"
+            rec_s = (
+                f"{sp['recall@0.50']:.4f} / {sp['recall@0.35']:.4f}"
+                if (sp.get("recall@0.50") is not None and sp.get("recall@0.35") is not None)
+                else "n/a"
+            )
+            hn_m = f"{hn['mean_positive_rate@0.50']:.6f}" if hn.get("mean_positive_rate@0.50") is not None else "n/a"
+            w1_m = f"{w1['mean_positive_rate@0.50']:.6f}" if w1.get("mean_positive_rate@0.50") is not None else "n/a"
+            w46_m = f"{w46['mean_positive_rate@0.50']:.6f}" if w46.get("mean_positive_rate@0.50") is not None else "n/a"
+            lines.append(
+                f"| `{m}` | `{md['container']}` | {r846.get('positive_rate@0.50_fwd', 0.0):.4f} | "
+                f"{r846.get('positive_rate@0.50_rev', 0.0):.4f} | {r846.get('fwd_rev_ratio@0.50')} | "
+                f"{cons_auc} | {rec_s} | {g1_s} / {g2_s} | "
+                f"{hn_m} ({hn.get('gate2_style_false_passes', 0)}/{hn.get('count', 0)}) | "
+                f"{w1_m} ({w1.get('gate2_style_false_passes', 0)}/{w1.get('count', 0)}) | "
+                f"{w46_m} ({w46.get('gate2_style_false_passes', 0)}/{w46.get('count', 0)}) |"
+            )
+        lines.append("")
+
+    # Open labeled val segments table
+    seg_ids = sorted({sid for m in model_order for sid in (report["models"][m].get("labeled_val") or {})})
+    if seg_ids:
+        lines.extend(
+            [
+                "## 2. Open Labeled Validation Targets (Un-Censored Raw Metrics)",
+                "",
+                "| Target | Model | ROC AUC | Rev AUC | Rec@5%FPR | Blank FPR@0.50 | Rec@0.50 | Pos@0.50 fwd / rev |",
+                "|---|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for sid in seg_ids:
+            for m in model_order:
+                row = (report["models"][m].get("labeled_val") or {}).get(sid)
+                if not row or row.get("roc_auc") is None:
+                    continue
+                rec5 = f"{row['recall_at_0.05_blank_rate']:.4f}" if row.get("recall_at_0.05_blank_rate") is not None else "n/a"
+                rev_auc = f"{row['reverse_depth_auc']:.4f}" if row.get("reverse_depth_auc") is not None else "n/a"
+                bfpr = f"{row['blank_fpr@0.50']:.4f}" if row.get("blank_fpr@0.50") is not None else "n/a"
+                rec50 = f"{row['recall@0.50']:.4f}" if row.get("recall@0.50") is not None else "n/a"
+                lines.append(
+                    f"| `{sid}` | `{m}` | {row['roc_auc']:.4f} | {rev_auc} | "
+                    f"{rec5} | {bfpr} | {rec50} | "
+                    f"{row['positive_rate@0.50_fwd']:.4f} / {row['positive_rate@0.50_rev']:.4f} |"
+                )
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
+    """Execute fast GPU (or local CPU) head-to-head EMA Pareto evaluation across checkpoints."""
+    import torch
+
+    started_utc = datetime.now(UTC).isoformat()
+    wall_start = time.perf_counter()
+
+    try:
+        disk = storage.check_disk_guards(storage.load_storage_config())
+        if not disk["ok"]:
+            raise RuntimeError(f"Disk guard tripped (refusing execution): {disk}")
+    except FileNotFoundError:
+        pass
+
+    ckpt_specs = parse_eval_checkpoint_specs(getattr(args, "eval_checkpoint", None) or [])
+    use_cuda = (args.device == "cuda") or (args.device == "auto" and torch.cuda.is_available())
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("CUDA requested (--device cuda) but torch.cuda.is_available() is False")
+    device_str = "cuda" if use_cuda else "cpu"
+    eval_batch = int(args.eval_batch_size) if args.eval_batch_size is not None else (16 if use_cuda else 4)
+
+    run_id = args.run_id or f"pareto-eval-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    run_dir = (Path(args.out_dir).resolve() / run_id).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(args.cache_dir).resolve() if args.cache_dir else (Path(args.out_dir).resolve() / "eval_cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    excluded_hn_scrolls = frozenset(s.strip() for s in str(args.exclude_hardneg_scrolls).split(",") if s.strip())
+    excluded_patches = tuple(p.strip() for p in (getattr(args, "exclude_patch", None) or []) if str(p).strip())
+    explicit_hn_val_meshes = frozenset(
+        m.strip() for m in str(getattr(args, "hard_neg_val_meshes", "") or "").split(",") if m.strip()
+    )
+    hn_val_frac = float(getattr(args, "hard_neg_val_frac", 0.25))
+    wanted_val_segs = {s.strip() for s in str(getattr(args, "eval_val_segments", "") or "").split(",") if s.strip()}
+
+    extracted_tar_dir: Path | None = None
+    hard_neg_split_audit: dict[str, Any] = {}
+    anchor_bundle: tuple[np.ndarray, np.ndarray, dict[str, dict[str, Any]] | None] | None = None
+
+    if args.synthetic_smoke:
+        patch_size = 64 if args.patch_size == 384 else int(args.patch_size)
+        smoke_hw = max(128, patch_size * 2)
+        _tr_lbl, va_labeled, _tr_hn, va_hardneg = build_synthetic_smoke_data(seed=args.seed, hw=smoke_hw)
+        hard_neg_split_audit = {"synthetic_smoke": True, "val_window_count": len(va_hardneg), "mesh_disjoint": True}
+        # Synthesize a tiny PHerc0846B-like anchor stack for offline unit testing
+        anchor_bundle = (va_labeled[0].stack, va_labeled[0].valid, None)
+    else:
+        patch_size = int(args.patch_size)
+        hard_neg_meshes_dir = args.hard_neg_meshes_dir
+        if args.hard_neg_meshes_tar is not None:
+            tar_path = Path(args.hard_neg_meshes_tar).resolve()
+            if not tar_path.is_file():
+                raise FileNotFoundError(f"--hard-neg-meshes-tar not found: {tar_path}")
+            extract_dir = cache_dir / "hardneg_meshes_tar"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tar_path, "r:*") as tf:
+                tf.extractall(extract_dir, filter="data")
+            hard_neg_meshes_dir = extract_dir
+            extracted_tar_dir = extract_dir
+
+        labeled_specs_manifest = (
+            json.loads(Path(args.train_manifest).read_text(encoding="utf-8"))
+            if args.train_manifest is not None
+            else copy.deepcopy(DEFAULT_OPEN_LABELED_SEGMENTS)
+        )
+        va_labeled = []
+        for spec in labeled_specs_manifest:
+            if str(spec.get("split", "train")) not in ("val", "spatial_validation_mask"):
+                continue
+            if wanted_val_segs and str(spec["id"]) not in wanted_val_segs:
+                continue
+            _t_vol, v_vol = _load_or_cache_labeled_segment(
+                spec, cache_dir=cache_dir, role_train=False, role_val=True
+            )
+            if v_vol is not None:
+                va_labeled.append(v_vol)
+
+        if args.blind_key or args.blind_verdict:
+            if len(args.blind_key) != len(args.blind_verdict):
+                raise TrainingGuardError("--blind-key and --blind-verdict must be passed in matching pairs")
+
+            def _resolve_blind_p(raw_p: Path) -> Path:
+                if raw_p.is_file():
+                    return raw_p
+                if hard_neg_meshes_dir is not None and (Path(hard_neg_meshes_dir) / raw_p).is_file():
+                    return Path(hard_neg_meshes_dir) / raw_p
+                return raw_p
+
+            blind_pairs = [
+                (_resolve_blind_p(kp), _resolve_blind_p(vp))
+                for kp, vp in zip(args.blind_key, args.blind_verdict, strict=True)
+            ]
+            hardneg_specs_manifest, hard_neg_split_audit = load_multi_pack_blind_hard_negatives(
+                blind_pairs,
+                val_meshes=explicit_hn_val_meshes,
+                val_frac=hn_val_frac,
+                excluded_scrolls=excluded_hn_scrolls,
+                excluded_patches=excluded_patches,
+            )
+        else:
+            hardneg_specs_manifest = (
+                json.loads(Path(args.hard_neg_manifest).read_text(encoding="utf-8"))
+                if args.hard_neg_manifest is not None
+                else copy.deepcopy(DEFAULT_WAVE1_HARD_NEGATIVES)
+            )
+            hard_neg_split_audit = validate_hardneg_split_disjointness(
+                hardneg_specs_manifest, excluded_patches=excluded_patches
+            )
+
+        # Load ONLY validation-split hard-negative windows for Pareto evaluation (disjoint meshes)
+        val_hn_specs = [s for s in hardneg_specs_manifest if str(s.get("split", "train")) == "val"]
+        _tr_hn, va_hardneg = load_hard_negative_windows(
+            val_hn_specs,
+            data_root=args.data_root,
+            cache_dir=cache_dir,
+            hard_neg_stacks_dir=args.hard_neg_stacks_dir,
+            hard_neg_meshes_dir=hard_neg_meshes_dir,
+            excluded_scrolls=excluded_hn_scrolls,
+            excluded_patches=excluded_patches,
+        )
+
+        anchor_bundle = _resolve_or_render_pherc0846b_anchor(
+            stack_path=args.pherc0846b_stack,
+            claim_boxes_path=args.pherc0846b_claim_boxes,
+            mesh_dir=getattr(args, "pherc0846b_mesh_dir", None),
+            mesh_tar=getattr(args, "pherc0846b_mesh_tar", None),
+            data_root=args.data_root,
+            cache_dir=cache_dir,
+            extracted_hn_tar_dir=extracted_tar_dir,
+        )
+
+    panel_dir = (run_dir / "pherc0846b_panels") if bool(getattr(args, "save_pareto_panels", False)) else None
+    models_out: dict[str, Any] = {}
+    anchor_maps: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]] = {}
+    pherc0846b_by_model: dict[str, dict[str, Any]] = {}
+
+    for item in ckpt_specs:
+        mname = item["name"]
+        loaded = load_init_checkpoint(
+            item["spec"],
+            data_root=args.data_root,
+            download_dir=cache_dir / "checkpoints",
+            allow_download=bool(args.allow_download),
+            device=device_str,
+        )
+        if item["expected_sha256"] is not None and loaded["sha256"].lower() != item["expected_sha256"]:
+            raise TrainingGuardError(
+                f"SHA-256 mismatch for {mname!r}: observed {loaded['sha256']} != expected {item['expected_sha256']}"
+            )
+        if args.synthetic_smoke:
+            loaded["patch"] = patch_size
+
+        t_m = time.perf_counter()
+        suite = evaluate_reader_on_suite(
+            mname,
+            loaded,
+            device=device_str,
+            val_labeled=va_labeled,
+            val_hardneg=va_hardneg,
+            pherc0846b_stack_path=None,
+            pherc0846b_claim_boxes_path=None,
+            batch_size=eval_batch,
+        )
+        anchor_summary = None
+        if anchor_bundle is not None:
+            st_a, va_a, cb_a = anchor_bundle
+            det = _make_detector_from_reader(mname, loaded, device=device_str, batch_size=eval_batch)
+            anchor_summary, map_bundle = _evaluate_pherc0846b_anchor_detailed(
+                mname, loaded, det, st_a, va_a, cb_a, device=device_str, panel_dir=panel_dir
+            )
+            anchor_summary["container"] = loaded["container"]
+            anchor_summary["checkpoint_sha256"] = loaded["sha256"]
+            pherc0846b_by_model[mname] = anchor_summary
+            anchor_maps[mname] = map_bundle
+
+        models_out[mname] = {
+            "spec": item["spec"],
+            "checkpoint_path": loaded["checkpoint_path"],
+            "checkpoint_sha256": loaded["sha256"],
+            "container": loaded["container"],
+            "step": loaded.get("step"),
+            "aliases_ignored": loaded["aliases_ignored"],
+            "wall_seconds": round(time.perf_counter() - t_m, 2),
+            "labeled_val": suite["labeled_val"],
+            "labeled_val_macro_auc": suite["labeled_val_macro_auc"],
+            "hard_neg_val": suite["hard_neg_val"],
+            "pherc0846b_anchor": anchor_summary,
+        }
+        print(
+            f"[pareto] {mname:18s} ({loaded['container']:9s}) macro_auc={suite['labeled_val_macro_auc']} "
+            f"hn_all={suite['hard_neg_val'].get('mean_positive_rate@0.50')} "
+            f"hn_g2_fp={suite['hard_neg_val'].get('gate2_style_false_passes')}/{suite['hard_neg_val'].get('count')} "
+            f"0846b_fwd50={anchor_summary['positive_rate@0.50_fwd'] if anchor_summary else None} "
+            f"dt={models_out[mname]['wall_seconds']}s",
+            flush=True,
+        )
+        del loaded
+        gc.collect()
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+    if anchor_bundle is not None:
+        _attach_consensus_stroke_preservation(pherc0846b_by_model, anchor_maps, anchor_bundle[2])
+
+    finished_utc = datetime.now(UTC).isoformat()
+    report: dict[str, Any] = {
+        "schema": "vesuvius_checkpoint_pareto_eval_v2",
+        "run_id": run_id,
+        "started_utc": started_utc,
+        "created_utc": finished_utc,
+        "wall_seconds": round(time.perf_counter() - wall_start, 2),
+        "git_commit": _git_head(),
+        "environment": {
+            "device": device_str,
+            "gpu_name": torch.cuda.get_device_name(0) if use_cuda else None,
+            "torch_version": torch.__version__,
+            "platform": platform.platform(),
+            "cpu_count": os.cpu_count(),
+            "eval_batch_size": eval_batch,
+        },
+        "holdout_guards": {
+            "pherc1447_touched": False,
+            "pherc0841_touched": False,
+            "pherc0846b_role": "unseen_eval_anchor",
+            "protected_lead_patch_patterns": sorted(PROTECTED_LEAD_PATCH_PATTERNS),
+            "censoring_disabled_report_all": True,
+        },
+        "hard_neg_split_audit": hard_neg_split_audit,
+        "models": models_out,
+    }
+    json_path = run_dir / "checkpoint_pareto_eval.json"
+    md_path = run_dir / "checkpoint_pareto_eval.md"
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md_path.write_text(_format_pareto_markdown(report), encoding="utf-8")
+    sums = {
+        "checkpoint_pareto_eval.json": _sha256_file(json_path),
+        "checkpoint_pareto_eval.md": _sha256_file(md_path),
+    }
+    (run_dir / "SHA256SUMS.json").write_text(json.dumps(sums, indent=2), encoding="utf-8")
+    print(f"[pareto done] run_id={run_id} wall={report['wall_seconds']}s json={json_path}", flush=True)
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    run_training(args)
+    if getattr(args, "pareto_eval_only", False):
+        run_pareto_eval(args)
+    else:
+        run_training(args)
     return 0
 
 

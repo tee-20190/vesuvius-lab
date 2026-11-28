@@ -887,3 +887,304 @@ def test_parse_args_accepts_full_v2_colab_training_command(trainer) -> None:
     assert args.lr == 5e-5 and args.steps == 800 and args.eval_every == 200
     assert args.hard_neg_weight == 0.4 and args.l2sp_weight == 5e-4
     assert args.bce_label_smoothing == 0.15 and args.pherc0009b_weight == 0.25
+
+
+# ------------------------------------------------------------------------------------------
+# Phase 1b: Z-shift jitter augmentation, reader_v3 clean export, and GPU/CPU Pareto eval
+# ------------------------------------------------------------------------------------------
+
+
+def test_z_jitter_config_resolution_and_probabilistic_augmentation(trainer) -> None:
+    assert trainer.resolve_z_jitter_config(None, None, 1.0) == (3, 1.0)
+    assert trainer.resolve_z_jitter_config(None, 2, 0.5) == (2, 0.5)
+    assert trainer.resolve_z_jitter_config(2, 2, 0.5) == (2, 0.5)
+    assert trainer.resolve_z_jitter_config(0, None, 0.0) == (0, 0.0)
+
+    with pytest.raises(trainer.TrainingGuardError, match="conflicting Z-jitter flags"):
+        trainer.resolve_z_jitter_config(3, 2, 0.5)
+    with pytest.raises(trainer.TrainingGuardError, match="z_jitter_max must be >= 0"):
+        trainer.resolve_z_jitter_config(None, -1, 0.5)
+    with pytest.raises(trainer.TrainingGuardError, match="--z-jitter-prob must lie"):
+        trainer.resolve_z_jitter_config(None, 2, 1.2)
+    with pytest.raises(trainer.TrainingGuardError, match="--z-jitter-prob must lie"):
+        trainer.resolve_z_jitter_config(None, 2, -0.1)
+
+    # Put a sharp bright plane strictly at layer 12 so the peak layer in the 17-layer output is (8 - z_offset)
+    depth, hw = 25, 96
+    yy, xx = np.indices((hw, hw))
+    checker = np.where((yy + xx) % 2 == 0, 75, 95).astype(np.uint8)
+    slab = np.broadcast_to(checker[None], (depth, hw, hw)).copy()
+    slab[12] = 230
+    ink = np.zeros((hw, hw), dtype=bool)
+    sup = np.ones((hw, hw), dtype=bool)
+    valid = np.ones((hw, hw), dtype=bool)
+
+    # z_jitter_prob=0.0 keeps 100% of crops centered (peak strictly at index 8)
+    cfg_zero = trainer.AugConfig(
+        patch_size=64, input_depth=17, scale_prob=0.0, affine_prob=0.0, d4_prob=0.0,
+        z_jitter=2, z_jitter_prob=0.0, z_snap_prob=0.0, photometric_prob=0.0,
+    )
+    rng0 = np.random.default_rng(1)
+    for _ in range(25):
+        x, _, _, _ = trainer.augment_training_sample(slab, ink, sup, valid, src_pixel_um=9.362, cfg=cfg_zero, rng=rng0)
+        peak_idx = int(np.argmax(x[0].mean(axis=(1, 2))))
+        assert peak_idx == 8
+
+    # z_jitter_prob=0.5 with z_jitter=2 shifts ~50% of tiles into {-2, -1, +1, +2} and keeps ~50% centered
+    cfg_half = trainer.AugConfig(
+        patch_size=64, input_depth=17, scale_prob=0.0, affine_prob=0.0, d4_prob=0.0,
+        z_jitter=2, z_jitter_prob=0.5, z_snap_prob=0.0, photometric_prob=0.0,
+    )
+    rng_half = np.random.default_rng(2026)
+    offsets = []
+    for _ in range(200):
+        x, _, _, _ = trainer.augment_training_sample(slab, ink, sup, valid, src_pixel_um=9.362, cfg=cfg_half, rng=rng_half)
+        peak_idx = int(np.argmax(x[0].mean(axis=(1, 2))))
+        offsets.append(8 - peak_idx)
+    assert set(offsets) <= {-2, -1, 0, 1, 2}
+    shifted_frac = sum(off != 0 for off in offsets) / len(offsets)
+    assert 0.35 <= shifted_frac <= 0.65, f"Expected ~0.50 shifted fraction, got {shifted_frac}"
+    assert {-2, -1, 1, 2} <= set(offsets)
+
+
+def test_reader_v3_export_strips_stale_upstream_config_and_logs_z_jitter(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    # Build a mock reader_v3-style checkpoint carrying bloated upstream datasets/optimizer/loss config
+    base_ckpt = _tiny_villa_checkpoint(tmp_path)
+    payload = torch.load(base_ckpt, map_location="cpu", weights_only=True)
+    payload["config"] = {
+        **payload["config"],
+        "description": "reader_v3_upstream_lineage",
+        "model_config": {"backbone": "tiny_3d_stem"},
+        "datasets": [{"name": "0500P2_leak", "path": "<ROOT>/data/0500P2"}],
+        "optimizer": "sgd",
+        "loss": {"bce_label_smoothing": 0.5},
+        "out_dir": "/upstream/stale/dir",
+    }
+    r3_mock_path = tmp_path / "mock_reader_v3.pth"
+    torch.save(payload, r3_mock_path)
+
+    out_dir = tmp_path / "runs_r3"
+    args = trainer.parse_args(
+        [
+            "--init-checkpoint", str(r3_mock_path),
+            "--out-dir", str(out_dir),
+            "--run-id", "reader_v3_unit",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "2",
+            "--eval-every", "0",
+            "--batch-size", "1",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--ema-decay", "0.9",
+            "--z-jitter-max", "2",
+            "--z-jitter-prob", "0.5",
+            "--seed", "19",
+        ]
+    )
+    receipt = trainer.run_training(args)
+
+    # Receipt records reader_v3 init lineage + explicit Z-jitter augmentation hyperparameters
+    assert receipt["hyperparameters"]["augmentation"]["z_jitter"] == 2
+    assert receipt["hyperparameters"]["augmentation"]["z_jitter_max"] == 2
+    assert receipt["hyperparameters"]["augmentation"]["z_jitter_prob"] == 0.5
+    assert receipt["model_audit"]["init_checkpoint_container"] == "model"
+    assert receipt["model_audit"]["init_checkpoint_aliases_ignored"] == 0
+    assert isinstance(receipt["model_audit"]["init_checkpoint_arch"], dict)
+
+    # Exported checkpoint strips stale upstream datasets/optimizer/loss/out_dir and reloads EMA cleanly
+    exported_path = Path(receipt["model_audit"]["exported_checkpoint"]["path"])
+    exported = torch.load(exported_path, map_location="cpu", weights_only=True)
+    exp_cfg = exported["config"]
+    for stale_key in ("datasets", "optimizer", "loss", "out_dir"):
+        assert stale_key not in exp_cfg
+    assert exp_cfg["init_checkpoint_description"] == "reader_v3_upstream_lineage"
+    assert exp_cfg["model_config"] == {"backbone": "tiny_3d_stem"}
+    assert "vesuvius_lab_training" in exp_cfg
+    reload_info = receipt["model_audit"]["exported_checkpoint"]["villa_reader_reload"]
+    assert reload_info["verified"] is True
+    assert reload_info["container"] == "ema_model"
+    assert reload_info["aliases_ignored"] == 0
+
+
+def test_parse_eval_checkpoint_specs_and_pareto_eval_only_end_to_end(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    # Validation of --eval-checkpoint parser
+    with pytest.raises(trainer.TrainingGuardError, match="requires at least one"):
+        trainer.parse_eval_checkpoint_specs([])
+    with pytest.raises(trainer.TrainingGuardError, match="malformed"):
+        trainer.parse_eval_checkpoint_specs(["no_equals_sign"])
+    with pytest.raises(trainer.TrainingGuardError, match="duplicate checkpoint name"):
+        trainer.parse_eval_checkpoint_specs(["m1=reader_v3", "m1=argus_v3_ik_clean"])
+    with pytest.raises(trainer.TrainingGuardError, match="invalid SHA-256"):
+        trainer.parse_eval_checkpoint_specs(["m1=/tmp/x.pth::not_a_sha"])
+
+    # Create 3 tiny checkpoints (reader_v3, argus_v3_ik_clean, and an EMA step200 checkpoint)
+    base_ckpt = _tiny_villa_checkpoint(tmp_path)
+    base_payload = torch.load(base_ckpt, map_location="cpu", weights_only=True)
+
+    r3_path = tmp_path / "r3.pth"
+    ag_path = tmp_path / "ag.pth"
+    v2_path = tmp_path / "v2_step200.pth"
+    torch.save(base_payload, r3_path)
+
+    ag_payload = {
+        **base_payload,
+        "model": {k: (v + 0.05 if v.is_floating_point() else v) for k, v in base_payload["model"].items()},
+    }
+    torch.save(ag_payload, ag_path)
+
+    v2_payload = {
+        **base_payload,
+        "step": 200,
+        "ema_model": {k: (v - 0.03 if v.is_floating_point() else v) for k, v in base_payload["model"].items()},
+    }
+    torch.save(v2_payload, v2_path)
+    v2_sha = trainer._sha256_file(v2_path)
+
+    parsed = trainer.parse_eval_checkpoint_specs([f"v2_step200={v2_path}::{v2_sha}"])
+    assert parsed == [{"name": "v2_step200", "spec": str(v2_path), "expected_sha256": v2_sha}]
+
+    # Run end-to-end --pareto-eval-only --synthetic-smoke on CPU
+    out_dir = tmp_path / "pareto_runs"
+    args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", str(out_dir),
+            "--run-id", "pareto_unit",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--patch-size", "64",
+            "--eval-batch-size", "2",
+            "--eval-checkpoint", f"reader_v3={r3_path}",
+            "--eval-checkpoint", f"argus_v3_ik_clean={ag_path}",
+            "--eval-checkpoint", f"v2_step200={v2_path}::{v2_sha}",
+            "--seed", "42",
+        ]
+    )
+    report = trainer.run_pareto_eval(args)
+    run_dir = out_dir / "pareto_unit"
+
+    assert report["schema"] == "vesuvius_checkpoint_pareto_eval_v2"
+    assert report["holdout_guards"]["pherc1447_touched"] is False
+    assert report["holdout_guards"]["pherc0841_touched"] is False
+    assert report["holdout_guards"]["censoring_disabled_report_all"] is True
+    assert list(report["models"].keys()) == ["reader_v3", "argus_v3_ik_clean", "v2_step200"]
+    assert report["models"]["v2_step200"]["container"] == "ema_model"
+    assert report["models"]["v2_step200"]["step"] == 200
+    assert report["models"]["v2_step200"]["checkpoint_sha256"] == v2_sha
+
+    for mname in ("reader_v3", "argus_v3_ik_clean", "v2_step200"):
+        md = report["models"][mname]
+        assert "max_positive_rate@0.50" in md["hard_neg_val"]
+        assert "wave1_subset" in md["hard_neg_val"]
+        assert "wave46_subset" in md["hard_neg_val"]
+        assert "stroke_preservation" in md["pherc0846b_anchor"]
+        assert "vs_reader_v3_ge_0p50" in md["pherc0846b_anchor"]["stroke_preservation"]
+        assert "vs_consensus_r3_and_argus_ge_0p50" in md["pherc0846b_anchor"]["stroke_preservation"]
+
+    assert (run_dir / "checkpoint_pareto_eval.json").is_file()
+    assert (run_dir / "checkpoint_pareto_eval.md").is_file()
+    sums = json.loads((run_dir / "SHA256SUMS.json").read_text(encoding="utf-8"))
+    assert sums["checkpoint_pareto_eval.json"] == trainer._sha256_file(run_dir / "checkpoint_pareto_eval.json")
+    assert sums["checkpoint_pareto_eval.md"] == trainer._sha256_file(run_dir / "checkpoint_pareto_eval.md")
+
+    # SHA-256 mismatch MUST fail fast with TrainingGuardError
+    bad_args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", str(out_dir),
+            "--run-id", "pareto_bad_sha",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--eval-checkpoint", f"v2_step200={v2_path}::{'0' * 64}",
+        ]
+    )
+    with pytest.raises(trainer.TrainingGuardError, match="SHA-256 mismatch"):
+        trainer.run_pareto_eval(bad_args)
+
+
+def test_parse_args_accepts_phase1b_reader_v3_and_gpu_pareto_commands(trainer) -> None:
+    r3_args = trainer.parse_args(
+        [
+            "--init-checkpoint", "reader_v3",
+            "--out-dir", "/content/detector_runs",
+            "--run-id", "reader_v3_hardneg_v2",
+            "--hard-neg-meshes-tar", "/content/wave146_hardneg_meshes.tar.gz",
+            "--blind-key", "blind_packs/wave1/key.json",
+            "--blind-verdict", "blind_packs/wave1/scored_verdict.json",
+            "--blind-key", "blind_packs/wave4/key.json",
+            "--blind-verdict", "blind_packs/wave4/scored_verdict.json",
+            "--blind-key", "blind_packs/wave6/key.json",
+            "--blind-verdict", "blind_packs/wave6/scored_verdict.json",
+            "--exclude-patch", "PHerc0813_ct17",
+            "--exclude-patch", "PHerc0826_ct17",
+            "--device", "cuda",
+            "--amp", "bf16",
+            "--optimizer", "adamw",
+            "--lr", "5e-5",
+            "--weight-decay", "1e-4",
+            "--steps", "800",
+            "--warmup-steps", "100",
+            "--eval-every", "200",
+            "--batch-size", "4",
+            "--hard-neg-batch-size", "2",
+            "--grad-accum", "2",
+            "--patch-size", "384",
+            "--ema-decay", "0.995",
+            "--hard-neg-weight", "0.4",
+            "--l2sp-weight", "5e-4",
+            "--bce-label-smoothing", "0.15",
+            "--pherc0009b-weight", "0.25",
+            "--z-jitter-max", "2",
+            "--z-jitter-prob", "0.5",
+            "--seed", "42",
+            "--allow-download",
+            "--compare-baselines",
+        ]
+    )
+    assert r3_args.init_checkpoint == "reader_v3"
+    assert trainer.resolve_z_jitter_config(r3_args.z_jitter, r3_args.z_jitter_max, r3_args.z_jitter_prob) == (2, 0.5)
+
+    pareto_args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", "/content/pareto_eval",
+            "--run-id", "argus_hardneg_v2_pareto",
+            "--device", "cuda",
+            "--eval-batch-size", "16",
+            "--save-pareto-panels",
+            "--pherc0846b-mesh-tar", "/content/pherc0846b_eval_anchor.tar.gz",
+            "--hard-neg-meshes-tar", "/content/wave146_hardneg_meshes.tar.gz",
+            "--blind-key", "blind_packs/wave1/key.json",
+            "--blind-verdict", "blind_packs/wave1/scored_verdict.json",
+            "--blind-key", "blind_packs/wave4/key.json",
+            "--blind-verdict", "blind_packs/wave4/scored_verdict.json",
+            "--blind-key", "blind_packs/wave6/key.json",
+            "--blind-verdict", "blind_packs/wave6/scored_verdict.json",
+            "--exclude-patch", "PHerc0813_ct17",
+            "--exclude-patch", "PHerc0826_ct17",
+            "--eval-checkpoint", "reader_v3=reader_v3",
+            "--eval-checkpoint", "argus_v3_ik_clean=argus_v3_ik_clean",
+            "--eval-checkpoint", "v1_step500=/content/checkpoint_step500.pth::9c5302b15b552e1ccb8798581ca17050c80b28984cae005a45b46ac718d6f55c",
+            "--eval-checkpoint", "v2_step200=/content/detector_runs/argus_hardneg_v2/checkpoint_step200.pth",
+            "--eval-checkpoint", "v2_step400=/content/detector_runs/argus_hardneg_v2/checkpoint_step400.pth",
+            "--eval-checkpoint", "v2_step600=/content/detector_runs/argus_hardneg_v2/checkpoint_step600.pth",
+            "--eval-checkpoint", "v2_step800=/content/detector_runs/argus_hardneg_v2/checkpoint_step800.pth",
+            "--allow-download",
+        ]
+    )
+    assert pareto_args.pareto_eval_only is True
+    assert pareto_args.eval_batch_size == 16
+    assert pareto_args.save_pareto_panels is True
+    assert len(trainer.parse_eval_checkpoint_specs(pareto_args.eval_checkpoint)) == 7
