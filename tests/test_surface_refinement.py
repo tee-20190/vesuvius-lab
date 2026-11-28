@@ -401,6 +401,8 @@ def test_gates_summary_backward_compatible_with_fast_blind_pack_and_job_pipeline
         "m_fwd_reversed_reader-v3_raw.tif",
         "m_rev_forward_reader-v3_raw.tif",
         "m_rev_reversed_reader-v3_raw.tif",
+        "m_rev2_forward_reader-v3_raw.tif",
+        "m_rev2_reversed_reader-v3_raw.tif",
         "m_bg_forward_reader-v3_raw.tif",
     ):
         tifffile.imwrite(maps / fname, np.full((64, 64), 50, dtype=np.uint8))
@@ -410,6 +412,7 @@ def test_gates_summary_backward_compatible_with_fast_blind_pack_and_job_pipeline
             {
                 "m_fwd": {"scroll": "PHerc0813"},
                 "m_rev": {"scroll": "PHerc0175A"},
+                "m_rev2": {"scroll": "PHerc0800"},
                 "m_bg": {"scroll": "PHerc0191"},
             }
         ),
@@ -483,10 +486,55 @@ def test_gates_summary_backward_compatible_with_fast_blind_pack_and_job_pipeline
     assert summary["rows"][0]["polarity"] == "rev"
     assert summary["rows"][0]["polarity_verification"]["status"] == "curvature_flip_recovered"
 
+    # Also append a summarize_pipeline_output-style row where top-level "polarity" is omitted
+    # and polarity == "rev" is read from gate1/gate2.
+    summary["rows"].append(
+        {
+            "label": "m_rev2_r0_c512",
+            "margin": 384,
+            "gate1": {
+                "evaluable": True,
+                "polarity": "rev",
+                "forward_peak_shift": 0,
+                "forward_peak_share": 0.21,
+                "reversed_max_share": 0.04,
+                "pass": True,
+            },
+            "gate2": {
+                "label": "m_rev2_r0_c512",
+                "mesh": "m_rev2",
+                "scroll": "PHerc0800",
+                "row": 0,
+                "col": 512,
+                "polarity": "rev",
+                "share_fwd": 0.05,
+                "share_rev": 0.19,
+                "ratio": 3.8,
+                "pass": True,
+            },
+        }
+    )
+
     (pipe_out / "gates_summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     panels = fast_blind_mod._wave_panels_from_pipelines([pipe_out], tmp_path)
-    cands = [p for p in panels if p.category == "candidate_forward"]
-    assert {p.source_id for p in cands} == {"m_fwd_r0_c0", "m_rev_r512_c0"}
+    cands_by_id = {p.source_id: p for p in panels if p.category == "candidate_forward"}
+    ctrls_by_id = {p.source_id: p for p in panels if p.category == "control_reversed"}
+    assert set(cands_by_id) == {"m_fwd_r0_c0", "m_rev_r512_c0", "m_rev2_r0_c512"}
+
+    # Forward polarity: forward map is candidate, reversed map is control
+    assert cands_by_id["m_fwd_r0_c0"].map_path == maps / "m_fwd_forward_reader-v3_raw.tif"
+    assert ctrls_by_id["m_fwd_r0_c0__reversed"].map_path == maps / "m_fwd_reversed_reader-v3_raw.tif"
+    assert "[polarity=rev]" not in cands_by_id["m_fwd_r0_c0"].note
+
+    # Reversed polarity (top-level polarity="rev"): reversed map is candidate, forward map is control
+    assert cands_by_id["m_rev_r512_c0"].map_path == maps / "m_rev_reversed_reader-v3_raw.tif"
+    assert ctrls_by_id["m_rev_r512_c0__reversed"].map_path == maps / "m_rev_forward_reader-v3_raw.tif"
+    assert "[polarity=rev]" in cands_by_id["m_rev_r512_c0"].note
+
+    # Reversed polarity (top-level polarity omitted; resolved from gate1/gate2)
+    assert cands_by_id["m_rev2_r0_c512"].map_path == maps / "m_rev2_reversed_reader-v3_raw.tif"
+    assert ctrls_by_id["m_rev2_r0_c512__reversed"].map_path == maps / "m_rev2_forward_reader-v3_raw.tif"
+    assert "[polarity=rev]" in cands_by_id["m_rev2_r0_c512"].note
 
 
 def test_job_pipeline_end_to_end_mocked_zpeak_scale_and_dual_polarity(

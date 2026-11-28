@@ -173,14 +173,21 @@ def _wave_panels_from_pipelines(
             scroll = str(g2.get("scroll") or results.get(mesh, {}).get("scroll", ""))
             row_px = int(g2["row"])
             col_px = int(g2["col"])
+            polarity = str(
+                entry.get("polarity") or g1.get("polarity") or g2.get("polarity") or "fwd"
+            ).strip().lower()
+            if polarity not in ("fwd", "rev"):
+                raise ValueError(f"{sid}: unsupported polarity {polarity!r} (expected 'fwd' or 'rev')")
             fwd = maps_dir / f"{mesh}_forward_reader-v3_raw.tif"
             rev = maps_dir / f"{mesh}_reversed_reader-v3_raw.tif"
+            cand_map, ctrl_map = (rev, fwd) if polarity == "rev" else (fwd, rev)
+            pol_tag = " [polarity=rev]" if polarity == "rev" else ""
             note = (
-                f"Gate2 PASS (shift {g1.get('forward_peak_shift')}, argus {g2_ratio:.2f}x)"
+                f"Gate2 PASS (shift {g1.get('forward_peak_shift')}, argus {g2_ratio:.2f}x){pol_tag}"
                 if g2_pass
-                else f"High-excess Gate1 PASS (shift {g1.get('forward_peak_shift')}, g1_excess {g1_excess:.3f}, argus {g2_ratio:.2f}x)"
+                else f"High-excess Gate1 PASS (shift {g1.get('forward_peak_shift')}, g1_excess {g1_excess:.3f}, argus {g2_ratio:.2f}x){pol_tag}"
             )
-            candidates.append((sid, scroll, mesh, fwd, rev, row_px, col_px, note))
+            candidates.append((sid, scroll, mesh, cand_map, ctrl_map, row_px, col_px, note))
             cand_meshes.add(mesh)
 
         for mesh, info in sorted(results.items()):
