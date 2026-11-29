@@ -1868,3 +1868,132 @@ def test_full3d_gn_resunet_end_to_end_training_receipt_guards_and_pareto_eval(
     assert "full3d_pilot*reader_v3" in report["products"]
     assert report["products"]["full3d_pilot*reader_v3"]["pherc0846b_anchor"]["scored_px"] > 0
 
+
+def test_fast_catmull_rom_z_resampling_matches_reference_cubic_and_preserves_sharpness(trainer) -> None:
+    from scipy import ndimage
+
+    # 1. Exact constant and linear depth-profile reproduction
+    z = np.arange(25, dtype=np.float32)[:, None, None]
+    const_slab = np.full((25, 16, 16), 123.0, dtype=np.float32)
+    lin_slab = np.broadcast_to(10.0 + 8.0 * z, (25, 16, 16)).copy()
+    out_const = trainer._resample_z_catmull_rom(const_slab, 21)
+    out_lin = trainer._resample_z_catmull_rom(lin_slab, 21)
+    assert np.allclose(out_const, 123.0, atol=1e-4)
+    expected_lin = 10.0 + 8.0 * np.linspace(0.0, 24.0, 21, dtype=np.float32)[:, None, None]
+    assert np.allclose(out_lin, expected_lin, atol=1e-4)
+
+    # 2. Close match to reference scipy cubic B-spline on smooth sheet profile & strictly sharper than linear on sharp peak
+    gauss_smooth = 40.0 + 180.0 * np.exp(-0.5 * ((z - 12.0) / 2.5) ** 2)
+    slab_smooth = np.broadcast_to(gauss_smooth, (25, 32, 32)).copy()
+    ref_cubic = ndimage.zoom(slab_smooth, (22 / 25.0, 1.0, 1.0), order=3, mode="nearest")
+    fast_cubic = trainer._resample_z_catmull_rom(slab_smooth, 22)
+    assert float(np.abs(fast_cubic - ref_cubic).mean()) < 0.35
+
+    gauss_sharp = 20.0 + 200.0 * np.exp(-0.5 * ((z - 12.0) / 1.1) ** 2)
+    slab_sharp = np.broadcast_to(gauss_sharp, (25, 16, 16)).copy()
+    # Resample to even depth (24) so the peak lands squarely at a half-integer sample (11.5)
+    sharp_catmull = trainer._resample_z_catmull_rom(slab_sharp, 24)
+    sharp_linear = ndimage.zoom(slab_sharp, (24 / 25.0, 1.0, 1.0), order=1, mode="nearest")
+    assert float(sharp_catmull.max()) > float(sharp_linear.max()) + 4.0
+
+    # 3. Full _resample_slab_scale(order=3) preserves uint8/bool types, geometry, and determinism
+    rng = np.random.default_rng(7)
+    slab_u8 = np.clip(np.rint(slab_smooth + rng.normal(0.0, 2.0, size=slab_smooth.shape)), 0, 255).astype(np.uint8)
+    mask = np.zeros((32, 32), dtype=bool)
+    mask[8:24, 8:24] = True
+    s1, [m1] = trainer._resample_slab_scale(slab_u8, [mask], 0.88, resample_z=True, order=3)
+    s2, [m2] = trainer._resample_slab_scale(slab_u8, [mask], 0.88, resample_z=True, order=3)
+    assert s1.dtype == np.uint8 and m1.dtype == bool and s1.shape == (22, 28, 28) and m1.shape == (28, 28)
+    assert np.array_equal(s1, s2) and np.array_equal(m1, m2)
+    assert m1[14, 14] and not m1[0, 0]
+
+
+def test_threaded_batch_sampling_and_async_prefetch_determinism_zero_vs_four_workers(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    # 1. Bit-for-bit identical sample_labeled_batch and sample_hardneg_batch across executor=None vs 4 threads
+    tr_lbl, _va_lbl, tr_hn, _va_hn = trainer.build_synthetic_smoke_data(seed=13, hw=160)
+    aug_cfg = trainer.AugConfig(patch_size=64, input_depth=17, z_resample_order=3)
+    c_lbl_0: dict[str, int] = {}
+    c_lbl_4: dict[str, int] = {}
+    c_hn_0: dict[str, int] = {}
+    c_hn_4: dict[str, int] = {}
+
+    b_lbl_0 = trainer.sample_labeled_batch(
+        tr_lbl, 6, aug_cfg=aug_cfg, rng=np.random.default_rng(123), scroll_draw_counts=c_lbl_0,
+        compute_pu_masks=True, compute_ring_masks=True, compute_fiber_targets=True, executor=None,
+    )
+    b_hn_0 = trainer.sample_hardneg_batch(
+        tr_hn, 4, aug_cfg=aug_cfg, rng=np.random.default_rng(456), scroll_draw_counts=c_hn_0, executor=None,
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        b_lbl_4 = trainer.sample_labeled_batch(
+            tr_lbl, 6, aug_cfg=aug_cfg, rng=np.random.default_rng(123), scroll_draw_counts=c_lbl_4,
+            compute_pu_masks=True, compute_ring_masks=True, compute_fiber_targets=True, executor=pool,
+        )
+        b_hn_4 = trainer.sample_hardneg_batch(
+            tr_hn, 4, aug_cfg=aug_cfg, rng=np.random.default_rng(456), scroll_draw_counts=c_hn_4, executor=pool,
+        )
+
+    assert c_lbl_0 == c_lbl_4 and c_hn_0 == c_hn_4
+    for key in b_lbl_0:
+        assert np.array_equal(b_lbl_0[key], b_lbl_4[key]), f"labeled batch mismatch on {key}"
+    for key in b_hn_0:
+        assert np.array_equal(b_hn_0[key], b_hn_4[key]), f"hardneg batch mismatch on {key}"
+
+    # 2. End-to-end run_training determinism: --num-workers 0 vs --num-workers 4 produce identical history & weights
+    def _run_with_workers(nw: int) -> dict:
+        args = trainer.parse_args(
+            [
+                "--arch", "full3d_gn_resunet",
+                "--init-checkpoint", "scratch",
+                "--full3d-widths", "8,16",
+                "--full3d-blocks", "1,1",
+                "--aux-fiber-weight", "0.15",
+                "--out-dir", str(tmp_path / f"run_nw{nw}"),
+                "--run-id", f"det_nw{nw}",
+                "--device", "cpu",
+                "--synthetic-smoke",
+                "--skip-post-eval",
+                "--num-workers", str(nw),
+                "--steps", "2",
+                "--eval-every", "0",
+                "--batch-size", "2",
+                "--hard-neg-batch-size", "1",
+                "--grad-accum", "2",
+                "--patch-size", "64",
+                "--ema-decay", "0.9",
+                "--z-resample-order", "3",
+                "--native-psf-blur-prob", "0.5",
+                "--seed", "42",
+            ]
+        )
+        return trainer.run_training(args)
+
+    r0 = _run_with_workers(0)
+    r4 = _run_with_workers(4)
+    assert r0["hyperparameters"]["num_workers"] == 0
+    assert r4["hyperparameters"]["num_workers"] == 4
+    assert r0["training_history"] == r4["training_history"]
+    assert r0["training_stats"]["labeled_samples_by_scroll"] == r4["training_stats"]["labeled_samples_by_scroll"]
+    assert r0["training_stats"]["hard_neg_samples_by_scroll"] == r4["training_stats"]["hard_neg_samples_by_scroll"]
+    assert r0["model_audit"]["weight_update_proof"] == r4["model_audit"]["weight_update_proof"]
+
+    p0 = torch.load(r0["model_audit"]["exported_checkpoint"]["path"], map_location="cpu", weights_only=True)["model"]
+    p4 = torch.load(r4["model_audit"]["exported_checkpoint"]["path"], map_location="cpu", weights_only=True)["model"]
+    for k in p0:
+        assert torch.allclose(p0[k], p4[k], atol=1e-6), f"weight drift between num_workers=0 and 4 on {k}"
+
+    # 3. Negative --num-workers refused cleanly
+    bad_args = trainer.parse_args(
+        ["--arch", "full3d_gn_resunet", "--init-checkpoint", "scratch", "--full3d-widths", "8,16", "--full3d-blocks", "1,1", "--out-dir", str(tmp_path / "bad_nw"), "--device", "cpu", "--synthetic-smoke", "--skip-post-eval", "--steps", "1", "--num-workers", "-1"]
+    )
+    with pytest.raises(trainer.TrainingGuardError, match="--num-workers"):
+        trainer.run_training(bad_args)
+
+
