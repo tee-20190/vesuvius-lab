@@ -1997,3 +1997,120 @@ def test_threaded_batch_sampling_and_async_prefetch_determinism_zero_vs_four_wor
         trainer.run_training(bad_args)
 
 
+def test_pooled_isotropic_2p4_donor_guards_pooling_and_shift(trainer, tmp_path: Path) -> None:
+    """Verify strict pooled 2.4->9.6 um guard boundaries, exact 4x Z mean-pooling, and non-wrapping label shift."""
+    # 1. Valid non-prize pooled 2.4um donor entries (PHercParis4 & PHerc1667) pass load_pooled_donor_manifest
+    valid_entries = [
+        {
+            "id": "PHercParis4-w00-test",
+            "scroll": "PHercParis4",
+            "split": "train",
+            "pixel_size_um": 9.6,
+            "scan_type": "pooled",
+            "label_registration": "native",
+            "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20231016151002/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr",
+            "surface_volume_level": "2",
+            "z_pool_factor": 4,
+            "z_target_slices": 21,
+            "labels_uri": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20231016151002/ink-labels/2.4um-volume-20260411134726/20260918",
+            "label_level": "2",
+        },
+        {
+            "id": "PHerc1667-w013-test",
+            "scroll": "PHerc1667",
+            "split": "train",
+            "pixel_size_um": 9.596,
+            "scan_type": "pooled",
+            "label_registration": "native",
+            "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20240304141531-w013_20240304141531_flatboi/surface-volumes/2.399um-0.22m-78keV-volume-20251217075048.zarr",
+            "surface_volume_level": "2",
+            "z_pool_factor": 4,
+            "z_target_slices": 21,
+            "labels_uri": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20240304141531-w013_20240304141531_flatboi/ink-labels/2.399um-volume-20251217075048/20260918",
+            "label_level": "2",
+        },
+    ]
+    manifest_ok = tmp_path / "donors_2p4_pooled_ok.json"
+    manifest_ok.write_text(json.dumps(valid_entries), encoding="utf-8")
+    loaded = trainer.load_pooled_donor_manifest(manifest_ok)
+    assert len(loaded) == 2
+    assert all(e["scan_type"] == "pooled" and e["z_pool_factor"] == 4 and e["z_target_slices"] == 21 for e in loaded)
+
+    # 2. Invalid pooled 2.4um variants MUST be refused unconditionally
+    bad_cases = [
+        # Protected anchor PHerc0343P
+        {**valid_entries[0], "id": "bad-0343p", "scroll": "PHerc0343P", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0343P/segments/x/surface-volumes/2.4um.zarr"},
+        # Sealed holdout PHerc1447
+        {**valid_entries[0], "id": "bad-1447", "scroll": "PHerc1447", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc1447/segments/x/surface-volumes/2.4um.zarr"},
+        # Reserved holdout PHerc0841
+        {**valid_entries[0], "id": "bad-0841", "scroll": "PHerc0841", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0841/segments/x/surface-volumes/2.4um.zarr"},
+        # Awarded / unseen anchor PHerc0846A/B
+        {**valid_entries[0], "id": "bad-0846a", "scroll": "PHerc0846A", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0846A/segments/x/surface-volumes/2.4um.zarr"},
+        {**valid_entries[0], "id": "bad-0846b", "scroll": "PHerc0846B", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0846B/segments/x/surface-volumes/2.4um.zarr"},
+        # First Letters eligible scroll PHerc1203 (plus rescan volume ID!)
+        {**valid_entries[0], "id": "bad-1203", "scroll": "PHerc1203", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc1203/volumes/20260319130212-2.403um.zarr"},
+        # Grand Prize eligible scroll PHerc0211
+        {**valid_entries[0], "id": "bad-0211", "scroll": "PHerc0211", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0211/segments/x/surface-volumes/2.4um.zarr"},
+        # Never-poolable 1.129um or 2.215um even on PHercParis4/PHerc1667
+        {**valid_entries[0], "id": "bad-1p1um", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHercParis4/segments/x/surface-volumes/1.129um-0.23m-78keV.zarr"},
+        {**valid_entries[0], "id": "bad-2p2um", "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHercParis4/segments/x/surface-volumes/2.215um-0.4m-111keV.zarr"},
+        # Raw level-0 or level-1 2.4um refused
+        {**valid_entries[0], "id": "bad-lv0", "surface_volume_level": "0"},
+        {**valid_entries[0], "id": "bad-lv1", "surface_volume_level": "1"},
+        # Missing 4x Z pooling refused
+        {**valid_entries[0], "id": "bad-z1", "z_pool_factor": 1},
+        # Wrong scan_type="native9" refused
+        {**valid_entries[0], "id": "bad-nat9", "scan_type": "native9"},
+        # Wrong pixel_size_um (unpooled 2.4) refused
+        {**valid_entries[0], "id": "bad-um", "pixel_size_um": 2.4},
+        # Out-of-bounds label_shift_yx refused
+        {**valid_entries[0], "id": "bad-shift", "label_shift_yx": [40, 0]},
+    ]
+    for idx, bad in enumerate(bad_cases):
+        p = tmp_path / f"bad_{idx}.json"
+        p.write_text(json.dumps([bad]), encoding="utf-8")
+        with pytest.raises(trainer.TrainingGuardError):
+            trainer.load_pooled_donor_manifest(p)
+
+    # 3. Strip-chunked 4x Z mean-pooling matches exact villa reference (float32 mean + half-to-even rint)
+    rng = np.random.default_rng(7)
+    sv_raw = rng.integers(10, 240, size=(109, 56, 64), dtype=np.uint8)
+    sup = np.zeros((56, 64), dtype=bool)
+    sup[24:36, 20:44] = True
+    pooled = trainer._read_and_pool_surface_crop(
+        sv_raw,
+        r0=0,
+        r1=56,
+        c0=0,
+        c1=64,
+        z_pool_factor=4,
+        z_target_slices=21,
+        sup_crop=sup,
+        pad=8,
+        row_strip=12,
+    )
+    assert pooled.shape == (21, 56, 64) and pooled.dtype == np.uint8
+    # Reference villa level2-zmean4-21slice-v1: z_start = (109 - 84)//2 = 12
+    ref = np.clip(
+        np.rint(sv_raw[12:96].reshape(21, 4, 56, 64).astype(np.float32).mean(axis=1)),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    # Must match bit-for-bit everywhere inside the supervised halo (rows 16..44, cols 12..52)
+    assert np.array_equal(pooled[:, 16:44, 12:52], ref[:, 16:44, 12:52])
+    # Strip 0 (rows 0..11) and far columns (0..11, 52..63) lie > pad=8 outside sup -> skipped (left at 0)
+    assert int(pooled[:, :12, :].max()) == 0
+    assert int(pooled[:, :, :12].max()) == 0
+    assert int(pooled[:, :, 52:].max()) == 0
+
+    # 4. Non-wrapping _shift_mask_2d shifts up-left by (-8, -7) cleanly without wrap-around
+    m = np.zeros((32, 32), dtype=bool)
+    m[15, 14] = True
+    m[2, 2] = True  # shifted off-canvas -> must drop to False (never wrap to bottom-right!)
+    shifted = trainer._shift_mask_2d(m, -8, -7)
+    assert bool(shifted[7, 7]) is True
+    assert int(shifted.sum()) == 1
+    assert np.array_equal(trainer._shift_mask_2d(m, 0, 0), m)
+
+
+

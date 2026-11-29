@@ -130,8 +130,27 @@ FORBIDDEN_CT_RES_PATTERNS = (
     re.compile(r"(?<![0-9])1\.129um", re.IGNORECASE),
 )
 
+_POOLABLE_2P4UM_PATTERN = re.compile(r"(?<![0-9])2\.(?:40?[0-9]?|39[0-9]?)um", re.IGNORECASE)
+_NEVER_POOLABLE_CT_RES_PATTERNS = (
+    re.compile(r"(?<![0-9])2\.215um", re.IGNORECASE),
+    re.compile(r"(?<![0-9])1\.129um", re.IGNORECASE),
+)
+
+# Non-prize, already-read scrolls permitted to materialize ~9.6 um isotropic stacks
+# from public 2.4 um OME-Zarrs via exact villa level2-zmean4-21slice-v1 pooling
+# (XY pyramid level 2 + centered 4x Z mean-pooling).
+POOLED_ISOTROPIC_DONOR_SCROLLS: frozenset[str] = frozenset(
+    {"PHercParis4", "PHerc1667", "PHerc0139", "PHerc0814", "PHerc0009B"}
+)
+POOLED_ISOTROPIC_DONOR_KEYS: frozenset[str] = frozenset(
+    k for k in (sb.scroll_key(s) for s in POOLED_ISOTROPIC_DONOR_SCROLLS) if k is not None
+)
+
 FIRST_LETTERS_ELIGIBLE_KEYS: frozenset[str] = frozenset(
     k for k in (sb.scroll_key(s) for s in prizes.FIRST_LETTERS_ELIGIBLE_VOLUMES) if k is not None
+)
+GRAND_PRIZE_ELIGIBLE_KEYS: frozenset[str] = frozenset(
+    k for k in (sb.scroll_key(s) for s in prizes.GRAND_PRIZE_ELIGIBLE_VOLUMES) if k is not None
 )
 
 # Additional protected OOD / zero-shot / Grand Prize anchors from CLEAN_TRAIN_CORPUS_v1
@@ -210,6 +229,10 @@ def validate_source_guards(
     extra_texts: Sequence[str] = (),
     excluded_hardneg_scrolls: frozenset[str] = frozenset(),
     excluded_patches: Sequence[str] = (),
+    scan_type: str = "",
+    surface_volume_level: str = "0",
+    z_pool_factor: int = 1,
+    z_target_slices: int | None = None,
 ) -> None:
     """Enforce holdout, rescan, unseen-anchor, protected-lead, and First Letters overlap guards.
 
@@ -243,12 +266,32 @@ def validate_source_guards(
             if vol_id in str(txt):
                 raise TrainingGuardError(f"REFUSED ({role}): volume {vol_id} ({reason}) detected in {txt!r}")
 
-    # 3. Refused higher-resolution CT surface-volume inputs (2.4 um / 2.215 um / 1.129 um)
+    # 3. Refused higher-resolution CT surface-volume inputs (2.4 um / 2.215 um / 1.129 um),
+    # with one strictly guarded exception: exact villa 4x isotropic pooling (level 2 XY + 4x Z mean-pool)
+    # on explicitly allowlisted non-prize, already-read 2.4 um donor scrolls.
     if surface_volume_uri:
-        for pat in FORBIDDEN_CT_RES_PATTERNS:
+        for pat in _NEVER_POOLABLE_CT_RES_PATTERNS:
             if pat.search(surface_volume_uri):
                 raise TrainingGuardError(
                     f"REFUSED ({role}): high-res non-native CT surface_volume_uri {surface_volume_uri!r} is forbidden"
+                )
+        if _POOLABLE_2P4UM_PATTERN.search(surface_volume_uri):
+            valid_pooled_2p4 = (
+                role in {"positive_train", "positive_val"}
+                and str(scan_type).strip().lower() == "pooled"
+                and str(surface_volume_level).strip() == "2"
+                and int(z_pool_factor) == 4
+                and (z_target_slices is None or (17 <= int(z_target_slices) <= 27))
+                and primary_key in POOLED_ISOTROPIC_DONOR_KEYS
+                and named_keys.issubset(POOLED_ISOTROPIC_DONOR_KEYS)
+                and not (named_keys & FIRST_LETTERS_ELIGIBLE_KEYS)
+                and not (named_keys & GRAND_PRIZE_ELIGIBLE_KEYS)
+            )
+            if not valid_pooled_2p4:
+                raise TrainingGuardError(
+                    f"REFUSED ({role}): high-res non-native CT surface_volume_uri {surface_volume_uri!r} is forbidden "
+                    f"(only allowlisted non-prize scrolls with scan_type='pooled', surface_volume_level='2', "
+                    f"z_pool_factor=4, and 17<=z_target_slices<=27 may pool 2.4 um OME-Zarrs to ~9.6 um isotropic)"
                 )
 
     # 4. PHerc0846A / PHerc0846B strictly excluded from training (positive or hard-negative)
@@ -259,12 +302,17 @@ def validate_source_guards(
                 name, reason = forbidden_train[key]
                 raise TrainingGuardError(f"REFUSED ({role}): {name} cannot appear in training ({reason})")
 
-    # 5. ZERO positive training overlap with ANY First Letters eligible scroll or protected anchor
+    # 5. ZERO positive training overlap with ANY First Letters / Grand Prize eligible scroll or protected anchor
     if role == "positive_train":
         hit = sorted(named_keys & FIRST_LETTERS_ELIGIBLE_KEYS)
         if hit:
             raise TrainingGuardError(
                 f"REFUSED ({role}): First Letters eligible scroll(s) {hit} cannot be used for positive training"
+            )
+        gp_hit = sorted(named_keys & GRAND_PRIZE_ELIGIBLE_KEYS)
+        if gp_hit:
+            raise TrainingGuardError(
+                f"REFUSED ({role}): Grand Prize eligible scroll(s) {gp_hit} cannot be used for positive training"
             )
         protected_anchors = {sb.scroll_key(k): (k, v) for k, v in PROTECTED_ANCHOR_SCROLLS.items()}
         for key in sorted(named_keys):
@@ -431,12 +479,50 @@ def resolve_segment_scan_type(spec: dict[str, Any]) -> str:
     return "native9"
 
 
+def _parse_label_shift_yx(spec: dict[str, Any]) -> tuple[int, int]:
+    """Parse optional integer ``label_shift_yx: [dy, dx]`` offset (bounded to +-32 px)."""
+    raw = spec.get("label_shift_yx")
+    if raw is None:
+        return (0, 0)
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise TrainingGuardError(f"segment {spec.get('id')!r}: label_shift_yx must be a 2-element [dy, dx] list")
+    dy, dx = raw[0], raw[1]
+    if isinstance(dy, bool) or isinstance(dx, bool) or not isinstance(dy, int) or not isinstance(dx, int):
+        raise TrainingGuardError(f"segment {spec.get('id')!r}: label_shift_yx entries must be integers (got {raw!r})")
+    if abs(dy) > 32 or abs(dx) > 32:
+        raise TrainingGuardError(f"segment {spec.get('id')!r}: label_shift_yx {raw!r} exceeds +-32 px bound")
+    return (dy, dx)
+
+
+def _parse_z_pool_spec(spec: dict[str, Any]) -> tuple[int, int | None]:
+    """Parse & validate ``z_pool_factor`` (1 or 4) and ``z_target_slices`` (17..27 when pooling)."""
+    raw_factor = spec.get("z_pool_factor", 1)
+    if isinstance(raw_factor, bool) or not isinstance(raw_factor, int) or raw_factor not in (1, 4):
+        raise TrainingGuardError(f"segment {spec.get('id')!r}: z_pool_factor must be 1 or 4 (got {raw_factor!r})")
+    raw_target = spec.get("z_target_slices")
+    if raw_factor == 1:
+        if raw_target is not None and (
+            isinstance(raw_target, bool) or not isinstance(raw_target, int) or raw_target < 17
+        ):
+            raise TrainingGuardError(
+                f"segment {spec.get('id')!r}: invalid z_target_slices {raw_target!r} for z_pool_factor=1"
+            )
+        return (1, raw_target)
+    target = 21 if raw_target is None else raw_target
+    if isinstance(target, bool) or not isinstance(target, int) or not (17 <= target <= 27):
+        raise TrainingGuardError(
+            f"segment {spec.get('id')!r}: z_target_slices must be an int in [17, 27] when z_pool_factor=4 (got {target!r})"
+        )
+    return (4, target)
+
+
 def load_pooled_donor_manifest(path: Path) -> list[dict[str, Any]]:
     """Load & guard-verify clean pooled 2.4->9.6 um donor segments (e.g. PHerc1667 / PHercParis4).
 
     Strictly validates every entry through ``validate_source_guards`` (refusing PHerc1447, PHerc0841,
-    PHerc0846A/B, raw 2.4 um non-pooled surface volumes, and all 17 First Letters eligible scrolls)
-    and defaults ``scan_type="pooled"`` so PR #2512 ScanTransfer fires deterministically on them.
+    PHerc0846A/B, raw non-pooled 2.4 um / 2.215 um / 1.129 um surface volumes, and all First Letters /
+    Grand Prize / protected anchor scrolls) and defaults ``scan_type="pooled"`` so PR #2512 ScanTransfer
+    fires deterministically on them.
     """
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, list) or not raw:
@@ -450,9 +536,25 @@ def load_pooled_donor_manifest(path: Path) -> list[dict[str, Any]]:
         sv_uri = str(entry.get("surface_volume_uri") or "")
         lbl_uri = str(entry.get("labels_uri") or "")
         split = str(entry.get("split") or "train")
+        sv_level = str(entry.get("surface_volume_level", "0"))
+        z_pool_factor, z_target_slices = _parse_z_pool_spec(entry)
+        shift_dy, shift_dx = _parse_label_shift_yx(entry)
         entry["split"] = split
+        entry["surface_volume_level"] = sv_level
+        entry["z_pool_factor"] = z_pool_factor
+        if z_target_slices is not None:
+            entry["z_target_slices"] = z_target_slices
+        if shift_dy != 0 or shift_dx != 0:
+            entry["label_shift_yx"] = [shift_dy, shift_dx]
         entry["scan_type"] = str(entry.get("scan_type") or "pooled").strip().lower()
         resolve_segment_scan_type(entry)
+        if z_pool_factor == 4:
+            pixel_um = float(entry.get("pixel_size_um", 9.6))
+            if not math.isfinite(pixel_um) or pixel_um < 7.0:
+                raise TrainingGuardError(
+                    f"pooled donor entry #{idx} ({entry.get('id')!r}): pixel_size_um must reflect pooled ~9.6 um pitch (>= 7.0, got {pixel_um!r})"
+                )
+            entry["pixel_size_um"] = pixel_um
         if split in ("train", "spatial_validation_mask"):
             validate_source_guards(
                 scroll=scroll,
@@ -460,6 +562,10 @@ def load_pooled_donor_manifest(path: Path) -> list[dict[str, Any]]:
                 surface_volume_uri=sv_uri,
                 labels_uri=lbl_uri,
                 extra_texts=[str(entry.get("id") or "")],
+                scan_type=entry["scan_type"],
+                surface_volume_level=sv_level,
+                z_pool_factor=z_pool_factor,
+                z_target_slices=z_target_slices,
             )
         if split in ("val", "spatial_validation_mask"):
             validate_source_guards(
@@ -468,6 +574,10 @@ def load_pooled_donor_manifest(path: Path) -> list[dict[str, Any]]:
                 surface_volume_uri=sv_uri,
                 labels_uri=lbl_uri,
                 extra_texts=[str(entry.get("id") or "")],
+                scan_type=entry["scan_type"],
+                surface_volume_level=sv_level,
+                z_pool_factor=z_pool_factor,
+                z_target_slices=z_target_slices,
             )
         verified.append(entry)
     return verified
@@ -2150,6 +2260,80 @@ def _subsample_coords(mask: np.ndarray, *, max_points: int = 200_000, step: int 
     return coords
 
 
+def _shift_mask_2d(mask: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """Apply a non-wrapping zero-padded 2D integer pixel shift ``(dy, dx)``."""
+    if dy == 0 and dx == 0:
+        return mask
+    h, w = mask.shape
+    out = np.zeros_like(mask)
+    src_y0 = max(0, -dy)
+    src_y1 = min(h, h - dy)
+    dst_y0 = max(0, dy)
+    dst_y1 = min(h, h + dy)
+    src_x0 = max(0, -dx)
+    src_x1 = min(w, w - dx)
+    dst_x0 = max(0, dx)
+    dst_x1 = min(w, w + dx)
+    if src_y1 > src_y0 and src_x1 > src_x0:
+        out[dst_y0:dst_y1, dst_x0:dst_x1] = mask[src_y0:src_y1, src_x0:src_x1]
+    return out
+
+
+def _read_and_pool_surface_crop(
+    sv_arr: Any,
+    *,
+    r0: int,
+    r1: int,
+    c0: int,
+    c1: int,
+    z_pool_factor: int,
+    z_target_slices: int | None,
+    sup_crop: np.ndarray | None = None,
+    pad: int = 512,
+    row_strip: int = 1024,
+) -> np.ndarray:
+    """Read ``sv_arr[:, r0:r1, c0:c1]`` cleanly, with strip-chunked 4x Z mean-pooling when requested.
+
+    Matches ``villa``'s ``prepare_9um_isotropic_input`` (``level2-zmean4-21slice-v1``): selects the
+    centered ``z_target_slices * z_pool_factor`` Z planes, computes float32 means over every
+    ``z_pool_factor`` consecutive planes, and applies NumPy half-to-even rounding to ``uint8``.
+    Reads ``row_strip`` rows across all needed Z planes at once so ``[109, 128, 128]`` Zarr chunks
+    are fetched from S3 at most once, while skipping empty diagonal corners ``> pad`` px away from
+    any supervised pixel.
+    """
+    crop_h = r1 - r0
+    crop_w = c1 - c0
+    if z_pool_factor == 1:
+        return np.ascontiguousarray(np.asarray(sv_arr[:, r0:r1, c0:c1], dtype=np.uint8))
+
+    total_z = int(sv_arr.shape[0])
+    target_z = int(21 if z_target_slices is None else z_target_slices)
+    need_z = target_z * int(z_pool_factor)
+    if total_z < need_z:
+        raise TrainingGuardError(
+            f"surface volume depth {total_z} < required {need_z} for {z_pool_factor}x Z pooling to {target_z} slices"
+        )
+    z_start = (total_z - need_z) // 2
+    z_end = z_start + need_z
+    out = np.zeros((target_z, crop_h, crop_w), dtype=np.uint8)
+
+    for ry in range(0, crop_h, row_strip):
+        ry1 = min(crop_h, ry + row_strip)
+        sc0, sc1 = 0, crop_w
+        if sup_crop is not None:
+            sup_band = sup_crop[max(0, ry - pad) : min(crop_h, ry1 + pad), :]
+            active_cols = np.flatnonzero(sup_band.any(axis=0))
+            if active_cols.size == 0:
+                continue
+            sc0 = max(0, int(active_cols[0]) - pad)
+            sc1 = min(crop_w, int(active_cols[-1]) + 1 + pad)
+        raw_strip = np.asarray(sv_arr[z_start:z_end, r0 + ry : r0 + ry1, c0 + sc0 : c0 + sc1], dtype=np.uint8)
+        for zi in range(target_z):
+            grp = raw_strip[zi * z_pool_factor : (zi + 1) * z_pool_factor].astype(np.float32)
+            out[zi, ry:ry1, sc0:sc1] = np.clip(np.rint(grp.mean(axis=0)), 0.0, 255.0).astype(np.uint8)
+    return np.ascontiguousarray(out)
+
+
 def _load_or_cache_labeled_segment(
     spec: dict[str, Any],
     *,
@@ -2163,10 +2347,35 @@ def _load_or_cache_labeled_segment(
     sv_uri = str(spec["surface_volume_uri"])
     lbl_uri = str(spec["labels_uri"])
     split = str(spec.get("split", "train"))
+    sv_level = str(spec.get("surface_volume_level", "0"))
+    lbl_level = str(spec.get("label_level", "0"))
+    scan_type = resolve_segment_scan_type(spec)
+    z_pool_factor, z_target_slices = _parse_z_pool_spec(spec)
+    shift_dy, shift_dx = _parse_label_shift_yx(spec)
     if role_train:
-        validate_source_guards(scroll=scroll, role="positive_train", surface_volume_uri=sv_uri, labels_uri=lbl_uri)
+        validate_source_guards(
+            scroll=scroll,
+            role="positive_train",
+            surface_volume_uri=sv_uri,
+            labels_uri=lbl_uri,
+            extra_texts=[seg_id],
+            scan_type=scan_type,
+            surface_volume_level=sv_level,
+            z_pool_factor=z_pool_factor,
+            z_target_slices=z_target_slices,
+        )
     if role_val:
-        validate_source_guards(scroll=scroll, role="positive_val", surface_volume_uri=sv_uri, labels_uri=lbl_uri)
+        validate_source_guards(
+            scroll=scroll,
+            role="positive_val",
+            surface_volume_uri=sv_uri,
+            labels_uri=lbl_uri,
+            extra_texts=[seg_id],
+            scan_type=scan_type,
+            surface_volume_level=sv_level,
+            z_pool_factor=z_pool_factor,
+            z_target_slices=z_target_slices,
+        )
 
     seg_cache = cache_dir / "labeled" / seg_id
     seg_cache.mkdir(parents=True, exist_ok=True)
@@ -2176,7 +2385,28 @@ def _load_or_cache_labeled_segment(
     sup_file = seg_cache / "sup.npy"
     val_file = seg_cache / "val_mask.npy"
 
+    expected_cache_cfg = {
+        "sv_uri": sv_uri,
+        "sv_level": sv_level,
+        "lbl_uri": lbl_uri,
+        "lbl_level": lbl_level,
+        "z_pool_factor": z_pool_factor,
+        "z_target_slices": z_target_slices,
+        "label_shift_yx": [shift_dy, shift_dx],
+    }
+    cache_valid = False
     if meta_file.is_file() and stack_file.is_file() and ink_file.is_file() and sup_file.is_file():
+        try:
+            cached_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cached_meta = {}
+        if "cache_cfg" in cached_meta:
+            cache_valid = cached_meta["cache_cfg"] == expected_cache_cfg
+        else:
+            # Backwards compatibility for legacy native caches written before cache_cfg existed
+            cache_valid = (z_pool_factor == 1) and (shift_dy == 0) and (shift_dx == 0)
+
+    if cache_valid:
         stack = np.load(stack_file, mmap_mode="r")
         ink = np.load(ink_file) > 0
         sup = np.load(sup_file) > 0
@@ -2184,22 +2414,20 @@ def _load_or_cache_labeled_segment(
     else:
         import zarr
 
-        sv_level = str(spec.get("surface_volume_level", "0"))
         sv_arr = zarr.open_array(f"{sv_uri.rstrip('/')}/{sv_level}", mode="r", storage_options=S3_ANON)
         _, full_h, full_w = (int(v) for v in sv_arr.shape)
-        lbl_level = str(spec.get("label_level", "0"))
         lbl_cache = cache_dir / "zarr_v3_labels"
         ink_raw = sb.read_s3_zarr_array(f"{lbl_uri.rstrip('/')}/inklabels.zarr", lbl_level, cache_dir=lbl_cache) > 0
         sup_raw = sb.read_s3_zarr_array(f"{lbl_uri.rstrip('/')}/supervision.zarr", lbl_level, cache_dir=lbl_cache) > 0
-        ink_full = fi.resample_nearest(ink_raw, (full_h, full_w))
-        sup_full = fi.resample_nearest(sup_raw, (full_h, full_w))
+        ink_full = _shift_mask_2d(fi.resample_nearest(ink_raw, (full_h, full_w)), shift_dy, shift_dx)
+        sup_full = _shift_mask_2d(fi.resample_nearest(sup_raw, (full_h, full_w)), shift_dy, shift_dx)
         ink_full = ink_full & sup_full
 
         val_full = None
         if split == "spatial_validation_mask":
             try:
                 val_raw = sb.read_s3_zarr_array(f"{lbl_uri.rstrip('/')}/validation.zarr", lbl_level, cache_dir=lbl_cache) > 0
-                val_full = fi.resample_nearest(val_raw, (full_h, full_w)) & sup_full
+                val_full = _shift_mask_2d(fi.resample_nearest(val_raw, (full_h, full_w)), shift_dy, shift_dx) & sup_full
             except (sb.StressError, KeyError, ValueError, OSError):
                 val_full = None
 
@@ -2220,24 +2448,44 @@ def _load_or_cache_labeled_segment(
         pad = 512
         r0, r1 = max(0, int(ys.min()) - pad), min(full_h, int(ys.max()) + 1 + pad)
         c0, c1 = max(0, int(xs.min()) - pad), min(full_w, int(xs.max()) + 1 + pad)
-        stack_arr = np.ascontiguousarray(np.asarray(sv_arr[:, r0:r1, c0:c1], dtype=np.uint8))
         ink = np.ascontiguousarray(ink_full[r0:r1, c0:c1])
         sup = np.ascontiguousarray(sup_full[r0:r1, c0:c1])
         val_mask = np.ascontiguousarray(val_full[r0:r1, c0:c1]) if val_full is not None else None
+        stack_arr = _read_and_pool_surface_crop(
+            sv_arr,
+            r0=r0,
+            r1=r1,
+            c0=c0,
+            c1=c1,
+            z_pool_factor=z_pool_factor,
+            z_target_slices=z_target_slices,
+            sup_crop=sup,
+            pad=pad,
+        )
         np.save(stack_file, stack_arr)
         np.save(ink_file, ink.astype(np.uint8))
         np.save(sup_file, sup.astype(np.uint8))
         if val_mask is not None:
             np.save(val_file, val_mask.astype(np.uint8))
         meta_file.write_text(
-            json.dumps({"seg_id": seg_id, "scroll": scroll, "crop_bounds": [r0, r1, c0, c1], "shape": list(stack_arr.shape)}, indent=2),
+            json.dumps(
+                {
+                    "seg_id": seg_id,
+                    "scroll": scroll,
+                    "crop_bounds": [r0, r1, c0, c1],
+                    "shape": list(stack_arr.shape),
+                    "cache_cfg": expected_cache_cfg,
+                },
+                indent=2,
+            ),
             encoding="utf-8",
         )
         stack = np.load(stack_file, mmap_mode="r")
 
-    valid = np.asarray(stack.max(axis=0) > 0, dtype=bool)
-    pixel_um = float(spec.get("pixel_size_um", 9.362))
-    scan_type = resolve_segment_scan_type(spec)
+    valid = np.zeros(stack.shape[1:], dtype=bool)
+    for zi in range(int(stack.shape[0])):
+        valid |= stack[zi] > 0
+    pixel_um = float(spec.get("pixel_size_um", 9.6 if z_pool_factor == 4 else 9.362))
 
     def _pack(sub_sup: np.ndarray, tag: str) -> LabeledVolume | None:
         sub_sup = sub_sup & valid
@@ -4615,6 +4863,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     labeled_scroll_sampling_probs = resolve_scroll_sample_probs(labeled_train_scrolls, scroll_sample_weights)
 
     reg_by_id = {str(spec["id"]): str(spec.get("label_registration", "unknown")) for spec in labeled_specs_manifest if "id" in spec}
+    spec_by_id = {str(spec["id"]): spec for spec in labeled_specs_manifest if "id" in spec}
+
+    def _spec_field(seg_id: str, field: str, default: Any) -> Any:
+        base_id = seg_id.rsplit(":", 1)[0] if ":" in seg_id else seg_id
+        spec = spec_by_id.get(seg_id) or spec_by_id.get(base_id) or {}
+        return spec.get(field, default)
+
     dataset_manifest = {
         "synthetic_smoke": bool(args.synthetic_smoke),
         "native_labels_only": bool(args.native_labels_only),
@@ -4625,6 +4880,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "pixel_size_um": v.pixel_size_um,
                 "scan_type": v.scan_type,
                 "label_registration": _label_registration_for(v.seg_id, reg_by_id),
+                "z_pool_factor": int(_spec_field(v.seg_id, "z_pool_factor", 1)),
+                "label_shift_yx": list(_spec_field(v.seg_id, "label_shift_yx", [0, 0])),
             }
             for v in tr_labeled
         ],
@@ -4635,6 +4892,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "pixel_size_um": v.pixel_size_um,
                 "scan_type": v.scan_type,
                 "label_registration": _label_registration_for(v.seg_id, reg_by_id),
+                "z_pool_factor": int(_spec_field(v.seg_id, "z_pool_factor", 1)),
+                "label_shift_yx": list(_spec_field(v.seg_id, "label_shift_yx", [0, 0])),
             }
             for v in va_labeled
         ],
