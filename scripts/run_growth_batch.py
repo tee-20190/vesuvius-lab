@@ -57,6 +57,12 @@ def _cmd_plan_lead_expansion(args: argparse.Namespace) -> int:
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    center_window_rc = None
+    if args.center_window_row is not None or args.center_window_col is not None:
+        if args.center_window_row is None or args.center_window_col is None:
+            raise ValueError("Both --center-window-row and --center-window-col must be specified together.")
+        center_window_rc = (int(args.center_window_row), int(args.center_window_col))
+
     res = sg.pick_lead_expansion_seeds(
         args.patch_dir,
         args.scroll,
@@ -64,10 +70,13 @@ def _cmd_plan_lead_expansion(args: argparse.Namespace) -> int:
         edge_inset_nodes=args.edge_inset_nodes,
         extended_generations=args.extended_generations,
         edge_generations=args.edge_generations,
+        center_window_rc=center_window_rc,
+        edge_mode=args.edge_mode,
     )
     (out_dir / "seeds.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
     valid_seed_count = sum(1 for v in res["seeds"].values() if v and "xyz" in v)
     use_anti_drift = not args.legacy_params
+    win_tag = f" around r{center_window_rc[0]}_c{center_window_rc[1]}" if center_window_rc else ""
     protocol = sg.build_growth_protocol(
         args.study_id,
         res["seeds"],
@@ -75,8 +84,8 @@ def _cmd_plan_lead_expansion(args: argparse.Namespace) -> int:
         generations_by_seed=res["generations_by_seed"],
         rng_seed=args.rng_seed,
         standing=(
-            f"Exploratory anti-drift outward lead expansion around {args.patch_dir.name} "
-            f"on {args.scroll} (4 cardinal edges @ {args.edge_generations} gen + continuous "
+            f"Exploratory anti-drift outward lead expansion around {args.patch_dir.name}{win_tag} "
+            f"on {args.scroll} (4 {args.edge_mode} edges @ {args.edge_generations} gen + continuous "
             f"center @ {args.extended_generations} gen, ~{res['expected_center_area_cm2']:.1f} cm^2)."
             if use_anti_drift
             else f"Exploratory lead expansion around {args.patch_dir.name} on {args.scroll}."
@@ -367,6 +376,9 @@ def main(argv: list[str] | None = None) -> int:
     p_le.add_argument("--extended-generations", type=int, default=175)
     p_le.add_argument("--edge-generations", type=int, default=75)
     p_le.add_argument("--edge-inset-nodes", type=int, default=8)
+    p_le.add_argument("--edge-mode", choices=("cardinal", "north_fan"), default="cardinal")
+    p_le.add_argument("--center-window-row", type=int, default=None)
+    p_le.add_argument("--center-window-col", type=int, default=None)
     p_le.add_argument("--max-parallel", type=int, default=5)
     p_le.add_argument("--rng-seed", type=int, default=1)
     p_le.add_argument("--legacy-params", action="store_true", help="Disable anti-drift weights & per-seed bboxes.")

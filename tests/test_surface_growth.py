@@ -533,3 +533,71 @@ def test_partition_balanced_waves_avoids_runt_tail_waves() -> None:
 
     assert sg.partition_balanced_waves([], 20) == []
     assert [len(w) for w in sg.partition_balanced_waves(list(range(8)), 20)] == [8]
+
+
+def test_pick_lead_expansion_seeds_window_center_and_north_fan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_dir = tmp_path / "PHerc0826_ct17_z12607_f28_b132_edge_north"
+    patch_dir.mkdir()
+    rr, cc = np.indices((60, 60), dtype=np.float32)
+    tifffile.imwrite(patch_dir / "x.tif", 200.0 + cc * 20.0)
+    tifffile.imwrite(patch_dir / "y.tif", np.full((60, 60), 300.0, dtype=np.float32))
+    tifffile.imwrite(patch_dir / "z.tif", 1400.0 - rr * 20.0)
+    (patch_dir / "meta.json").write_text(
+        '{"format": "tifxyz", "scale": [0.05, 0.05], "seed": [800.0, 300.0, 800.0]}',
+        encoding="utf-8",
+    )
+
+    m7_arr = np.zeros((1600, 450, 1600), dtype=np.uint8)
+    m7_arr[150:1500, 300, 150:1500] = 255
+    ct0_arr = np.full((1600, 450, 1600), 120, dtype=np.uint8)
+    ct5_arr = np.zeros((55, 20, 55), dtype=np.uint8)
+    ct5_arr[4:50, 4:15, 4:50] = 150
+
+    class _FakeReader:
+        def __init__(self, url: str, _cache_dir: Path, **_kw) -> None:
+            if url.endswith("/5/"):
+                self.arr = ct5_arr
+            elif "surface-m7" in url:
+                self.arr = m7_arr
+            else:
+                self.arr = ct0_arr
+            self.shape = np.array(self.arr.shape, dtype=np.int64)
+
+        def read(self, lo, hi) -> np.ndarray:
+            lo_a = np.maximum(np.asarray(lo, dtype=int), 0)
+            hi_a = np.minimum(np.asarray(hi, dtype=int), self.arr.shape)
+            return self.arr[lo_a[0] : hi_a[0], lo_a[1] : hi_a[1], lo_a[2] : hi_a[2]]
+
+    monkeypatch.setattr(sg, "HttpZarrReader", _FakeReader)
+    res = sg.pick_lead_expansion_seeds(
+        patch_dir,
+        "PHerc0826",
+        cache_root=tmp_path,
+        edge_inset_nodes=6,
+        extended_generations=175,
+        edge_generations=75,
+        center_window_rc=(200, 0),
+        window_px=600,
+        edge_mode="north_fan",
+    )
+    assert res["edge_mode"] == "north_fan"
+    assert res["center_window_rc"] == [200, 0]
+    expected_keys = {
+        "PHerc0826_ct17_z12607_f28_b132_edge_north_r200_c0_gen175",
+        "PHerc0826_ct17_z12607_f28_b132_edge_north_edge_north_west",
+        "PHerc0826_ct17_z12607_f28_b132_edge_north_edge_north_east",
+        "PHerc0826_ct17_z12607_f28_b132_edge_north_edge_west",
+        "PHerc0826_ct17_z12607_f28_b132_edge_north_edge_east",
+    }
+    assert set(res["seeds"]) == expected_keys
+    center = res["seeds"]["PHerc0826_ct17_z12607_f28_b132_edge_north_r200_c0_gen175"]
+    assert center["role"] == "extended_window_center"
+    assert center["distance_to_target_voxels"] <= 4.0
+    # Center of window (200, 0) with window_px=600 at scale=0.05 -> grid (25, 15) -> x~500, z~900
+    assert 350.0 <= center["xyz"][0] <= 650.0
+    assert 750.0 <= center["xyz"][2] <= 1050.0
+
+    with pytest.raises(ValueError, match="Unsupported edge_mode"):
+        sg.pick_lead_expansion_seeds(patch_dir, "PHerc0826", cache_root=tmp_path, edge_mode="bogus")

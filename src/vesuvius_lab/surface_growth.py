@@ -516,20 +516,27 @@ def pick_lead_expansion_seeds(
     step_size: float = 20.0,
     z_pad_extra: int = 600,
     safe_bbox: dict[str, int] | None = None,
+    center_window_rc: tuple[int, int] | None = None,
+    window_px: int = 2136,
+    edge_mode: str = "cardinal",
 ) -> dict[str, Any]:
-    """Generate 4 cardinal edge seeds around an existing lead patch plus a long-gen center seed.
+    """Generate 4 edge seeds around an existing lead patch plus a long-gen center seed.
 
     Reads the patch's ``tifxyz`` grid, selects the geometrically cleanest (lowest local step
-    distortion) valid node near the center of each cardinal edge band (inset by
-    ``edge_inset_nodes``), validates each point on ``m7`` + level-0 CT, adds an
-    extended-generation continuous center seed at the original seed point, and emits per-seed
-    anti-drift ``seed_params`` (``seed_anchor_xyz`` + Level-5 ``safe_bbox`` + local Z envelope).
+    distortion) valid node near the center of each edge band (inset by ``edge_inset_nodes``),
+    validates each point on ``m7`` + level-0 CT, adds an extended-generation continuous center
+    seed (at the original seed point or centered on ``center_window_rc`` raster pixel coordinates),
+    and emits per-seed anti-drift ``seed_params`` (``seed_anchor_xyz`` + Level-5 ``safe_bbox`` +
+    local Z envelope). ``edge_mode`` supports ``"cardinal"`` (north/south/west/east) and
+    ``"north_fan"`` (north_west/north_east/west/east for northward leap-frog expansions).
     """
     from . import ct_quality as cq
 
     spec = get_eligible_spec(scroll)
     if int(extended_generations) < 1 or int(edge_generations) < 1:
         raise ValueError("extended_generations and edge_generations must be >= 1")
+    if edge_mode not in ("cardinal", "north_fan"):
+        raise ValueError(f"Unsupported edge_mode {edge_mode!r}; expected 'cardinal' or 'north_fan'.")
 
     patch_dir = Path(patch_dir)
     cache_root = Path(cache_root)
@@ -603,22 +610,41 @@ def pick_lead_expansion_seeds(
 
     band_r = min(max(3, int(edge_band_width)), max(3, h // 8))
     band_c = min(max(3, int(edge_band_width)), max(3, w // 8))
-    bands = {
-        "north": np.zeros_like(valid),
-        "south": np.zeros_like(valid),
-        "west": np.zeros_like(valid),
-        "east": np.zeros_like(valid),
-    }
-    bands["north"][inset_r : inset_r + band_r, w // 4 : (3 * w) // 4] = True
-    bands["south"][max(0, h - inset_r - band_r) : max(1, h - inset_r), w // 4 : (3 * w) // 4] = True
-    bands["west"][h // 4 : (3 * h) // 4, inset_c : inset_c + band_c] = True
-    bands["east"][h // 4 : (3 * h) // 4, max(0, w - inset_c - band_c) : max(1, w - inset_c)] = True
-    band_centers = {
-        "north": (float(inset_r) + 0.5 * band_r, float(w) / 2.0),
-        "south": (float(max(0, h - inset_r)) - 0.5 * band_r, float(w) / 2.0),
-        "west": (float(h) / 2.0, float(inset_c) + 0.5 * band_c),
-        "east": (float(h) / 2.0, float(max(0, w - inset_c)) - 0.5 * band_c),
-    }
+    if edge_mode == "cardinal":
+        bands = {
+            "north": np.zeros_like(valid),
+            "south": np.zeros_like(valid),
+            "west": np.zeros_like(valid),
+            "east": np.zeros_like(valid),
+        }
+        bands["north"][inset_r : inset_r + band_r, w // 4 : (3 * w) // 4] = True
+        bands["south"][max(0, h - inset_r - band_r) : max(1, h - inset_r), w // 4 : (3 * w) // 4] = True
+        bands["west"][h // 4 : (3 * h) // 4, inset_c : inset_c + band_c] = True
+        bands["east"][h // 4 : (3 * h) // 4, max(0, w - inset_c - band_c) : max(1, w - inset_c)] = True
+        band_centers = {
+            "north": (float(inset_r) + 0.5 * band_r, float(w) / 2.0),
+            "south": (float(max(0, h - inset_r)) - 0.5 * band_r, float(w) / 2.0),
+            "west": (float(h) / 2.0, float(inset_c) + 0.5 * band_c),
+            "east": (float(h) / 2.0, float(max(0, w - inset_c)) - 0.5 * band_c),
+        }
+    else:
+        # North-fanning expansion: two wide northern rim anchors + both upper flanks
+        bands = {
+            "north_west": np.zeros_like(valid),
+            "north_east": np.zeros_like(valid),
+            "west": np.zeros_like(valid),
+            "east": np.zeros_like(valid),
+        }
+        bands["north_west"][inset_r : inset_r + band_r, w // 8 : w // 2] = True
+        bands["north_east"][inset_r : inset_r + band_r, w // 2 : (7 * w) // 8] = True
+        bands["west"][h // 5 : (2 * h) // 3, inset_c : inset_c + band_c] = True
+        bands["east"][h // 5 : (2 * h) // 3, max(0, w - inset_c - band_c) : max(1, w - inset_c)] = True
+        band_centers = {
+            "north_west": (float(inset_r) + 0.5 * band_r, float(w) * 0.30),
+            "north_east": (float(inset_r) + 0.5 * band_r, float(w) * 0.72),
+            "west": (float(h) * 0.42, float(inset_c) + 0.5 * band_c),
+            "east": (float(h) * 0.42, float(max(0, w - inset_c)) - 0.5 * band_c),
+        }
 
     base_name = patch_dir.name
     seeds: dict[str, dict[str, Any] | None] = {}
@@ -630,34 +656,17 @@ def pick_lead_expansion_seeds(
         side_quads = max(1, 2 * int(gens) - 3)
         return round((side_quads * float(step_size) * spec.pixel_um * 1e-4) ** 2, 2)
 
-    # 1. Extended-generation run from the original seed
-    orig_seed = meta.get("seed")
-    if orig_seed is None:
-        coords = np.argwhere(valid)
-        r, c = int(coords[len(coords) // 2, 0]), int(coords[len(coords) // 2, 1])
-        orig_seed = [float(x[r, c]), float(y[r, c]), float(z[r, c])]
-    ext_name = f"{base_name}_gen{int(extended_generations)}"
-    ext_checked = validate_seed_voxel((orig_seed[0], orig_seed[1], orig_seed[2]), m7, ct0)
-    if "xyz" not in ext_checked:
-        # Preserve original valid seed directly if it came straight from meta.json
-        ext_checked["xyz"] = [float(orig_seed[0]), float(orig_seed[1]), float(orig_seed[2])]
-        ext_checked["note"] = "retained original lead meta.json seed"
-    seeds[ext_name] = {
-        "seed": ext_name,
-        "scroll": scroll,
-        "role": "extended_center",
-        "generations": int(extended_generations),
-        "expected_area_cm2": _expected_cm2(int(extended_generations)),
-        **ext_checked,
-    }
-    generations_by_seed[ext_name] = int(extended_generations)
-    seed_params[ext_name] = _make_seed_params(ext_checked["xyz"], int(extended_generations))
-
-    # 2. Four cardinal edge seeds (lowest local step distortion + crisp on-sheet m7 snap)
-    for direction, band in bands.items():
-        name = f"{base_name}_edge_{direction}"
-        cands = _ranked_edge_candidates(band, band_centers[direction], max_candidates=32)
-        chosen: dict[str, Any] | None = None
+    def _select_best_in_band(
+        mask_band: np.ndarray,
+        target_rc: tuple[float, float],
+        seed_name: str,
+        role: str,
+        gens: int,
+        *,
+        max_candidates: int = 32,
+    ) -> dict[str, Any] | None:
+        cands = _ranked_edge_candidates(mask_band, target_rc, max_candidates=max_candidates)
+        best_pass: tuple[float, int, float, dict[str, Any]] | None = None
         fallback: tuple[float, float, dict[str, Any]] | None = None
         for r, c, local_err, pt in cands:
             checked = validate_seed_voxel(pt, m7, ct0)
@@ -665,24 +674,98 @@ def pick_lead_expansion_seeds(
                 continue
             snap_dist = float(checked.get("distance_to_target_voxels", 0.0))
             surf_share = float(checked.get("surface_share_in_cube", 0.0))
+            ct_val = int(checked.get("ct_at_seed", 0))
             entry = {
-                "seed": name,
+                "seed": seed_name,
                 "scroll": scroll,
-                "role": f"edge_{direction}",
-                "generations": int(edge_generations),
-                "expected_area_cm2": _expected_cm2(int(edge_generations)),
+                "role": role,
+                "generations": int(gens),
+                "expected_area_cm2": _expected_cm2(int(gens)),
                 "edge_grid_rc": [r, c],
                 "edge_local_step_err": round(local_err, 2),
                 **checked,
             }
             if snap_dist <= float(max_edge_snap_voxels) and surf_share <= float(max_edge_surface_share):
-                chosen = entry
-                break
+                if snap_dist <= 1.0 and ct_val >= 80:
+                    return entry
+                pass_key = (snap_dist, -ct_val, surf_share)
+                if best_pass is None or pass_key < (best_pass[0], best_pass[1], best_pass[2]):
+                    best_pass = (snap_dist, -ct_val, surf_share, entry)
+                continue
             fb_key = (snap_dist, surf_share)
             if fallback is None or fb_key < (fallback[0], fallback[1]):
                 fallback = (snap_dist, surf_share, entry)
-        if chosen is None and fallback is not None:
-            chosen = fallback[2]
+        if best_pass is not None:
+            return best_pass[3]
+        if fallback is not None:
+            return fallback[2]
+        return None
+
+    # 1. Extended-generation run from the target window center (if provided) or original seed
+    if center_window_rc is not None:
+        win_r, win_c = int(center_window_rc[0]), int(center_window_rc[1])
+        scale_raw = meta.get("scale") or [1.0 / float(step_size), 1.0 / float(step_size)]
+        sx_scale = float(scale_raw[0])
+        sy_scale = float(scale_raw[1]) if len(scale_raw) > 1 else sx_scale
+        tgt_r = float(np.clip((win_r + 0.5 * float(window_px)) * sy_scale, 2.0, max(2.0, h - 3.0)))
+        tgt_c = float(np.clip((win_c + 0.5 * float(window_px)) * sx_scale, 2.0, max(2.0, w - 3.0)))
+        r_lo, r_hi = max(0, round(tgt_r) - 6), min(h, round(tgt_r) + 7)
+        c_lo, c_hi = max(0, round(tgt_c) - 6), min(w, round(tgt_c) + 7)
+        win_band = np.zeros_like(valid)
+        win_band[r_lo:r_hi, c_lo:c_hi] = True
+        ext_name = f"{base_name}_r{win_r}_c{win_c}_gen{int(extended_generations)}"
+        chosen_center = _select_best_in_band(
+            win_band, (tgt_r, tgt_c), ext_name, "extended_window_center", int(extended_generations), max_candidates=40
+        )
+        if chosen_center is None:
+            r0, c0 = round(tgt_r), round(tgt_c)
+            pt = (float(x[r0, c0]), float(y[r0, c0]), float(z[r0, c0]))
+            ext_checked = validate_seed_voxel(pt, m7, ct0)
+            if "xyz" not in ext_checked:
+                ext_checked["xyz"] = [float(pt[0]), float(pt[1]), float(pt[2])]
+                ext_checked["note"] = "retained window-center mesh coordinate"
+            chosen_center = {
+                "seed": ext_name,
+                "scroll": scroll,
+                "role": "extended_window_center",
+                "generations": int(extended_generations),
+                "expected_area_cm2": _expected_cm2(int(extended_generations)),
+                "edge_grid_rc": [r0, c0],
+                **ext_checked,
+            }
+        chosen_center["target_window_rc"] = [win_r, win_c]
+        seeds[ext_name] = chosen_center
+        generations_by_seed[ext_name] = int(extended_generations)
+        seed_params[ext_name] = _make_seed_params(chosen_center["xyz"], int(extended_generations))
+    else:
+        orig_seed = meta.get("seed")
+        if orig_seed is None:
+            coords = np.argwhere(valid)
+            r, c = int(coords[len(coords) // 2, 0]), int(coords[len(coords) // 2, 1])
+            orig_seed = [float(x[r, c]), float(y[r, c]), float(z[r, c])]
+        ext_name = f"{base_name}_gen{int(extended_generations)}"
+        ext_checked = validate_seed_voxel((orig_seed[0], orig_seed[1], orig_seed[2]), m7, ct0)
+        if "xyz" not in ext_checked:
+            # Preserve original valid seed directly if it came straight from meta.json
+            ext_checked["xyz"] = [float(orig_seed[0]), float(orig_seed[1]), float(orig_seed[2])]
+            ext_checked["note"] = "retained original lead meta.json seed"
+        seeds[ext_name] = {
+            "seed": ext_name,
+            "scroll": scroll,
+            "role": "extended_center",
+            "generations": int(extended_generations),
+            "expected_area_cm2": _expected_cm2(int(extended_generations)),
+            **ext_checked,
+        }
+        generations_by_seed[ext_name] = int(extended_generations)
+        seed_params[ext_name] = _make_seed_params(ext_checked["xyz"], int(extended_generations))
+
+    # 2. Four edge seeds (lowest local step distortion + crisp on-sheet m7 snap)
+    for direction, band in bands.items():
+        name = f"{base_name}_edge_{direction}"
+        chosen = _select_best_in_band(
+            band, band_centers[direction], name, f"edge_{direction}", int(edge_generations), max_candidates=32
+        )
         seeds[name] = chosen
         if chosen is not None:
             generations_by_seed[name] = int(edge_generations)
@@ -694,6 +777,8 @@ def pick_lead_expansion_seeds(
         "volume_id": spec.volume_id,
         "pixel_um": spec.pixel_um,
         "safe_bbox": bbox,
+        "edge_mode": edge_mode,
+        "center_window_rc": list(center_window_rc) if center_window_rc is not None else None,
         "extended_generations": int(extended_generations),
         "edge_generations": int(edge_generations),
         "expected_center_area_cm2": _expected_cm2(int(extended_generations)),
