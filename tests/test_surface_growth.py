@@ -352,9 +352,10 @@ def test_pick_lead_expansion_seeds_anti_drift_edges_and_bbox(
         max_parallel=5,
     )
     gp = proto["grower"]["params"]
-    assert gp["snap_weight"] == 0.4
-    assert gp["straight_weight"] == 0.5
+    assert gp["snap_weight"] == 0.2
+    assert gp["straight_weight"] == 0.3
     assert gp["dist_weight"] == 1.5
+    assert gp["sdir_weight"] == 1.2
     assert proto["grower"]["max_parallel"] == 5
     center_name = "PHerc0813_ct17_z11455_f28_b5_gen175"
     assert proto["seeds"]["generations"][center_name] == 175
@@ -601,3 +602,112 @@ def test_pick_lead_expansion_seeds_window_center_and_north_fan(
 
     with pytest.raises(ValueError, match="Unsupported edge_mode"):
         sg.pick_lead_expansion_seeds(patch_dir, "PHerc0826", cache_root=tmp_path, edge_mode="bogus")
+
+
+def test_vc3d_cc0c530_pin_recalibrated_weights_and_runner_env(tmp_path: Path) -> None:
+    import importlib.util
+
+    runner_path = Path(__file__).resolve().parents[1] / "scripts" / "colab_pipeline" / "colab_grow_runner.py"
+    spec = importlib.util.spec_from_file_location("colab_grow_runner_testmod", runner_path)
+    assert spec is not None and spec.loader is not None
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    expected_url = (
+        "https://github.com/ScrollPrize/villa/releases/download/vc3d-archive-latest-461875983/"
+        "VC3D-cc0c530-2026-11-28-linux-x86_64.AppImage"
+    )
+    expected_sha = "48e79e0d6d5b340ea029c59c0a81c242f9d7462518b4515eef8c132d8a6e7e12"
+    assert sg.VC3D_APPIMAGE_URL == expected_url
+    assert sg.VC3D_APPIMAGE_SHA256 == expected_sha
+    assert runner.DEFAULT_APPIMAGE_URL == expected_url
+    assert runner.DEFAULT_APPIMAGE_SHA256 == expected_sha
+    assert runner.appimage_filename_from_url(expected_url) == "VC3D-cc0c530-2026-11-28-linux-x86_64.AppImage"
+
+    assert sg.RECOMMENDED_VC3D_LOSS_WEIGHTS == {
+        "normal_weight": 10.0,
+        "dist_weight": 1.5,
+        "straight_weight": 0.3,
+        "snap_weight": 0.2,
+        "sdir_weight": 1.2,
+    }
+    assert sg.VC3D_WEIGHT_PRESETS["balanced"] == sg.RECOMMENDED_VC3D_LOSS_WEIGHTS
+    assert sg.VC3D_WEIGHT_PRESETS["compressed"]["snap_weight"] == 0.15
+    assert sg.VC3D_WEIGHT_PRESETS["compressed"]["sdir_weight"] == 1.5
+
+    env = runner.build_grow_env(tmp_path / "cfg", base_env={"PATH": "/usr/bin"})
+    assert env["VC3D_CONFIG_DIR"] == str(tmp_path / "cfg")
+    assert env["VC_GRID_CACHE_BYTES"] == "8589934592"
+    assert env["OPENBLAS_NUM_THREADS"] == "1"
+
+    proto = sg.build_growth_protocol(
+        "cc0c530-check",
+        {"s1": {"scroll": "PHerc0826", "xyz": [1000.0, 2000.0, 3000.0]}},
+        use_drift_resistant_params=True,
+    )
+    assert proto["appimage"] == {"url": expected_url, "sha256": expected_sha}
+    assert proto["grower"]["env"] == {
+        "VC_GRID_CACHE_BYTES": "8589934592",
+        "OPENBLAS_NUM_THREADS": "1",
+    }
+
+
+def test_upgrade_growth_protocol_updates_appimage_weights_and_enforces_prize_guards() -> None:
+    legacy = {
+        "study": "scale-clean-20261128-pherc0826-wave2",
+        "standing": "Exploratory wave 2.",
+        "appimage": {
+            "url": "https://example.invalid/VC3D-c8f3ba4-2026-11-20-linux-x86_64.AppImage",
+            "sha256": "ed4846d5985ac3e67e2a5881e8c915a8fab111289a021f896cb49ab96dc290f9",
+        },
+        "grower": {
+            "rng_seed": 1,
+            "max_parallel": 8,
+            "params": {
+                "generations": 75,
+                "min_area_cm": 0.3,
+                "mode": "random_seed",
+                "thread_limit": 1,
+                "use_cuda": False,
+                "voxelsize": 9.362,
+                "normal_weight": 10.0,
+                "dist_weight": 1.5,
+                "straight_weight": 0.5,
+                "snap_weight": 0.4,
+                "sdir_weight": 1.0,
+            },
+        },
+        "scrolls": {"PHerc0826": {"volume": "old", "normal_grids": "old", "voxelsize": 9.362}},
+        "seeds": {
+            "xyz": {"PHerc0826_sc21": [5952.0, 4288.0, 5696.0]},
+            "scroll": {"PHerc0826_sc21": "PHerc0826"},
+            "params": {"PHerc0826_sc21": {"seed_anchor_xyz": [5952.0, 4288.0, 5696.0], "z_min": 3596, "z_max": 7796}},
+        },
+    }
+    upgraded = sg.upgrade_growth_protocol(legacy, study_suffix="-cc0c530")
+    assert upgraded["study"] == "scale-clean-20261128-pherc0826-wave2-cc0c530"
+    assert upgraded["appimage"] == {"url": sg.VC3D_APPIMAGE_URL, "sha256": sg.VC3D_APPIMAGE_SHA256}
+    gp = upgraded["grower"]["params"]
+    assert gp["normal_weight"] == 10.0
+    assert gp["dist_weight"] == 1.5
+    assert gp["straight_weight"] == 0.3
+    assert gp["snap_weight"] == 0.2
+    assert gp["sdir_weight"] == 1.2
+    assert upgraded["grower"]["env"] == {
+        "VC_GRID_CACHE_BYTES": "8589934592",
+        "OPENBLAS_NUM_THREADS": "1",
+    }
+    assert upgraded["seeds"] == legacy["seeds"]
+    assert upgraded["scrolls"]["PHerc0826"]["volume"] == sg.ELIGIBLE_VOLUME_SPECS["PHerc0826"].m7_s3_uri
+
+    # Holdout scrolls must be rejected
+    bad_holdout = {
+        **legacy,
+        "scrolls": {"PHerc1447": {"volume": "x", "normal_grids": "y", "voxelsize": 8.64}},
+        "seeds": {"xyz": {"bad": [1.0, 2.0, 3.0]}, "scroll": {"bad": "PHerc1447"}},
+    }
+    with pytest.raises(ValueError, match="not an eligible"):
+        sg.upgrade_growth_protocol(bad_holdout)
+
+    with pytest.raises(ValueError, match="Unknown weight_preset"):
+        sg.upgrade_growth_protocol(legacy, weight_preset="bogus")

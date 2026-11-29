@@ -34,10 +34,12 @@ S3_HTTPS = "https://vesuvius-challenge-open-data.s3.amazonaws.com/"
 S3_BUCKET = "s3://vesuvius-challenge-open-data/"
 M7_STAMP = "20260413222639"
 VC3D_APPIMAGE_URL = (
-    "https://github.com/ScrollPrize/villa/releases/download/vc3d-archive-latest-453083907/"
-    "VC3D-c8f3ba4-2026-11-20-linux-x86_64.AppImage"
+    "https://github.com/ScrollPrize/villa/releases/download/vc3d-archive-latest-461875983/"
+    "VC3D-cc0c530-2026-11-28-linux-x86_64.AppImage"
 )
-VC3D_APPIMAGE_SHA256 = "ed4846d5985ac3e67e2a5881e8c915a8fab111289a021f896cb49ab96dc290f9"
+VC3D_APPIMAGE_SHA256 = "48e79e0d6d5b340ea029c59c0a81c242f9d7462518b4515eef8c132d8a6e7e12"
+VC3D_GRID_CACHE_BYTES = 8589934592  # 8 GiB no-eviction knee for 200-gen patches (NormalGridVolume.cpp)
+VC3D_OPENBLAS_NUM_THREADS = 1
 
 LEVEL5_STRIDE = 32
 CENTROID_STEP_SLICES = 16  # 512 level-0 voxels
@@ -45,10 +47,14 @@ CENTROID_MIN_PX = 1000
 SEED_CUBE_HALF = 48
 MAX_SURFACE_SHARE = 0.60
 
-# Calibrated anti-drift Ceres weights for VC3D c8f3ba4 GrowPatch (GrowPatch.cpp:602-644):
-# Upstream defaults are NORMAL=10.0, DIST=1.0, SDIR=1.0, STRAIGHT=0.2, SNAP=0.1.
-# Raising SNAP (0.1->0.4), STRAIGHT (0.2->0.5), and DIST (1.0->1.5) curbs starburst buckling
-# (30-58 deg bends, 20->44 vx step stretch) and parallel winding jumps without destabilizing Ceres.
+# Recalibrated anti-drift Ceres weights for VC3D cc0c530+ GrowPatch (PR #2486 / ff995b3 fixed the
+# GrowPatch.cpp straightness bit-collision bug that silently dropped ~52% of all straightness terms
+# and ~94% of diagonal straightness terms in c8f3ba4, plus the OpenMP LocalSolveConflicts race).
+# With 16x diagonal stiffness restored:
+# - Lower straight_weight (0.50 -> 0.30) to avoid over-stiffening genuine wrap curvature;
+# - Lower snap_weight (0.40 -> 0.20) to avoid NormalConstraintPlane's 4-vx adjacent-wrap capture cliff;
+# - Raise sdir_weight (1.0 -> 1.2) to resist shear onset before CauchyLoss(1.0) saturates;
+# - Keep normal_weight=10.0 and dist_weight=1.5 (Track 3 Grid A1 / Grid B primary).
 DEFAULT_VC3D_LOSS_WEIGHTS: dict[str, float] = {
     "normal_weight": 10.0,
     "dist_weight": 1.0,
@@ -59,9 +65,38 @@ DEFAULT_VC3D_LOSS_WEIGHTS: dict[str, float] = {
 RECOMMENDED_VC3D_LOSS_WEIGHTS: dict[str, float] = {
     "normal_weight": 10.0,
     "dist_weight": 1.5,
-    "straight_weight": 0.5,
-    "snap_weight": 0.4,
-    "sdir_weight": 1.0,
+    "straight_weight": 0.3,
+    "snap_weight": 0.2,
+    "sdir_weight": 1.2,
+}
+VC3D_WEIGHT_PRESETS: dict[str, dict[str, float]] = {
+    # Track 3 Grid A1 / Grid B balanced primary for fixed cc0c530+
+    "balanced": dict(RECOMMENDED_VC3D_LOSS_WEIGHTS),
+    # Track 3 Grid A2 for tightly compressed (<10 vx) wraps
+    "compressed": {
+        "normal_weight": 10.0,
+        "dist_weight": 1.6,
+        "straight_weight": 0.35,
+        "snap_weight": 0.15,
+        "sdir_weight": 1.5,
+    },
+    # Track 3 Grid A3 for tight high-curvature inner wraps near umbilicus
+    "inner_wrap": {
+        "normal_weight": 10.0,
+        "dist_weight": 1.3,
+        "straight_weight": 0.2,
+        "snap_weight": 0.25,
+        "sdir_weight": 1.2,
+    },
+    # Historical c8f3ba4 anti-drift weights (Grid A0 A/B control)
+    "legacy_c8f3ba4": {
+        "normal_weight": 10.0,
+        "dist_weight": 1.5,
+        "straight_weight": 0.5,
+        "snap_weight": 0.4,
+        "sdir_weight": 1.0,
+    },
+    "upstream_default": dict(DEFAULT_VC3D_LOSS_WEIGHTS),
 }
 
 # Zero-GPU post-growth geometric QC thresholds calibrated on PHerc0846B + 76 eligible patches
@@ -1422,6 +1457,10 @@ def build_growth_protocol(
     grower_block: dict[str, Any] = {
         "rng_seed": int(rng_seed),
         "params": grower_params,
+        "env": {
+            "VC_GRID_CACHE_BYTES": str(VC3D_GRID_CACHE_BYTES),
+            "OPENBLAS_NUM_THREADS": str(VC3D_OPENBLAS_NUM_THREADS),
+        },
     }
     if max_parallel is not None:
         grower_block["max_parallel"] = max(1, int(max_parallel))
@@ -1445,6 +1484,63 @@ def build_growth_protocol(
     if per_seed_params_map:
         protocol["seeds"]["params"] = per_seed_params_map
     return protocol
+
+
+def upgrade_growth_protocol(
+    protocol: dict[str, Any],
+    *,
+    weight_preset: str = "balanced",
+    loss_weights: dict[str, float] | None = None,
+    grid_cache_bytes: int = VC3D_GRID_CACHE_BYTES,
+    openblas_num_threads: int = VC3D_OPENBLAS_NUM_THREADS,
+    study_suffix: str | None = None,
+) -> dict[str, Any]:
+    """Return a copy of a growth protocol upgraded to pinned VC3D ``cc0c530`` + recalibrated weights.
+
+    Validates every referenced scroll through :func:`get_eligible_spec` (enforcing prize-volume and
+    holdout guards) while preserving all seed coordinates, generations, and per-seed bounding boxes.
+    """
+    if weight_preset not in VC3D_WEIGHT_PRESETS:
+        raise ValueError(
+            f"Unknown weight_preset {weight_preset!r}; expected one of {sorted(VC3D_WEIGHT_PRESETS)}."
+        )
+
+    upgraded: dict[str, Any] = json.loads(json.dumps(protocol))
+    seeds_block = upgraded.get("seeds") or {}
+    scroll_map = seeds_block.get("scroll") or {}
+    scrolls_block = upgraded.get("scrolls") or {}
+    referenced_scrolls = sorted(set(scrolls_block) | set(scroll_map.values()))
+    if not referenced_scrolls:
+        raise ValueError("Cannot upgrade growth protocol: no scrolls found.")
+    for scroll in referenced_scrolls:
+        spec = get_eligible_spec(str(scroll))
+        # Ensure S3 paths/voxelsize remain locked to the eligible First Letters volume
+        scrolls_block[scroll] = {
+            "volume": spec.m7_s3_uri,
+            "normal_grids": spec.normal_grids_s3_uri,
+            "voxelsize": spec.pixel_um,
+        }
+    upgraded["scrolls"] = scrolls_block
+
+    upgraded["appimage"] = {
+        "url": VC3D_APPIMAGE_URL,
+        "sha256": VC3D_APPIMAGE_SHA256,
+    }
+    grower = dict(upgraded.get("grower") or {})
+    params = dict(grower.get("params") or {})
+    params.update(VC3D_WEIGHT_PRESETS[weight_preset])
+    if loss_weights:
+        params.update({str(k): float(v) for k, v in loss_weights.items()})
+    grower["params"] = params
+    env_block = dict(grower.get("env") or {})
+    env_block["VC_GRID_CACHE_BYTES"] = str(int(grid_cache_bytes))
+    env_block["OPENBLAS_NUM_THREADS"] = str(int(openblas_num_threads))
+    grower["env"] = env_block
+    upgraded["grower"] = grower
+
+    if study_suffix and upgraded.get("study") and not str(upgraded["study"]).endswith(study_suffix):
+        upgraded["study"] = f"{upgraded['study']}{study_suffix}"
+    return upgraded
 
 
 def build_pipeline_job_tarball(

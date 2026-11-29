@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -349,6 +350,43 @@ def _cmd_qc_patches(args: argparse.Namespace) -> int:
     return 0
 
 
+def _default_upgraded_protocol_path(src: Path, suffix: str) -> Path:
+    stem = src.stem
+    if stem.endswith("_protocol"):
+        base = stem.removesuffix("_protocol")
+        return src.with_name(f"{base}_{suffix}_protocol{src.suffix}")
+    return src.with_name(f"{stem}_{suffix}{src.suffix}")
+
+
+def _cmd_upgrade_protocol(args: argparse.Namespace) -> int:
+    if args.out is not None and len(args.protocols) != 1:
+        raise ValueError("--out can only be used with a single input protocol.")
+    if args.in_place and args.out is not None:
+        raise ValueError("Cannot combine --in-place with --out.")
+
+    for src in args.protocols:
+        proto = json.loads(src.read_text(encoding="utf-8"))
+        upgraded = sg.upgrade_growth_protocol(
+            proto,
+            weight_preset=args.preset,
+            grid_cache_bytes=args.grid_cache_bytes,
+            openblas_num_threads=args.openblas_num_threads,
+            study_suffix=None if args.in_place else f"-{args.suffix}",
+        )
+        dst = src if args.in_place else (args.out or _default_upgraded_protocol_path(src, args.suffix))
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(upgraded, indent=1)
+        dst.write_text(payload, encoding="utf-8")
+        lf_sha = hashlib.sha256(dst.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        gp = upgraded["grower"]["params"]
+        print(
+            f"[upgrade-protocol] {src} -> {dst} ({len(upgraded['seeds']['xyz'])} seeds; "
+            f"preset={args.preset}; straight={gp['straight_weight']} snap={gp['snap_weight']} "
+            f"sdir={gp['sdir_weight']}; lf_sha256={lf_sha})"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -448,6 +486,19 @@ def main(argv: list[str] | None = None) -> int:
     p_qc.add_argument("--pixel-um", type=float, default=9.362)
     p_qc.add_argument("--out", type=Path, default=None)
     p_qc.set_defaults(func=_cmd_qc_patches)
+
+    p_up = sub.add_parser(
+        "upgrade-protocol",
+        help="Upgrade existing protocol.json file(s) to pinned VC3D cc0c530 AppImage, recalibrated loss weights, and 8 GiB grid cache env.",
+    )
+    p_up.add_argument("protocols", type=Path, nargs="+")
+    p_up.add_argument("--preset", choices=sorted(sg.VC3D_WEIGHT_PRESETS), default="balanced")
+    p_up.add_argument("--suffix", default="cc0c530", help="Output filename/study tag when not using --in-place or --out.")
+    p_up.add_argument("--out", type=Path, default=None)
+    p_up.add_argument("--in-place", action="store_true")
+    p_up.add_argument("--grid-cache-bytes", type=int, default=sg.VC3D_GRID_CACHE_BYTES)
+    p_up.add_argument("--openblas-num-threads", type=int, default=sg.VC3D_OPENBLAS_NUM_THREADS)
+    p_up.set_defaults(func=_cmd_upgrade_protocol)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

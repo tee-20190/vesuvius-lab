@@ -1,7 +1,8 @@
-"""Colab High-RAM CPU runner: upstream VC3D c8f3ba4 AppImage grows seeded patches in parallel.
+"""Colab High-RAM CPU runner: upstream VC3D cc0c530 AppImage grows seeded patches in parallel.
 
 Reads ``/content/growth/protocol.json`` (supporting optional per-seed ``generations`` overrides),
-verifies the AppImage SHA-256, configures normal-grid streaming from S3, runs all seeds in parallel
+verifies the pinned AppImage SHA-256, exports ``VC_GRID_CACHE_BYTES=8589934592`` (8 GiB cache knee)
+and ``OPENBLAS_NUM_THREADS=1``, configures normal-grid streaming from S3, runs all seeds in parallel
 (one thread per grower), hashes every output, and packs ``/content/growth/growth_out.tar.gz`` +
 ``DONE.json`` with its SHA-256.
 """
@@ -12,21 +13,25 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tarfile
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(os.environ.get("VESUVIUS_GROWTH_ROOT", "/content/growth"))
 OUT = ROOT / "out"
 DEFAULT_APPIMAGE_URL = (
-    "https://github.com/ScrollPrize/villa/releases/download/vc3d-archive-latest-453083907/"
-    "VC3D-c8f3ba4-2026-11-20-linux-x86_64.AppImage"
+    "https://github.com/ScrollPrize/villa/releases/download/vc3d-archive-latest-461875983/"
+    "VC3D-cc0c530-2026-11-28-linux-x86_64.AppImage"
 )
-DEFAULT_APPIMAGE_SHA256 = "ed4846d5985ac3e67e2a5881e8c915a8fab111289a021f896cb49ab96dc290f9"
+DEFAULT_APPIMAGE_SHA256 = "48e79e0d6d5b340ea029c59c0a81c242f9d7462518b4515eef8c132d8a6e7e12"
+DEFAULT_VC_GRID_CACHE_BYTES = "8589934592"
+DEFAULT_OPENBLAS_NUM_THREADS = "1"
 HOST_LIBS = [
     "libglvnd0", "libglx0", "libegl1", "libopengl0", "libgl1", "libgl1-mesa-dri",
     "libglx-mesa0", "libx11-6", "libx11-xcb1", "libxcb1", "libice6", "libsm6",
@@ -35,6 +40,29 @@ HOST_LIBS = [
 TIME_LIMIT_S = 3 * 3600
 
 status: dict = {"stage": "start", "t0": time.time(), "events": []}
+
+
+def appimage_filename_from_url(app_url: str) -> str:
+    """Derive a safe local AppImage filename from a pinned download URL."""
+    name = Path(urllib.parse.urlparse(app_url).path).name
+    return name if name.endswith(".AppImage") else "VC3D-cc0c530-2026-11-28-linux-x86_64.AppImage"
+
+
+def build_grow_env(
+    config_dir: Path | str,
+    *,
+    base_env: dict[str, str] | None = None,
+    protocol_env: dict[str, object] | None = None,
+) -> dict[str, str]:
+    """Construct VC3D runtime environment with 8 GiB normal-grid cache and single-thread OpenBLAS."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["VC3D_CONFIG_DIR"] = str(config_dir)
+    env["VC_GRID_CACHE_BYTES"] = DEFAULT_VC_GRID_CACHE_BYTES
+    env["OPENBLAS_NUM_THREADS"] = DEFAULT_OPENBLAS_NUM_THREADS
+    if protocol_env:
+        for key, val in protocol_env.items():
+            env[str(key)] = str(val)
+    return env
 
 
 def note(stage: str, **info) -> None:
@@ -81,19 +109,24 @@ def main() -> None:
     }
 
     note("fetch-appimage")
-    app = ROOT / "VC3D-c8f3ba4-2026-11-20-linux-x86_64.AppImage"
-    if not app.exists():
+    app = ROOT / appimage_filename_from_url(app_url)
+    if not app.exists() or sha256(app) != app_sha:
         urllib.request.urlretrieve(app_url, app)
     digest = sha256(app)
-    receipt["appimage"] = {"url": app_url, "sha256": digest, "bytes": app.stat().st_size}
+    receipt["appimage"] = {"url": app_url, "sha256": digest, "bytes": app.stat().st_size, "file": app.name}
     if digest != app_sha:
         raise SystemExit(f"AppImage digest {digest} differs from pinned {app_sha}")
     app.chmod(0o755)
 
     note("extract-appimage")
     squash = ROOT / "squashfs-root"
+    squash_stamp = squash / ".appimage_sha256"
+    if squash.exists() and (not squash_stamp.is_file() or squash_stamp.read_text(encoding="utf-8").strip() != digest):
+        shutil.rmtree(squash)
     if not squash.exists():
         receipt["extract"] = run([str(app), "--appimage-extract"], cwd=ROOT)
+        if squash.exists():
+            squash_stamp.write_text(digest + "\n", encoding="utf-8")
     apprun = squash / "AppRun"
 
     note("host-libs")
@@ -154,8 +187,13 @@ def main() -> None:
                 receipt["params"][f"{scroll}_g{gens}"] = {"params": params, "sha256": sha256(p_path)}
             params_by_group[group] = params_by_key[key]
 
-    env = dict(os.environ, VC3D_CONFIG_DIR=str(config))
+    env = build_grow_env(config, protocol_env=grower.get("env"))
     receipt["cache_json"] = cache_json
+    receipt["runtime_env"] = {
+        "VC3D_CONFIG_DIR": env["VC3D_CONFIG_DIR"],
+        "VC_GRID_CACHE_BYTES": env["VC_GRID_CACHE_BYTES"],
+        "OPENBLAS_NUM_THREADS": env["OPENBLAS_NUM_THREADS"],
+    }
 
     max_parallel = int(grower.get("max_parallel") or max(1, min(8, os.cpu_count() or 8)))
     receipt["max_parallel"] = max_parallel
