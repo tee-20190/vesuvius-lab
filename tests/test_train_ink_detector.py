@@ -1452,3 +1452,24 @@ def test_parse_args_accepts_pareto_eval_b_and_v3_training_commands(trainer) -> N
     assert v3.init_checkpoint == "reader_v4"
     assert v3.loss_mode == "hybrid_nnpu"
     assert v3.dynamic_bg_weight == 4.0 and v3.ring_neg_weight == 2.0 and v3.scan_transfer_prob == 0.5
+
+
+def test_resolve_v8in_batch_size_respects_l4_t4_vram_caps_and_cli_override(trainer) -> None:
+    # L4 (22.03 GiB): auto-caps to 16 even when --eval-batch-size 32 is passed (avoids 22.07 GiB OOM!)
+    assert trainer.resolve_v8in_batch_size(32, None, use_cuda=True, total_vram_gb=22.03) == 16
+    assert trainer.resolve_v8in_batch_size(12, None, use_cuda=True, total_vram_gb=22.03) == 12
+    # T4 (14.7 GiB): auto-caps to 8
+    assert trainer.resolve_v8in_batch_size(32, None, use_cuda=True, total_vram_gb=14.7) == 8
+    # A100/H100 (80 GiB): runs full --eval-batch-size
+    assert trainer.resolve_v8in_batch_size(32, None, use_cuda=True, total_vram_gb=79.2) == 32
+    assert trainer.resolve_v8in_batch_size(64, None, use_cuda=True, total_vram_gb=79.2) == 64
+    # CPU: caps cleanly at <= 4
+    assert trainer.resolve_v8in_batch_size(16, None, use_cuda=False) == 4
+    # Explicit --v8in-batch-size override always wins (and rejects < 1)
+    assert trainer.resolve_v8in_batch_size(32, 12, use_cuda=True, total_vram_gb=22.03) == 12
+    with pytest.raises(trainer.TrainingGuardError, match="--v8in-batch-size"):
+        trainer.resolve_v8in_batch_size(16, 0, use_cuda=True, total_vram_gb=22.03)
+    parsed = trainer.parse_args(
+        ["--pareto-eval-only", "--out-dir", "/tmp/p", "--eval-batch-size", "32", "--v8in-batch-size", "16", "--eval-checkpoint", "v8=ink_8um_v8in"]
+    )
+    assert parsed.v8in_batch_size == 16

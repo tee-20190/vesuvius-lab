@@ -2663,7 +2663,53 @@ def export_villa_compatible_checkpoint(
 # ------------------------------------------------------------------------------------------
 
 
-def _make_detector_from_reader(name: str, reader: dict[str, Any], *, device: str, batch_size: int = 4) -> sb.Detector:
+def resolve_v8in_batch_size(
+    eval_batch_size: int,
+    v8in_batch_size: int | None = None,
+    *,
+    use_cuda: bool,
+    total_vram_gb: float | None = None,
+) -> int:
+    """Resolve safe ResNet3D-50 ``ink_8um_v8in`` tile batch size across T4/L4/A100/H100/CPU.
+
+    ``ink_8um_v8in`` upsamples ``24x64x64 -> 96x256x256`` in 3D, using ~22.07 GiB at ``bs=32``
+    (overflowing L4 22.03 GiB VRAM by ~40 MB) vs ~11 GiB at ``bs=16``. Explicit ``--v8in-batch-size``
+    is always honored verbatim; otherwise auto-caps cleanly by GPU VRAM while running full speed on A100/H100.
+    """
+    if v8in_batch_size is not None:
+        val = int(v8in_batch_size)
+        if val < 1:
+            raise TrainingGuardError(f"--v8in-batch-size must be >= 1 (got {v8in_batch_size!r})")
+        return val
+    base = max(1, int(eval_batch_size))
+    if not use_cuda:
+        return min(base, 4)
+    vram = total_vram_gb
+    if vram is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                vram = float(torch.cuda.get_device_properties(0).total_memory) / float(1024**3)
+        except (ImportError, RuntimeError, AttributeError, TypeError, ValueError):
+            vram = None
+    if vram is None:
+        return min(base, 16)
+    if vram < 18.0:  # Tesla T4 (15-16 GiB)
+        return min(base, 8)
+    if vram < 32.0:  # NVIDIA L4 (22-24 GiB)
+        return min(base, 16)
+    return base  # A100 (40/80 GiB) / H100 (80 GiB)
+
+
+def _make_detector_from_reader(
+    name: str,
+    reader: dict[str, Any],
+    *,
+    device: str,
+    batch_size: int = 4,
+    v8in_batch_size: int | None = None,
+) -> sb.Detector:
     import torch
 
     if reader.get("family") == "v8in":
@@ -2671,7 +2717,7 @@ def _make_detector_from_reader(name: str, reader: dict[str, Any], *, device: str
         model = reader["model"]
         tile = int(reader.get("patch", getattr(model, "tile_size", 64)))
         stride = int(reader.get("stride", 21))
-        v8_bs = max(int(batch_size), 32 if use_cuda else 4)
+        v8_bs = resolve_v8in_batch_size(batch_size, v8in_batch_size, use_cuda=use_cuda)
         return sb.v8in_detector(name, model, stride=stride, batch_size=v8_bs, context_px=tile)
 
     model = reader["model"]
@@ -2709,10 +2755,13 @@ def evaluate_reader_on_suite(
     pherc0846b_stack_path: Path | None = None,
     pherc0846b_claim_boxes_path: Path | None = None,
     batch_size: int = 4,
+    v8in_batch_size: int | None = None,
     hn_maps_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run raw un-censored evaluation of one ``villa_reader`` model on dev val, hard-neg val, and PHerc0846B."""
-    det = _make_detector_from_reader(name, reader, device=device, batch_size=batch_size)
+    det = _make_detector_from_reader(
+        name, reader, device=device, batch_size=batch_size, v8in_batch_size=v8in_batch_size
+    )
     report: dict[str, Any] = {"model": name, "labeled_val": {}, "hard_neg_val": {}, "pherc0846b_anchor": None}
 
     # 1. Held-out open labeled dev validation segments
@@ -2956,6 +3005,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="cross-family product consensus pair A*B to score in --pareto-eval-only (e.g. argus_v2_step800*ink_8um_v8in)",
     )
     p.add_argument("--eval-batch-size", type=int, default=None, help="inference tile batch size for Pareto eval (default: 16 CUDA / 4 CPU)")
+    p.add_argument(
+        "--v8in-batch-size",
+        type=int,
+        default=None,
+        help="optional ResNet3D-50 ink_8um_v8in tile batch size override (default: VRAM-safe cap <=16 on L4 / <=8 on T4 / eval-batch-size on A100/H100)",
+    )
     p.add_argument("--eval-val-segments", default="", help="comma-separated subset of labeled val segment IDs for Pareto eval (default: all val segments)")
     p.add_argument("--save-pareto-panels", action="store_true", help="save 0.5x linear grayscale PHerc0846B inspection PNGs during Pareto eval")
 
@@ -4591,6 +4646,7 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit("CUDA requested (--device cuda) but torch.cuda.is_available() is False")
     device_str = "cuda" if use_cuda else "cpu"
     eval_batch = int(args.eval_batch_size) if args.eval_batch_size is not None else (16 if use_cuda else 4)
+    v8in_batch = resolve_v8in_batch_size(eval_batch, getattr(args, "v8in_batch_size", None), use_cuda=use_cuda)
 
     run_id = args.run_id or f"pareto-eval-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
     run_dir = (Path(args.out_dir).resolve() / run_id).resolve()
@@ -4737,6 +4793,7 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             pherc0846b_stack_path=None,
             pherc0846b_claim_boxes_path=None,
             batch_size=eval_batch,
+            v8in_batch_size=v8in_batch,
             hn_maps_out=hn_maps_curr,
         )
         if hn_maps_curr is not None:
@@ -4744,7 +4801,9 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
         anchor_summary = None
         if anchor_bundle is not None:
             st_a, va_a, cb_a = anchor_bundle
-            det = _make_detector_from_reader(mname, loaded, device=device_str, batch_size=eval_batch)
+            det = _make_detector_from_reader(
+                mname, loaded, device=device_str, batch_size=eval_batch, v8in_batch_size=v8in_batch
+            )
             anchor_summary, map_bundle = _evaluate_pherc0846b_anchor_detailed(
                 mname, loaded, det, st_a, va_a, cb_a, device=device_str, panel_dir=panel_dir
             )
@@ -4814,6 +4873,7 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             "platform": platform.platform(),
             "cpu_count": os.cpu_count(),
             "eval_batch_size": eval_batch,
+            "v8in_batch_size": v8in_batch,
         },
         "holdout_guards": {
             "pherc1447_touched": False,
