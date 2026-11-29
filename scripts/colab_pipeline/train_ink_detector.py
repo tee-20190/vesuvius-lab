@@ -50,11 +50,13 @@ from typing import Any
 
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import cKDTree
 
 from vesuvius_lab import ct_sampling as cs
 from vesuvius_lab import diverse_models as dm
 from vesuvius_lab import flat_inference as fi
 from vesuvius_lab import metrics, prizes, storage, tifxyz
+from vesuvius_lab import models_3d as m3
 from vesuvius_lab import stress_bench as sb
 from vesuvius_lab import surface_growth as sg
 from vesuvius_lab import villa_reader as vr
@@ -142,8 +144,11 @@ PROTECTED_ANCHOR_SCROLLS: dict[str, str] = {
 # Promoted / high-priority blind-review leads that must NEVER be admitted as hard negatives
 PROTECTED_LEAD_PATCH_PATTERNS: dict[str, str] = {
     "PHerc0813_ct17": "Wave-6 2-family PROMOTE_TO_FORMAL_CANDIDATE (2+2) — NEVER admit as hard negative",
-    "PHerc0826_ct17": "Wave-6 blurred-writing spotlight (1+2) — NEVER admit as hard negative",
+    "PHerc0826_ct17": "Wave-6/8/9 promoted spotlight (2+2) — NEVER admit as hard negative",
+    "PHerc0826_sc26": "Wave-9/10 spotlight lead (1+2, 14/15 Gate-2) — NEVER admit as hard negative",
 }
+
+DEFAULT_MIN_HARDNEG_DISTANCE_MM = 3.0
 
 # Anchor Wave-1 validation meshes so multi-pack v2 runs stay comparable with v1
 DEFAULT_HARDNEG_VAL_MESHES: frozenset[str] = frozenset(
@@ -300,6 +305,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0139",
         "split": "train",
         "pixel_size_um": 9.362,
+        "scan_type": "native9",
         "label_registration": "native",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260317000000-w035_2026031718/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
         "surface_volume_level": "0",
@@ -311,6 +317,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0139",
         "split": "train",
         "pixel_size_um": 9.362,
+        "scan_type": "native9",
         "label_registration": "native",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260302000000-w039_2026030210/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
         "surface_volume_level": "0",
@@ -322,6 +329,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0139",
         "split": "train",
         "pixel_size_um": 9.362,
+        "scan_type": "native9",
         "label_registration": "native",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260108000000-w041_2026010816/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
         "surface_volume_level": "0",
@@ -333,6 +341,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0139",
         "split": "train",
         "pixel_size_um": 9.362,
+        "scan_type": "native9",
         "label_registration": "native",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260115000000-w044_2026011522/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
         "surface_volume_level": "0",
@@ -344,6 +353,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0139",
         "split": "train",
         "pixel_size_um": 9.362,
+        "scan_type": "native9",
         "label_registration": "transferred",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250108000005-w030_2025010818/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
         "surface_volume_level": "0",
@@ -355,6 +365,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0139",
         "split": "train",
         "pixel_size_um": 9.362,
+        "scan_type": "native9",
         "label_registration": "transferred",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260112000000-w043_2026011217/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
         "surface_volume_level": "0",
@@ -366,6 +377,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0139",
         "split": "val",
         "pixel_size_um": 9.362,
+        "scan_type": "native9",
         "label_registration": "native",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr",
         "surface_volume_level": "0",
@@ -379,6 +391,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0009B",
         "split": "spatial_validation_mask",
         "pixel_size_um": 8.64,
+        "scan_type": "native9",
         "label_registration": "transferred",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/surface-volumes/8.64um-1.2m-116keV-volume-20250521125136.zarr",
         "surface_volume_level": "0",
@@ -391,6 +404,7 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "scroll": "PHerc0814",
         "split": "val",
         "pixel_size_um": 9.362,
+        "scan_type": "native9",
         "label_registration": "transferred",
         "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/surface-volumes/9.362um-1.2m-113keV-volume-20250804134230.zarr",
         "surface_volume_level": "0",
@@ -398,6 +412,64 @@ DEFAULT_OPEN_LABELED_SEGMENTS: list[dict[str, Any]] = [
         "label_level": "2",
     },
 ]
+
+
+def resolve_segment_scan_type(spec: dict[str, Any]) -> str:
+    """Resolve ``scan_type`` (``"native9"`` vs ``"pooled"``) explicitly without silent drift."""
+    explicit = str(spec.get("scan_type") or "").strip().lower()
+    if explicit:
+        if explicit not in {"native9", "pooled"}:
+            raise TrainingGuardError(
+                f"segment {spec.get('id')!r} has invalid scan_type {explicit!r}; expected 'native9' or 'pooled'"
+            )
+        return explicit
+    uri = str(spec.get("surface_volume_uri") or "").lower()
+    pooled_tokens = ("pooled", "zmean", "downsampled", "9.6um", "2to9", "4x")
+    if any(tok in uri for tok in pooled_tokens):
+        return "pooled"
+    return "native9"
+
+
+def load_pooled_donor_manifest(path: Path) -> list[dict[str, Any]]:
+    """Load & guard-verify clean pooled 2.4->9.6 um donor segments (e.g. PHerc1667 / PHercParis4).
+
+    Strictly validates every entry through ``validate_source_guards`` (refusing PHerc1447, PHerc0841,
+    PHerc0846A/B, raw 2.4 um non-pooled surface volumes, and all 17 First Letters eligible scrolls)
+    and defaults ``scan_type="pooled"`` so PR #2512 ScanTransfer fires deterministically on them.
+    """
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise TrainingGuardError(f"--pooled-donor-manifest {path} must be a non-empty JSON list of segments")
+    verified: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise TrainingGuardError(f"pooled donor entry #{idx} must be a JSON object")
+        entry = copy.deepcopy(item)
+        scroll = str(entry.get("scroll") or "")
+        sv_uri = str(entry.get("surface_volume_uri") or "")
+        lbl_uri = str(entry.get("labels_uri") or "")
+        split = str(entry.get("split") or "train")
+        entry["split"] = split
+        entry["scan_type"] = str(entry.get("scan_type") or "pooled").strip().lower()
+        resolve_segment_scan_type(entry)
+        if split in ("train", "spatial_validation_mask"):
+            validate_source_guards(
+                scroll=scroll,
+                role="positive_train",
+                surface_volume_uri=sv_uri,
+                labels_uri=lbl_uri,
+                extra_texts=[str(entry.get("id") or "")],
+            )
+        if split in ("val", "spatial_validation_mask"):
+            validate_source_guards(
+                scroll=scroll,
+                role="positive_val",
+                surface_volume_uri=sv_uri,
+                labels_uri=lbl_uri,
+                extra_texts=[str(entry.get("id") or "")],
+            )
+        verified.append(entry)
+    return verified
 
 # Wave-1 confirmed blank hard negatives (blind-rejected 0/12 by 2 calibrated model families: Claude + Codex).
 # Disjoint mesh-level split:
@@ -992,6 +1064,414 @@ def load_multi_pack_blind_hard_negatives(
 
 
 # ------------------------------------------------------------------------------------------
+# Hard >= 3.0 mm 3D KD-Tree Hard-Negative Spatial Exclusion Guard (First Letters Compliance)
+# ------------------------------------------------------------------------------------------
+
+
+def _is_tifxyz_dir(folder: Path) -> bool:
+    return (
+        folder.is_dir()
+        and (folder / "meta.json").is_file()
+        and all((folder / fname).is_file() for fname in tifxyz.COORDINATE_FILES)
+    )
+
+
+def _infer_scroll_from_mesh_path(mesh_dir: Path) -> str | None:
+    """Resolve canonical scroll key from mesh folder name, parent folders, or ``meta.json``."""
+    for candidate in (mesh_dir.name, mesh_dir.parent.name, str(mesh_dir)):
+        skey = sb.scroll_key(candidate)
+        if skey is not None:
+            return skey
+    meta_path = mesh_dir / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+        if isinstance(meta, dict):
+            for key in ("scroll", "scroll_id", "volume", "volume_id", "source"):
+                val = meta.get(key)
+                if val:
+                    skey = sb.scroll_key(str(val))
+                    if skey is not None:
+                        return skey
+    return None
+
+
+def resolve_scroll_pixel_size_um(scroll: str, explicit_um: float | None = None) -> float:
+    """Resolve scroll-specific physical voxel spacing in microns (e.g. 9.362 vs 8.640 um)."""
+    if explicit_um is not None:
+        val = float(explicit_um)
+        if not math.isfinite(val) or val <= 0.0:
+            raise TrainingGuardError(f"pixel_size_um for {scroll!r} must be finite and > 0, got {explicit_um!r}")
+        return val
+    raw = str(scroll or "").strip()
+    skey = sb.scroll_key(raw)
+    if skey is None and re.fullmatch(r"\d+[A-Za-z]?", raw):
+        skey = sb.scroll_key(f"PHerc{raw}")
+    if skey is None:
+        raise TrainingGuardError(f"cannot parse canonical scroll id for voxel spacing lookup: {scroll!r}")
+    spec = next((v for k, v in sg.ELIGIBLE_VOLUME_SPECS.items() if sb.scroll_key(k) == skey), None)
+    if spec is not None:
+        return float(spec.pixel_um)
+    open_spec = next(
+        (s for s in DEFAULT_OPEN_LABELED_SEGMENTS if sb.scroll_key(str(s.get("scroll", ""))) == skey),
+        None,
+    )
+    if open_spec is not None and open_spec.get("pixel_size_um") is not None:
+        return float(open_spec["pixel_size_um"])
+    raise TrainingGuardError(
+        f"Unknown physical voxel spacing for scroll {scroll!r}; pass explicit pixel_size_um or register in ELIGIBLE_VOLUME_SPECS."
+    )
+
+
+def discover_tifxyz_meshes(roots: Sequence[Path], *, max_depth: int = 4) -> list[dict[str, Any]]:
+    """Discover all valid ``tifxyz`` folders under ``roots`` with canonical scroll IDs."""
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _walk(folder: Path, depth: int) -> None:
+        if _is_tifxyz_dir(folder):
+            skey = _infer_scroll_from_mesh_path(folder)
+            if skey is None:
+                raise TrainingGuardError(
+                    f"Cannot determine scroll ID for protected tifxyz mesh {folder}; "
+                    "include canonical scroll prefix (e.g. PHerc0826_...) in folder or parent name."
+                )
+            key = (skey, folder.name)
+            if key not in found:
+                found[key] = {
+                    "scroll_key": skey,
+                    "mesh_name": folder.name,
+                    "path": folder.resolve(),
+                }
+            return
+        if depth >= max_depth or not folder.is_dir():
+            return
+        for child in sorted(folder.iterdir()):
+            if child.is_dir():
+                _walk(child, depth + 1)
+
+    for raw_root in roots:
+        root = Path(raw_root).resolve()
+        if not root.exists():
+            raise FileNotFoundError(f"--protected-meshes-dir path not found: {root}")
+        _walk(root, 0)
+    return [found[k] for k in sorted(found)]
+
+
+def _extract_mesh_xyz_voxels(
+    mesh_dir: Path,
+    *,
+    row: int | None = None,
+    col: int | None = None,
+    window_px: int | None = None,
+    context_pad_px: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(window_xyz_vx [Nw, 3], full_mesh_xyz_vx [Nm, 3])`` float64 valid 3D coordinates."""
+    mesh = tifxyz.read_tifxyz(mesh_dir)
+    valid = np.asarray(mesh.valid, dtype=bool)
+    if not valid.any():
+        empty = np.zeros((0, 3), dtype=np.float64)
+        return empty, empty
+    xyz = np.asarray(mesh.xyz, dtype=np.float64)
+    full_pts = np.stack([xyz[0, valid], xyz[1, valid], xyz[2, valid]], axis=1)
+    if row is None or col is None or window_px is None or int(window_px) <= 0:
+        return full_pts, full_pts
+    gh, gw = valid.shape
+    stride = max(float(mesh.stride), 1e-6)
+    pad = max(0, int(context_pad_px))
+    g_r0 = max(0, math.floor((int(row) - pad) / stride))
+    g_r1 = min(gh, math.ceil((int(row) + int(window_px) + pad) / stride) + 1)
+    g_c0 = max(0, math.floor((int(col) - pad) / stride))
+    g_c1 = min(gw, math.ceil((int(col) + int(window_px) + pad) / stride) + 1)
+    sub_valid = valid[g_r0:g_r1, g_c0:g_c1]
+    if not sub_valid.any():
+        return full_pts, full_pts
+    sub_xyz = xyz[:, g_r0:g_r1, g_c0:g_c1]
+    win_pts = np.stack([sub_xyz[0, sub_valid], sub_xyz[1, sub_valid], sub_xyz[2, sub_valid]], axis=1)
+    return win_pts, full_pts
+
+
+def _resolve_hn_mesh_path_for_guard(
+    spec: dict[str, Any],
+    *,
+    hard_neg_meshes_dir: Path | None = None,
+    data_root: Path | None = None,
+    extra_mesh_dirs: Sequence[Path] = (),
+    mesh_index: dict[str, Path] | None = None,
+) -> Path | None:
+    mesh_name = str(spec.get("mesh") or "")
+    for direct_key in ("mesh_dir", "local_mesh_path"):
+        if spec.get(direct_key):
+            cand = Path(str(spec[direct_key]))
+            if _is_tifxyz_dir(cand):
+                return cand.resolve()
+    if hard_neg_meshes_dir is not None:
+        cand = Path(hard_neg_meshes_dir) / mesh_name
+        if _is_tifxyz_dir(cand):
+            return cand.resolve()
+    if data_root is not None and spec.get("local_mesh_relpath"):
+        cand = Path(data_root) / str(spec["local_mesh_relpath"])
+        if _is_tifxyz_dir(cand):
+            return cand.resolve()
+    for extra in extra_mesh_dirs:
+        cand = Path(extra) / mesh_name
+        if _is_tifxyz_dir(cand):
+            return cand.resolve()
+    if mesh_index is not None and mesh_name in mesh_index:
+        return mesh_index[mesh_name]
+    return None
+
+
+def audit_hardneg_3d_exclusion(
+    entries: Sequence[dict[str, Any]],
+    protected_meshes_dirs: Sequence[Path],
+    *,
+    min_distance_mm: float = DEFAULT_MIN_HARDNEG_DISTANCE_MM,
+    hard_neg_meshes_dir: Path | None = None,
+    data_root: Path | None = None,
+    extra_mesh_dirs: Sequence[Path] = (),
+    context_pad_px: int = 384,
+) -> dict[str, Any]:
+    """Compute exact 3D Euclidean KD-tree distances (mm) from every HN window to same-scroll protected meshes.
+
+    Uses scroll-specific physical voxel spacing (e.g., ``9.362 um`` on PHerc0826/PHerc0813 vs
+    ``8.640 um`` on PHerc0175A/PHerc0483B/PHerc1218). Takes the conservative minimum of the
+    context-padded window region and its parent mesh so neither edge halos nor adjacent tiles on
+    a ``< min_distance_mm`` mesh can slip into training. Fails closed if a same-scroll HN mesh
+    cannot be located on disk for 3D verification.
+    """
+    thresh_mm = float(min_distance_mm)
+    if not math.isfinite(thresh_mm) or thresh_mm < 0.0:
+        raise TrainingGuardError(
+            f"--min-hardneg-distance-mm must be finite and >= 0.0, got {min_distance_mm!r}"
+        )
+    if not protected_meshes_dirs:
+        return {
+            "enabled": False,
+            "min_distance_mm_threshold": thresh_mm,
+            "protected_meshes_by_scroll": {},
+            "windows": {},
+            "violations": [],
+            "passed": True,
+        }
+
+    protected_discovered = discover_tifxyz_meshes(protected_meshes_dirs)
+    if not protected_discovered:
+        raise TrainingGuardError(
+            f"--protected-meshes-dir {[str(p) for p in protected_meshes_dirs]} yielded 0 valid tifxyz meshes; "
+            "refusing to silently bypass 3D spatial exclusion guard."
+        )
+
+    # Index any HN meshes present recursively inside hard_neg_meshes_dir / extra_mesh_dirs
+    hn_search_roots = [
+        *([] if hard_neg_meshes_dir is None else [Path(hard_neg_meshes_dir)]),
+        *(Path(p) for p in extra_mesh_dirs),
+    ]
+    hn_mesh_index: dict[str, Path] = {}
+    for root in hn_search_roots:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("meta.json")):
+            parent = p.parent
+            if _is_tifxyz_dir(parent) and parent.name not in hn_mesh_index:
+                hn_mesh_index[parent.name] = parent.resolve()
+
+    # Build one 3D KD-tree (in mm) per canonical scroll over all protected lead meshes on that scroll
+    prot_by_scroll_pts: dict[str, list[np.ndarray]] = {}
+    prot_by_scroll_names: dict[str, list[str]] = {}
+    prot_by_scroll_ids: dict[str, list[np.ndarray]] = {}
+    prot_by_scroll_um: dict[str, float] = {}
+    for item in protected_discovered:
+        skey = item["scroll_key"]
+        pixel_um = resolve_scroll_pixel_size_um(skey)
+        _wpts, full_vx = _extract_mesh_xyz_voxels(item["path"])
+        if full_vx.shape[0] == 0:
+            raise TrainingGuardError(f"Protected mesh {item['path']} has 0 valid 3D nodes")
+        pts_mm = full_vx * (pixel_um * 1e-3)
+        mesh_idx = len(prot_by_scroll_names.setdefault(skey, []))
+        prot_by_scroll_names[skey].append(item["mesh_name"])
+        prot_by_scroll_pts.setdefault(skey, []).append(pts_mm)
+        prot_by_scroll_ids.setdefault(skey, []).append(np.full(pts_mm.shape[0], mesh_idx, dtype=np.int32))
+        prot_by_scroll_um[skey] = pixel_um
+
+    trees_by_scroll: dict[str, tuple[cKDTree, list[str], np.ndarray, float]] = {}
+    for skey in sorted(prot_by_scroll_pts):
+        all_pts = np.concatenate(prot_by_scroll_pts[skey], axis=0)
+        all_ids = np.concatenate(prot_by_scroll_ids[skey], axis=0)
+        trees_by_scroll[skey] = (cKDTree(all_pts), prot_by_scroll_names[skey], all_ids, prot_by_scroll_um[skey])
+
+    windows_report: dict[str, dict[str, Any]] = {}
+    violations: list[dict[str, Any]] = []
+
+    for spec in entries:
+        sid = str(spec.get("source_id") or spec.get("mesh") or "")
+        scroll = str(spec.get("scroll") or "")
+        mesh_name = str(spec.get("mesh") or "")
+        skey = sb.scroll_key(scroll)
+        if skey is None:
+            raise TrainingGuardError(f"cannot parse scroll ID {scroll!r} for hard-negative {sid!r}")
+
+        if skey not in trees_by_scroll:
+            pixel_um = resolve_scroll_pixel_size_um(scroll, spec.get("pixel_size_um"))
+            windows_report[sid] = {
+                "scroll": scroll,
+                "scroll_key": skey,
+                "mesh": mesh_name,
+                "split": str(spec.get("split", "train")),
+                "pixel_size_um": pixel_um,
+                "min_distance_mm": None,
+                "min_distance_vx": None,
+                "window_min_distance_mm": None,
+                "mesh_min_distance_mm": None,
+                "nearest_protected_mesh": None,
+                "frac_within_threshold": 0.0,
+                "passed": True,
+                "note": "no_protected_meshes_for_scroll",
+            }
+            continue
+
+        tree, prot_names, prot_ids, scroll_um = trees_by_scroll[skey]
+        pixel_um = resolve_scroll_pixel_size_um(scroll, spec.get("pixel_size_um") or scroll_um)
+        mesh_path = _resolve_hn_mesh_path_for_guard(
+            spec,
+            hard_neg_meshes_dir=hard_neg_meshes_dir,
+            data_root=data_root,
+            extra_mesh_dirs=extra_mesh_dirs,
+            mesh_index=hn_mesh_index,
+        )
+        if mesh_path is None:
+            row_entry = {
+                "scroll": scroll,
+                "scroll_key": skey,
+                "mesh": mesh_name,
+                "split": str(spec.get("split", "train")),
+                "pixel_size_um": pixel_um,
+                "min_distance_mm": None,
+                "min_distance_vx": None,
+                "nearest_protected_mesh": None,
+                "passed": False,
+                "reason": "missing_hn_mesh_for_3d_distance_check",
+            }
+            windows_report[sid] = row_entry
+            violations.append({"source_id": sid, **row_entry})
+            continue
+
+        win_vx, full_vx = _extract_mesh_xyz_voxels(
+            mesh_path,
+            row=spec.get("row"),
+            col=spec.get("col"),
+            window_px=spec.get("window_px"),
+            context_pad_px=context_pad_px,
+        )
+        if full_vx.shape[0] == 0:
+            row_entry = {
+                "scroll": scroll,
+                "scroll_key": skey,
+                "mesh": mesh_name,
+                "split": str(spec.get("split", "train")),
+                "pixel_size_um": pixel_um,
+                "min_distance_mm": None,
+                "min_distance_vx": None,
+                "nearest_protected_mesh": None,
+                "passed": False,
+                "reason": "empty_hn_mesh_3d_nodes",
+            }
+            windows_report[sid] = row_entry
+            violations.append({"source_id": sid, **row_entry})
+            continue
+
+        mm_per_vx = pixel_um * 1e-3
+        win_dists, win_idx = tree.query(win_vx * mm_per_vx, k=1)
+        full_dists, full_idx = tree.query(full_vx * mm_per_vx, k=1)
+
+        win_arg = int(np.argmin(win_dists))
+        full_arg = int(np.argmin(full_dists))
+        win_min_mm = float(win_dists[win_arg])
+        full_min_mm = float(full_dists[full_arg])
+
+        if full_min_mm <= win_min_mm:
+            eff_min_mm = full_min_mm
+            nearest_mesh = prot_names[int(prot_ids[int(full_idx[full_arg])])]
+            frac_within = float((full_dists < thresh_mm).mean())
+        else:
+            eff_min_mm = win_min_mm
+            nearest_mesh = prot_names[int(prot_ids[int(win_idx[win_arg])])]
+            frac_within = float((win_dists < thresh_mm).mean())
+
+        passed = bool(eff_min_mm >= thresh_mm)
+        row_entry = {
+            "scroll": scroll,
+            "scroll_key": skey,
+            "mesh": mesh_name,
+            "split": str(spec.get("split", "train")),
+            "pixel_size_um": round(pixel_um, 4),
+            "min_distance_mm": round(eff_min_mm, 4),
+            "min_distance_vx": round(eff_min_mm / mm_per_vx, 2),
+            "window_min_distance_mm": round(win_min_mm, 4),
+            "mesh_min_distance_mm": round(full_min_mm, 4),
+            "nearest_protected_mesh": nearest_mesh,
+            "frac_within_threshold": round(frac_within, 4),
+            "passed": passed,
+        }
+        windows_report[sid] = row_entry
+        if not passed:
+            violations.append(
+                {
+                    "source_id": sid,
+                    "reason": f"distance<{thresh_mm:.2f}mm",
+                    **row_entry,
+                }
+            )
+
+    return {
+        "enabled": True,
+        "min_distance_mm_threshold": thresh_mm,
+        "protected_meshes_by_scroll": {k: sorted(v) for k, v in sorted(prot_by_scroll_names.items())},
+        "windows": windows_report,
+        "violations": violations,
+        "passed": len(violations) == 0,
+    }
+
+
+def enforce_hardneg_3d_exclusion(
+    entries: Sequence[dict[str, Any]],
+    protected_meshes_dirs: Sequence[Path],
+    *,
+    min_distance_mm: float = DEFAULT_MIN_HARDNEG_DISTANCE_MM,
+    hard_neg_meshes_dir: Path | None = None,
+    data_root: Path | None = None,
+    extra_mesh_dirs: Sequence[Path] = (),
+    context_pad_px: int = 384,
+) -> dict[str, Any]:
+    """Run :func:`audit_hardneg_3d_exclusion` and raise ``TrainingGuardError`` on any violation."""
+    audit = audit_hardneg_3d_exclusion(
+        entries,
+        protected_meshes_dirs,
+        min_distance_mm=min_distance_mm,
+        hard_neg_meshes_dir=hard_neg_meshes_dir,
+        data_root=data_root,
+        extra_mesh_dirs=extra_mesh_dirs,
+        context_pad_px=context_pad_px,
+    )
+    if not audit["passed"]:
+        details = "; ".join(
+            (
+                f"{v['source_id']} ({v['mesh']}: {v['min_distance_mm']} mm < {audit['min_distance_mm_threshold']} mm "
+                f"from {v['nearest_protected_mesh']})"
+                if v.get("min_distance_mm") is not None
+                else f"{v['source_id']} ({v['mesh']}: {v.get('reason')})"
+            )
+            for v in audit["violations"]
+        )
+        raise TrainingGuardError(
+            f"REFUSED: {len(audit['violations'])} hard-negative window(s) failed >= "
+            f"{audit['min_distance_mm_threshold']:.2f} mm 3D KD-tree exclusion guard: {details}"
+        )
+    return audit
+
+
+# ------------------------------------------------------------------------------------------
 # Physics-driven cross-scroll augmentation (scale 7.91-9.36 um, affine, z-jitter, z-snap)
 # ------------------------------------------------------------------------------------------
 
@@ -1021,6 +1501,11 @@ class AugConfig:
     scan_transfer_sigma_xy: float = 4.0
     scan_transfer_sigma_z: float = 1.5
     scan_transfer_skip_native: bool = True
+    native_psf_blur_prob: float = 0.0
+    native_psf_sigma_z: float = 0.8
+    native_psf_sigma_xy: float = 0.6
+    native_psf_noise_amp: float = 0.25
+    z_resample_order: int = 1
 
 
 # Exact 5x9x9 least-squares 3D PSF kernel (ScrollPrize/villa PR #2512: PHerc0814 pooled 2.4um -> native 9.362um)
@@ -1139,6 +1624,7 @@ class ScanTransfer:
         self.gxy = self._gauss1d(float(noise_sigma_xy), device)
         self.gz = self._gauss1d(float(noise_sigma_z), device)
         self.generator = generator
+        self.last_applied_count = 0
 
     @staticmethod
     def _gauss1d(sigma: float, device: Any):
@@ -1163,10 +1649,11 @@ class ScanTransfer:
         return noise / (noise.flatten(1).std(1).view(-1, 1, 1, 1, 1) + 1e-6)
 
     def __call__(self, image, eligible=None):
-        """Apply ScanTransfer to eligible (non-native9) samples in ``(B, 1, Z, Y, X)``."""
+        """Apply ScanTransfer to eligible samples in ``(B, 1, Z, Y, X)``."""
         import torch
         import torch.nn.functional as F
 
+        self.last_applied_count = 0
         if self.p <= 0.0:
             return image
         if image.ndim != 5 or image.shape[1] != 1:
@@ -1175,7 +1662,8 @@ class ScanTransfer:
             selected = torch.rand(image.shape[0], device=image.device, generator=self.generator) < self.p
             if eligible is not None:
                 selected = selected & eligible.to(device=image.device, dtype=torch.bool).view(-1)
-            if not bool(selected.any()):
+            n_sel = int(selected.sum().item())
+            if n_sel == 0:
                 return image
             x = image[selected].float()
             mean = x.flatten(1).mean(1).view(-1, 1, 1, 1, 1)
@@ -1187,17 +1675,117 @@ class ScanTransfer:
                 y = y + self.amp * std * self._smooth_noise(tuple(y.shape), y.device)
             out = image.clone()
             out[selected] = y.to(image.dtype)
+            self.last_applied_count = n_sel
+            return out
+
+
+class Native3DPSFBlur:
+    """Anisotropic 3D Gaussian PSF + correlated noise domain randomization for ALL scans (including native9).
+
+    Simulates synchrotron beamline / detector PSF variation across native 8.64-9.362 um scrolls
+    without requiring pooled 2.4 um donors. Preserves per-sample robust-normalized mean & std.
+    """
+
+    def __init__(
+        self,
+        *,
+        probability: float = 0.0,
+        max_sigma_z: float = 0.8,
+        max_sigma_xy: float = 0.6,
+        noise_amplitude: float = 0.25,
+        noise_sigma_xy: float = 3.5,
+        noise_sigma_z: float = 1.2,
+        device: Any = None,
+        generator: Any = None,
+    ) -> None:
+        prob = float(probability)
+        if not math.isfinite(prob) or not (0.0 <= prob <= 1.0):
+            raise TrainingGuardError(f"Native3DPSFBlur probability must lie in [0, 1], got {probability!r}")
+        if float(max_sigma_z) < 0.0 or float(max_sigma_xy) < 0.0 or float(noise_amplitude) < 0.0:
+            raise TrainingGuardError(
+                f"Native3DPSFBlur sigmas and noise_amplitude must be >= 0, got "
+                f"sigma_z={max_sigma_z!r}, sigma_xy={max_sigma_xy!r}, noise_amp={noise_amplitude!r}"
+            )
+        self.p = prob
+        self.max_sigma_z = float(max_sigma_z)
+        self.max_sigma_xy = float(max_sigma_xy)
+        self.amp = float(noise_amplitude)
+        self.gxy_noise = ScanTransfer._gauss1d(float(noise_sigma_xy), device)
+        self.gz_noise = ScanTransfer._gauss1d(float(noise_sigma_z), device)
+        self.generator = generator
+        self.last_applied_count = 0
+
+    def _smooth_noise(self, shape: tuple[int, ...], device: Any):
+        import torch
+        import torch.nn.functional as F
+
+        noise = torch.randn(shape, device=device, generator=self.generator)
+        for dim, g in ((2, self.gz_noise.to(device)), (3, self.gxy_noise.to(device)), (4, self.gxy_noise.to(device))):
+            k = g.view([1, 1] + [len(g) if d == dim else 1 for d in (2, 3, 4)])
+            pad = [0, 0, 0, 0, 0, 0]
+            pad[(4 - dim) * 2] = pad[(4 - dim) * 2 + 1] = len(g) // 2
+            noise = F.conv3d(F.pad(noise, pad, mode="replicate"), k)
+        return noise / (noise.flatten(1).std(1).view(-1, 1, 1, 1, 1) + 1e-6)
+
+    def __call__(self, image):
+        import torch
+        import torch.nn.functional as F
+
+        self.last_applied_count = 0
+        if self.p <= 0.0:
+            return image
+        if image.ndim != 5 or image.shape[1] != 1:
+            raise ValueError(f"Native3DPSFBlur expects (B, 1, Z, Y, X), got {tuple(image.shape)}")
+        with torch.no_grad():
+            selected = torch.rand(image.shape[0], device=image.device, generator=self.generator) < self.p
+            n_sel = int(selected.sum().item())
+            if n_sel == 0:
+                return image
+            out = image.clone()
+            indices = torch.nonzero(selected, as_tuple=False).view(-1).tolist()
+            for idx in indices:
+                x = image[idx : idx + 1].float()
+                mean = x.flatten(1).mean(1).view(-1, 1, 1, 1, 1)
+                std = x.flatten(1).std(1).view(-1, 1, 1, 1, 1) + 1e-6
+                y = x
+                u_z = float(torch.rand(1, device=image.device, generator=self.generator).item())
+                u_xy = float(torch.rand(1, device=image.device, generator=self.generator).item())
+                if self.max_sigma_z > 0.0:
+                    lo_z = min(0.3, self.max_sigma_z)
+                    sz = lo_z + u_z * (self.max_sigma_z - lo_z)
+                    gz = ScanTransfer._gauss1d(sz, x.device)
+                    pz = len(gz) // 2
+                    y = F.conv3d(F.pad(y, (0, 0, 0, 0, pz, pz), mode="replicate"), gz.view(1, 1, -1, 1, 1))
+                if self.max_sigma_xy > 0.0:
+                    lo_xy = min(0.2, self.max_sigma_xy)
+                    sxy = lo_xy + u_xy * (self.max_sigma_xy - lo_xy)
+                    gxy = ScanTransfer._gauss1d(sxy, x.device)
+                    pxy = len(gxy) // 2
+                    y = F.conv3d(F.pad(y, (0, 0, pxy, pxy, 0, 0), mode="replicate"), gxy.view(1, 1, 1, -1, 1))
+                    y = F.conv3d(F.pad(y, (pxy, pxy, 0, 0, 0, 0), mode="replicate"), gxy.view(1, 1, 1, 1, -1))
+                y = (y - y.flatten(1).mean(1).view(-1, 1, 1, 1, 1)) / (y.flatten(1).std(1).view(-1, 1, 1, 1, 1) + 1e-6)
+                y = y * std + mean
+                if self.amp > 0.0:
+                    y = y + self.amp * std * self._smooth_noise(tuple(y.shape), x.device)
+                out[idx : idx + 1] = y.to(image.dtype)
+            self.last_applied_count = n_sel
             return out
 
 
 def extract_centerline_mask(ink_mask: np.ndarray, *, width_px: int = 3) -> np.ndarray:
-    """Extract a ``width_px``-wide medial centreline strictly inside ``ink_mask`` (pure SciPy/NumPy)."""
+    """Extract a ``width_px``-wide medial centreline strictly inside ``ink_mask`` (pure SciPy/NumPy).
+
+    Uses strict 3x3 EDT local maxima (no ``dist <= 1.5`` perimeter-ring bloat), preserving thin
+    1-2 px strokes while keeping thick strokes to a true ``width_px`` medial spine.
+    """
     ink = np.asarray(ink_mask, dtype=bool)
     if not ink.any():
         return np.zeros_like(ink, dtype=bool)
     dist = ndimage.distance_transform_edt(ink)
     local_max = dist >= (ndimage.maximum_filter(dist, size=3) - 1e-6)
-    ridge = ink & (local_max | (dist <= 1.5))
+    ridge = ink & local_max
+    if not ridge.any():
+        ridge = ink.copy()
     radius = max(0, (int(width_px) - 1) // 2)
     if radius > 0:
         ridge = ndimage.binary_dilation(ridge, structure=np.ones((3, 3), dtype=bool), iterations=radius) & ink
@@ -1284,8 +1872,12 @@ def _resample_slab_scale(
     scale_factor: float,
     *,
     resample_z: bool = True,
+    order: int = 1,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Resample ``slab`` ([Z, H, W]) and 2D binary ``masks`` by isotropic physical ``scale_factor``."""
+    ord_int = int(order)
+    if ord_int not in (1, 3):
+        raise TrainingGuardError(f"z_resample_order must be 1 or 3, got {order!r}")
     if abs(scale_factor - 1.0) < 1e-3:
         return slab, masks
     z_in, h_in, w_in = slab.shape
@@ -1293,7 +1885,7 @@ def _resample_slab_scale(
     new_w = max(16, round(w_in * scale_factor))
     new_z = max(17, round(z_in * scale_factor)) if resample_z else z_in
     zoom_factors = (new_z / z_in, new_h / h_in, new_w / w_in)
-    slab_out = ndimage.zoom(slab.astype(np.float32), zoom_factors, order=1, mode="nearest")
+    slab_out = ndimage.zoom(slab.astype(np.float32), zoom_factors, order=ord_int, mode="nearest")
     slab_out = np.clip(np.rint(slab_out), 0.0, 255.0).astype(np.uint8)
     mask_zoom = (new_h / h_in, new_w / w_in)
     masks_out = [
@@ -1354,7 +1946,13 @@ def augment_training_sample(
     if rng.random() < cfg.scale_prob and cfg.scale_max_um > cfg.scale_min_um:
         target_um = float(rng.uniform(cfg.scale_min_um, cfg.scale_max_um))
         scale_factor = float(src_pixel_um) / target_um
-        slab, masks = _resample_slab_scale(slab, masks, scale_factor, resample_z=(slab.shape[0] >= cfg.input_depth + 4))
+        slab, masks = _resample_slab_scale(
+            slab,
+            masks,
+            scale_factor,
+            resample_z=(slab.shape[0] >= cfg.input_depth + 4),
+            order=int(cfg.z_resample_order),
+        )
 
     # 2. Single-pass continuous small-angle rotation + shear about crop center
     if rng.random() < cfg.affine_prob and (cfg.rot_deg > 0 or cfg.shear_deg > 0):
@@ -1578,7 +2176,7 @@ def _load_or_cache_labeled_segment(
 
     valid = np.asarray(stack.max(axis=0) > 0, dtype=bool)
     pixel_um = float(spec.get("pixel_size_um", 9.362))
-    scan_type = str(spec.get("scan_type") or ("pooled" if "pooled" in sv_uri.lower() or "zmean" in sv_uri.lower() else "native9"))
+    scan_type = resolve_segment_scan_type(spec)
 
     def _pack(sub_sup: np.ndarray, tag: str) -> LabeledVolume | None:
         sub_sup = sub_sup & valid
@@ -2015,6 +2613,7 @@ def sample_labeled_batch(
     brier_centerline_px: int = 3,
     brier_blank_margin_px: int = 16,
     compute_ring_masks: bool = False,
+    compute_fiber_targets: bool = False,
 ) -> dict[str, np.ndarray]:
     """Sample a scroll-weighted (default scroll-balanced) batch of augmented labeled training tiles."""
     by_scroll: dict[str, list[LabeledVolume]] = {}
@@ -2027,7 +2626,7 @@ def sample_labeled_batch(
     oversize = math.ceil(aug_cfg.patch_size * 1.40)
 
     xs, inks, sups, valids, is_native_flags = [], [], [], [], []
-    centerlines, certain_blanks, ring_negs = [], [], []
+    centerlines, certain_blanks, ring_negs, aux_fibers = [], [], [], []
     for _ in range(int(batch_size)):
         scroll = scroll_names[int(rng.choice(len(scroll_names), p=probs))]
         if scroll_draw_counts is not None:
@@ -2061,6 +2660,8 @@ def sample_labeled_batch(
             )
         if compute_ring_masks:
             ring_negs.append(build_ring_negative_mask(ink_p > 0.5, sup_p > 0.5).astype(np.float32))
+        if compute_fiber_targets:
+            aux_fibers.append(m3.compute_orthogonal_fiber_targets(x_p[0], val_p > 0.5))
     out: dict[str, np.ndarray] = {
         "image": np.stack(xs, axis=0),
         "ink": np.stack(inks, axis=0),
@@ -2073,6 +2674,8 @@ def sample_labeled_batch(
         out["certain_blank"] = np.stack(certain_blanks, axis=0)
     if compute_ring_masks:
         out["ring_neg"] = np.stack(ring_negs, axis=0)
+    if compute_fiber_targets:
+        out["aux_fiber"] = np.stack(aux_fibers, axis=0)
     return out
 
 
@@ -2142,7 +2745,9 @@ class LossConfig:
     brier_batch_neg_risk: bool = True
     brier_centerline_px: int = 3
     brier_blank_margin_px: int = 16
+    brier_loss_weight: float = 1.0
     hybrid_bce_weight: float = 0.25
+    align_nnpu_targets: bool = True
     hard_neg_weight: float = 0.8
     hard_neg_ohem_frac: float = 0.15
     hard_neg_target: float = 0.05
@@ -2150,6 +2755,7 @@ class LossConfig:
     rev_target: float = 0.05
     polarity_margin_weight: float = 0.3
     polarity_margin: float = 1.5
+    aux_fiber_weight: float = 0.0
     l2sp_weight: float = 1e-4
 
 
@@ -2166,6 +2772,11 @@ def compute_brier_nnpu_loss(
     """No-Ascent ``VillaBrierNNPULoss`` (DomRusso2/scribble-pu) with optional blind-rejected blank anchors."""
     import torch
 
+    if not (0.0 < float(cfg.brier_pi_u_cap) <= 1.0):
+        raise TrainingGuardError(f"brier_pi_u_cap must lie in (0, 1], got {cfg.brier_pi_u_cap!r}")
+    if not (0.0 < float(cfg.brier_pi_tot_cap) <= 1.0):
+        raise TrainingGuardError(f"brier_pi_tot_cap must lie in (0, 1], got {cfg.brier_pi_tot_cap!r}")
+
     logits_f = logits[:, 0].float() if logits.ndim == 4 else logits.float()
     valid = valid_mask > 0.5
     pos = (pos_mask > 0.5) & valid
@@ -2179,8 +2790,10 @@ def compute_brier_nnpu_loss(
 
     losses = []
     n_clamped = 0
+    n_pi_capped = 0
     neg_risks: list[float] = []
     pis: list[float] = []
+    pis_raw: list[float] = []
 
     if cfg.brier_batch_neg_risk:
         n_p = float(pos.sum().item())
@@ -2188,13 +2801,17 @@ def compute_brier_nnpu_loss(
         if n_p >= cfg.brier_min_pos_px and n_u >= cfg.brier_min_unlabeled_px:
             n_v = n_p + n_u
             frac_u = n_u / n_v
-            pi_u = min(float(cfg.brier_pi_u_cap), max(0.0, (eff_alpha - 1.0) * n_p / n_u))
+            raw_pi_u = max(0.0, (eff_alpha - 1.0) * n_p / n_u)
+            pi_u = min(float(cfg.brier_pi_u_cap), raw_pi_u)
+            if raw_pi_u > float(cfg.brier_pi_u_cap):
+                n_pi_capped = 1
             pi_tot = min(float(cfg.brier_pi_tot_cap), max(0.01, eff_alpha * n_p / n_v))
             r_neg = l_neg[unlabeled].mean() - pi_u * l_neg[pos].mean()
             if float(r_neg.item()) < 0.0:
                 n_clamped = 1
             neg_risks.append(float(r_neg.item()))
             pis.append(pi_u)
+            pis_raw.append(raw_pi_u)
             losses.append(pi_tot * l_pos[pos].mean() + frac_u * torch.clamp(r_neg, min=0.0))
     else:
         for i in range(p.shape[0]):
@@ -2204,13 +2821,17 @@ def compute_brier_nnpu_loss(
                 continue
             n_v = n_p + n_u
             frac_u = n_u / n_v
-            pi_u = min(float(cfg.brier_pi_u_cap), max(0.0, (eff_alpha - 1.0) * n_p / n_u))
+            raw_pi_u = max(0.0, (eff_alpha - 1.0) * n_p / n_u)
+            pi_u = min(float(cfg.brier_pi_u_cap), raw_pi_u)
+            if raw_pi_u > float(cfg.brier_pi_u_cap):
+                n_pi_capped += 1
             pi_tot = min(float(cfg.brier_pi_tot_cap), max(0.01, eff_alpha * n_p / n_v))
             r_neg = l_neg[i][ui_m].mean() - pi_u * l_neg[i][pi_m].mean()
             if float(r_neg.item()) < 0.0:
                 n_clamped += 1
             neg_risks.append(float(r_neg.item()))
             pis.append(pi_u)
+            pis_raw.append(raw_pi_u)
             losses.append(pi_tot * l_pos[i][pi_m].mean() + frac_u * torch.clamp(r_neg, min=0.0))
 
     pu_loss = torch.stack(losses).mean() if losses else (logits_f.sum() * 0.0)
@@ -2238,6 +2859,8 @@ def compute_brier_nnpu_loss(
         "brier_clamped_frac": float(n_clamped / max(len(losses), 1)),
         "brier_neg_risk": float(sum(neg_risks) / len(neg_risks)) if neg_risks else 0.0,
         "brier_pi_u": float(sum(pis) / len(pis)) if pis else 0.0,
+        "brier_pi_u_raw": float(sum(pis_raw) / len(pis_raw)) if pis_raw else 0.0,
+        "brier_pi_u_capped_frac": float(n_pi_capped / max(len(pis_raw), 1)),
         "brier_blank_loss": float(blank_loss.detach().item()),
     }
     return total, aux
@@ -2255,11 +2878,14 @@ def compute_composite_loss(
     centerline_target=None,
     certain_blank_mask=None,
     ring_neg_mask=None,
+    aux_fiber_logits=None,
+    aux_fiber_target=None,
+    valid_mask=None,
     model=None,
     init_params: dict[str, Any] | None = None,
     cfg: LossConfig,
 ) -> tuple[Any, dict[str, float]]:
-    """Compute composite supervised (BCE+Dice or Brier-nnPU) + dynamic hard-neg + rev + polarity + L2-SP loss."""
+    """Compute composite supervised (BCE+Dice or Brier-nnPU) + dynamic hard-neg + rev + polarity + aux fiber + L2-SP loss."""
     import torch
     import torch.nn.functional as F
 
@@ -2267,6 +2893,12 @@ def compute_composite_loss(
     mode = str(cfg.loss_mode).strip().lower()
     if mode not in {"bce_dice", "brier_nnpu", "hybrid_nnpu"}:
         raise TrainingGuardError(f"unsupported loss_mode {cfg.loss_mode!r}")
+    if float(cfg.brier_loss_weight) <= 0.0:
+        raise TrainingGuardError(f"brier_loss_weight must be > 0, got {cfg.brier_loss_weight!r}")
+    if float(cfg.hybrid_bce_weight) < 0.0:
+        raise TrainingGuardError(f"hybrid_bce_weight must be >= 0, got {cfg.hybrid_bce_weight!r}")
+    if float(cfg.aux_fiber_weight) < 0.0:
+        raise TrainingGuardError(f"aux_fiber_weight must be >= 0, got {cfg.aux_fiber_weight!r}")
 
     logits_f = logits_sup_fwd[:, 0].float()
     mask = sup_mask.float()
@@ -2293,6 +2925,12 @@ def compute_composite_loss(
     denom = ((probs_f + y_raw) * mask).sum()
     loss_sup_dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
 
+    use_nnpu = mode in {"brier_nnpu", "hybrid_nnpu"}
+    align_targets = bool(use_nnpu and cfg.align_nnpu_targets)
+    eff_hn_target = float(cfg.brier_y_lo) if align_targets else float(cfg.hard_neg_target)
+    eff_rev_target = float(cfg.brier_y_lo) if align_targets else float(cfg.rev_target)
+    r_hinge_floor = max(0.35, float(cfg.brier_y_lo) + 0.10) if align_targets else 0.35
+
     parts: dict[str, float] = {
         "loss_sup_bce": float(loss_sup_bce.detach().item()),
         "loss_sup_dice": float(loss_sup_dice.detach().item()),
@@ -2300,7 +2938,10 @@ def compute_composite_loss(
         "loss_hardneg": 0.0,
         "loss_rev": 0.0,
         "loss_pol": 0.0,
+        "loss_aux_fiber": 0.0,
         "loss_l2sp": 0.0,
+        "eff_hard_neg_target": eff_hn_target,
+        "eff_rev_target": eff_rev_target,
     }
 
     if mode == "bce_dice":
@@ -2317,16 +2958,17 @@ def compute_composite_loss(
             cfg=cfg,
         )
         parts.update(nnpu_aux)
+        brier_w = float(cfg.brier_loss_weight)
         if mode == "brier_nnpu":
-            total = nnpu_loss
+            total = brier_w * nnpu_loss
         else:
-            total = nnpu_loss + float(cfg.hybrid_bce_weight) * (loss_sup_bce + cfg.dice_weight * loss_sup_dice)
+            total = brier_w * nnpu_loss + float(cfg.hybrid_bce_weight) * (loss_sup_bce + cfg.dice_weight * loss_sup_dice)
 
-    # 2. Hard-negative OHEM + full-patch suppression loss
+    # 2. Hard-negative OHEM + full-patch suppression loss (aligned to brier_y_lo in nnPU modes to prevent target clash)
     if logits_hn_fwd is not None and hn_valid_mask is not None and cfg.hard_neg_weight > 0.0:
         hn_logits = logits_hn_fwd[:, 0].float()
         hn_mask = hn_valid_mask.float()
-        hn_target = torch.full_like(hn_logits, float(cfg.hard_neg_target))
+        hn_target = torch.full_like(hn_logits, eff_hn_target)
         hn_bce_map = F.binary_cross_entropy_with_logits(hn_logits, hn_target, reduction="none")
         hn_valid_bool = hn_mask > 0.5
         if hn_valid_bool.any():
@@ -2345,24 +2987,25 @@ def compute_composite_loss(
         rev_terms = []
         if logits_sup_rev is not None:
             r_log = logits_sup_rev[:, 0].float()
-            r_tgt = torch.full_like(r_log, float(cfg.rev_target))
+            r_tgt = torch.full_like(r_log, eff_rev_target)
             r_bce = (F.binary_cross_entropy_with_logits(r_log, r_tgt, reduction="none") * mask).sum() / mask_sum
-            r_hinge = (F.relu(torch.sigmoid(r_log) - 0.35).pow(2) * mask).sum() / mask_sum
+            r_hinge = (F.relu(torch.sigmoid(r_log) - r_hinge_floor).pow(2) * mask).sum() / mask_sum
             rev_terms.append(r_bce + 2.0 * r_hinge)
         if logits_hn_rev is not None and hn_valid_mask is not None:
             hr_log = logits_hn_rev[:, 0].float()
             hr_mask = hn_valid_mask.float()
             hr_sum = hr_mask.sum().clamp_min(1.0)
-            hr_tgt = torch.full_like(hr_log, float(cfg.rev_target))
+            hr_tgt = torch.full_like(hr_log, eff_rev_target)
             hr_bce = (F.binary_cross_entropy_with_logits(hr_log, hr_tgt, reduction="none") * hr_mask).sum() / hr_sum
             rev_terms.append(hr_bce)
         loss_rev = sum(rev_terms) / max(len(rev_terms), 1)
         total = total + cfg.rev_suppression_weight * loss_rev
         parts["loss_rev"] = float(loss_rev.detach().item())
 
-    # 4. Polarity-contrast margin loss on true supervised ink pixels (logit_fwd - logit_rev >= margin)
+    # 4. Polarity-contrast margin loss (centerline-targeted in nnPU modes to avoid stroke-halo bloat)
     if logits_sup_rev is not None and cfg.polarity_margin_weight > 0.0:
-        ink_only = (y_raw > 0.5) & (mask > 0.5)
+        pol_pos_ref = centerline_target.float() if (use_nnpu and centerline_target is not None) else y_raw
+        ink_only = (pol_pos_ref > 0.5) & (mask > 0.5)
         if ink_only.any():
             r_log = logits_sup_rev[:, 0].float()
             margin_hinge = F.relu(float(cfg.polarity_margin) - (logits_f[ink_only] - r_log[ink_only]))
@@ -2372,7 +3015,17 @@ def compute_composite_loss(
         total = total + cfg.polarity_margin_weight * loss_pol
         parts["loss_pol"] = float(loss_pol.detach().item())
 
-    # 5. Anchor L2-SP weight regularization toward initialization checkpoint:
+    # 5. Optional auxiliary orthogonal papyrus-fiber factorization loss (Full-3D backbone)
+    if aux_fiber_logits is not None and aux_fiber_target is not None and float(cfg.aux_fiber_weight) > 0.0:
+        fib_logits = aux_fiber_logits.float()
+        fib_tgt = aux_fiber_target.float()
+        fib_mask = (valid_mask.float() if valid_mask is not None else mask).unsqueeze(1).expand_as(fib_logits)
+        fib_bce = F.binary_cross_entropy_with_logits(fib_logits, fib_tgt, reduction="none")
+        loss_aux_fiber = (fib_bce * fib_mask).sum() / fib_mask.sum().clamp_min(1.0)
+        total = total + float(cfg.aux_fiber_weight) * loss_aux_fiber
+        parts["loss_aux_fiber"] = float(loss_aux_fiber.detach().item())
+
+    # 6. Anchor L2-SP weight regularization toward initialization checkpoint:
     # Standard 0.5 * alpha * ||w - w_0||_2^2 so per-weight gradient is alpha * (w - w_0),
     # matching weight-decay scale without vanishing by 1 / 34.5M.
     if model is not None and init_params and cfg.l2sp_weight > 0.0:
@@ -2508,8 +3161,7 @@ def load_init_checkpoint(
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"init checkpoint not found: {ckpt_path}")
         expected_sha = None
-    loaded = vr.load_flat_model(ckpt_path, expected_sha, device=device)
-    validate_checkpoint_firewall(str(ckpt_path), expected_sha256=loaded["sha256"])
+
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     raw_cfg = copy.deepcopy(payload.get("config", {}))
     # Scan loaded checkpoint config metadata against holdout checkpoint firewall (PHerc0841 / PHerc1447 / blocked slugs)
@@ -2520,6 +3172,20 @@ def load_init_checkpoint(
             if raw_cfg.get(k)
         ]
         validate_checkpoint_firewall(str(ckpt_path), extra_texts=cfg_meta_texts)
+
+    if isinstance(raw_cfg, dict) and raw_cfg.get("model_type") == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+        digest = _sha256_file(ckpt_path)
+        if expected_sha is not None and digest != expected_sha.lower():
+            raise TrainingGuardError(f"SHA-256 mismatch for {ckpt_path}: got {digest}, expected {expected_sha}")
+        validate_checkpoint_firewall(str(ckpt_path), expected_sha256=digest)
+        loaded = m3.load_full3d_model(ckpt_path, expected_sha256=digest, device=device)
+        loaded["checkpoint_path"] = str(ckpt_path)
+        loaded["raw_config"] = raw_cfg
+        loaded["step"] = payload.get("step")
+        return loaded
+
+    loaded = vr.load_flat_model(ckpt_path, expected_sha, device=device)
+    validate_checkpoint_firewall(str(ckpt_path), expected_sha256=loaded["sha256"])
     loaded["family"] = "unet"
     loaded["checkpoint_path"] = str(ckpt_path)
     loaded["raw_config"] = raw_cfg
@@ -2724,10 +3390,16 @@ def _make_detector_from_reader(
     patch_size = int(reader["patch"])
     depth = int(reader["depth"])
     use_cuda = str(device).startswith("cuda")
+    use_bf16 = bool(
+        use_cuda
+        and reader.get("family") == m3.MODEL_TYPE_FULL3D_GN_RESUNET
+        and detect_native_bf16_support(use_cuda)
+    )
+    infer_dtype = torch.bfloat16 if use_bf16 else torch.float16
 
     def predict_batch(batch_np: np.ndarray) -> np.ndarray:
         x = torch.from_numpy(batch_np).to(device, non_blocking=use_cuda)
-        amp = torch.autocast("cuda", dtype=torch.float16) if use_cuda else nullcontext()
+        amp = torch.autocast("cuda", dtype=infer_dtype) if use_cuda else nullcontext()
         with torch.inference_mode(), amp:
             logits = model(x).float()
             probs = torch.sigmoid(logits)[:, 0]
@@ -2934,20 +3606,69 @@ def _git_head() -> str | None:
         return None
 
 
+def _parse_int_tuple(raw: str, flag_name: str) -> tuple[int, ...]:
+    """Parse a comma-separated tuple of positive integers from CLI flags (e.g. ``32,64,128,256,384``)."""
+    parts = [p.strip() for p in str(raw or "").split(",") if p.strip()]
+    if not parts:
+        raise TrainingGuardError(f"{flag_name} must specify at least one positive integer, got {raw!r}")
+    out: list[int] = []
+    for part in parts:
+        try:
+            val = int(part)
+        except ValueError as exc:
+            raise TrainingGuardError(f"{flag_name} contains non-integer value {part!r}") from exc
+        if val <= 0:
+            raise TrainingGuardError(f"{flag_name} values must be > 0, got {val}")
+        out.append(val)
+    return tuple(out)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--init-checkpoint", default="argus_v3_ik_clean", help="argus_v3_ik_clean | reader_v3 | reader_v4 | /path/to.pth")
+    p.add_argument(
+        "--arch",
+        choices=("local3d_2d_unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET),
+        default="local3d_2d_unet",
+        help="detector architecture: stock 2.5D Local3DStem2DUNet or scratch/resumed Full-3D GroupNorm ResUNet",
+    )
+    p.add_argument(
+        "--init-checkpoint",
+        default="argus_v3_ik_clean",
+        help="argus_v3_ik_clean | reader_v3 | reader_v4 | scratch (for full3d_gn_resunet) | /path/to.pth",
+    )
+    p.add_argument("--full3d-widths", default="32,64,128,256,384", help="comma-separated channel widths for --arch full3d_gn_resunet")
+    p.add_argument("--full3d-blocks", default="2,2,3,4,3", help="comma-separated ResBlock3D counts per stage for --arch full3d_gn_resunet")
+    p.add_argument("--grad-checkpointing", action="store_true", help="enable activation checkpointing on Full-3D stages (saves GPU VRAM)")
     p.add_argument("--out-dir", type=Path, required=True, help="output directory (MUST be on D: locally or /content on Colab)")
     p.add_argument("--run-id", default=None)
     p.add_argument("--data-root", type=Path, default=None, help="local D:\\vesuvius_data root (optional on Colab)")
     p.add_argument("--cache-dir", type=Path, default=None, help="training slab/label cache dir (default: <out-dir>/cache)")
     p.add_argument("--train-manifest", type=Path, default=None, help="optional custom JSON list of labeled training/val segments")
+    p.add_argument(
+        "--pooled-donor-manifest",
+        type=Path,
+        default=None,
+        help="optional JSON manifest of holdout-clean pooled 2.4->9.6 um donor segments (e.g. PHerc1667/Paris4; tagged scan_type='pooled')",
+    )
     p.add_argument("--hard-neg-manifest", type=Path, default=None, help="optional custom JSON list of hard-negative windows")
     p.add_argument("--blind-key", type=Path, action="append", default=[], help="fast_blind key.json to mine rejected hard negatives")
     p.add_argument("--blind-verdict", type=Path, action="append", default=[], help="matching scored_verdict.json (paired with --blind-key)")
     p.add_argument("--hard-neg-stacks-dir", type=Path, default=None, help="dir of pre-rendered <mesh>.npy hard-negative stacks")
     p.add_argument("--hard-neg-meshes-dir", type=Path, default=None, help="dir of tifxyz meshes + <scroll>-umbilicus.json")
     p.add_argument("--hard-neg-meshes-tar", type=Path, default=None, help="tar.gz bundle of tifxyz meshes + umbilicus JSONs (for Colab)")
+    p.add_argument(
+        "--protected-meshes-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="directory(s) containing protected lead tifxyz meshes (e.g. PHerc0826_ct17, PHerc0826_sc26, PHerc0813_ct17) for >=3.0 mm 3D KD-tree HN exclusion",
+    )
+    p.add_argument(
+        "--min-hardneg-distance-mm",
+        type=float,
+        default=DEFAULT_MIN_HARDNEG_DISTANCE_MM,
+        help=f"minimum 3D Euclidean distance in mm from any HN window to same-scroll protected lead meshes (default: {DEFAULT_MIN_HARDNEG_DISTANCE_MM})",
+    )
     p.add_argument("--exclude-hardneg-scrolls", default="", help="comma-separated scrolls to exclude from hard-neg training")
     p.add_argument(
         "--exclude-patch",
@@ -3048,7 +3769,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--brier-centerline-px", type=int, default=3, help="medial centerline width in px for PU positive spines")
     p.add_argument("--brier-pi-u-cap", type=float, default=0.55)
     p.add_argument("--brier-pi-tot-cap", type=float, default=0.65)
-    p.add_argument("--hybrid-bce-weight", type=float, default=0.25, help="auxiliary BCE+Dice weight when --loss-mode hybrid_nnpu")
+    p.add_argument("--brier-loss-weight", type=float, default=1.0, help="multiplier on VillaBrierNNPULoss term (default: 1.0)")
+    p.add_argument("--hybrid-bce-weight", type=float, default=0.25, help="auxiliary BCE+Dice weight when --loss-mode hybrid_nnpu (recommend <=0.05)")
+    p.add_argument(
+        "--no-align-nnpu-targets",
+        action="store_true",
+        help="disable default target alignment (eff_hn_target=eff_rev_target=brier_y_lo in brier_nnpu/hybrid_nnpu modes)",
+    )
     p.add_argument("--hard-neg-weight", type=float, default=0.8)
     p.add_argument("--hard-neg-ohem-frac", type=float, default=0.15)
     p.add_argument("--hard-neg-target", type=float, default=0.05)
@@ -3056,6 +3783,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rev-target", type=float, default=0.05)
     p.add_argument("--polarity-margin-weight", type=float, default=0.3)
     p.add_argument("--polarity-margin", type=float, default=1.5)
+    p.add_argument(
+        "--aux-fiber-weight",
+        type=float,
+        default=0.0,
+        help="weight on optional 2-ch auxiliary orthogonal papyrus-fiber factorization head (default: 0.0; requires --arch full3d_gn_resunet)",
+    )
     p.add_argument("--l2sp-weight", type=float, default=1e-4)
 
     # Augmentation hyperparameters
@@ -3073,6 +3806,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="probability of applying Z-layer shift jitter (0.0-1.0, default: 1.0; e.g. 0.5 for 50%% shifted / 50%% centered)",
     )
     p.add_argument("--z-snap-prob", type=float, default=0.35)
+    p.add_argument("--z-resample-order", type=int, choices=(1, 3), default=1, help="spline order for 3D scale resampling (1=linear, 3=cubic)")
     p.add_argument("--scan-transfer-prob", type=float, default=0.0, help="PR #2512 ScanTransfer probability (0=off, 0.5=PR #2512)")
     p.add_argument("--scan-transfer-kernel", default="builtin:pooled_to_native_pherc0814", help="3D PSF kernel spec (builtin:name, .json, or .npz)")
     p.add_argument("--scan-transfer-noise-amp", type=float, default=0.5, help="ScanTransfer smooth 3D Gaussian random-field amplitude")
@@ -3083,6 +3817,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="disable default skip_datasets=['native9'] guard in ScanTransfer (for ablations only)",
     )
+    p.add_argument(
+        "--scan-transfer-apply-all",
+        action="store_true",
+        help="apply ScanTransfer across ALL training segments including native9 (alias for --no-scan-transfer-skip-native)",
+    )
+    p.add_argument(
+        "--native-psf-blur-prob",
+        type=float,
+        default=0.0,
+        help="anisotropic 3D Gaussian PSF + correlated noise probability on ALL scans including native9 (0=off, e.g. 0.35)",
+    )
+    p.add_argument("--native-psf-sigma-z", type=float, default=0.8, help="max Z sigma for Native3DPSFBlur")
+    p.add_argument("--native-psf-sigma-xy", type=float, default=0.6, help="max XY sigma for Native3DPSFBlur")
+    p.add_argument("--native-psf-noise-amp", type=float, default=0.25, help="correlated 3D noise amplitude for Native3DPSFBlur")
 
     # Logging, eval, and smoke-test switches
     p.add_argument("--log-every", type=int, default=25)
@@ -3255,15 +4003,86 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     cache_dir = Path(args.cache_dir).resolve() if args.cache_dir else (Path(args.out_dir).resolve() / "train_cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load model and enforce zero accidental freezing
-    loaded_init = load_init_checkpoint(
-        args.init_checkpoint,
-        data_root=args.data_root,
-        download_dir=cache_dir / "checkpoints",
-        allow_download=bool(args.allow_download),
-        device=device_str,
-    )
-    model = loaded_init["model"]
+    # 1. Load or scratch-build model and enforce zero accidental freezing
+    arch = str(getattr(args, "arch", "local3d_2d_unet")).strip().lower()
+    grad_checkpointing = bool(getattr(args, "grad_checkpointing", False))
+    aux_fiber_weight = float(getattr(args, "aux_fiber_weight", 0.0))
+    if aux_fiber_weight < 0.0:
+        raise TrainingGuardError(f"--aux-fiber-weight must be >= 0.0, got {aux_fiber_weight!r}")
+    if aux_fiber_weight > 0.0 and arch != m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+        raise TrainingGuardError("--aux-fiber-weight > 0 requires --arch full3d_gn_resunet")
+
+    is_scratch_init = False
+    effective_init_spec = str(args.init_checkpoint)
+    if arch == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+        if effective_init_spec in {"scratch", "argus_v3_ik_clean"}:
+            is_scratch_init = True
+            effective_init_spec = "scratch"
+            widths = _parse_int_tuple(str(getattr(args, "full3d_widths", "32,64,128,256,384")), "--full3d-widths")
+            blocks = _parse_int_tuple(str(getattr(args, "full3d_blocks", "2,2,3,4,3")), "--full3d-blocks")
+            f3d_cfg = m3.Full3DResUNetConfig.from_dict(
+                {
+                    "input_depth": 17,
+                    "widths": widths,
+                    "blocks_per_stage": blocks,
+                    "aux_fiber_channels": 2 if aux_fiber_weight > 0.0 else 0,
+                    "grad_checkpointing": grad_checkpointing,
+                }
+            )
+            model = m3.build_full3d_gn_resunet(f3d_cfg).to(device)
+            loaded_init: dict[str, Any] = {
+                "model": model,
+                "family": m3.MODEL_TYPE_FULL3D_GN_RESUNET,
+                "container": "scratch",
+                "patch": int(patch_size),
+                "depth": int(f3d_cfg.input_depth),
+                "sha256": None,
+                "aliases_ignored": 0,
+                "arch": f3d_cfg.to_dict(),
+                "checkpoint_path": None,
+                "raw_config": {"model_type": m3.MODEL_TYPE_FULL3D_GN_RESUNET, "arch": f3d_cfg.to_dict()},
+                "step": 0,
+            }
+        else:
+            if effective_init_spec in vr.CHECKPOINT_SPECS or effective_init_spec in EXTRA_CHECKPOINT_SPECS:
+                raise TrainingGuardError(
+                    f"--arch {m3.MODEL_TYPE_FULL3D_GN_RESUNET} cannot initialize from 2.5D/v8in stock checkpoint "
+                    f"{effective_init_spec!r}; pass --init-checkpoint scratch or a full3d_gn_resunet .pth path."
+                )
+            loaded_init = load_init_checkpoint(
+                effective_init_spec,
+                data_root=args.data_root,
+                download_dir=cache_dir / "checkpoints",
+                allow_download=bool(args.allow_download),
+                device=device_str,
+            )
+            if loaded_init.get("family") != m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+                raise TrainingGuardError(
+                    f"--arch {m3.MODEL_TYPE_FULL3D_GN_RESUNET} received checkpoint of incompatible family "
+                    f"{loaded_init.get('family')!r}: {effective_init_spec}"
+                )
+            model = loaded_init["model"]
+            model.grad_checkpointing = grad_checkpointing
+            if aux_fiber_weight > 0.0 and getattr(model.depth_collapse, "fiber_head_3d", None) is None:
+                raise TrainingGuardError(
+                    "Resumed full3d_gn_resunet checkpoint has aux_fiber_channels=0; cannot enable --aux-fiber-weight > 0"
+                )
+    else:
+        if effective_init_spec == "scratch":
+            raise TrainingGuardError("--init-checkpoint scratch is only supported with --arch full3d_gn_resunet")
+        loaded_init = load_init_checkpoint(
+            effective_init_spec,
+            data_root=args.data_root,
+            download_dir=cache_dir / "checkpoints",
+            allow_download=bool(args.allow_download),
+            device=device_str,
+        )
+        if loaded_init.get("family") == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+            raise TrainingGuardError(
+                f"Checkpoint {effective_init_spec!r} is full3d_gn_resunet; pass --arch full3d_gn_resunet to resume it."
+            )
+        model = loaded_init["model"]
+
     freeze_prefixes = tuple(p.strip() for p in args.freeze_prefix if p.strip())
     for name, p in model.named_parameters():
         p.requires_grad = not any(name.startswith(pref) for pref in freeze_prefixes)
@@ -3271,35 +4090,81 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     if param_audit["trainable_param_count"] == 0:
         raise TrainingGuardError("zero trainable parameters after applying --freeze-prefix")
 
+    effective_l2sp_weight = 0.0 if is_scratch_init else float(args.l2sp_weight)
     initial_cpu_state = {name: p.detach().float().cpu().clone() for name, p in model.named_parameters() if p.requires_grad}
     init_params_dev = (
         {name: tensor.to(device) for name, tensor in initial_cpu_state.items()}
-        if float(args.l2sp_weight) > 0.0
+        if effective_l2sp_weight > 0.0
         else None
     )
 
+    def _export_ckpt(
+        target_path: Path,
+        *,
+        step_num: int,
+        training_meta: dict[str, Any],
+        ema_dict: dict[str, Any] | None,
+        verify_reload: bool,
+    ) -> dict[str, Any]:
+        if loaded_init.get("family") == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+            return m3.export_full3d_checkpoint(
+                model,
+                target_path,
+                step=step_num,
+                patch_size=patch_size,
+                training_meta=training_meta,
+                ema_state=ema_dict,
+                verify_reload=verify_reload,
+            )
+        return export_villa_compatible_checkpoint(
+            model,
+            target_path,
+            step=step_num,
+            base_config=loaded_init["raw_config"],
+            training_meta=training_meta,
+            ema_state=ema_dict,
+            verify_reload=verify_reload,
+        )
+
     # 2. Assemble and guard datasets
     excluded_hn_scrolls = frozenset(s.strip() for s in str(args.exclude_hardneg_scrolls).split(",") if s.strip())
+    excluded_hn_keys = {sb.scroll_key(s) for s in excluded_hn_scrolls if sb.scroll_key(s)}
     excluded_patches = tuple(p.strip() for p in (getattr(args, "exclude_patch", None) or []) if str(p).strip())
     explicit_hn_val_meshes = frozenset(
         m.strip() for m in str(getattr(args, "hard_neg_val_meshes", "") or "").split(",") if m.strip()
     )
     hn_val_frac = float(getattr(args, "hard_neg_val_frac", 0.25))
+    protected_meshes_dirs = [Path(p) for p in (getattr(args, "protected_meshes_dir", None) or [])]
+    min_hardneg_distance_mm = float(getattr(args, "min_hardneg_distance_mm", DEFAULT_MIN_HARDNEG_DISTANCE_MM))
     scroll_sample_weights = parse_scroll_sample_weights(
         str(getattr(args, "scroll_sample_weights", "") or ""),
         pherc0009b_weight=getattr(args, "pherc0009b_weight", None),
     )
 
     extracted_tar_dir: Path | None = None
+    hard_neg_meshes_dir: Path | None = args.hard_neg_meshes_dir
     hard_neg_split_audit: dict[str, Any] = {}
     if args.synthetic_smoke:
         smoke_hw = max(128, patch_size * 2)
         tr_labeled, va_labeled, tr_hardneg, va_hardneg = build_synthetic_smoke_data(seed=args.seed, hw=smoke_hw)
-        labeled_specs_manifest = [{"id": v.seg_id, "scroll": v.scroll, "split": "train"} for v in tr_labeled] + [
-            {"id": v.seg_id, "scroll": v.scroll, "split": "val"} for v in va_labeled
+        if excluded_hn_keys:
+            tr_hardneg = [w for w in tr_hardneg if sb.scroll_key(w.scroll) not in excluded_hn_keys]
+        labeled_specs_manifest = [
+            {"id": v.seg_id, "scroll": v.scroll, "split": "train", "scan_type": v.scan_type} for v in tr_labeled
+        ] + [
+            {"id": v.seg_id, "scroll": v.scroll, "split": "val", "scan_type": v.scan_type} for v in va_labeled
         ]
         hardneg_specs_manifest = [
-            {"source_id": w.source_id, "scroll": w.scroll, "mesh": w.mesh, "split": w.split}
+            {
+                "source_id": w.source_id,
+                "scroll": w.scroll,
+                "mesh": w.mesh,
+                "split": w.split,
+                "row": w.row,
+                "col": w.col,
+                "window_px": w.window_px,
+                "pixel_size_um": w.pixel_size_um,
+            }
             for w in (*tr_hardneg, *va_hardneg)
         ]
         for v in tr_labeled:
@@ -3329,7 +4194,6 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             {*PROTECTED_LEAD_PATCH_PATTERNS.keys(), *excluded_patches}
         )
     else:
-        hard_neg_meshes_dir = args.hard_neg_meshes_dir
         if args.hard_neg_meshes_tar is not None:
             tar_path = Path(args.hard_neg_meshes_tar).resolve()
             if not tar_path.is_file():
@@ -3346,6 +4210,16 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             if args.train_manifest is not None
             else copy.deepcopy(DEFAULT_OPEN_LABELED_SEGMENTS)
         )
+        if getattr(args, "pooled_donor_manifest", None) is not None:
+            donor_specs = load_pooled_donor_manifest(Path(args.pooled_donor_manifest))
+            seen_seg_ids = {str(s["id"]) for s in labeled_specs_manifest if "id" in s}
+            for dspec in donor_specs:
+                if str(dspec["id"]) in seen_seg_ids:
+                    raise TrainingGuardError(
+                        f"duplicate segment id {dspec['id']!r} between train manifest and --pooled-donor-manifest"
+                    )
+                seen_seg_ids.add(str(dspec["id"]))
+                labeled_specs_manifest.append(dspec)
 
         if args.blind_key or args.blind_verdict:
             if len(args.blind_key) != len(args.blind_verdict):
@@ -3376,11 +4250,19 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 excluded_patches=excluded_patches,
             )
         else:
-            hardneg_specs_manifest = (
+            raw_hn_manifest = (
                 json.loads(Path(args.hard_neg_manifest).read_text(encoding="utf-8"))
                 if args.hard_neg_manifest is not None
                 else copy.deepcopy(DEFAULT_WAVE1_HARD_NEGATIVES)
             )
+            excluded_train_by_scroll: list[str] = []
+            hardneg_specs_manifest = []
+            for entry in raw_hn_manifest:
+                skey = sb.scroll_key(str(entry.get("scroll", "")))
+                if str(entry.get("split", "train")) == "train" and skey in excluded_hn_keys:
+                    excluded_train_by_scroll.append(str(entry.get("source_id") or entry.get("mesh") or ""))
+                    continue
+                hardneg_specs_manifest.append(entry)
             if explicit_hn_val_meshes:
                 hard_neg_split_audit = assign_mesh_disjoint_hardneg_splits(
                     hardneg_specs_manifest,
@@ -3396,6 +4278,16 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             hard_neg_split_audit["excluded_patch_patterns"] = sorted(
                 {*PROTECTED_LEAD_PATCH_PATTERNS.keys(), *excluded_patches}
             )
+            hard_neg_split_audit["excluded_train_windows_by_scroll"] = sorted(excluded_train_by_scroll)
+
+        # Enforce hard >= 3.0 mm 3D KD-tree spatial exclusion BEFORE loading stacks or training!
+        hard_neg_3d_distance_audit = enforce_hardneg_3d_exclusion(
+            hardneg_specs_manifest,
+            protected_meshes_dirs,
+            min_distance_mm=min_hardneg_distance_mm,
+            hard_neg_meshes_dir=hard_neg_meshes_dir,
+            data_root=args.data_root,
+        )
 
         tr_labeled, va_labeled = [], []
         for spec in labeled_specs_manifest:
@@ -3427,6 +4319,15 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             excluded_patches=excluded_patches,
         )
 
+    if args.synthetic_smoke:
+        hard_neg_3d_distance_audit = enforce_hardneg_3d_exclusion(
+            hardneg_specs_manifest,
+            protected_meshes_dirs,
+            min_distance_mm=min_hardneg_distance_mm,
+            hard_neg_meshes_dir=hard_neg_meshes_dir,
+            data_root=args.data_root,
+        )
+
     if not tr_labeled:
         raise TrainingGuardError("no labeled training segments resolved")
 
@@ -3442,6 +4343,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "id": v.seg_id,
                 "scroll": v.scroll,
                 "pixel_size_um": v.pixel_size_um,
+                "scan_type": v.scan_type,
                 "label_registration": _label_registration_for(v.seg_id, reg_by_id),
             }
             for v in tr_labeled
@@ -3451,6 +4353,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "id": v.seg_id,
                 "scroll": v.scroll,
                 "pixel_size_um": v.pixel_size_um,
+                "scan_type": v.scan_type,
                 "label_registration": _label_registration_for(v.seg_id, reg_by_id),
             }
             for v in va_labeled
@@ -3480,6 +4383,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             for w in va_hardneg
         ],
         "hard_neg_split_audit": hard_neg_split_audit,
+        "hard_neg_3d_distance_audit": hard_neg_3d_distance_audit,
+        "min_hardneg_distance_mm": min_hardneg_distance_mm,
         "excluded_hardneg_scrolls": sorted(excluded_hn_scrolls),
         "excluded_patches": list(excluded_patches),
     }
@@ -3515,7 +4420,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         float(getattr(args, "z_jitter_prob", 1.0)),
     )
     scan_transfer_prob = float(getattr(args, "scan_transfer_prob", 0.0))
-    scan_transfer_skip_native = not bool(getattr(args, "no_scan_transfer_skip_native", False))
+    scan_transfer_skip_native = not (
+        bool(getattr(args, "no_scan_transfer_skip_native", False))
+        or bool(getattr(args, "scan_transfer_apply_all", False))
+    )
+    native_psf_blur_prob = float(getattr(args, "native_psf_blur_prob", 0.0))
     aug_cfg = AugConfig(
         patch_size=patch_size,
         input_depth=int(loaded_init["depth"]),
@@ -3533,6 +4442,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         scan_transfer_sigma_xy=float(getattr(args, "scan_transfer_sigma_xy", 4.0)),
         scan_transfer_sigma_z=float(getattr(args, "scan_transfer_sigma_z", 1.5)),
         scan_transfer_skip_native=scan_transfer_skip_native,
+        native_psf_blur_prob=native_psf_blur_prob,
+        native_psf_sigma_z=float(getattr(args, "native_psf_sigma_z", 0.8)),
+        native_psf_sigma_xy=float(getattr(args, "native_psf_sigma_xy", 0.6)),
+        native_psf_noise_amp=float(getattr(args, "native_psf_noise_amp", 0.25)),
+        z_resample_order=int(getattr(args, "z_resample_order", 1)),
     )
     loss_cfg = LossConfig(
         loss_mode=str(getattr(args, "loss_mode", "bce_dice")),
@@ -3549,7 +4463,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         brier_pi_tot_cap=float(getattr(args, "brier_pi_tot_cap", 0.65)),
         brier_centerline_px=int(getattr(args, "brier_centerline_px", 3)),
         brier_blank_margin_px=int(getattr(args, "brier_blank_margin_px", 16)),
+        brier_loss_weight=float(getattr(args, "brier_loss_weight", 1.0)),
         hybrid_bce_weight=float(getattr(args, "hybrid_bce_weight", 0.25)),
+        align_nnpu_targets=not bool(getattr(args, "no_align_nnpu_targets", False)),
         hard_neg_weight=float(args.hard_neg_weight),
         hard_neg_ohem_frac=float(args.hard_neg_ohem_frac),
         hard_neg_target=float(args.hard_neg_target),
@@ -3557,11 +4473,23 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         rev_target=float(args.rev_target),
         polarity_margin_weight=float(args.polarity_margin_weight),
         polarity_margin=float(args.polarity_margin),
-        l2sp_weight=float(args.l2sp_weight),
+        aux_fiber_weight=aux_fiber_weight,
+        l2sp_weight=effective_l2sp_weight,
     )
 
     scan_transfer_op: ScanTransfer | None = None
+    scan_transfer_warning: str | None = None
     if aug_cfg.scan_transfer_prob > 0.0:
+        n_eligible_vols = sum(
+            1 for v in tr_labeled if (not aug_cfg.scan_transfer_skip_native) or (str(v.scan_type).lower() != "native9")
+        )
+        if n_eligible_vols == 0:
+            scan_transfer_warning = (
+                "WARNING: scan_transfer_prob > 0 but 0 training segments are eligible "
+                "(all segments are scan_type='native9' with scan_transfer_skip_native=True). "
+                "Pass --scan-transfer-apply-all, --pooled-donor-manifest, or --native-psf-blur-prob > 0."
+            )
+            print(f"[aug] {scan_transfer_warning}", flush=True)
         st_gen = torch.Generator(device=device_str)
         st_gen.manual_seed(int(args.seed) + 1009)
         scan_transfer_op = ScanTransfer(
@@ -3573,9 +4501,26 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             device=device,
             generator=st_gen,
         )
+
+    native_psf_op: Native3DPSFBlur | None = None
+    if aug_cfg.native_psf_blur_prob > 0.0:
+        psf_gen = torch.Generator(device=device_str)
+        psf_gen.manual_seed(int(args.seed) + 2027)
+        native_psf_op = Native3DPSFBlur(
+            probability=aug_cfg.native_psf_blur_prob,
+            max_sigma_z=aug_cfg.native_psf_sigma_z,
+            max_sigma_xy=aug_cfg.native_psf_sigma_xy,
+            noise_amplitude=aug_cfg.native_psf_noise_amp,
+            device=device,
+            generator=psf_gen,
+        )
+
     use_pu_masks = loss_cfg.loss_mode in {"brier_nnpu", "hybrid_nnpu"}
     use_ring_masks = loss_cfg.ring_neg_weight > 0.0
+    use_aux_fiber = loss_cfg.aux_fiber_weight > 0.0
     scan_transfer_eligible_samples = 0
+    scan_transfer_applied_samples = 0
+    native_psf_blur_applied_samples = 0
 
     rng = np.random.default_rng(int(args.seed))
     history: list[dict[str, Any]] = []
@@ -3607,6 +4552,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 brier_centerline_px=loss_cfg.brier_centerline_px,
                 brier_blank_margin_px=loss_cfg.brier_blank_margin_px,
                 compute_ring_masks=use_ring_masks,
+                compute_fiber_targets=use_aux_fiber,
             )
             x_sup = torch.from_numpy(sup_batch["image"]).to(device, non_blocking=use_cuda)
             if scan_transfer_op is not None:
@@ -3614,8 +4560,17 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 elig_np = (~is_native) if aug_cfg.scan_transfer_skip_native else np.ones_like(is_native, dtype=bool)
                 scan_transfer_eligible_samples += int(elig_np.sum())
                 x_sup = scan_transfer_op(x_sup, eligible=torch.from_numpy(elig_np).to(device))
+                scan_transfer_applied_samples += int(scan_transfer_op.last_applied_count)
+            if native_psf_op is not None:
+                x_sup = native_psf_op(x_sup)
+                native_psf_blur_applied_samples += int(native_psf_op.last_applied_count)
             y_ink = torch.from_numpy(sup_batch["ink"]).to(device, non_blocking=use_cuda)
             y_sup = torch.from_numpy(sup_batch["supervision"]).to(device, non_blocking=use_cuda)
+            y_val = (
+                torch.from_numpy(sup_batch["valid"]).to(device, non_blocking=use_cuda)
+                if use_aux_fiber
+                else None
+            )
             y_cline = (
                 torch.from_numpy(sup_batch["centerline"]).to(device, non_blocking=use_cuda)
                 if use_pu_masks
@@ -3629,6 +4584,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             y_ring = (
                 torch.from_numpy(sup_batch["ring_neg"]).to(device, non_blocking=use_cuda)
                 if use_ring_masks
+                else None
+            )
+            y_fiber = (
+                torch.from_numpy(sup_batch["aux_fiber"]).to(device, non_blocking=use_cuda)
+                if use_aux_fiber
                 else None
             )
 
@@ -3648,7 +4608,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
             amp_ctx = torch.autocast("cuda", dtype=amp_dtype) if amp_enabled else nullcontext()
             with amp_ctx:
-                logits_sup_fwd = model(x_sup)
+                if use_aux_fiber:
+                    aux_sup = model(x_sup, return_aux=True)
+                    logits_sup_fwd = aux_sup["logits"]
+                    aux_fiber_logits = aux_sup["fiber_logits"]
+                else:
+                    logits_sup_fwd = model(x_sup)
+                    aux_fiber_logits = None
                 logits_sup_rev = (
                     model(torch.flip(x_sup, dims=[2]))
                     if (loss_cfg.rev_suppression_weight > 0.0 or loss_cfg.polarity_margin_weight > 0.0)
@@ -3671,6 +4637,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     centerline_target=y_cline,
                     certain_blank_mask=y_cblank,
                     ring_neg_mask=y_ring,
+                    aux_fiber_logits=aux_fiber_logits,
+                    aux_fiber_target=y_fiber,
+                    valid_mask=y_val,
                     model=model,
                     init_params=init_params_dev,
                     cfg=loss_cfg,
@@ -3723,18 +4692,17 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
         if eval_every > 0 and (step + 1) % eval_every == 0 and (step + 1) < steps:
             ckpt_step_path = run_dir / f"checkpoint_step{step + 1}.pth"
-            step_export = export_villa_compatible_checkpoint(
-                model,
+            step_export = _export_ckpt(
                 ckpt_step_path,
-                step=step + 1,
-                base_config=loaded_init["raw_config"],
+                step_num=step + 1,
                 training_meta={
                     "run_id": run_id,
-                    "init_checkpoint": args.init_checkpoint,
+                    "arch": arch,
+                    "init_checkpoint": effective_init_spec,
                     "init_checkpoint_sha256": loaded_init["sha256"],
                     "dataset_manifest_sha256": dataset_manifest_sha256,
                 },
-                ema_state=ema_state,
+                ema_dict=ema_state,
                 verify_reload=False,
             )
             periodic_checkpoints.append(
@@ -3751,6 +4719,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 model.eval()
                 periodic_reader = {
                     "model": model,
+                    "family": loaded_init.get("family", "unet"),
                     "patch": patch_size if args.synthetic_smoke else int(loaded_init["patch"]),
                     "depth": int(loaded_init["depth"]),
                 }
@@ -3791,8 +4760,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             f"{weight_proof['unchanged_trainable_tensors'][:5]}"
         )
 
-    # 5. Export drop-in villa_reader-compatible checkpoint + self-verify reload
+    # 5. Export drop-in checkpoint + self-verify reload
     hyperparameters = {
+        "arch": arch,
+        "grad_checkpointing": grad_checkpointing,
         "optimizer": args.optimizer,
         "lr": float(args.lr),
         "min_lr_ratio": float(args.min_lr_ratio),
@@ -3825,19 +4796,18 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     export_path = run_dir / "final_model.pth"
-    export_report = export_villa_compatible_checkpoint(
-        model,
+    export_report = _export_ckpt(
         export_path,
-        step=steps,
-        base_config=loaded_init["raw_config"],
+        step_num=steps,
         training_meta={
             "run_id": run_id,
-            "init_checkpoint": args.init_checkpoint,
+            "arch": arch,
+            "init_checkpoint": effective_init_spec,
             "init_checkpoint_sha256": loaded_init["sha256"],
             "dataset_manifest_sha256": dataset_manifest_sha256,
             "hyperparameters": hyperparameters,
         },
-        ema_state=ema_state,
+        ema_dict=ema_state,
         verify_reload=True,
     )
     if eval_every > 0 and steps % eval_every == 0:
@@ -3874,7 +4844,15 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     p0846_cb = cand_cb
 
         eval_batch = 8 if use_cuda else 4
-        trained_reader = vr.load_flat_model(export_path, expected_sha256=export_report["sha256"], device=device_str)
+        if loaded_init.get("family") == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+            trained_reader = m3.load_full3d_model(
+                export_path, expected_sha256=export_report["sha256"], device=device_str
+            )
+        else:
+            trained_reader = vr.load_flat_model(
+                export_path, expected_sha256=export_report["sha256"], device=device_str
+            )
+            trained_reader["family"] = "unet"
         if args.synthetic_smoke:
             trained_reader["patch"] = patch_size
         eval_comparison["trained"] = evaluate_reader_on_suite(
@@ -3929,7 +4907,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         },
         "hyperparameters": hyperparameters,
         "model_audit": {
-            "init_checkpoint": args.init_checkpoint,
+            "arch": arch,
+            "init_checkpoint": effective_init_spec,
             "init_checkpoint_path": loaded_init["checkpoint_path"],
             "init_checkpoint_sha256": loaded_init["sha256"],
             "init_checkpoint_container": loaded_init["container"],
@@ -3949,6 +4928,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "refused_rescan_volumes": sorted(FORBIDDEN_RESCAN_VOLUMES),
                 "protected_lead_patch_patterns": sorted(PROTECTED_LEAD_PATCH_PATTERNS),
                 "excluded_patch_patterns": list(excluded_patches),
+                "excluded_hardneg_scrolls": sorted(excluded_hn_scrolls),
+                "min_hardneg_distance_mm": min_hardneg_distance_mm,
+                "hardneg_3d_exclusion_enabled": bool(hard_neg_3d_distance_audit.get("enabled", False)),
+                "hardneg_3d_exclusion_passed": bool(hard_neg_3d_distance_audit.get("passed", True)),
                 "checkpoint_firewall_patterns": sorted(sb.FORBIDDEN_CHECKPOINT_PATTERNS),
                 "first_letters_positive_overlap_blocked": True,
                 "guards_passed": True,
@@ -3959,6 +4942,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "amp_overflow_skips": amp_overflow_skips,
             "max_consecutive_amp_overflows": max_consecutive_overflows_seen,
             "scan_transfer_eligible_samples": scan_transfer_eligible_samples,
+            "scan_transfer_applied_samples": scan_transfer_applied_samples,
+            "scan_transfer_warning": scan_transfer_warning,
+            "native_psf_blur_applied_samples": native_psf_blur_applied_samples,
             "labeled_samples_by_scroll": dict(sorted(labeled_scroll_draw_counts.items())),
             "hard_neg_samples_by_scroll": dict(sorted(hardneg_scroll_draw_counts.items())),
         },
@@ -4260,8 +5246,8 @@ def _evaluate_pherc0846b_anchor_detailed(
         yc0, yc1 = max(0, 1640 - c0), min(fwd_map.shape[1], 4060 - c0)
         _save_pareto_panel_png(fwd_map[yr0:yr1, yc0:yc1], panel_dir / f"{name}_yellow_green_fwd.png", scale=0.5)
 
-    # Fast Gate-1 depth sweep (-4..+4) on the 384x384 magenta core for 17-layer UNet models
-    if reader.get("family", "unet") == "unet" and h >= 3100 and w >= 3500 and stack.shape[0] >= 25:
+    # Fast Gate-1 depth sweep (-4..+4) on the 384x384 magenta core for 17-layer UNet / Full-3D models
+    if reader.get("family", "unet") in {"unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET} and h >= 3100 and w >= 3500 and stack.shape[0] >= 25:
         gr0, gr1, gc0, gc1 = 2680, 3064, 3080, 3464
         gstack = np.ascontiguousarray(stack[:, gr0:gr1, gc0:gc1])
         model = reader["model"]
@@ -4661,9 +5647,19 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
     )
     hn_val_frac = float(getattr(args, "hard_neg_val_frac", 0.25))
     wanted_val_segs = {s.strip() for s in str(getattr(args, "eval_val_segments", "") or "").split(",") if s.strip()}
+    protected_meshes_dirs = [Path(p) for p in (getattr(args, "protected_meshes_dir", None) or [])]
+    min_hardneg_distance_mm = float(getattr(args, "min_hardneg_distance_mm", DEFAULT_MIN_HARDNEG_DISTANCE_MM))
 
     extracted_tar_dir: Path | None = None
     hard_neg_split_audit: dict[str, Any] = {}
+    hard_neg_3d_distance_audit: dict[str, Any] = {
+        "enabled": False,
+        "min_distance_mm_threshold": min_hardneg_distance_mm,
+        "protected_meshes_by_scroll": {},
+        "windows": {},
+        "violations": [],
+        "passed": True,
+    }
     anchor_bundle: tuple[np.ndarray, np.ndarray, dict[str, dict[str, Any]] | None] | None = None
 
     if args.synthetic_smoke:
@@ -4738,6 +5734,13 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
 
         # Load ONLY validation-split hard-negative windows for Pareto evaluation (disjoint meshes)
         val_hn_specs = [s for s in hardneg_specs_manifest if str(s.get("split", "train")) == "val"]
+        hard_neg_3d_distance_audit = enforce_hardneg_3d_exclusion(
+            val_hn_specs,
+            protected_meshes_dirs,
+            min_distance_mm=min_hardneg_distance_mm,
+            hard_neg_meshes_dir=hard_neg_meshes_dir,
+            data_root=args.data_root,
+        )
         _tr_hn, va_hardneg = load_hard_negative_windows(
             val_hn_specs,
             data_root=args.data_root,
@@ -4779,7 +5782,7 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             raise TrainingGuardError(
                 f"SHA-256 mismatch for {mname!r}: observed {loaded['sha256']} != expected {item['expected_sha256']}"
             )
-        if args.synthetic_smoke and loaded.get("family", "unet") == "unet":
+        if args.synthetic_smoke and loaded.get("family", "unet") in {"unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET}:
             loaded["patch"] = patch_size
 
         t_m = time.perf_counter()
@@ -4880,10 +5883,14 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             "pherc0841_touched": False,
             "pherc0846b_role": "unseen_eval_anchor",
             "protected_lead_patch_patterns": sorted(PROTECTED_LEAD_PATCH_PATTERNS),
+            "min_hardneg_distance_mm": min_hardneg_distance_mm,
+            "hardneg_3d_exclusion_enabled": bool(hard_neg_3d_distance_audit.get("enabled", False)),
+            "hardneg_3d_exclusion_passed": bool(hard_neg_3d_distance_audit.get("passed", True)),
             "checkpoint_firewall_patterns": sorted(sb.FORBIDDEN_CHECKPOINT_PATTERNS),
             "censoring_disabled_report_all": True,
         },
         "hard_neg_split_audit": hard_neg_split_audit,
+        "hard_neg_3d_distance_audit": hard_neg_3d_distance_audit,
         "models": models_out,
         "products": products_out,
     }

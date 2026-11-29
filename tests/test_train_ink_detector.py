@@ -1473,3 +1473,398 @@ def test_resolve_v8in_batch_size_respects_l4_t4_vram_caps_and_cli_override(train
         ["--pareto-eval-only", "--out-dir", "/tmp/p", "--eval-batch-size", "32", "--v8in-batch-size", "16", "--eval-checkpoint", "v8=ink_8um_v8in"]
     )
     assert parsed.v8in_batch_size == 16
+
+
+def _write_synthetic_tifxyz(
+    mesh_dir: Path,
+    *,
+    x0: float,
+    y0: float,
+    z0: float,
+    gh: int = 8,
+    gw: int = 8,
+    stride: float = 20.0,
+) -> Path:
+    from vesuvius_lab import tifxyz
+
+    mesh_dir.mkdir(parents=True, exist_ok=True)
+    rr, cc = np.indices((gh, gw), dtype=np.float32)
+    x_grid = np.full((gh, gw), float(x0), dtype=np.float32) + cc * 1.0
+    y_grid = np.full((gh, gw), float(y0), dtype=np.float32) + rr * 1.0
+    z_grid = np.full((gh, gw), float(z0), dtype=np.float32)
+    tifxyz.write_float_tiff(mesh_dir / "x.tif", x_grid)
+    tifxyz.write_float_tiff(mesh_dir / "y.tif", y_grid)
+    tifxyz.write_float_tiff(mesh_dir / "z.tif", z_grid)
+    scale = 1.0 / float(stride)
+    (mesh_dir / "meta.json").write_text(
+        json.dumps({"format": "tifxyz", "scale": [scale, scale], "uuid": mesh_dir.name}),
+        encoding="utf-8",
+    )
+    return mesh_dir
+
+
+def test_hardneg_3d_kdtree_exclusion_guard_refuses_wave89_violations_and_admits_safe_meshes(
+    trainer, tmp_path: Path
+) -> None:
+    prot_dir = tmp_path / "protected"
+    hn_dir = tmp_path / "hn_meshes"
+
+    # Protected lead meshes on PHerc0826 (9.362 um), PHerc0813 (9.362 um), and PHerc0175A (8.640 um)
+    _write_synthetic_tifxyz(prot_dir / "PHerc0826_ct17_nw3_hotspot_r512_r0_c0_gen175", x0=1000.0, y0=1000.0, z0=9152.0)
+    _write_synthetic_tifxyz(prot_dir / "PHerc0826_sc26_z9152_f82_b20_r256_c256_gen175", x0=1040.0, y0=1000.0, z0=9152.0)
+    _write_synthetic_tifxyz(prot_dir / "PHerc0813_ct17_z7500_r0_c0", x0=2000.0, y0=2000.0, z0=7500.0)
+    _write_synthetic_tifxyz(prot_dir / "PHerc0175A_lead_z5000", x0=1000.0, y0=1000.0, z0=5000.0)
+
+    # 5 exact Wave-8/9 violating HNs (< 3.0 mm at 9.362 um/vx)
+    bad_specs = [
+        ("hero02_bad", "PHerc0826", "PHerc0826_hero02_z9150", 1000.0, 1000.0, 9155.0),  # ~0.028 mm from ct17_nw3
+        ("hero04_bad", "PHerc0826", "PHerc0826_hero04_z9145", 1040.0, 1000.0, 9164.0),  # ~0.112 mm from sc26
+        ("sc27_bad", "PHerc0826", "PHerc0826_sc27_z9000", 1040.0, 1000.0, 9280.0),      # ~1.198 mm from sc26
+        ("sc36_bad", "PHerc0826", "PHerc0826_sc36_z9050", 1040.0, 1000.0, 9273.0),      # ~1.133 mm from sc26
+        ("sc15_0813_bad", "PHerc0813", "PHerc0813_sc15_z7500", 2000.0, 2000.0, 7632.0), # ~1.236 mm from 0813_ct17
+    ]
+    for sid, scroll, mesh, x0, y0, z0 in bad_specs:
+        _write_synthetic_tifxyz(hn_dir / mesh, x0=x0, y0=y0, z0=z0)
+        entry = {"source_id": sid, "scroll": scroll, "mesh": mesh, "split": "train", "row": 0, "col": 0, "window_px": 128}
+        audit = trainer.audit_hardneg_3d_exclusion([entry], [prot_dir], min_distance_mm=3.0, hard_neg_meshes_dir=hn_dir)
+        assert audit["passed"] is False, f"{mesh} should have failed < 3.0 mm guard"
+        assert audit["windows"][sid]["min_distance_mm"] < 3.0
+        with pytest.raises(trainer.TrainingGuardError, match="3D KD-tree exclusion guard"):
+            trainer.enforce_hardneg_3d_exclusion([entry], [prot_dir], min_distance_mm=3.0, hard_neg_meshes_dir=hn_dir)
+
+    # 4 exact safe HNs (>= 3.0 mm) + 1 disjoint-scroll HN
+    safe_specs = [
+        ("ct03_ok", "PHerc0826", "PHerc0826_ct03_z6500", 1000.0, 1000.0, 6852.0, 21.0),    # ~21.5 mm
+        ("ct15_ok", "PHerc0826", "PHerc0826_ct15_z8200", 1000.0, 1000.0, 8277.0, 8.15),    # ~8.19 mm
+        ("z6700_ok", "PHerc0826", "PHerc0826_z6700_f64_b200", 1000.0, 1000.0, 8237.0, 8.54),  # ~8.57 mm
+        ("hero07_ok", "PHerc0826", "PHerc0826_hero07_z5182", 1000.0, 1000.0, 8472.0, 6.33),   # ~6.37 mm
+    ]
+    safe_entries = []
+    for sid, scroll, mesh, x0, y0, z0, _min_exp in safe_specs:
+        _write_synthetic_tifxyz(hn_dir / mesh, x0=x0, y0=y0, z0=z0)
+        safe_entries.append(
+            {"source_id": sid, "scroll": scroll, "mesh": mesh, "split": "train", "row": 0, "col": 0, "window_px": 128}
+        )
+    safe_entries.append({"source_id": "p1203_disjoint", "scroll": "PHerc1203", "mesh": "PHerc1203_b1", "split": "train"})
+    audit_safe = trainer.enforce_hardneg_3d_exclusion(
+        safe_entries, [prot_dir], min_distance_mm=3.0, hard_neg_meshes_dir=hn_dir
+    )
+    assert audit_safe["passed"] is True
+    for sid, _scroll, _mesh, _x0, _y0, _z0, min_exp in safe_specs:
+        assert audit_safe["windows"][sid]["min_distance_mm"] >= min_exp
+        assert audit_safe["windows"][sid]["pixel_size_um"] == pytest.approx(9.362, rel=1e-4)
+    assert audit_safe["windows"]["p1203_disjoint"]["note"] == "no_protected_meshes_for_scroll"
+
+    # Scroll-specific 8.640 um spacing boundary check (345 vx = 2.981 mm -> REFUSED; 350 vx = 3.024 mm -> PASS)
+    _write_synthetic_tifxyz(hn_dir / "PHerc0175A_hn_298mm", x0=1000.0, y0=1000.0, z0=5345.0)
+    _write_synthetic_tifxyz(hn_dir / "PHerc0175A_hn_302mm", x0=1000.0, y0=1000.0, z0=5350.0)
+    with pytest.raises(trainer.TrainingGuardError, match="2.9808 mm < 3.0 mm"):
+        trainer.enforce_hardneg_3d_exclusion(
+            [{"source_id": "s175_bad", "scroll": "PHerc0175A", "mesh": "PHerc0175A_hn_298mm", "split": "train"}],
+            [prot_dir],
+            min_distance_mm=3.0,
+            hard_neg_meshes_dir=hn_dir,
+        )
+    ok_175 = trainer.enforce_hardneg_3d_exclusion(
+        [{"source_id": "s175_ok", "scroll": "PHerc0175A", "mesh": "PHerc0175A_hn_302mm", "split": "train"}],
+        [prot_dir],
+        min_distance_mm=3.0,
+        hard_neg_meshes_dir=hn_dir,
+    )
+    assert ok_175["windows"]["s175_ok"]["pixel_size_um"] == pytest.approx(8.64, rel=1e-4)
+    assert ok_175["windows"]["s175_ok"]["min_distance_mm"] == pytest.approx(3.024, abs=1e-3)
+
+    # Fail-closed checks: missing same-scroll HN mesh, empty protected dir, and sc26 pattern guard
+    with pytest.raises(trainer.TrainingGuardError, match="missing_hn_mesh_for_3d_distance_check"):
+        trainer.enforce_hardneg_3d_exclusion(
+            [{"source_id": "ghost", "scroll": "PHerc0826", "mesh": "PHerc0826_nonexistent", "split": "train"}],
+            [prot_dir],
+            min_distance_mm=3.0,
+            hard_neg_meshes_dir=hn_dir,
+        )
+    empty_prot = tmp_path / "empty_protected"
+    empty_prot.mkdir()
+    with pytest.raises(trainer.TrainingGuardError, match="yielded 0 valid tifxyz meshes"):
+        trainer.enforce_hardneg_3d_exclusion(safe_entries, [empty_prot], hard_neg_meshes_dir=hn_dir)
+    with pytest.raises(trainer.TrainingGuardError, match="protected lead patch"):
+        trainer.validate_source_guards(
+            scroll="PHerc0826", role="hard_neg_train", extra_texts=["PHerc0826_sc26_z9152_f82_b20_r256_c256_gen175"]
+        )
+
+
+def test_r4_v3_bug_a_scantransfer_fixes_native_psf_and_pooled_donor_manifest(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    # 1. All default segments carry explicit scan_type="native9"; pooled donors resolve as "pooled"
+    for spec in trainer.DEFAULT_OPEN_LABELED_SEGMENTS:
+        assert spec["scan_type"] == "native9"
+        assert trainer.resolve_segment_scan_type(spec) == "native9"
+    assert trainer.resolve_segment_scan_type({"surface_volume_uri": "s3://bucket/PHerc1667_pooled_9p6um.zarr"}) == "pooled"
+
+    # 2. Native3DPSFBlur transforms native9 slabs cleanly and updates last_applied_count
+    gen = torch.Generator(device="cpu").manual_seed(99)
+    psf_op = trainer.Native3DPSFBlur(probability=1.0, max_sigma_z=0.8, max_sigma_xy=0.6, noise_amplitude=0.25, generator=gen)
+    x = torch.randn(3, 1, 17, 24, 24)
+    y = psf_op(x)
+    assert psf_op.last_applied_count == 3
+    assert y.shape == x.shape and torch.isfinite(y).all()
+    assert not torch.allclose(y, x)
+
+    # 3. Cubic Z-resampling (order=3) succeeds and invalid order raises
+    slab = np.random.default_rng(3).integers(0, 255, size=(25, 48, 48), dtype=np.uint8)
+    mask = np.ones((48, 48), dtype=bool)
+    slab_c, [mask_c] = trainer._resample_slab_scale(slab, [mask], 0.9, resample_z=True, order=3)
+    assert slab_c.dtype == np.uint8 and mask_c.dtype == bool and slab_c.shape[0] >= 17
+    with pytest.raises(trainer.TrainingGuardError, match="z_resample_order"):
+        trainer._resample_slab_scale(slab, [mask], 0.9, resample_z=True, order=2)
+
+    # 4. Pooled donor manifest loader admits clean PHerc1667/Paris4 pooled entries and refuses holdouts/2.4um
+    good_manifest = tmp_path / "donors_clean.json"
+    good_manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "PHerc1667-donor-01",
+                    "scroll": "PHerc1667",
+                    "pixel_size_um": 9.6,
+                    "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc1667/pooled_9p6um.zarr",
+                    "labels_uri": "s3://vesuvius-challenge-open-data/PHerc1667/labels",
+                    "split": "train",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded_donors = trainer.load_pooled_donor_manifest(good_manifest)
+    assert len(loaded_donors) == 1 and loaded_donors[0]["scan_type"] == "pooled"
+
+    bad_manifest = tmp_path / "donors_bad.json"
+    bad_manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "PHerc1447-leak",
+                    "scroll": "PHerc1447",
+                    "surface_volume_uri": "s3://vesuvius-challenge-open-data/PHerc1447/pooled.zarr",
+                    "labels_uri": "s3://vesuvius-challenge-open-data/PHerc1447/labels",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(trainer.TrainingGuardError):
+        trainer.load_pooled_donor_manifest(bad_manifest)
+
+    # 5. --scan-transfer-apply-all + --native-psf-blur-prob 1.0 logs non-zero eligible & applied samples in receipt
+    init_ckpt = _tiny_villa_checkpoint(tmp_path)
+    args = trainer.parse_args(
+        [
+            "--init-checkpoint", str(init_ckpt),
+            "--out-dir", str(tmp_path / "runs_bug_a"),
+            "--run-id", "bug_a_fix",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "2",
+            "--eval-every", "0",
+            "--batch-size", "2",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--ema-decay", "0.0",
+            "--skip-post-eval",
+            "--scan-transfer-prob", "1.0",
+            "--scan-transfer-apply-all",
+            "--native-psf-blur-prob", "1.0",
+            "--z-resample-order", "3",
+            "--seed", "42",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    assert receipt["hyperparameters"]["augmentation"]["scan_transfer_skip_native"] is False
+    assert receipt["hyperparameters"]["augmentation"]["native_psf_blur_prob"] == 1.0
+    assert receipt["hyperparameters"]["augmentation"]["z_resample_order"] == 3
+    assert receipt["training_stats"]["scan_transfer_eligible_samples"] == 4
+    assert receipt["training_stats"]["scan_transfer_applied_samples"] == 4
+    assert receipt["training_stats"]["native_psf_blur_applied_samples"] == 4
+    assert receipt["training_stats"]["scan_transfer_warning"] is None
+
+
+def test_r4_v3_bug_b_centerline_no_bloat_and_aligned_hybrid_nnpu_loss(trainer) -> None:
+    torch = pytest.importorskip("torch")
+
+    # 1. Fixed extract_centerline_mask eliminates perimeter bloat on thick bars while keeping 1-px strokes intact
+    ink = np.zeros((64, 64), dtype=bool)
+    ink[27:36, 12:52] = True  # 9-px thick horizontal bar (360 px)
+    cline = trainer.extract_centerline_mask(ink, width_px=3)
+    assert cline.any() and (cline <= ink).all()
+    assert cline.sum() <= int(0.40 * ink.sum()), f"centerline bloated to {cline.sum()}/{ink.sum()} px"
+    assert not cline[27, :].any() and not cline[35, :].any()  # outer perimeter rows NOT selected
+    assert cline[31, 20:44].all()  # true medial spine captured
+
+    ink_thin = np.zeros((32, 32), dtype=bool)
+    ink_thin[16, 4:28] = True  # 1-px thin stroke
+    cline_thin = trainer.extract_centerline_mask(ink_thin, width_px=3)
+    assert np.array_equal(cline_thin, ink_thin)
+
+    # 2. hybrid_nnpu aligns hn/rev targets to brier_y_lo, caps pi_u <= 0.15, and targets polarity_margin to centerline
+    logits_fwd = torch.full((1, 1, 32, 32), -2.0, requires_grad=True)
+    logits_rev = torch.full((1, 1, 32, 32), -1.1, requires_grad=True)
+    logits_hn = torch.full((1, 1, 32, 32), -1.1, requires_grad=True)
+    y_thick = torch.zeros(1, 32, 32)
+    y_thick[:, 8:24, 8:24] = 1.0  # 256 px thick block
+    y_cline = torch.zeros(1, 32, 32)
+    y_cline[:, 15:17, 10:22] = 1.0  # 24 px medial spine
+    sup = torch.ones(1, 32, 32)
+    hn_m = torch.ones(1, 32, 32)
+
+    # Make centerline pass polarity margin (fwd - rev = 2.0 >= 1.5) while outer halo fails (fwd - rev = -0.9)
+    with torch.no_grad():
+        logits_fwd[:, :, 15:17, 10:22] = 0.9  # 0.9 - (-1.1) = 2.0 >= 1.5
+
+    cfg = trainer.LossConfig(
+        loss_mode="hybrid_nnpu",
+        brier_alpha=7.0,
+        brier_y_lo=0.25,
+        brier_pi_u_cap=0.15,
+        brier_loss_weight=3.0,
+        hybrid_bce_weight=0.05,
+        align_nnpu_targets=True,
+        hard_neg_target=0.05,
+        rev_target=0.05,
+        polarity_margin_weight=0.3,
+        polarity_margin=1.5,
+        l2sp_weight=0.0,
+    )
+    loss, parts = trainer.compute_composite_loss(
+        logits_fwd,
+        y_thick,
+        sup,
+        logits_sup_rev=logits_rev,
+        logits_hn_fwd=logits_hn,
+        hn_valid_mask=hn_m,
+        centerline_target=y_cline,
+        cfg=cfg,
+    )
+    assert parts["eff_hard_neg_target"] == pytest.approx(0.25)
+    assert parts["eff_rev_target"] == pytest.approx(0.25)
+    assert parts["brier_pi_u"] <= 0.15 + 1e-6
+    assert parts["brier_pi_u_raw"] >= parts["brier_pi_u"]
+    assert parts["loss_pol"] == pytest.approx(0.0)  # centerline passed margin; outer halo ignored!
+    loss.backward()
+    assert torch.isfinite(logits_fwd.grad).all() and torch.isfinite(logits_hn.grad).all()
+
+    # Invalid pi_u_cap raises cleanly
+    with pytest.raises(trainer.TrainingGuardError, match="brier_pi_u_cap"):
+        trainer.compute_brier_nnpu_loss(
+            logits_fwd.detach(), y_cline, sup, cfg=trainer.LossConfig(loss_mode="brier_nnpu", brier_pi_u_cap=0.0)
+        )
+
+
+def test_full3d_gn_resunet_end_to_end_training_receipt_guards_and_pareto_eval(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    pytest.importorskip("torch")
+    from vesuvius_lab import models_3d as m3
+
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    # Synthetic protected PHerc0813 mesh + safe synthetic HN mesh matching build_synthetic_smoke_data ("synth_mesh_2")
+    prot_dir = tmp_path / "prot_0813"
+    hn_dir = tmp_path / "hn_0813"
+    _write_synthetic_tifxyz(prot_dir / "PHerc0813_ct17_z7500", x0=1000.0, y0=1000.0, z0=7500.0)
+    _write_synthetic_tifxyz(hn_dir / "synth_mesh_2", x0=1000.0, y0=1000.0, z0=8200.0)  # 700 vx * 9.362 um = 6.553 mm
+
+    # Incompatible stock 2.5D checkpoint refused for full3d_gn_resunet
+    bad_args = trainer.parse_args(
+        [
+            "--arch", "full3d_gn_resunet",
+            "--init-checkpoint", "reader_v4",
+            "--out-dir", str(tmp_path / "bad_run"),
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "1",
+        ]
+    )
+    with pytest.raises(trainer.TrainingGuardError, match="cannot initialize from 2.5D/v8in"):
+        trainer.run_training(bad_args)
+
+    # Full end-to-end scratch training of Full-3D GroupNorm ResUNet + aux fiber head + grad checkpointing + 3D guard
+    out_dir = tmp_path / "runs_full3d"
+    args = trainer.parse_args(
+        [
+            "--arch", "full3d_gn_resunet",
+            "--init-checkpoint", "scratch",
+            "--full3d-widths", "8,16",
+            "--full3d-blocks", "1,1",
+            "--grad-checkpointing",
+            "--aux-fiber-weight", "0.15",
+            "--out-dir", str(out_dir),
+            "--run-id", "full3d_pilot_unit",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "2",
+            "--eval-every", "0",
+            "--batch-size", "2",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--ema-decay", "0.9",
+            "--loss-mode", "hybrid_nnpu",
+            "--brier-pi-u-cap", "0.15",
+            "--brier-loss-weight", "3.0",
+            "--hybrid-bce-weight", "0.05",
+            "--polarity-margin-weight", "0.0",
+            "--exclude-hardneg-scrolls", "PHerc0826",
+            "--protected-meshes-dir", str(prot_dir),
+            "--hard-neg-meshes-dir", str(hn_dir),
+            "--min-hardneg-distance-mm", "3.0",
+            "--seed", "42",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    assert receipt["model_audit"]["arch"] == "full3d_gn_resunet"
+    assert receipt["model_audit"]["init_checkpoint"] == "scratch"
+    assert receipt["model_audit"]["weight_update_proof"]["all_trainable_updated"] is True
+    assert receipt["hyperparameters"]["arch"] == "full3d_gn_resunet"
+    assert receipt["hyperparameters"]["grad_checkpointing"] is True
+    assert receipt["hyperparameters"]["loss"]["aux_fiber_weight"] == 0.15
+    assert receipt["hyperparameters"]["loss"]["brier_pi_u_cap"] == 0.15
+    assert receipt["hyperparameters"]["loss"]["hybrid_bce_weight"] == 0.05
+    assert receipt["hyperparameters"]["loss"]["l2sp_weight"] == 0.0
+    assert receipt["training_history"][-1]["loss_aux_fiber"] > 0.0
+    assert receipt["dataset_manifest"]["excluded_hardneg_scrolls"] == ["PHerc0826"]
+    dist_audit = receipt["dataset_manifest"]["hard_neg_3d_distance_audit"]
+    assert dist_audit["enabled"] is True and dist_audit["passed"] is True
+    assert dist_audit["windows"]["synth_0813_va"]["min_distance_mm"] >= 6.5
+
+    # Exported Full-3D checkpoint reloads cleanly and runs end-to-end inside --pareto-eval-only + cross-family product!
+    exported = Path(receipt["model_audit"]["exported_checkpoint"]["path"])
+    reloaded = m3.load_full3d_model(
+        exported, expected_sha256=receipt["model_audit"]["exported_checkpoint"]["sha256"], device="cpu"
+    )
+    assert reloaded["family"] == "full3d_gn_resunet" and reloaded["container"] == "ema_model"
+
+    init_25d = _tiny_villa_checkpoint(tmp_path)
+    pareto_args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", str(tmp_path / "pareto_full3d"),
+            "--run-id", "pareto_full3d_unit",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--patch-size", "64",
+            "--eval-batch-size", "2",
+            "--eval-checkpoint", f"reader_v3={init_25d}",
+            "--eval-checkpoint", f"argus_v3_ik_clean={init_25d}",
+            "--eval-checkpoint", f"full3d_pilot={exported}",
+            "--eval-product", "full3d_pilot*reader_v3",
+        ]
+    )
+    report = trainer.run_pareto_eval(pareto_args)
+    assert report["models"]["full3d_pilot"]["family"] == "full3d_gn_resunet"
+    assert "full3d_pilot*reader_v3" in report["products"]
+    assert report["products"]["full3d_pilot*reader_v3"]["pherc0846b_anchor"]["scored_px"] > 0
+
