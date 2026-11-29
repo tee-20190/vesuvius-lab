@@ -987,3 +987,163 @@ def test_job_pipeline_tta_and_local_autofocus_end_to_end_and_pipeline_config(
     assert field_arr.dtype == np.float32
     assert field_arr.shape == (af["window_px"], af["window_px"])
 
+
+def test_job_pipeline_reader_v4_primary_and_upright_align_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --primary-model reader_v4, reader_v4 Gate-2 support, and --upright-align PR #2664 rotation."""
+    jp_mod = _load_script_module("scripts/colab_pipeline/job_pipeline.py", "job_pipeline_v4_upright")
+    job_dir = tmp_path / "jobp_v4"
+    meshes_dir = job_dir / "meshes"
+    meshes_dir.mkdir(parents=True)
+
+    # 1. Mutual exclusion between --primary-checkpoint and --primary-model
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        jp_mod.resolve_runtime_config(
+            jp_mod.parse_args(["--primary-checkpoint", str(tmp_path / "a.pth"), "--primary-model", "reader_v4"]),
+            job_dir,
+        )
+
+    # 2. pipeline_config.json auto-discovery for reader_v4 + upright_align + 3-verifier gate2
+    cfg_dir = tmp_path / "jobp_v4_cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "pipeline_config.json").write_text(
+        json.dumps(
+            {
+                "primary_model": "reader_v4",
+                "gate2_models": "reader_v3,argus_v3_ik_clean",
+                "upright_align": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rcfg = jp_mod.resolve_runtime_config(jp_mod.parse_args(["--job-dir", str(cfg_dir)]), cfg_dir)
+    assert rcfg["is_custom_primary"] is False
+    assert rcfg["stock_primary_model"] == "reader_v4"
+    assert rcfg["primary_label"] == "reader_v4"
+    assert rcfg["primary_slug"] == "reader-v4"
+    assert rcfg["gate2_models"] == ["reader_v3", "argus_v3_ik_clean"]
+    assert rcfg["upright_align"] is True
+
+    # 3. End-to-end mocked run on a 40-deg tilted tifxyz mesh with --primary-model reader_v4 --upright-align
+    h_g, w_g = 24, 24
+    rr, cc = np.mgrid[0:h_g, 0:w_g].astype(np.float64)
+    t = np.deg2rad(40.0)
+    z_grid = 1000.0 + 10.0 * (rr * np.cos(t) + cc * np.sin(t))
+    xyz = np.stack([100.0 + cc * 10.0, 200.0 + rr * 10.0, z_grid], axis=0).astype(np.float32)
+    tilted_mesh = tifxyz.Tifxyz(
+        xyz=xyz,
+        valid=np.ones((h_g, w_g), dtype=bool),
+        stride=10.0,
+        meta={"format": "tifxyz", "scale": [0.1, 0.1]},
+    )
+    tifxyz.write_tifxyz(meshes_dir / "patch_tilted", tilted_mesh)
+    umb = {"control_points": [{"x": 200.0, "y": 300.0, "z": 500.0}, {"x": 200.0, "y": 300.0, "z": 2000.0}]}
+    (meshes_dir / "umb_t.json").write_text(json.dumps(umb), encoding="utf-8")
+    (job_dir / "patches.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "patch_tilted",
+                    "scroll": "PHerc0826",
+                    "umbilicus": "umb_t.json",
+                    "volume": "s3://fake/pherc0826/0",
+                    "pixel_um": 9.362,
+                    "shifts": [-2, -1, 0, 1],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_render(_mesh, _vol, _axis, *, offsets=None, **_kw):
+        off = list(range(-12, 13)) if offsets is None else list(offsets)
+        h, w = 240, 240
+        st = _synthetic_sheet_stack(h, w, off, np.full((h, w), -1.0, dtype=np.float32), noise_std=0.5, seed=23)
+        mask = np.ones((h, w), dtype=bool)
+        return st, mask, mask, 1
+
+    resolved_models: list[str] = []
+    flat_shapes_seen: list[tuple[int, int]] = []
+
+    def _fake_resolve(name, **_kw):
+        resolved_models.append(name)
+        return tmp_path / f"{name}.pth", vr.CHECKPOINT_SPECS[name]["sha256"]
+
+    def _fake_flat_read(stack, mask, model, direction, **kw):
+        flat_shapes_seen.append(tuple(mask.shape))
+        center = stack[8].astype(np.float32)
+        if direction == "forward":
+            prob = np.clip((center - 115.0) / 35.0, 0.05, 0.88).astype(np.float32)
+        else:
+            prob = np.full(mask.shape, 0.05, dtype=np.float32)
+        prob *= mask
+        tta_v = len(vr.resolve_tta_transforms(kw.get("tta", False)))
+        return {"probability": prob, "uint8": (prob * 255.0).astype(np.uint8), "tta_views": tta_v}
+
+    monkeypatch.setattr(jp_mod.cs, "open_s3_volume", lambda *_a, **_kw: object())
+    monkeypatch.setattr(jp_mod.vr, "render_surface_stack", _fake_render)
+    monkeypatch.setattr(jp_mod.vr, "resolve_checkpoint", _fake_resolve)
+    monkeypatch.setattr(
+        jp_mod.vr,
+        "load_flat_model",
+        lambda path, sha=None, **_kw: {"sha256": sha, "model": Path(path).stem, "depth": 17, "container": "ema_model"},
+    )
+    monkeypatch.setattr(jp_mod.vr, "flat_read", _fake_flat_read)
+    monkeypatch.setattr(jp_mod.vr, "PRIMARY_MARGIN_PX", 16)
+    monkeypatch.setattr(jp_mod.vr, "SECONDARY_MARGIN_PX", 8)
+    monkeypatch.setattr(jp_mod.vr, "READ_MARGIN_PX", 8)
+    monkeypatch.setattr(jp_mod.vr, "WINDOW_MM", 0.6)
+    monkeypatch.setattr(jp_mod.vr, "LATTICE_PX", 32)
+    monkeypatch.setattr(jp_mod, "MARGINS", (16, 8))
+    monkeypatch.setitem(__import__("sys").modules, "torch", type("FakeTorch", (), {"float16": None})())
+
+    jp_mod.main(
+        [
+            "--job-dir",
+            str(job_dir),
+            "--primary-model",
+            "reader_v4",
+            "--gate2-models",
+            "reader_v3,argus_v3_ik_clean",
+            "--upright-align",
+            "--tta",
+            "--local-autofocus",
+            "pass",
+            "--autofocus-shifts",
+            "-2.0,-1.0,0.0,1.0",
+            "--autofocus-block-px",
+            "32",
+            "--device",
+            "cpu",
+        ]
+    )
+
+    out_dir = job_dir / "out"
+    assert (out_dir / "DONE").is_file()
+    assert resolved_models == ["reader_v4", "reader_v3", "argus_v3_ik_clean"]
+
+    results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    entry = results["patch_tilted"]
+    assert entry["primary_model"] == "reader_v4"
+    assert entry["primary_model_sha256"] == vr.READER_V4_SHA256
+    assert "reader-v4" in entry["map_paths"]["forward"]
+    assert entry["upright_alignment"]["enabled"] is True
+    assert abs(entry["upright_alignment"]["angle_deg"]) >= 30.0
+    # Rotated 240x240 whole-patch render must exceed 240 on both axes during flat_read!
+    assert any(h > 240 and w > 240 for h, w in flat_shapes_seen)
+
+    import tifffile
+
+    fwd_map = tifffile.imread(out_dir / entry["map_paths"]["forward"])
+    assert fwd_map.shape == (240, 240)
+    gs = json.loads((out_dir / "gates_summary.json").read_text(encoding="utf-8"))
+    assert gs["gate1_pass"] >= 1 and gs["gate2_pass"] >= 1
+    assert set(gs["rows"][0]["gate2_crosschecks"].keys()) == {"reader_v3", "argus_v3_ik_clean"}
+    assert "autofocus" in gs["rows"][0]
+    af_tif = out_dir / gs["rows"][0]["autofocus"]["primary_map_path"]
+    assert af_tif.is_file() and tifffile.imread(af_tif).shape == (
+        gs["rows"][0]["autofocus"]["window_px"],
+        gs["rows"][0]["autofocus"]["window_px"],
+    )
+

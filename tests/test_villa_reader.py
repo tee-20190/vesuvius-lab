@@ -440,3 +440,134 @@ def test_local_autofocus_read_surface_resample_and_prob_blend_beats_global_shift
     assert res_blend["tta_views"] == 1
     assert recorded_calls[-1] == ("reverse", None)
     assert float((res_blend["probability"] >= 0.50).mean()) >= 0.80
+
+
+def test_normalize_robust_pr2468_half_fill_guard_and_torch_parity() -> None:
+    rng = np.random.default_rng(7)
+    n = 17 * 64 * 64
+
+    # 1. Exact PR #2468 ~50%-constant edge/void windows must NOT explode (max |x| < 10 instead of 33,441)
+    for const_val, const_n in ((100.0, n // 2), (100.0, n // 2 + 400), (0.0, n // 2 - 50), (0.0, n // 2)):
+        arr = np.empty(n, dtype=np.float32)
+        arr[:const_n] = const_val
+        arr[const_n:] = rng.uniform(100.0, 300.0, size=n - const_n).astype(np.float32)
+        arr3 = arr.reshape(17, 64, 64)
+        out = vr.normalize_robust(arr3)
+        assert np.isfinite(out).all()
+        assert float(np.abs(out).max()) < 10.0
+
+    # 2. Sparse outlier window (clip_values=False): smaller std must NOT replace usable MAD and amplify more
+    sparse = (1000.0 + (np.arange(n, dtype=np.float32) % 3)).reshape(17, 64, 64)
+    sparse[0, 0, 0] = 1030.0
+    out_sparse = vr.normalize_robust(sparse, clip_values=False)
+    assert float(out_sparse[0, 0, 0]) < 21.0
+
+    # 3. Normal interior CT tile: bit-identical to legacy float32 in-place (clipped - med) / (1.4826 * mad)
+    interior = rng.normal(125.0, 18.0, size=(17, 64, 64)).astype(np.float32)
+    out_int = vr.normalize_robust(interior)
+    legacy = interior.astype(np.float32, copy=True)
+    lo = float(np.percentile(legacy.reshape(-1), 1.0))
+    hi = float(np.percentile(legacy.reshape(-1), 99.0))
+    np.clip(legacy, lo, hi, out=legacy)
+    med = float(np.median(legacy.reshape(-1)))
+    scaled = 1.4826 * float(np.median(np.abs(legacy.reshape(-1) - med)))
+    legacy -= med
+    legacy /= scaled
+    assert np.array_equal(out_int, legacy)
+
+    # 4. PyTorch GPU equivalent matches NumPy PR #2468 guard on both half-fill and interior windows
+    torch = pytest.importorskip("torch")
+    half_zero = np.zeros((17, 64, 64), dtype=np.float32)
+    half_zero[:, 32:, :] = rng.uniform(90.0, 210.0, size=(17, 32, 64)).astype(np.float32)
+    out_np = vr.normalize_robust(half_zero)
+    out_pt = vr.normalize_robust_torch(torch.from_numpy(half_zero)).numpy()
+    assert float(np.abs(out_pt).max()) < 10.0
+    assert float(np.abs(out_np - out_pt).max()) < 1e-4
+
+    out_int_pt = vr.normalize_robust_torch(torch.from_numpy(interior)).numpy()
+    assert float(np.abs(out_int - out_int_pt).max()) < 1e-4
+
+
+def test_upright_angle_estimation_and_rotate_roundtrip_pr2664(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vesuvius_lab import tifxyz
+
+    def _tilted_mesh(tilt_deg: float, *, mirror: bool = False) -> tifxyz.Tifxyz:
+        h, w = 48, 64
+        rr, cc = np.mgrid[0:h, 0:w].astype(np.float64)
+        t = np.deg2rad(tilt_deg)
+        z = 1000.0 + 20.0 * (rr * np.cos(t) + cc * np.sin(t))
+        if mirror:
+            z = z[:, ::-1]
+        valid = np.ones((h, w), dtype=bool)
+        z[:2, :2] = -1.0
+        valid[:2, :2] = False
+        xyz = np.stack([cc * 20.0, rr * 20.0, z], axis=0).astype(np.float32)
+        return tifxyz.Tifxyz(xyz=xyz, valid=valid, stride=20.0, meta={"scale": [0.05, 0.05]})
+
+    for tilt in (0.0, 40.0, -125.0, 158.0):
+        for mirror in (False, True):
+            info = vr.estimate_upright_angle(_tilted_mesh(tilt, mirror=mirror))
+            assert info["dz_per_row"] > 15.0, (tilt, mirror, info)
+            assert info["abs_dz_per_col"] < 1.5, (tilt, mirror, info)
+
+    # Rotate stack upright + rotate prediction back restores linear ramps accurately & keeps depth invariant
+    rr, cc = np.mgrid[0:120, 0:160].astype(np.float32)
+    stack = np.stack([rr, cc, 0.7 * rr + 1.3 * cc, rr - cc], axis=0)
+    mask = np.ones((120, 160), dtype=bool)
+    rot = vr.rotate_stack_upright(stack, 40.0, masks={"m": mask})
+    assert rot["meta"]["is_identity"] is False
+    assert rot["stack"].shape[0] == 4
+    back = vr.rotate_map_from_upright(rot["stack"][2], (120, 160), 40.0, clip_prob=False)
+    inner = (slice(25, 95), slice(35, 125))
+    np.testing.assert_allclose(back[inner], stack[2][inner], atol=1e-2)
+
+    # Quarter turns must invert bit-exactly
+    img = np.random.default_rng(0).integers(1, 255, size=(1, 9, 13), dtype=np.uint8)
+    for ang in (0.0, 90.0, -90.0, 180.0):
+        rot_q = vr.rotate_stack_upright(img, ang)
+        restored_q = np.rint(vr.rotate_map_from_upright(rot_q["stack"][0], (9, 13), ang, clip_prob=False)).astype(
+            np.uint8
+        )
+        assert np.array_equal(restored_q, img[0])
+
+    # local_autofocus_read with upright_angle_deg=40.0 rotates canvas upright for flat_read and returns native shape
+    seen_shapes: list[tuple[int, int]] = []
+
+    def _mock_flat_upright(sub, m, reader, direction, **_kw):
+        seen_shapes.append(tuple(m.shape))
+        p = np.where(m, 0.75 if direction == "forward" else 0.05, 0.0).astype(np.float32)
+        return {"probability": p, "uint8": (p * 255.0).astype(np.uint8), "tta_views": 1}
+
+    monkeypatch.setattr(vr, "flat_read", _mock_flat_upright)
+    st_u8 = np.full((25, 48, 64), 140, dtype=np.uint8)
+    m_u8 = np.ones((48, 64), dtype=bool)
+    af = vr.local_autofocus_read(
+        st_u8,
+        m_u8,
+        {"depth": 17, "model": None},
+        "forward",
+        shifts=(-1.0, 0.0, 1.0),
+        offsets=list(range(-12, 13)),
+        block_px=32,
+        upright_angle_deg=40.0,
+    )
+    assert af["upright_angle_deg"] == 40.0
+    assert af["probability"].shape == (48, 64)
+    assert af["shift_full"].shape == (48, 64)
+    assert af["refocused_ct_center"].shape == (48, 64)
+    assert all(sh[0] > 48 and sh[1] > 64 for sh in seen_shapes)
+
+
+def test_reader_v4_checkpoint_registry_and_sha256(tmp_path: Path) -> None:
+    assert "reader_v4" in vr.CHECKPOINT_SPECS
+    spec = vr.CHECKPOINT_SPECS["reader_v4"]
+    assert spec["sha256"] == vr.READER_V4_SHA256
+    assert spec["sha256"] == "d3bf96b910916d0a9653aaaf11d6033cbc17b3db32c0130a56084917fab8fecb"
+    assert "domenicor046/reader-v4/resolve/56c942feb458384fc0c7848934f67f3c6d393aaf/reader-v4.pth" in spec["url"]
+
+    fake_ckpt = tmp_path / spec["relpath"]
+    fake_ckpt.parent.mkdir(parents=True)
+    fake_ckpt.write_bytes(b"reader-v4-stub")
+    resolved_path, resolved_sha = vr.resolve_checkpoint("reader_v4", data_root=tmp_path)
+    assert resolved_path == fake_ckpt
+    assert resolved_sha == vr.READER_V4_SHA256

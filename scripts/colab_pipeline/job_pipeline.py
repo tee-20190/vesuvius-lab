@@ -94,6 +94,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job-dir", type=Path, default=JOB, help="Working job directory containing patches.json & meshes/.")
     parser.add_argument(
+        "--primary-model",
+        choices=sorted(vr.CHECKPOINT_SPECS),
+        default=_env_str("VESUVIUS_PRIMARY_MODEL"),
+        help="Optional pinned stock primary detector (e.g. 'reader_v4', 'reader_v3', 'argus_v3_ik_clean'); mutually exclusive with --primary-checkpoint.",
+    )
+    parser.add_argument(
         "--primary-checkpoint",
         type=Path,
         default=Path(_env_str("VESUVIUS_PRIMARY_CHECKPOINT")) if _env_str("VESUVIUS_PRIMARY_CHECKPOINT") else None,
@@ -192,6 +198,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Local autofocus rendering mode: 'surface_resample' (genuine refocused CT + TTA, default) or 'prob_blend'.",
     )
     parser.add_argument(
+        "--upright-align",
+        action="store_true",
+        default=_env_bool("VESUVIUS_UPRIGHT_ALIGN", False),
+        help="Rotate auto-grown renders upright along the scroll +z axis before flat inference and map predictions back (PR #2664).",
+    )
+    parser.add_argument(
         "--zpeak-refine",
         action="store_true",
         default=_env_bool("VESUVIUS_ZPEAK_REFINE", False),
@@ -286,6 +298,19 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
         if raw_ckpt:
             primary_ckpt = Path(str(raw_ckpt))
 
+    raw_stock_primary = getattr(args, "primary_model", None) or file_cfg.get("primary_model")
+    if raw_stock_primary is not None:
+        raw_stock_primary = str(raw_stock_primary).strip()
+        if not raw_stock_primary:
+            raw_stock_primary = None
+    if raw_stock_primary is not None and primary_ckpt is not None:
+        raise ValueError("Cannot specify both --primary-checkpoint and --primary-model")
+    if raw_stock_primary is not None and raw_stock_primary not in vr.CHECKPOINT_SPECS:
+        raise ValueError(
+            f"Unknown primary_model {raw_stock_primary!r}; expected one of {sorted(vr.CHECKPOINT_SPECS)}"
+        )
+    stock_primary_model = raw_stock_primary or "reader_v3"
+
     primary_sha = args.primary_checkpoint_sha256
     if primary_sha is None:
         primary_sha = file_cfg.get("primary_checkpoint_sha256") or custom_cfg.get("checkpoint_sha256")
@@ -300,7 +325,7 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
     if primary_ckpt is not None:
         primary_label = str(primary_label or Path(primary_ckpt).stem)
     else:
-        primary_label = str(primary_label or "reader_v3")
+        primary_label = str(primary_label or stock_primary_model)
 
     primary_weight_key = (
         args.primary_weight_key or file_cfg.get("primary_weight_key") or custom_cfg.get("weight_key")
@@ -310,7 +335,12 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
     if gate2_raw == "auto" and file_cfg.get("gate2_models"):
         gate2_raw = str(file_cfg["gate2_models"])
     if gate2_raw == "auto":
-        gate2_models = ["reader_v3", "argus_v3_ik_clean"] if primary_ckpt is not None else ["argus_v3_ik_clean"]
+        if primary_ckpt is not None:
+            gate2_models = ["reader_v3", "argus_v3_ik_clean"]
+        elif stock_primary_model == "argus_v3_ik_clean":
+            gate2_models = ["reader_v3"]
+        else:
+            gate2_models = ["argus_v3_ik_clean"]
     else:
         gate2_models = [m.strip() for m in str(gate2_raw).split(",") if m.strip()]
     if not gate2_models:
@@ -366,11 +396,20 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
     if af_mode not in ("surface_resample", "prob_blend"):
         raise ValueError(f"autofocus_mode must be 'surface_resample' or 'prob_blend', got {af_mode!r}")
 
+    upright_align = bool(getattr(args, "upright_align", False) or file_cfg.get("upright_align", False))
+    stock_slug_map = {"reader_v3": "reader-v3", "reader_v4": "reader-v4", "argus_v3_ik_clean": "argus-v3-ik-clean"}
+    primary_slug = (
+        stock_slug_map.get(primary_label, _sanitize_slug(primary_label))
+        if primary_ckpt is None
+        else _sanitize_slug(primary_label)
+    )
+
     return {
         "primary_checkpoint": primary_ckpt,
         "primary_checkpoint_sha256": primary_sha,
+        "stock_primary_model": stock_primary_model,
         "primary_label": primary_label,
-        "primary_slug": "reader-v3" if primary_ckpt is None else _sanitize_slug(primary_label),
+        "primary_slug": primary_slug,
         "primary_weight_key": primary_weight_key,
         "is_custom_primary": primary_ckpt is not None,
         "gate2_models": gate2_models,
@@ -385,6 +424,7 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
         "autofocus_block_px": af_block_px,
         "autofocus_max_step": af_max_step,
         "autofocus_mode": af_mode,
+        "upright_align": upright_align,
         "custom_model_json_path": custom_path_json if custom_path_json.is_file() else None,
         "pipeline_config_json_path": cfg_path if cfg_path.is_file() else None,
     }
@@ -429,6 +469,7 @@ def resolve_patch_options(
     default_af_block = runtime_cfg["autofocus_block_px"] if runtime_cfg is not None else int(getattr(args, "autofocus_block_px", 256))
     default_af_step = runtime_cfg["autofocus_max_step"] if runtime_cfg is not None else float(getattr(args, "autofocus_max_step", 1.0))
     default_af_mode = runtime_cfg["autofocus_mode"] if runtime_cfg is not None else str(getattr(args, "autofocus_mode", "surface_resample"))
+    default_upright = runtime_cfg["upright_align"] if runtime_cfg is not None else bool(getattr(args, "upright_align", False))
     raw_p_tta = patch_entry.get("tta_mode", patch_entry.get("tta", default_tta_mode))
     tta_mode = "d4" if raw_p_tta is True else ("off" if raw_p_tta is False else str(raw_p_tta).strip().lower())
     raw_p_af = patch_entry.get("local_autofocus", default_local_af)
@@ -453,6 +494,7 @@ def resolve_patch_options(
         "autofocus_block_px": int(patch_entry.get("autofocus_block_px", default_af_block)),
         "autofocus_max_step": float(patch_entry.get("autofocus_max_step", default_af_step)),
         "autofocus_mode": str(patch_entry.get("autofocus_mode", default_af_mode)).strip().lower(),
+        "upright_align": bool(patch_entry.get("upright_align", default_upright)),
     }
 
 
@@ -525,12 +567,36 @@ def _read_at_scale(
     device: str,
     batch: int,
     tta: bool | str = False,
+    upright_angle_deg: float = 0.0,
+    pre_rotated_orig_shape: tuple[int, int] | None = None,
+    pre_rotated_orig_mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    res = gpu_read(stack_dst, mask_dst, model, direction, workers, device=device, batch=batch, tta=tta)
+    ang = float(upright_angle_deg)
+    if abs(ang) > 1e-6 and pre_rotated_orig_shape is None:
+        rot = vr.rotate_stack_upright(stack_dst, ang, masks={"mask": mask_dst})
+        run_stack = rot["stack"]
+        run_mask = rot["masks"]["mask"]
+        back_shape = (int(mask_dst.shape[0]), int(mask_dst.shape[1]))
+        back_mask = mask_dst
+    else:
+        run_stack = stack_dst
+        run_mask = mask_dst
+        back_shape = pre_rotated_orig_shape
+        back_mask = pre_rotated_orig_mask
+
+    res = gpu_read(run_stack, run_mask, model, direction, workers, device=device, batch=batch, tta=tta)
+    prob_dst = res["probability"]
+    if abs(ang) > 1e-6 and back_shape is not None:
+        prob_dst = vr.rotate_map_from_upright(prob_dst, back_shape, ang, orig_mask=back_mask)
+        res = {
+            **res,
+            "probability": prob_dst,
+            "uint8": (np.clip(prob_dst, 0.0, 1.0) * 255.0).astype(np.uint8),
+        }
     if is_identity:
         return res
     prob_native = vr.resample_map_to_source(
-        res["probability"],
+        prob_dst,
         mask_native.shape,
         src_um=src_um,
         dst_um=dst_um,
@@ -591,7 +657,7 @@ def _load_primary_and_gate2_models(
             load_kw["prefer_container"] = runtime_cfg["primary_weight_key"]
         primary_model = vr.load_flat_model(ckpt_path, expected_sha, **load_kw)
     else:
-        primary_model = _get_stock("reader_v3")
+        primary_model = _get_stock(str(runtime_cfg.get("stock_primary_model", "reader_v3")))
 
     gate2_models: dict[str, dict[str, Any]] = {}
     for g2_name in runtime_cfg["gate2_models"]:
@@ -617,6 +683,9 @@ def _eval_gate2_models(
     device: str,
     batch: int,
     tta: bool | str = False,
+    upright_angle_deg: float = 0.0,
+    pre_rotated_orig_shape: tuple[int, int] | None = None,
+    pre_rotated_orig_mask: np.ndarray | None = None,
 ) -> dict[str, dict[str, Any]]:
     checks: dict[str, dict[str, Any]] = {}
     for g2_name, g2_model in gate2_models.items():
@@ -639,6 +708,9 @@ def _eval_gate2_models(
                 device=device,
                 batch=batch,
                 tta=tta,
+                upright_angle_deg=upright_angle_deg,
+                pre_rotated_orig_shape=pre_rotated_orig_shape,
+                pre_rotated_orig_mask=pre_rotated_orig_mask,
             )["probability"]
             probs[key] = prob
             shares[key] = float((prob[px] >= vr.DEFAULT_THRESHOLD).mean()) if px.any() else None
@@ -697,6 +769,7 @@ def main(argv: list[str] | None = None) -> None:
         local_autofocus=runtime_cfg["local_autofocus"],
         autofocus_mode=runtime_cfg["autofocus_mode"],
         autofocus_block_px=runtime_cfg["autofocus_block_px"],
+        upright_align=runtime_cfg["upright_align"],
         gpu=torch.cuda.get_device_name(0) if use_cuda else "cpu",
         cpus=os.cpu_count(),
         zpeak_refine=bool(args.zpeak_refine),
@@ -772,6 +845,22 @@ def main(argv: list[str] | None = None) -> None:
             if dual_mode == "on"
             else (bool(consistency["normal_uncertain"]) if dual_mode == "auto" else False)
         )
+        if opts["upright_align"]:
+            try:
+                upright_info = vr.estimate_upright_angle(mesh)
+                upright_angle_deg = float(upright_info["angle_deg"])
+                upright_meta: dict[str, Any] = {"enabled": True, **upright_info}
+            except ValueError as exc:
+                upright_angle_deg = 0.0
+                upright_meta = {
+                    "enabled": True,
+                    "angle_deg": 0.0,
+                    "is_identity": True,
+                    "fallback_reason": str(exc),
+                }
+        else:
+            upright_angle_deg = 0.0
+            upright_meta = {"enabled": False, "angle_deg": 0.0, "is_identity": True}
 
         entry: dict[str, Any] = {
             "scroll": p["scroll"],
@@ -803,6 +892,7 @@ def main(argv: list[str] | None = None) -> None:
                 "max_step": opts["autofocus_max_step"],
                 "shifts": af_shifts,
             },
+            "upright_alignment": upright_meta,
             "render_seconds": render_s,
             "route": "colab-gpu" if use_cuda else "cpu",
         }
@@ -873,10 +963,27 @@ def main(argv: list[str] | None = None) -> None:
         map_paths: dict[str, str] = {}
         map_sha256: dict[str, str] = {}
         screen_tta: bool | str = tta_mode if (tta_mode != "off" and tta_scope == "all") else False
+        if abs(upright_angle_deg) > 1e-6:
+            rot_screen = vr.rotate_stack_upright(
+                screen_stack_dst, upright_angle_deg, masks={"villa": screen_villa_dst}
+            )
+            run_screen_stack = rot_screen["stack"]
+            run_screen_mask = rot_screen["masks"]["villa"]
+            screen_back_shape: tuple[int, int] | None = (
+                int(screen_villa_dst.shape[0]),
+                int(screen_villa_dst.shape[1]),
+            )
+            screen_back_mask: np.ndarray | None = screen_villa_dst
+        else:
+            rot_screen = None
+            run_screen_stack = screen_stack_dst
+            run_screen_mask = screen_villa_dst
+            screen_back_shape = None
+            screen_back_mask = None
         for direction, label in (("forward", "forward"), ("reverse", "reversed")):
             res = _read_at_scale(
-                screen_stack_dst,
-                screen_villa_dst,
+                run_screen_stack,
+                run_screen_mask,
                 villa,
                 primary_model,
                 direction,
@@ -887,6 +994,9 @@ def main(argv: list[str] | None = None) -> None:
                 device=device,
                 batch=args.batch,
                 tta=screen_tta,
+                upright_angle_deg=upright_angle_deg,
+                pre_rotated_orig_shape=screen_back_shape,
+                pre_rotated_orig_mask=screen_back_mask,
             )
             maps[label] = res["probability"]
             fname = f"{name}_{label}_{primary_slug}_raw.tif"
@@ -894,6 +1004,7 @@ def main(argv: list[str] | None = None) -> None:
             tifffile.imwrite(out_tif, res["uint8"], compression="zlib")
             map_paths[label] = f"maps/{fname}"
             map_sha256[label] = vr.sha256_file(out_tif)
+        del rot_screen, run_screen_stack, run_screen_mask
         entry["map_paths"] = map_paths
         entry["map_sha256"] = map_sha256
 
@@ -1074,19 +1185,34 @@ def main(argv: list[str] | None = None) -> None:
             crop_dst = crop_rs["stack"]
             region_dst = crop_rs["masks"]["region"]
             crop_is_id = bool(crop_rs["meta"]["is_identity"])
+            if abs(upright_angle_deg) > 1e-6:
+                rot_crop = vr.rotate_stack_upright(crop_dst, upright_angle_deg, masks={"region": region_dst})
+                run_crop_dst = rot_crop["stack"]
+                run_region_dst = rot_crop["masks"]["region"]
+                crop_back_shape: tuple[int, int] | None = (
+                    int(region_dst.shape[0]),
+                    int(region_dst.shape[1]),
+                )
+                crop_back_mask: np.ndarray | None = region_dst
+            else:
+                rot_crop = None
+                run_crop_dst = crop_dst
+                run_region_dst = region_dst
+                crop_back_shape = None
+                crop_back_mask = None
 
             rows: list[dict[str, Any]] = []
             best_by_pol: dict[str, tuple[float, int | float, dict[str, np.ndarray]]] = {}
             shift0_probs: dict[str, np.ndarray] | None = None
             for shift in shifts:
                 shift_val = vr._canonical_shift_value(shift)
-                sub = vr.slice_stack_at_shift(crop_dst, dst_sweep_offsets, shift_val, model_depth=primary_depth)
+                sub = vr.slice_stack_at_shift(run_crop_dst, dst_sweep_offsets, shift_val, model_depth=primary_depth)
                 e: dict[str, Any] = {"shift": shift_val}
                 pair_probs: dict[str, np.ndarray] = {}
                 for direction, key in (("forward", "fwd"), ("reverse", "rev")):
                     prob = _read_at_scale(
                         sub,
-                        region_dst,
+                        run_region_dst,
                         region,
                         primary_model,
                         direction,
@@ -1097,6 +1223,9 @@ def main(argv: list[str] | None = None) -> None:
                         device=device,
                         batch=args.batch,
                         tta=screen_tta,
+                        upright_angle_deg=upright_angle_deg,
+                        pre_rotated_orig_shape=crop_back_shape,
+                        pre_rotated_orig_mask=crop_back_mask,
                     )["probability"]
                     pair_probs[key] = prob
                     for m, px in pixels.items():
@@ -1161,13 +1290,13 @@ def main(argv: list[str] | None = None) -> None:
                 opt_tta_stats: dict[str, Any] | None = None
                 if tta_mode != "off" and tta_scope == "optimal":
                     sub_best = vr.slice_stack_at_shift(
-                        crop_dst, dst_sweep_offsets, best_shift, model_depth=primary_depth
+                        run_crop_dst, dst_sweep_offsets, best_shift, model_depth=primary_depth
                     )
                     opt_pair = {}
                     for direction, key in (("forward", "fwd"), ("reverse", "rev")):
                         opt_pair[key] = _read_at_scale(
                             sub_best,
-                            region_dst,
+                            run_region_dst,
                             region,
                             primary_model,
                             direction,
@@ -1178,6 +1307,9 @@ def main(argv: list[str] | None = None) -> None:
                             device=device,
                             batch=args.batch,
                             tta=tta_mode,
+                            upright_angle_deg=upright_angle_deg,
+                            pre_rotated_orig_shape=crop_back_shape,
+                            pre_rotated_orig_mask=crop_back_mask,
                         )["probability"]
                     opt_tta_stats = vr.window_polarity_stats(
                         opt_pair["fwd"], opt_pair["rev"], prim_px, polarity=winning_polarity
@@ -1259,6 +1391,7 @@ def main(argv: list[str] | None = None) -> None:
                     workers=workers,
                     gpu_normalize=use_cuda,
                     autocast_dtype=torch.float16 if use_cuda else None,
+                    upright_angle_deg=upright_angle_deg,
                 )
                 af_prim_crop = vr.extract_window_crop(
                     af_res["uint8"],
@@ -1354,7 +1487,7 @@ def main(argv: list[str] | None = None) -> None:
                     tta_views=int(af_res["tta_views"]),
                     guard_passed=bool(af_res["guard"].get("guard_passed")),
                     shift_range=[af_res["guard"].get("shift_min_voxels"), af_res["guard"].get("shift_max_voxels")],
-                    share_prim_50=af_stats.get("share_primary@0.50") if isinstance(af_stats, dict) else None,
+                    share_prim_50=af_stats.get(f"share_{winning_polarity}@0.50") if isinstance(af_stats, dict) else None,
                     ratio_50=af_stats.get("ratio@0.50") if isinstance(af_stats, dict) else None,
                     seconds=af_res["seconds"],
                 )
@@ -1407,15 +1540,15 @@ def main(argv: list[str] | None = None) -> None:
                 verdict=verdict,
             )
             if not verdict.get("pass"):
-                del crop, crop_rs, crop_dst, best_by_pol, shift0_probs
+                del crop, crop_rs, crop_dst, rot_crop, run_crop_dst, run_region_dst, best_by_pol, shift0_probs
                 continue
 
             px = pixels[margin]
             g2_checks = _eval_gate2_models(
-                crop_dst,
+                run_crop_dst,
                 dst_sweep_offsets,
                 0,
-                region_dst,
+                run_region_dst,
                 region,
                 px,
                 gate2_models,
@@ -1428,6 +1561,9 @@ def main(argv: list[str] | None = None) -> None:
                 device=device,
                 batch=args.batch,
                 tta=screen_tta,
+                upright_angle_deg=upright_angle_deg,
+                pre_rotated_orig_shape=crop_back_shape,
+                pre_rotated_orig_mask=crop_back_mask,
             )
             primary_g2 = g2_checks[primary_gate2_name]
             g2_result: dict[str, Any] = {
@@ -1458,10 +1594,10 @@ def main(argv: list[str] | None = None) -> None:
 
             if opts["gate2_at_best_shift"] and abs(float(best_shift)) > 1e-6:
                 g2_result["gate2_at_best_shift"] = _eval_gate2_models(
-                    crop_dst,
+                    run_crop_dst,
                     dst_sweep_offsets,
                     best_shift,
-                    region_dst,
+                    run_region_dst,
                     region,
                     px,
                     gate2_models,
@@ -1474,6 +1610,9 @@ def main(argv: list[str] | None = None) -> None:
                     device=device,
                     batch=args.batch,
                     tta=screen_tta,
+                    upright_angle_deg=upright_angle_deg,
+                    pre_rotated_orig_shape=crop_back_shape,
+                    pre_rotated_orig_mask=crop_back_mask,
                 )
 
             (OUT / "gate2" / f"{label}.json").write_text(json.dumps(g2_result, indent=1), encoding="utf-8")
@@ -1485,7 +1624,7 @@ def main(argv: list[str] | None = None) -> None:
                 ratio=g2_result["ratio"],
                 crosschecks={k: {"ratio": v["ratio"], "pass": v["pass"]} for k, v in g2_checks.items()},
             )
-            del crop, crop_rs, crop_dst, best_by_pol, shift0_probs
+            del crop, crop_rs, crop_dst, rot_crop, run_crop_dst, run_region_dst, best_by_pol, shift0_probs
 
         if opt_windows_meta:
             entry["optimal_shift_windows"] = opt_windows_meta
@@ -1509,6 +1648,24 @@ def main(argv: list[str] | None = None) -> None:
                 sub_patch = vr.slice_stack_at_shift(
                     patch_rs["stack"], dst_sweep_offsets, patch_best_shift, model_depth=primary_depth
                 )
+                patch_villa_dst = patch_rs["masks"]["villa"]
+                if abs(upright_angle_deg) > 1e-6:
+                    rot_patch = vr.rotate_stack_upright(
+                        sub_patch, upright_angle_deg, masks={"villa": patch_villa_dst}
+                    )
+                    run_sub_patch = rot_patch["stack"]
+                    run_patch_mask = rot_patch["masks"]["villa"]
+                    patch_back_shape: tuple[int, int] | None = (
+                        int(patch_villa_dst.shape[0]),
+                        int(patch_villa_dst.shape[1]),
+                    )
+                    patch_back_mask: np.ndarray | None = patch_villa_dst
+                else:
+                    rot_patch = None
+                    run_sub_patch = sub_patch
+                    run_patch_mask = patch_villa_dst
+                    patch_back_shape = None
+                    patch_back_mask = None
                 shift_tag = vr.format_shift_tag(patch_best_shift)
                 patch_tta: bool | str = tta_mode if tta_mode != "off" else False
                 patch_tta_tag = f"_tta-{tta_mode}" if tta_mode != "off" else ""
@@ -1517,8 +1674,8 @@ def main(argv: list[str] | None = None) -> None:
                 opt_patch_maps: dict[str, np.ndarray] = {}
                 for direction, label in (("forward", "forward"), ("reverse", "reversed")):
                     res = _read_at_scale(
-                        sub_patch,
-                        patch_rs["masks"]["villa"],
+                        run_sub_patch,
+                        run_patch_mask,
                         villa,
                         primary_model,
                         direction,
@@ -1529,6 +1686,9 @@ def main(argv: list[str] | None = None) -> None:
                         device=device,
                         batch=args.batch,
                         tta=patch_tta,
+                        upright_angle_deg=upright_angle_deg,
+                        pre_rotated_orig_shape=patch_back_shape,
+                        pre_rotated_orig_mask=patch_back_mask,
                     )
                     opt_patch_maps[label] = res["probability"]
                     fname = f"{name}_shift{shift_tag}_{label}_{primary_slug}{patch_tta_tag}_raw.tif"
@@ -1557,7 +1717,7 @@ def main(argv: list[str] | None = None) -> None:
                     "map_sha256": opt_patch_sha,
                     "q4_preview": f"maps/{q4_opt}",
                 }
-                del patch_rs, sub_patch, opt_patch_maps
+                del patch_rs, sub_patch, rot_patch, run_sub_patch, run_patch_mask, opt_patch_maps
 
         entry["seconds"] = round(time.perf_counter() - tick, 1)
         results[name] = entry

@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
-from scipy import ndimage
+from scipy import ndimage, special
 
 from . import ct_sampling as cs
 from . import reader_pack, storage, stress_bench, tifxyz
@@ -55,6 +55,15 @@ READER_V3_RELPATH = Path(
     "checkpoints/domenicor046--reader-v3/aee1d64bced4eb35546348f3d276b9e2a0b99c46/reader-v3.pth"
 )
 
+READER_V4_SHA256 = "d3bf96b910916d0a9653aaaf11d6033cbc17b3db32c0130a56084917fab8fecb"
+READER_V4_URL = (
+    "https://huggingface.co/domenicor046/reader-v4/resolve/"
+    "56c942feb458384fc0c7848934f67f3c6d393aaf/reader-v4.pth"
+)
+READER_V4_RELPATH = Path(
+    "checkpoints/domenicor046--reader-v4/56c942feb458384fc0c7848934f67f3c6d393aaf/reader-v4.pth"
+)
+
 ARGUS_V3_IK_CLEAN_SHA256 = "6d1d0ebe25a4aabad7f434adb5cdc732fd1b1673c763e07a6969229e83617c60"
 ARGUS_V3_IK_CLEAN_URL = (
     "https://huggingface.co/l1t-w1n/argus-v3-ik-clean/resolve/"
@@ -70,6 +79,11 @@ CHECKPOINT_SPECS: dict[str, dict[str, Any]] = {
         "sha256": READER_V3_SHA256,
         "url": READER_V3_URL,
         "relpath": READER_V3_RELPATH,
+    },
+    "reader_v4": {
+        "sha256": READER_V4_SHA256,
+        "url": READER_V4_URL,
+        "relpath": READER_V4_RELPATH,
     },
     "argus_v3_ik_clean": {
         "sha256": ARGUS_V3_IK_CLEAN_SHA256,
@@ -225,8 +239,22 @@ def normalize_robust(
     median = float(np.median(valid))
     mad = float(np.median(np.abs(valid - median)))
     scaled_mad = 1.4826 * mad
-    if not np.isfinite(scaled_mad) or scaled_mad < 1e-6:
-        span = (upper_val - lower_val) if (lower_val is not None and upper_val is not None) else (max_preclip - min_preclip)
+    span = (
+        (upper_val - lower_val)
+        if (lower_val is not None and upper_val is not None)
+        else (max_preclip - min_preclip)
+    )
+    # ScrollPrize/villa PR #2468: guard ~50%-constant edge/void tiles where MAD collapses below
+    # 5% of span while std remains large, without ever shrinking scale below a usable MAD.
+    use_mad = (
+        np.isfinite(scaled_mad)
+        and scaled_mad >= 1e-6
+        and (
+            scaled_mad >= 0.05 * abs(span)
+            or not (np.isfinite(std_preclip) and abs(std_preclip) > scaled_mad)
+        )
+    )
+    if not use_mad:
         candidates = [
             c for c in (abs(std_preclip), abs(span) / 2.0) if np.isfinite(c) and c >= 1e-6
         ]
@@ -2352,26 +2380,232 @@ def load_reader_v3(checkpoint: Path, *, device: str = "cpu") -> dict[str, Any]:
     return load_flat_model(checkpoint, READER_V3_SHA256, device=device)
 
 
+def load_reader_v4(checkpoint: Path, *, device: str = "cpu") -> dict[str, Any]:
+    return load_flat_model(checkpoint, READER_V4_SHA256, device=device)
+
+
 def load_argus_ik_clean(checkpoint: Path, *, device: str = "cpu") -> dict[str, Any]:
     return load_flat_model(checkpoint, ARGUS_V3_IK_CLEAN_SHA256, device=device)
 
 
 def normalize_robust_torch(x):
-    """Exact float64 PyTorch equivalent of ``normalize_robust`` for GPU execution."""
+    """Exact float64 PyTorch equivalent of ``normalize_robust`` (with PR #2468 guard) for GPU execution."""
     import torch
 
     v = x.reshape(-1).double()
     std_pre = v.std(unbiased=False)
     q = torch.quantile(v, torch.tensor([0.01, 0.99], dtype=torch.float64, device=v.device))
     lo, hi = q[0], q[1]
+    span = (hi - lo).abs()
     v = v.clamp(lo, hi)
     med = torch.quantile(v, 0.5)
     scaled = 1.4826 * torch.quantile((v - med).abs(), 0.5)
-    if not torch.isfinite(scaled) or scaled < 1e-6:
-        candidates = [c for c in (std_pre.abs(), (hi - lo).abs() / 2.0) if torch.isfinite(c) and c >= 1e-6]
+    use_mad = (
+        torch.isfinite(scaled)
+        and (scaled >= 1e-6)
+        and ((scaled >= 0.05 * span) or not (torch.isfinite(std_pre) and (std_pre.abs() > scaled)))
+    )
+    if not bool(use_mad):
+        candidates = [c for c in (std_pre.abs(), span / 2.0) if torch.isfinite(c) and c >= 1e-6]
         scaled = candidates[0] if candidates else torch.tensor(1.0, dtype=torch.float64, device=v.device)
     out = ((v - med) / scaled).float().reshape(x.shape)
     return torch.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+# ------------------------------------------------------------------------------------------
+# Upright scroll-axis UV rotation before flat inference (ScrollPrize/villa PR #2664)
+# ------------------------------------------------------------------------------------------
+
+
+def _eval_upright_angles(
+    z: np.ndarray,
+    valid: np.ndarray,
+    angles: np.ndarray,
+    *,
+    min_valid_grad: int = 50,
+) -> list[tuple[float, float, float, float]]:
+    zf = np.where(valid, z, 0.0).astype(np.float64, copy=False)
+    vf = valid.astype(np.float64, copy=False)
+    scored: list[tuple[float, float, float, float]] = []
+    for raw_a in angles:
+        angle = float(((float(raw_a) + 180.0) % 360.0) - 180.0)
+        zr = ndimage.rotate(zf, angle, reshape=True, order=1, mode="constant", cval=0.0)
+        vr = ndimage.rotate(vf, angle, reshape=True, order=1, mode="constant", cval=0.0) > 0.99
+        gy, gx = np.gradient(np.where(vr, zr, np.nan))
+        ok = np.isfinite(gy) & np.isfinite(gx)
+        if int(ok.sum()) < int(min_valid_grad):
+            continue
+        down = float(np.median(gy[ok]))
+        side = float(np.median(np.abs(gx[ok])))
+        scored.append((down - 2.0 * side, angle, down, side))
+    return scored
+
+
+def estimate_upright_angle(
+    mesh: tifxyz.Tifxyz,
+    *,
+    step_deg: float = 1.0,
+    min_valid_grad: int = 50,
+) -> dict[str, Any]:
+    """Estimate in-plane angle (deg, for ``scipy.ndimage.rotate``) making ``+z`` run down rows (PR #2664).
+
+    Uses the exact PR #2664 objective ``median(dz/drow) - 2 * median(|dz/dcol|)`` over rotated
+    ``z.tif`` so sign conventions and mirrored grids are handled by construction.
+    """
+    step = float(step_deg)
+    if step <= 0.0 or step > 90.0:
+        raise ValueError(f"step_deg must be in (0, 90], got {step_deg!r}")
+    z = np.asarray(mesh.xyz[2], dtype=np.float64)
+    valid = villa_node_valid(mesh)
+    if int(valid.sum()) < max(16, int(min_valid_grad)):
+        raise ValueError("too few valid grid points to estimate the surface orientation")
+
+    max_side = max(z.shape)
+    if max_side <= 128 or step >= 5.0:
+        scored = _eval_upright_angles(z, valid, np.arange(-180.0, 180.0, step), min_valid_grad=min_valid_grad)
+    else:
+        ds = max(1, max_side // 96)
+        coarse_step = max(step, 3.0)
+        coarse = _eval_upright_angles(
+            z[::ds, ::ds],
+            valid[::ds, ::ds],
+            np.arange(-180.0, 180.0, coarse_step),
+            min_valid_grad=max(16, min_valid_grad // (ds * ds)),
+        )
+        if not coarse:
+            coarse = _eval_upright_angles(z, valid, np.arange(-180.0, 180.0, 5.0), min_valid_grad=min_valid_grad)
+        coarse.sort(key=lambda item: item[0], reverse=True)
+        centers: list[float] = []
+        for _, ang, _, _ in coarse:
+            if all(abs(((ang - c + 180.0) % 360.0) - 180.0) >= 20.0 for c in centers):
+                centers.append(ang)
+            if len(centers) >= 2:
+                break
+        fine_set: set[float] = set()
+        span_deg = max(8.0, 2.5 * coarse_step)
+        n_half = math.ceil(span_deg / step)
+        for c in centers:
+            base = round(c / step) * step
+            for k in range(-n_half, n_half + 1):
+                a = ((base + k * step + 180.0) % 360.0) - 180.0
+                fine_set.add(round(a, 6))
+        scored = _eval_upright_angles(
+            z, valid, np.array(sorted(fine_set), dtype=np.float64), min_valid_grad=min_valid_grad
+        )
+
+    if not scored:
+        raise ValueError("too few valid grid points to estimate the surface orientation")
+    _, best_angle, down, side = max(scored, key=lambda item: (item[0], -abs(item[1])))
+    if abs(best_angle) < 1e-6 or abs(abs(best_angle) - 180.0) < 1e-6:
+        best_angle = 180.0 if abs(abs(best_angle) - 180.0) < 1e-6 else 0.0
+    rem90 = abs(best_angle) % 90.0
+    off_90 = min(rem90, 90.0 - rem90)
+    return {
+        "angle_deg": round(float(best_angle), 4),
+        "dz_per_row": round(float(down), 4),
+        "abs_dz_per_col": round(float(side), 4),
+        "off_90_deg": round(float(off_90), 2),
+        "is_identity": abs(float(best_angle)) < 1e-6,
+    }
+
+
+def rotate_stack_upright(
+    stack: np.ndarray,
+    angle_deg: float,
+    *,
+    masks: dict[str, np.ndarray] | None = None,
+    order: int = 1,
+) -> dict[str, Any]:
+    """Rotate a layers-first ``[Z, H, W]`` render (and optional masks) upright by ``angle_deg`` (PR #2664).
+
+    Depth layer order is untouched so ``forward`` / ``reverse`` polarity keeps its exact meaning.
+    Zero-padded canvas corners are masked out via the ``> 0.99`` rotated-support threshold.
+    """
+    if stack.ndim != 3:
+        raise ValueError(f"stack must be 3D [Z, H, W], got {stack.shape}")
+    depth, height, width = stack.shape
+    ang = float(angle_deg)
+    rot_masks: dict[str, np.ndarray] = {}
+    if abs(ang) < 1e-6:
+        if masks:
+            for k, m in masks.items():
+                rot_masks[k] = np.asarray(m, dtype=bool).copy()
+        return {
+            "stack": stack,
+            "masks": rot_masks,
+            "meta": {
+                "angle_deg": 0.0,
+                "orig_shape": [int(height), int(width)],
+                "rot_shape": [int(height), int(width)],
+                "is_identity": True,
+            },
+        }
+    first = ndimage.rotate(stack[0], ang, reshape=True, order=int(order), mode="constant", cval=0)
+    rh, rw = int(first.shape[0]), int(first.shape[1])
+    out = np.empty((depth, rh, rw), dtype=stack.dtype)
+    out[0] = first
+    for k in range(1, depth):
+        out[k] = ndimage.rotate(stack[k], ang, reshape=True, order=int(order), mode="constant", cval=0)
+    if masks:
+        for mk, mv in masks.items():
+            m_arr = np.asarray(mv, dtype=np.float32)
+            m_rot = ndimage.rotate(m_arr, ang, reshape=True, order=1, mode="constant", cval=0.0)
+            rot_masks[mk] = m_rot > 0.99
+    return {
+        "stack": out,
+        "masks": rot_masks,
+        "meta": {
+            "angle_deg": round(ang, 4),
+            "orig_shape": [int(height), int(width)],
+            "rot_shape": [rh, rw],
+            "is_identity": False,
+        },
+    }
+
+
+def rotate_map_from_upright(
+    pred_rot: np.ndarray,
+    orig_shape: tuple[int, int],
+    angle_deg: float,
+    *,
+    orig_mask: np.ndarray | None = None,
+    clip_prob: bool = True,
+    pad_value: float = 0.0,
+) -> np.ndarray:
+    """Exact inverse of :func:`rotate_stack_upright` mapping upright predictions back to ``orig_shape``."""
+    arr = np.asarray(pred_rot, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"pred_rot must be 2D, got {arr.shape}")
+    rh, rw = arr.shape
+    h, w = int(orig_shape[0]), int(orig_shape[1])
+    ang = float(angle_deg)
+    if abs(ang) < 1e-6 and (rh, rw) == (h, w):
+        out = arr.copy()
+    else:
+        c = float(special.cosdg(ang))
+        s = float(special.sindg(ang))
+        inv = np.array([[c, -s], [s, c]], dtype=np.float64)
+        offset = (np.array([rh, rw], dtype=np.float64) - 1.0) / 2.0 - inv @ (
+            (np.array([h, w], dtype=np.float64) - 1.0) / 2.0
+        )
+        out = ndimage.affine_transform(
+            arr,
+            inv,
+            offset=offset,
+            output_shape=(h, w),
+            order=1,
+            mode="constant",
+            cval=float(pad_value),
+        ).astype(np.float32)
+    if clip_prob:
+        np.clip(out, 0.0, 1.0, out=out)
+    if orig_mask is not None:
+        m = np.asarray(orig_mask, dtype=bool)
+        if clip_prob:
+            out *= m
+        else:
+            out = np.where(m, out, float(pad_value)).astype(np.float32)
+    return out
 
 
 # ------------------------------------------------------------------------------------------
@@ -2948,16 +3182,27 @@ def read_stack_at_shift(
     gpu_normalize: bool = False,
     autocast_dtype: Any = None,
     tta: bool | str = False,
+    upright_angle_deg: float = 0.0,
 ) -> dict[str, Any]:
-    """Run ``flat_read`` at an integer or sub-voxel normal shift with optional TTA & scale back-projection."""
+    """Run ``flat_read`` at an integer or sub-voxel normal shift with optional upright rotation, TTA & scale back-projection."""
     model_depth = int(reader.get("depth", 17))
     sub = slice_stack_at_shift(stack, offsets, shift, model_depth=model_depth)
     eff_input_mask = mask if input_mask is None else input_mask
+    ang = float(upright_angle_deg)
+    if abs(ang) > 1e-6:
+        rot = rotate_stack_upright(sub, ang, masks={"mask": mask, "input_mask": eff_input_mask})
+        run_sub = rot["stack"]
+        run_mask = rot["masks"]["mask"]
+        run_in_mask = rot["masks"]["input_mask"]
+    else:
+        run_sub = sub
+        run_mask = mask
+        run_in_mask = eff_input_mask
     flat_kw: dict[str, Any] = {
         "batch": batch,
         "log_every": log_every,
         "label": label,
-        "input_mask": eff_input_mask,
+        "input_mask": run_in_mask,
         "device": device,
         "workers": workers,
         "gpu_normalize": gpu_normalize,
@@ -2965,7 +3210,15 @@ def read_stack_at_shift(
     }
     if tta is not False and str(tta).strip().lower() != "off":
         flat_kw["tta"] = tta
-    res = flat_read(sub, mask, reader, direction, **flat_kw)
+    res = flat_read(run_sub, run_mask, reader, direction, **flat_kw)
+    if abs(ang) > 1e-6:
+        prob_back = rotate_map_from_upright(res["probability"], mask.shape, ang, orig_mask=mask)
+        res = {
+            **res,
+            "probability": prob_back,
+            "uint8": (np.clip(prob_back, 0.0, 1.0) * 255.0).astype(np.uint8),
+            "upright_angle_deg": round(ang, 4),
+        }
     if not is_identity:
         if mask_native is None:
             raise ValueError("mask_native is required when is_identity=False")
@@ -3043,8 +3296,9 @@ def local_autofocus_read(
     workers: int = 0,
     gpu_normalize: bool = False,
     autocast_dtype: Any = None,
+    upright_angle_deg: float = 0.0,
 ) -> dict[str, Any]:
-    """Two-stage sub-voxel local depth autofocus with optional 8-way D4 TTA on the refocused surface.
+    """Two-stage sub-voxel local depth autofocus with optional upright rotation & 8-way D4 TTA.
 
     Stage 1 sweeps ``shifts`` (e.g. ``-3.0..+2.0`` in ``0.5 vx`` steps, non-TTA) and solves a
     smooth, Lipschitz-bounded, confidence-gated continuous shift field ``shift_full[H, W]``.
@@ -3066,20 +3320,31 @@ def local_autofocus_read(
     tta_transforms = resolve_tta_transforms(tta)
     opp_direction = "reverse" if direction == "forward" else "forward"
 
-    # Stage 1: fast non-TTA sweep across sub-voxel shifts in working (dst) coordinates
+    ang = float(upright_angle_deg)
+    orig_dst_shape = (int(mask.shape[0]), int(mask.shape[1]))
+    orig_dst_mask = np.asarray(mask, dtype=bool)
+    if abs(ang) > 1e-6:
+        rot_in = rotate_stack_upright(stack, ang, masks={"mask": orig_dst_mask})
+        work_stack = rot_in["stack"]
+        work_mask = rot_in["masks"]["mask"]
+    else:
+        work_stack = stack
+        work_mask = orig_dst_mask
+
+    # Stage 1: fast non-TTA sweep across sub-voxel shifts in working (upright dst) coordinates
     prob_list: list[np.ndarray] = []
     per_shift_summary: list[dict[str, Any]] = []
-    m_bool = np.asarray(mask, dtype=bool)
+    m_bool = np.asarray(work_mask, dtype=bool)
     for sh in shifts_sorted:
-        sub = slice_stack_at_shift(stack, in_off, sh, model_depth=model_depth)
+        sub = slice_stack_at_shift(work_stack, in_off, sh, model_depth=model_depth)
         out = flat_read(
             sub,
-            mask,
+            work_mask,
             reader,
             direction,
             batch=batch,
             log_every=0,
-            input_mask=mask,
+            input_mask=work_mask,
             device=device,
             workers=workers,
             gpu_normalize=gpu_normalize,
@@ -3114,18 +3379,18 @@ def local_autofocus_read(
         gaussian_sigma_blocks=gaussian_sigma_blocks,
         anchor_shift=anchor_shift,
     )
-    shift_full_dst = field_res["shift_full"]
+    shift_full_work = field_res["shift_full"]
 
-    # Stage 2: resample CT smoothly along shift_full_dst and read with optional TTA (or direct prob_blend)
+    # Stage 2: resample CT smoothly along shift_full_work and read with optional TTA (or direct prob_blend)
     refocused_stack, in_bounds = _resample_stack_along_z_offsets(
-        stack, in_off, target_offs, dz_full=shift_full_dst
+        work_stack, in_off, target_offs, dz_full=shift_full_work
     )
-    refocused_ct_dst = refocused_stack[half]
+    refocused_ct_work = refocused_stack[half]
 
     flat_kw: dict[str, Any] = {
         "batch": batch,
         "log_every": 0,
-        "input_mask": mask,
+        "input_mask": work_mask,
         "device": device,
         "workers": workers,
         "gpu_normalize": gpu_normalize,
@@ -3135,19 +3400,50 @@ def local_autofocus_read(
         flat_kw["tta"] = tta
 
     if mode == "surface_resample":
-        final_res = flat_read(refocused_stack, mask, reader, direction, **flat_kw)
-        prob_dst = final_res["probability"]
+        final_res = flat_read(refocused_stack, work_mask, reader, direction, **flat_kw)
+        prob_work = final_res["probability"]
         eff_tta_views = int(final_res.get("tta_views", len(tta_transforms)))
     else:
-        prob_dst = interpolate_prob_stack_at_shift_field(prob_stack, shifts_sorted, shift_full_dst)
-        prob_dst *= m_bool
+        prob_work = interpolate_prob_stack_at_shift_field(prob_stack, shifts_sorted, shift_full_work)
+        prob_work *= m_bool
         eff_tta_views = 1
 
-    ctrl_prob_dst: np.ndarray | None = None
+    ctrl_prob_work: np.ndarray | None = None
     if evaluate_control:
         ctrl_kw = flat_kw if mode == "surface_resample" else {k: v for k, v in flat_kw.items() if k != "tta"}
-        ctrl_res = flat_read(refocused_stack, mask, reader, opp_direction, **ctrl_kw)
-        ctrl_prob_dst = ctrl_res["probability"]
+        ctrl_res = flat_read(refocused_stack, work_mask, reader, opp_direction, **ctrl_kw)
+        ctrl_prob_work = ctrl_res["probability"]
+
+    # Inverse-rotate back onto dst mesh grid when upright rotation was applied
+    if abs(ang) > 1e-6:
+        prob_dst = rotate_map_from_upright(prob_work, orig_dst_shape, ang, orig_mask=orig_dst_mask)
+        ctrl_prob_dst = (
+            rotate_map_from_upright(ctrl_prob_work, orig_dst_shape, ang, orig_mask=orig_dst_mask)
+            if ctrl_prob_work is not None
+            else None
+        )
+        shift_full_dst = rotate_map_from_upright(
+            shift_full_work,
+            orig_dst_shape,
+            ang,
+            orig_mask=orig_dst_mask,
+            clip_prob=False,
+            pad_value=float(field_res["anchor_shift"]),
+        )
+        ct_f32_rot = rotate_map_from_upright(
+            refocused_ct_work.astype(np.float32),
+            orig_dst_shape,
+            ang,
+            orig_mask=orig_dst_mask,
+            clip_prob=False,
+            pad_value=0.0,
+        )
+        refocused_ct_dst = np.rint(np.clip(ct_f32_rot, 0.0, 255.0)).astype(np.uint8)
+    else:
+        prob_dst = prob_work
+        ctrl_prob_dst = ctrl_prob_work
+        shift_full_dst = shift_full_work
+        refocused_ct_dst = refocused_ct_work
 
     # Map back to native source grid when src_um != dst_um
     if is_identity:
@@ -3192,6 +3488,7 @@ def local_autofocus_read(
         "mode": mode,
         "direction": direction,
         "tta_views": eff_tta_views,
+        "upright_angle_deg": round(ang, 4),
         "seconds": round(time.perf_counter() - tick, 1),
     }
 
@@ -3217,6 +3514,7 @@ def sweep_window_focus(
     gpu_normalize: bool = False,
     autocast_dtype: Any = None,
     tta: bool | str = False,
+    upright_angle_deg: float = 0.0,
     keep_all_maps: bool = False,
 ) -> dict[str, Any]:
     """Sweep integer or sub-voxel normal shifts on a window crop and retain optimal-shift maps.
@@ -3259,6 +3557,7 @@ def sweep_window_focus(
                 gpu_normalize=gpu_normalize,
                 autocast_dtype=autocast_dtype,
                 tta=tta,
+                upright_angle_deg=upright_angle_deg,
             )
             prob = out["probability"]
             pair_probs[key] = prob
