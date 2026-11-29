@@ -99,6 +99,57 @@ REFUSED_SCROLLS = {
 }
 # Higher-resolution rescans of prize scrolls: nothing derived from them may be read here.
 REFUSED_VOLUMES = {"20260319130212": "PHerc1203 2.4 um rescan", "20260319102732": "PHerc0846A 2.4 um rescan"}
+# Hard Holdout Checkpoint Firewall: checkpoints trained on reserved PHerc0841 or sealed PHerc1447
+# must NEVER be loaded for training, tuning, selection, or cross-scroll Pareto evaluation.
+FORBIDDEN_CHECKPOINT_PATTERNS: dict[str, str] = {
+    "paranke/vesuvius-studio-multiscroll-cpt-20261023": "trained on reserved holdout PHerc0841",
+    "vesuvius-studio-multiscroll-cpt": "Studio CPT weights trained on reserved holdout PHerc0841",
+    "studio-softloss-20261023": "Studio soft-loss weights trained on reserved holdout PHerc0841",
+    "studio_softloss_20261023": "Studio soft-loss weights trained on reserved holdout PHerc0841",
+    "prodigle/pherc0306b-ink-ahn": "A-hn weights trained on sealed holdout PHerc1447",
+    "pherc0306b-ink-ahn": "A-hn weights trained on sealed holdout PHerc1447",
+    "youssefmonader/ink-8um-v8in-pherc1447-loo-w062": "v8-in LOO weights trained on sealed holdout PHerc1447",
+    "ink-8um-v8in-pherc1447": "v8-in LOO weights trained on sealed holdout PHerc1447",
+    "pherc1447-loo": "checkpoint trained on sealed holdout PHerc1447",
+}
+FORBIDDEN_CHECKPOINT_SHA256S: dict[str, str] = {
+    "96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90": (
+        "paranke/vesuvius-studio-multiscroll-cpt-20261023 EMA weights (trained on PHerc0841)"
+    ),
+    "12ba5a68": "paranke/vesuvius-studio-multiscroll-cpt-20261023 raw weights prefix (trained on PHerc0841)",
+}
+
+
+def validate_checkpoint_firewall(
+    checkpoint_spec: str,
+    *,
+    extra_texts: Sequence[str] = (),
+    expected_sha256: str | None = None,
+) -> None:
+    """Refuse any checkpoint name, path, URL, config text, or SHA-256 contaminated by PHerc1447 or PHerc0841."""
+    texts = [str(checkpoint_spec or ""), *(str(t) for t in extra_texts if t)]
+    for raw in texts:
+        low = raw.lower().replace("\\", "/")
+        for pat, reason in FORBIDDEN_CHECKPOINT_PATTERNS.items():
+            if pat in low:
+                raise StressError(
+                    f"REFUSED (holdout checkpoint firewall): {pat!r} detected in {raw!r} ({reason})"
+                )
+        named = scrolls_named(raw)
+        for forbidden_scroll, scroll_reason in REFUSED_SCROLLS.items():
+            fkey = scroll_key(forbidden_scroll)
+            if fkey is not None and fkey in named:
+                raise StressError(
+                    f"REFUSED (holdout checkpoint firewall): forbidden holdout scroll {forbidden_scroll} "
+                    f"referenced in checkpoint metadata/spec {raw!r} ({scroll_reason})"
+                )
+    if expected_sha256:
+        digest = str(expected_sha256).strip().lower()
+        for bad_sha, reason in FORBIDDEN_CHECKPOINT_SHA256S.items():
+            if digest == bad_sha or digest.startswith(bad_sha):
+                raise StressError(
+                    f"REFUSED (holdout checkpoint firewall): forbidden checkpoint SHA-256 {digest!r} ({reason})"
+                )
 GEOMETRIC = ("rotate", "shear", "sham_shift")
 ROUNDTRIP = {"roundtrip_rotate": "rotate", "roundtrip_shear": "shear"}
 WINDOW_ARMS = ("phase_scramble_increment", "phase_scramble_iaaft", "phase_scramble_sham", "histogram_only")
@@ -2741,6 +2792,7 @@ def evaluate_hard_negative_window(
     settings: Settings | None = None,
     surface_mask: np.ndarray | None = None,
     scroll: str = "",
+    return_maps: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a detector forward and reversed on one blind-rejected hard-negative window.
 
@@ -2814,7 +2866,7 @@ def evaluate_hard_negative_window(
     ratio50 = _ratio(f50, r50)
     ratio65 = _ratio(f65, r65)
     g2_pass = bool(f50 > 0.0 and (r50 == 0.0 or (f50 / r50) >= 2.0))
-    return {
+    out: dict[str, Any] = {
         "interior_px": n,
         "margin_px": int(margin_px),
         "evaluable": True,
@@ -2834,3 +2886,11 @@ def evaluate_hard_negative_window(
         "components_500px@0.60_rev": _components(np.asarray(rev_map, dtype=np.float32), scored, cfg),
         "gate2_style_pass": g2_pass,
     }
+    if return_maps:
+        out["_maps"] = {
+            "fwd": np.clip(np.asarray(fwd_map, dtype=np.float32), 0.0, 1.0),
+            "rev": np.clip(np.asarray(rev_map, dtype=np.float32), 0.0, 1.0),
+            "scored": scored,
+            "crop_bounds": (r0, r1, c0, c1),
+        }
+    return out

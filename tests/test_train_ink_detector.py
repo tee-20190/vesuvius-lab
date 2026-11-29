@@ -1188,3 +1188,267 @@ def test_parse_args_accepts_phase1b_reader_v3_and_gpu_pareto_commands(trainer) -
     assert pareto_args.eval_batch_size == 16
     assert pareto_args.save_pareto_panels is True
     assert len(trainer.parse_eval_checkpoint_specs(pareto_args.eval_checkpoint)) == 7
+
+
+# ------------------------------------------------------------------------------------------
+# Track A v3: Holdout Checkpoint Firewall, reader_v4, ink_8um_v8in, Brier-nnPU,
+# ScanTransfer (PR #2512), Prodigle Dynamic BG BCE, and Cross-Family Product Pareto Eval
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_spec",
+    [
+        "paranke/vesuvius-studio-multiscroll-cpt-20261023",
+        "https://huggingface.co/paranke/vesuvius-studio-multiscroll-cpt-20261023/resolve/main/model.safetensors",
+        "/content/studio-softloss-20261023-ema.safetensors",
+        "Prodigle/pherc0306b-ink-ahn",
+        "https://huggingface.co/Prodigle/pherc0306b-ink-ahn/resolve/main/seed0/model.safetensors",
+        "YoussefMoNader/ink-8um-v8in-pherc1447-loo-w062",
+        "v8in:/content/ink-8um-v8in-pherc1447-loo-w062/model.safetensors",
+        "/content/my_pherc0841_tuned.pth",
+        "/content/my_PHerc1447_tuned.pth",
+    ],
+)
+def test_holdout_checkpoint_firewall_refuses_contaminated_checkpoints_everywhere(
+    trainer, bad_spec: str
+) -> None:
+    with pytest.raises(trainer.TrainingGuardError, match="holdout checkpoint firewall"):
+        trainer.validate_checkpoint_firewall(bad_spec)
+    with pytest.raises(trainer.TrainingGuardError, match="holdout checkpoint firewall"):
+        trainer.parse_eval_checkpoint_specs([f"bad={bad_spec}"])
+    with pytest.raises(trainer.TrainingGuardError, match="holdout checkpoint firewall"):
+        trainer.load_init_checkpoint(
+            bad_spec, data_root=None, download_dir=None, allow_download=False, device="cpu", allow_v8in=True
+        )
+
+
+def test_holdout_checkpoint_firewall_checks_sha256_and_loaded_config_metadata(
+    trainer, tmp_path: Path
+) -> None:
+    torch = pytest.importorskip("torch")
+
+    # Known Studio PHerc0841-contaminated SHA-256 is refused even under an innocuous filename
+    with pytest.raises(trainer.TrainingGuardError, match="holdout checkpoint firewall"):
+        trainer.parse_eval_checkpoint_specs(
+            ["renamed=/tmp/innocent.pth::96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90"]
+        )
+
+    # Checkpoint whose internal config references PHerc1447 is refused on load
+    base = _tiny_villa_checkpoint(tmp_path)
+    payload = torch.load(base, map_location="cpu", weights_only=True)
+    payload["config"]["description"] = "fine-tuned on PHerc1447 w060"
+    tainted = tmp_path / "sneaky_weights.pth"
+    torch.save(payload, tainted)
+    with pytest.raises(trainer.TrainingGuardError, match="holdout checkpoint firewall"):
+        trainer.load_init_checkpoint(
+            str(tainted), data_root=None, download_dir=None, allow_download=False, device="cpu"
+        )
+
+    # Verify holdout-clean pinned specs for reader_v4 & ink_8um_v8in
+    assert trainer.EXTRA_CHECKPOINT_SPECS["reader_v4"]["sha256"] == (
+        "d3bf96b910916d0a9653aaaf11d6033cbc17b3db32c0130a56084917fab8fecb"
+    )
+    assert trainer.EXTRA_CHECKPOINT_SPECS["ink_8um_v8in"]["sha256"] == (
+        "3b94548d7f9ba9f99bc4b0ad8cafcec6d42585c06304e1bd11e47b5d0f88c4cd"
+    )
+    # Using ink_8um_v8in as a Local3DStem2DUNet training init is refused clearly
+    with pytest.raises(trainer.TrainingGuardError, match="ResNet3D-50 v8-in"):
+        trainer.load_init_checkpoint(
+            "ink_8um_v8in", data_root=None, download_dir=None, allow_download=False, device="cpu", allow_v8in=False
+        )
+
+
+def test_brier_nnpu_centerline_certain_blank_and_prodigle_dynamic_bg(trainer) -> None:
+    torch = pytest.importorskip("torch")
+
+    # 1. 3-px medial centerline, EDT>=16 certain-blank, and 2-6px ring negatives
+    ink = np.zeros((64, 64), dtype=bool)
+    ink[27:36, 12:52] = True  # 9-px thick horizontal bar
+    sup = np.ones((64, 64), dtype=bool)
+
+    cline = trainer.extract_centerline_mask(ink, width_px=3)
+    assert cline.any() and (cline <= ink).all() and cline.sum() < ink.sum()
+
+    cblank = trainer.build_certain_blank_mask(ink, sup, margin_px=16)
+    assert cblank.any() and not (cblank & ink).any()
+    assert not cblank[20:43, 12:52].any()  # within 16 px of ink excluded
+
+    ring = trainer.build_ring_negative_mask(ink, sup, gap_px=2, shell_px=6)
+    assert ring.any() and not (ring & ink).any() and not (ring & cblank).any()
+    assert ring[24, 30] and not ring[26, 30]  # gap=2 excludes 1-px neighbor, includes 3-px ring
+
+    # 2. No-Ascent VillaBrierNNPULoss clamps R_neg < 0 and NEVER pulls confirmed positive pixels down
+    pos_m = torch.zeros(1, 32, 32)
+    pos_m[:, 10:20, 10:20] = 1.0  # 100 positive pixels
+    sup_m = torch.ones(1, 32, 32)
+    cb_m = torch.zeros(1, 32, 32)
+    cb_m[:, 0:4, 0:32] = 1.0
+    # Unlabeled already near y_lo=0.25 while positives near 0.70 -> R_neg < 0 triggered!
+    logits = torch.full((1, 1, 32, 32), -1.1, requires_grad=True)  # sigmoid(-1.1) ~= 0.25
+    with torch.no_grad():
+        logits[:, :, 10:20, 10:20] = 0.85  # sigmoid(0.85) ~= 0.70 < y_hi=0.82
+    cfg_pu = trainer.LossConfig(loss_mode="brier_nnpu", brier_alpha=12.0, brier_w_blank=1.0 / 6.0)
+    loss_pu, aux = trainer.compute_brier_nnpu_loss(logits, pos_m, sup_m, certain_blank_mask=cb_m, cfg=cfg_pu)
+    assert aux["brier_clamped_frac"] == 1.0
+    assert aux["brier_neg_risk"] < 0.0
+    loss_pu.backward()
+    # Gradient on positive pixels must be negative so gradient descent pushes logits UP toward y_hi=0.82
+    assert float(logits.grad[:, 0, 10:20, 10:20].mean().item()) < 0.0
+
+    # 3. Prodigle dynamic hard-negative BCE w_bg = 1 + 4*p.detach() upweights high-prob FP background pixels
+    logits_dyn = torch.full((1, 1, 8, 8), -2.2, requires_grad=True)  # quiet papyrus background (p ~= 0.10)
+    with torch.no_grad():
+        logits_dyn[:, :, 0, 0] = 2.2   # high-confidence FP background (p ~= 0.90)
+        logits_dyn[:, :, 0, 1] = -2.2  # easy quiet background (p ~= 0.10)
+    y_dyn = torch.zeros(1, 8, 8)
+    y_dyn[:, 4:6, 4:6] = 1.0
+    m_dyn = torch.ones(1, 8, 8)
+    cfg_base = trainer.LossConfig(dice_weight=0.0, hard_neg_weight=0.0, rev_suppression_weight=0.0, polarity_margin_weight=0.0, l2sp_weight=0.0, dynamic_bg_weight=0.0)
+    cfg_dyn = trainer.LossConfig(dice_weight=0.0, hard_neg_weight=0.0, rev_suppression_weight=0.0, polarity_margin_weight=0.0, l2sp_weight=0.0, dynamic_bg_weight=4.0)
+    loss_b, _ = trainer.compute_composite_loss(logits_dyn, y_dyn, m_dyn, cfg=cfg_base)
+    loss_b.backward()
+    g_fp_base = float(logits_dyn.grad[0, 0, 0, 0].abs().item())
+    g_easy_base = float(logits_dyn.grad[0, 0, 0, 1].abs().item())
+    logits_dyn.grad.zero_()
+    loss_d, _ = trainer.compute_composite_loss(logits_dyn, y_dyn, m_dyn, cfg=cfg_dyn)
+    loss_d.backward()
+    g_fp_dyn = float(logits_dyn.grad[0, 0, 0, 0].abs().item())
+    g_easy_dyn = float(logits_dyn.grad[0, 0, 0, 1].abs().item())
+    assert g_fp_dyn > 2.5 * g_fp_base
+    # Relative gradient amplification between p=0.90 FP and p=0.10 easy bg matches (1+4*p_fp)/(1+4*p_easy) ~= 3.29
+    p_fp = float(torch.sigmoid(torch.tensor(2.2)).item())
+    p_easy = float(torch.sigmoid(torch.tensor(-2.2)).item())
+    expected_rel = (1.0 + 4.0 * p_fp) / (1.0 + 4.0 * p_easy)
+    assert (g_fp_dyn / g_fp_base) / (g_easy_dyn / g_easy_base) == pytest.approx(expected_rel, rel=1e-4)
+
+
+def test_scan_transfer_3d_psf_kernel_and_skip_native9_guard(trainer) -> None:
+    torch = pytest.importorskip("torch")
+
+    kernel = trainer.load_scan_transfer_kernel("builtin:pooled_to_native_pherc0814")
+    assert kernel.shape == (5, 9, 9) and kernel.dtype == np.float32
+
+    gen = torch.Generator(device="cpu").manual_seed(42)
+    op = trainer.ScanTransfer(kernel, probability=1.0, noise_amplitude=0.5, device="cpu", generator=gen)
+    x = torch.randn(2, 1, 17, 24, 24)
+    eligible = torch.tensor([False, True])  # sample 0 = native9 (MUST be untouched), sample 1 = pooled
+    out = op(x, eligible=eligible)
+    assert out.shape == x.shape and torch.isfinite(out).all()
+    assert torch.equal(out[0], x[0])  # native9 bit-identical
+    assert not torch.allclose(out[1], x[1])  # pooled transformed
+
+
+def test_v3_hybrid_nnpu_scantransfer_training_and_cross_family_product_pareto(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    pytest.importorskip("torch")
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    init_ckpt = _tiny_villa_checkpoint(tmp_path)
+    out_dir = tmp_path / "runs_v3"
+    args = trainer.parse_args(
+        [
+            "--init-checkpoint", str(init_ckpt),
+            "--out-dir", str(out_dir),
+            "--run-id", "v3_hybrid_unit",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "2",
+            "--eval-every", "0",
+            "--batch-size", "2",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--ema-decay", "0.9",
+            "--loss-mode", "hybrid_nnpu",
+            "--dynamic-bg-weight", "4.0",
+            "--ring-neg-weight", "2.0",
+            "--scan-transfer-prob", "0.5",
+            "--z-jitter-max", "2",
+            "--z-jitter-prob", "0.5",
+            "--seed", "42",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    assert receipt["model_audit"]["weight_update_proof"]["all_trainable_updated"] is True
+    assert receipt["hyperparameters"]["loss"]["loss_mode"] == "hybrid_nnpu"
+    assert receipt["hyperparameters"]["loss"]["dynamic_bg_weight"] == 4.0
+    assert receipt["hyperparameters"]["loss"]["ring_neg_weight"] == 2.0
+    assert receipt["hyperparameters"]["augmentation"]["scan_transfer_prob"] == 0.5
+    assert receipt["hyperparameters"]["augmentation"]["scan_transfer_skip_native"] is True
+    assert "paranke/vesuvius-studio-multiscroll-cpt-20261023" in (
+        receipt["dataset_manifest"]["holdout_guards"]["checkpoint_firewall_patterns"]
+    )
+    assert receipt["training_stats"]["scan_transfer_eligible_samples"] >= 0
+
+    # End-to-end --pareto-eval-only with --eval-product cross-family consensus
+    exported = Path(receipt["model_audit"]["exported_checkpoint"]["path"])
+    pareto_args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", str(tmp_path / "pareto_v3"),
+            "--run-id", "pareto_prod_unit",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--patch-size", "64",
+            "--eval-batch-size", "2",
+            "--eval-checkpoint", f"reader_v3={init_ckpt}",
+            "--eval-checkpoint", f"argus_v3_ik_clean={init_ckpt}",
+            "--eval-checkpoint", f"v3_trained={exported}",
+            "--eval-product", "v3_trained*reader_v3",
+        ]
+    )
+    report = trainer.run_pareto_eval(pareto_args)
+    assert "v3_trained*reader_v3" in report["products"]
+    prod = report["products"]["v3_trained*reader_v3"]
+    assert prod["fusion"] == "geometric_mean_sqrt_pA_pB"
+    assert prod["pherc0846b_anchor"]["scored_px"] > 0
+    assert "stroke_preservation" in prod["pherc0846b_anchor"]
+    assert prod["hard_neg_val"]["count"] == 1
+    assert "prodigle/pherc0306b-ink-ahn" in report["holdout_guards"]["checkpoint_firewall_patterns"]
+
+
+def test_parse_args_accepts_pareto_eval_b_and_v3_training_commands(trainer) -> None:
+    pb = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", "/content/pareto_eval",
+            "--run-id", "reader_v3_hardneg_v2_pareto_b",
+            "--device", "cuda",
+            "--eval-batch-size", "16",
+            "--save-pareto-panels",
+            "--pherc0846b-mesh-tar", "/content/pherc0846b_eval_anchor.tar.gz",
+            "--hard-neg-meshes-tar", "/content/wave146_hardneg_meshes.tar.gz",
+            "--eval-checkpoint", "reader_v3=reader_v3",
+            "--eval-checkpoint", "argus_v3_ik_clean=argus_v3_ik_clean",
+            "--eval-checkpoint", "reader_v4=reader_v4",
+            "--eval-checkpoint", "ink_8um_v8in=ink_8um_v8in",
+            "--eval-checkpoint", "argus_v2_step800=/content/checkpoint_step800.pth::5ac94eaf94955df8e39e7158946565f711eb5bd523bdc21cbbabca8d9bd088e3",
+            "--eval-product", "argus_v2_step800*ink_8um_v8in",
+            "--eval-product", "reader_v4*ink_8um_v8in",
+            "--allow-download",
+        ]
+    )
+    specs = trainer.parse_eval_checkpoint_specs(pb.eval_checkpoint)
+    pairs = trainer.parse_eval_product_specs(pb.eval_product, {s["name"] for s in specs})
+    assert len(specs) == 5
+    assert pairs == [("argus_v2_step800", "ink_8um_v8in"), ("reader_v4", "ink_8um_v8in")]
+
+    v3 = trainer.parse_args(
+        [
+            "--init-checkpoint", "reader_v4",
+            "--out-dir", "/content/detector_runs",
+            "--run-id", "reader_v4_brier_hardneg_v3",
+            "--loss-mode", "hybrid_nnpu",
+            "--brier-alpha", "7.0",
+            "--dynamic-bg-weight", "4.0",
+            "--ring-neg-weight", "2.0",
+            "--scan-transfer-prob", "0.5",
+            "--z-jitter-max", "2",
+            "--z-jitter-prob", "0.5",
+        ]
+    )
+    assert v3.init_checkpoint == "reader_v4"
+    assert v3.loss_mode == "hybrid_nnpu"
+    assert v3.dynamic_bg_weight == 4.0 and v3.ring_neg_weight == 2.0 and v3.scan_transfer_prob == 0.5

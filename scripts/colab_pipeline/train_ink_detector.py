@@ -52,6 +52,7 @@ import numpy as np
 from scipy import ndimage
 
 from vesuvius_lab import ct_sampling as cs
+from vesuvius_lab import diverse_models as dm
 from vesuvius_lab import flat_inference as fi
 from vesuvius_lab import metrics, prizes, storage, tifxyz
 from vesuvius_lab import stress_bench as sb
@@ -63,6 +64,42 @@ S3_ANON = {"anon": True, "client_kwargs": {"region_name": "us-east-1"}}
 PHERC0846B_VOLUME_URI = (
     "s3://vesuvius-challenge-open-data/PHerc0846B/volumes/20250804142305-9.362um-1.2m-113keV-masked.zarr/0"
 )
+
+# Holdout-clean external checkpoint specs (automatically defer to villa_reader.CHECKPOINT_SPECS when present)
+READER_V4_SHA256 = "d3bf96b910916d0a9653aaaf11d6033cbc17b3db32c0130a56084917fab8fecb"
+READER_V4_URL = (
+    "https://huggingface.co/domenicor046/reader-v4/resolve/"
+    "56c942feb458384fc0c7848934f67f3c6d393aaf/reader-v4.pth"
+)
+READER_V4_RELPATH = Path(
+    "checkpoints/domenicor046--reader-v4/56c942feb458384fc0c7848934f67f3c6d393aaf/reader-v4.pth"
+)
+
+V8IN_SHA256 = "3b94548d7f9ba9f99bc4b0ad8cafcec6d42585c06304e1bd11e47b5d0f88c4cd"
+V8IN_URL = (
+    "https://huggingface.co/YoussefMoNader/ink-8um-v8in/resolve/"
+    "d89166b41a3f5fad7749b3d7c0fdd1bd3695d844/model.safetensors"
+)
+V8IN_RELPATH = Path(
+    "checkpoints/YoussefMoNader--ink-8um-v8in/d89166b41a3f5fad7749b3d7c0fdd1bd3695d844/model.safetensors"
+)
+
+EXTRA_CHECKPOINT_SPECS: dict[str, dict[str, Any]] = {
+    "reader_v4": {
+        "family": "unet",
+        "sha256": READER_V4_SHA256,
+        "url": READER_V4_URL,
+        "relpath": READER_V4_RELPATH,
+        "filename": "reader-v4.pth",
+    },
+    "ink_8um_v8in": {
+        "family": "v8in",
+        "sha256": V8IN_SHA256,
+        "url": V8IN_URL,
+        "relpath": V8IN_RELPATH,
+        "filename": "ink-8um-v8in-model.safetensors",
+    },
+}
 
 # ------------------------------------------------------------------------------------------
 # Non-negotiable holdout, rescan, and eligibility guards
@@ -126,6 +163,23 @@ def _matches_patch_pattern(texts: Sequence[str], pattern: str) -> bool:
 
 class TrainingGuardError(ValueError):
     """Raised when a dataset, scroll, volume, or training configuration violates project guards."""
+
+
+def validate_checkpoint_firewall(
+    checkpoint_spec: str,
+    *,
+    extra_texts: Sequence[str] = (),
+    expected_sha256: str | None = None,
+) -> None:
+    """Hard Holdout Checkpoint Firewall — refuses PHerc0841 / PHerc1447-trained checkpoints everywhere."""
+    try:
+        sb.validate_checkpoint_firewall(
+            checkpoint_spec,
+            extra_texts=extra_texts,
+            expected_sha256=expected_sha256,
+        )
+    except sb.StressError as exc:
+        raise TrainingGuardError(str(exc)) from exc
 
 
 def _canonical_sha256(obj: Any) -> str:
@@ -961,6 +1015,227 @@ class AugConfig:
     bias_range: tuple[float, float] = (-6.0, 6.0)
     noise_std_max: float = 3.0
     photometric_prob: float = 0.5
+    scan_transfer_prob: float = 0.0
+    scan_transfer_kernel: str = "builtin:pooled_to_native_pherc0814"
+    scan_transfer_noise_amp: float = 0.5
+    scan_transfer_sigma_xy: float = 4.0
+    scan_transfer_sigma_z: float = 1.5
+    scan_transfer_skip_native: bool = True
+
+
+# Exact 5x9x9 least-squares 3D PSF kernel (ScrollPrize/villa PR #2512: PHerc0814 pooled 2.4um -> native 9.362um)
+POOLED_TO_NATIVE_PHERC0814_KERNEL_5X9X9: tuple[tuple[tuple[float, ...], ...], ...] = (
+    (
+        (0.022304, -0.041544, 0.015526, -0.017404, 0.016963, -0.024973, -0.010299, 0.036926, -0.036084),
+        (-0.037390, 0.050696, -0.013878, 0.021779, -0.028384, 0.040975, -0.006657, -0.044822, 0.050266),
+        (-0.003713, -0.009052, 0.012185, -0.025355, 0.002018, -0.052736, 0.039705, 0.019242, -0.046197),
+        (0.011232, -0.006958, -0.034656, 0.027481, 0.008969, 0.044907, -0.055606, 0.000143, 0.030277),
+        (0.006136, 0.015732, 0.008764, -0.028408, -0.013252, 0.015631, 0.021223, -0.011140, -0.015899),
+        (-0.012017, -0.027245, 0.011201, 0.025647, 0.025329, -0.032911, 0.015346, -0.026464, 0.016364),
+        (0.028049, 0.007784, -0.002345, -0.040138, -0.000960, 0.009654, -0.024607, 0.025269, -0.011235),
+        (-0.033783, 0.002959, -0.005949, 0.021572, -0.006040, 0.006388, 0.006752, -0.010316, 0.006578),
+        (-0.004040, 0.017031, -0.026747, 0.025821, -0.031151, 0.011907, -0.002024, -0.003876, -0.009812),
+    ),
+    (
+        (-0.017321, 0.029023, -0.006403, 0.038614, -0.069809, 0.057336, -0.012498, -0.024113, 0.019137),
+        (0.024265, -0.024703, -0.000001, -0.060008, 0.091130, -0.071029, 0.030519, 0.007697, -0.020703),
+        (-0.006313, 0.006890, 0.007396, 0.045144, -0.061448, 0.059290, -0.036487, 0.012313, 0.013522),
+        (-0.026124, 0.032345, -0.035478, 0.020808, 0.061158, -0.035630, 0.028884, 0.005212, -0.020303),
+        (0.033598, -0.055548, 0.088472, -0.018966, 0.080684, -0.005772, 0.017606, -0.011535, 0.026046),
+        (-0.037370, 0.051741, -0.034697, 0.075897, -0.038871, 0.092109, -0.042361, 0.006092, -0.016178),
+        (0.031305, -0.034218, 0.041082, -0.049548, 0.044396, -0.023204, -0.000744, 0.024392, -0.016564),
+        (0.006195, -0.008322, -0.020527, 0.005306, -0.040180, 0.026083, 0.009480, -0.027736, 0.025617),
+        (-0.001111, -0.013064, 0.046610, -0.053002, 0.068914, -0.045718, -0.003722, 0.016301, -0.011706),
+    ),
+    (
+        (0.027509, -0.016220, -0.014300, 0.009199, 0.028364, -0.013444, 0.022975, -0.011571, 0.008479),
+        (-0.042056, 0.033514, -0.013413, 0.024874, -0.029092, 0.009299, -0.027875, 0.013620, -0.012437),
+        (0.047590, -0.071494, 0.032837, -0.029550, 0.018538, 0.002769, 0.018695, -0.013422, 0.010532),
+        (-0.030195, 0.035787, 0.012968, 0.055665, -0.038096, 0.092877, -0.066200, 0.012108, 0.006411),
+        (-0.006683, 0.026899, -0.005226, 0.038552, 0.147575, -0.030543, 0.050444, 0.020736, -0.021475),
+        (0.025867, -0.037214, 0.033942, 0.033977, 0.039806, 0.059755, 0.002282, -0.004054, 0.005676),
+        (-0.018248, 0.008896, -0.012585, 0.026280, -0.026804, 0.033544, -0.010462, -0.016487, 0.011460),
+        (0.005609, -0.010251, 0.008632, -0.001244, 0.009513, -0.031550, -0.000832, 0.041095, -0.036962),
+        (-0.000841, 0.008393, -0.027074, 0.029185, -0.050568, 0.050069, -0.031222, -0.001955, 0.003301),
+    ),
+    (
+        (-0.003387, -0.012929, 0.021333, -0.021335, 0.020940, -0.016227, 0.008356, -0.006416, 0.005956),
+        (0.003691, 0.002030, 0.010059, -0.032516, 0.034671, -0.011227, -0.006107, 0.004268, 0.002064),
+        (-0.026683, 0.070023, -0.043432, 0.042754, -0.059433, 0.055489, -0.010416, -0.014915, -0.001593),
+        (0.066793, -0.114158, 0.024531, 0.045359, 0.044475, -0.065827, 0.051879, -0.000498, 0.001868),
+        (-0.054642, 0.078651, 0.031247, 0.013649, 0.058150, 0.074951, -0.015486, -0.012927, 0.013573),
+        (0.020506, -0.057455, -0.004027, 0.045659, 0.061074, -0.009998, 0.065004, -0.017952, -0.003659),
+        (0.010591, 0.006992, 0.041397, -0.040726, 0.022224, 0.012190, -0.011679, -0.005498, 0.003151),
+        (-0.038515, 0.021409, -0.024305, -0.012643, 0.043615, -0.010708, -0.031934, 0.032211, -0.011223),
+        (0.011092, 0.018697, -0.027380, 0.037741, -0.058958, 0.025344, 0.012576, -0.009725, 0.002781),
+    ),
+    (
+        (-0.013127, 0.005402, -0.009433, 0.009890, 0.003104, -0.000495, -0.011225, 0.008499, -0.015558),
+        (0.000466, 0.007327, 0.003527, 0.018523, -0.016845, 0.019342, -0.040312, 0.045090, -0.010945),
+        (0.016129, -0.040956, 0.007546, -0.024182, 0.005522, -0.025644, 0.051994, -0.051493, 0.017572),
+        (-0.043165, 0.062271, -0.012138, -0.004832, 0.016400, 0.017033, -0.042057, 0.012931, -0.015870),
+        (0.033273, -0.035752, 0.002376, 0.015570, 0.031871, 0.012222, 0.018494, 0.015662, -0.012157),
+        (-0.035051, 0.043556, -0.037601, 0.049341, -0.005107, 0.078229, -0.036658, 0.019338, 0.007209),
+        (0.000005, -0.002443, -0.022159, -0.006883, -0.003952, 0.011654, 0.009370, -0.002702, -0.031030),
+        (0.026479, -0.019197, 0.021216, 0.009540, -0.034586, 0.033758, -0.007123, -0.018532, 0.032194),
+        (-0.021356, 0.003426, 0.001634, -0.032860, 0.053319, -0.049783, 0.004753, 0.036619, -0.040616),
+    ),
+)
+BUILTIN_SCAN_TRANSFER_KERNELS: dict[str, tuple[tuple[tuple[float, ...], ...], ...]] = {
+    "pooled_to_native_pherc0814": POOLED_TO_NATIVE_PHERC0814_KERNEL_5X9X9,
+}
+
+
+def load_scan_transfer_kernel(spec: str) -> np.ndarray:
+    """Load a 3D odd-shaped ScanTransfer PSF kernel from ``builtin:<name>``, ``.json``, or ``.npz``."""
+    raw = str(spec or "").strip()
+    if raw.startswith("builtin:"):
+        name = raw[len("builtin:") :].strip()
+        if name not in BUILTIN_SCAN_TRANSFER_KERNELS:
+            raise TrainingGuardError(
+                f"unknown builtin ScanTransfer kernel {name!r}; available: {sorted(BUILTIN_SCAN_TRANSFER_KERNELS)}"
+            )
+        kernel = np.asarray(BUILTIN_SCAN_TRANSFER_KERNELS[name], dtype=np.float32)
+    else:
+        path = Path(raw)
+        if not path.is_file():
+            raise FileNotFoundError(f"ScanTransfer kernel not found: {path}")
+        if path.suffix.lower() == ".npz":
+            kernel = np.asarray(np.load(path)["kernel"], dtype=np.float32)
+        else:
+            kernel = np.asarray(json.loads(path.read_text(encoding="utf-8"))["kernel"], dtype=np.float32)
+    if kernel.ndim != 3 or any(size % 2 == 0 for size in kernel.shape):
+        raise TrainingGuardError(f"ScanTransfer kernel must be 3D with odd sizes, got {kernel.shape}")
+    return kernel
+
+
+class ScanTransfer:
+    """PR #2512 pooled-to-native 3D PSF + smooth 3D random-field batch augmentation (skipping native9)."""
+
+    def __init__(
+        self,
+        kernel: np.ndarray,
+        *,
+        probability: float = 0.5,
+        noise_amplitude: float = 0.5,
+        noise_sigma_xy: float = 4.0,
+        noise_sigma_z: float = 1.5,
+        device: Any = None,
+        generator: Any = None,
+    ) -> None:
+        import torch
+
+        prob = float(probability)
+        if not math.isfinite(prob) or not (0.0 <= prob <= 1.0):
+            raise TrainingGuardError(f"ScanTransfer probability must lie in [0, 1], got {probability!r}")
+        k = torch.as_tensor(np.asarray(kernel, dtype=np.float32), device=device)
+        if k.ndim != 3 or any(int(s) % 2 == 0 for s in k.shape):
+            raise TrainingGuardError(f"ScanTransfer kernel must be 3D with odd sizes, got {tuple(k.shape)}")
+        self.kernel = k[None, None]
+        kz, ky, kx = (int(s) for s in k.shape)
+        self.pad = (kx // 2, kx // 2, ky // 2, ky // 2, kz // 2, kz // 2)
+        self.p = prob
+        self.amp = float(noise_amplitude)
+        self.gxy = self._gauss1d(float(noise_sigma_xy), device)
+        self.gz = self._gauss1d(float(noise_sigma_z), device)
+        self.generator = generator
+
+    @staticmethod
+    def _gauss1d(sigma: float, device: Any):
+        import torch
+
+        sig = max(float(sigma), 1e-3)
+        radius = max(1, math.ceil(3.0 * sig))
+        x = torch.arange(-radius, radius + 1, device=device, dtype=torch.float32)
+        k = torch.exp(-0.5 * (x / sig) ** 2)
+        return k / k.sum()
+
+    def _smooth_noise(self, shape: tuple[int, ...], device: Any):
+        import torch
+        import torch.nn.functional as F
+
+        noise = torch.randn(shape, device=device, generator=self.generator)
+        for dim, g in ((2, self.gz), (3, self.gxy), (4, self.gxy)):
+            k = g.view([1, 1] + [len(g) if d == dim else 1 for d in (2, 3, 4)])
+            pad = [0, 0, 0, 0, 0, 0]
+            pad[(4 - dim) * 2] = pad[(4 - dim) * 2 + 1] = len(g) // 2
+            noise = F.conv3d(F.pad(noise, pad, mode="replicate"), k)
+        return noise / (noise.flatten(1).std(1).view(-1, 1, 1, 1, 1) + 1e-6)
+
+    def __call__(self, image, eligible=None):
+        """Apply ScanTransfer to eligible (non-native9) samples in ``(B, 1, Z, Y, X)``."""
+        import torch
+        import torch.nn.functional as F
+
+        if self.p <= 0.0:
+            return image
+        if image.ndim != 5 or image.shape[1] != 1:
+            raise ValueError(f"ScanTransfer expects (B, 1, Z, Y, X), got {tuple(image.shape)}")
+        with torch.no_grad():
+            selected = torch.rand(image.shape[0], device=image.device, generator=self.generator) < self.p
+            if eligible is not None:
+                selected = selected & eligible.to(device=image.device, dtype=torch.bool).view(-1)
+            if not bool(selected.any()):
+                return image
+            x = image[selected].float()
+            mean = x.flatten(1).mean(1).view(-1, 1, 1, 1, 1)
+            std = x.flatten(1).std(1).view(-1, 1, 1, 1, 1) + 1e-6
+            y = F.conv3d(F.pad(x, self.pad, mode="replicate"), self.kernel.to(device=x.device))
+            y = (y - y.flatten(1).mean(1).view(-1, 1, 1, 1, 1)) / (y.flatten(1).std(1).view(-1, 1, 1, 1, 1) + 1e-6)
+            y = y * std + mean
+            if self.amp > 0.0:
+                y = y + self.amp * std * self._smooth_noise(tuple(y.shape), y.device)
+            out = image.clone()
+            out[selected] = y.to(image.dtype)
+            return out
+
+
+def extract_centerline_mask(ink_mask: np.ndarray, *, width_px: int = 3) -> np.ndarray:
+    """Extract a ``width_px``-wide medial centreline strictly inside ``ink_mask`` (pure SciPy/NumPy)."""
+    ink = np.asarray(ink_mask, dtype=bool)
+    if not ink.any():
+        return np.zeros_like(ink, dtype=bool)
+    dist = ndimage.distance_transform_edt(ink)
+    local_max = dist >= (ndimage.maximum_filter(dist, size=3) - 1e-6)
+    ridge = ink & (local_max | (dist <= 1.5))
+    radius = max(0, (int(width_px) - 1) // 2)
+    if radius > 0:
+        ridge = ndimage.binary_dilation(ridge, structure=np.ones((3, 3), dtype=bool), iterations=radius) & ink
+    return ridge
+
+
+def build_certain_blank_mask(
+    ink_labels: np.ndarray,
+    supervision_mask: np.ndarray,
+    *,
+    margin_px: int = 16,
+) -> np.ndarray:
+    """Return verified blank papyrus pixels ``sup & (~ink) & (EDT(~ink) >= margin_px)`` (ScribblePU)."""
+    ink2d = np.asarray(ink_labels, dtype=bool)
+    sup2d = np.asarray(supervision_mask, dtype=bool)
+    if ink2d.shape != sup2d.shape:
+        raise ValueError(f"Shape mismatch: ink {ink2d.shape} vs supervision {sup2d.shape}")
+    if ink2d.any():
+        far = ndimage.distance_transform_edt(~ink2d) >= float(margin_px)
+    else:
+        far = np.ones_like(ink2d, dtype=bool)
+    return sup2d & (~ink2d) & far
+
+
+def build_ring_negative_mask(
+    ink_labels: np.ndarray,
+    supervision_mask: np.ndarray,
+    *,
+    gap_px: int = 2,
+    shell_px: int = 6,
+) -> np.ndarray:
+    """Return a 2D ring shell of supervised non-ink pixels at ``gap_px <= EDT(~ink) <= shell_px``."""
+    ink2d = np.asarray(ink_labels, dtype=bool)
+    sup2d = np.asarray(supervision_mask, dtype=bool)
+    if not ink2d.any():
+        return np.zeros_like(ink2d, dtype=bool)
+    dist = ndimage.distance_transform_edt(~ink2d)
+    return sup2d & (~ink2d) & (dist >= float(gap_px)) & (dist <= float(shell_px))
 
 
 def resolve_z_jitter_config(
@@ -1179,6 +1454,7 @@ class LabeledVolume:
     valid: np.ndarray  # bool [H, W]
     ink_coords: np.ndarray  # int32 [N, 2] subsampled centers
     blank_coords: np.ndarray  # int32 [M, 2] subsampled centers
+    scan_type: str = "native9"  # "native9" (native 8.6-9.4 um) or "pooled" (pooled 2.4->9.6 um)
 
 
 @dataclass
@@ -1302,6 +1578,7 @@ def _load_or_cache_labeled_segment(
 
     valid = np.asarray(stack.max(axis=0) > 0, dtype=bool)
     pixel_um = float(spec.get("pixel_size_um", 9.362))
+    scan_type = str(spec.get("scan_type") or ("pooled" if "pooled" in sv_uri.lower() or "zmean" in sv_uri.lower() else "native9"))
 
     def _pack(sub_sup: np.ndarray, tag: str) -> LabeledVolume | None:
         sub_sup = sub_sup & valid
@@ -1318,6 +1595,7 @@ def _load_or_cache_labeled_segment(
             valid=valid,
             ink_coords=_subsample_coords(sub_ink),
             blank_coords=_subsample_coords(sub_sup & ~sub_ink),
+            scan_type=scan_type,
         )
 
     if split == "spatial_validation_mask":
@@ -1547,7 +1825,7 @@ def build_synthetic_smoke_data(
     yy, xx = np.indices((height, width))
     layers = np.arange(depth, dtype=np.float32)[:, None, None]
 
-    def _make_labeled(seg_id: str, scroll: str, pixel_um: float, ink_shift: int) -> LabeledVolume:
+    def _make_labeled(seg_id: str, scroll: str, pixel_um: float, ink_shift: int, scan_type: str = "native9") -> LabeledVolume:
         fibre = ndimage.gaussian_filter(rng.normal(size=(height, width)), (1.5, 5.0))
         ink = np.zeros((height, width), dtype=bool)
         for frac_r in (0.30, 0.50, 0.70):
@@ -1574,6 +1852,7 @@ def build_synthetic_smoke_data(
             valid=valid,
             ink_coords=_subsample_coords(ink & sup, step=2),
             blank_coords=_subsample_coords(sup & ~ink, step=2),
+            scan_type=scan_type,
         )
 
     def _make_hardneg(sid: str, scroll: str, mesh: str, split: str) -> HardNegWindow:
@@ -1599,8 +1878,11 @@ def build_synthetic_smoke_data(
             sample_coords=_subsample_coords(valid, step=4),
         )
 
-    tr_lbl = [_make_labeled("PHerc0139-synth-train", "PHerc0139", 9.362, 0), _make_labeled("PHerc0009B-synth-train", "PHerc0009B", 8.64, 4)]
-    va_lbl = [_make_labeled("PHerc0814-synth-val", "PHerc0814", 9.362, -4)]
+    tr_lbl = [
+        _make_labeled("PHerc0139-synth-train", "PHerc0139", 9.362, 0, scan_type="native9"),
+        _make_labeled("PHerc0009B-synth-train", "PHerc0009B", 8.64, 4, scan_type="pooled"),
+    ]
+    va_lbl = [_make_labeled("PHerc0814-synth-val", "PHerc0814", 9.362, -4, scan_type="native9")]
     tr_hn = [_make_hardneg("synth_1203_tr", "PHerc1203", "synth_mesh_1", "train")]
     va_hn = [_make_hardneg("synth_0813_va", "PHerc0813", "synth_mesh_2", "val")]
     return tr_lbl, va_lbl, tr_hn, va_hn
@@ -1729,6 +2011,10 @@ def sample_labeled_batch(
     ink_center_prob: float = 0.70,
     scroll_weights: dict[str, float] | None = None,
     scroll_draw_counts: dict[str, int] | None = None,
+    compute_pu_masks: bool = False,
+    brier_centerline_px: int = 3,
+    brier_blank_margin_px: int = 16,
+    compute_ring_masks: bool = False,
 ) -> dict[str, np.ndarray]:
     """Sample a scroll-weighted (default scroll-balanced) batch of augmented labeled training tiles."""
     by_scroll: dict[str, list[LabeledVolume]] = {}
@@ -1740,7 +2026,8 @@ def sample_labeled_batch(
     probs = probs / probs.sum()
     oversize = math.ceil(aug_cfg.patch_size * 1.40)
 
-    xs, inks, sups, valids = [], [], [], []
+    xs, inks, sups, valids, is_native_flags = [], [], [], [], []
+    centerlines, certain_blanks, ring_negs = [], [], []
     for _ in range(int(batch_size)):
         scroll = scroll_names[int(rng.choice(len(scroll_names), p=probs))]
         if scroll_draw_counts is not None:
@@ -1764,12 +2051,29 @@ def sample_labeled_batch(
         inks.append(ink_p)
         sups.append(sup_p)
         valids.append(val_p)
-    return {
+        is_native_flags.append(str(vol.scan_type).lower() == "native9")
+        if compute_pu_masks:
+            ink_b = ink_p > 0.5
+            sup_b = sup_p > 0.5
+            centerlines.append(extract_centerline_mask(ink_b, width_px=brier_centerline_px).astype(np.float32))
+            certain_blanks.append(
+                build_certain_blank_mask(ink_b, sup_b, margin_px=brier_blank_margin_px).astype(np.float32)
+            )
+        if compute_ring_masks:
+            ring_negs.append(build_ring_negative_mask(ink_p > 0.5, sup_p > 0.5).astype(np.float32))
+    out: dict[str, np.ndarray] = {
         "image": np.stack(xs, axis=0),
         "ink": np.stack(inks, axis=0),
         "supervision": np.stack(sups, axis=0),
         "valid": np.stack(valids, axis=0),
+        "is_native": np.asarray(is_native_flags, dtype=bool),
     }
+    if compute_pu_masks:
+        out["centerline"] = np.stack(centerlines, axis=0)
+        out["certain_blank"] = np.stack(certain_blanks, axis=0)
+    if compute_ring_masks:
+        out["ring_neg"] = np.stack(ring_negs, axis=0)
+    return out
 
 
 def sample_hardneg_batch(
@@ -1821,8 +2125,24 @@ def sample_hardneg_batch(
 
 @dataclass(frozen=True)
 class LossConfig:
+    loss_mode: str = "bce_dice"  # "bce_dice" | "brier_nnpu" | "hybrid_nnpu"
     bce_label_smoothing: float = 0.25
     dice_weight: float = 0.5
+    dynamic_bg_weight: float = 0.0  # Prodigle w_bg = 1 + dynamic_bg_weight * p.detach() (e.g. 4.0)
+    ring_neg_weight: float = 0.0  # HercUeNet extra weight on 2-6 px ring shell outside strokes
+    brier_alpha: float = 7.0
+    brier_rho: float = 0.96
+    brier_y_lo: float = 0.25
+    brier_y_hi: float = 0.82
+    brier_w_blank: float = 1.0 / 6.0
+    brier_min_pos_px: int = 30
+    brier_min_unlabeled_px: int = 50
+    brier_pi_u_cap: float = 0.55
+    brier_pi_tot_cap: float = 0.65
+    brier_batch_neg_risk: bool = True
+    brier_centerline_px: int = 3
+    brier_blank_margin_px: int = 16
+    hybrid_bce_weight: float = 0.25
     hard_neg_weight: float = 0.8
     hard_neg_ohem_frac: float = 0.15
     hard_neg_target: float = 0.05
@@ -1831,6 +2151,96 @@ class LossConfig:
     polarity_margin_weight: float = 0.3
     polarity_margin: float = 1.5
     l2sp_weight: float = 1e-4
+
+
+def compute_brier_nnpu_loss(
+    logits,
+    pos_mask,
+    valid_mask,
+    *,
+    certain_blank_mask=None,
+    hn_logits=None,
+    hn_valid_mask=None,
+    cfg: LossConfig,
+) -> tuple[Any, dict[str, float]]:
+    """No-Ascent ``VillaBrierNNPULoss`` (DomRusso2/scribble-pu) with optional blind-rejected blank anchors."""
+    import torch
+
+    logits_f = logits[:, 0].float() if logits.ndim == 4 else logits.float()
+    valid = valid_mask > 0.5
+    pos = (pos_mask > 0.5) & valid
+    cb = ((certain_blank_mask > 0.5) & valid) if certain_blank_mask is not None else torch.zeros_like(pos)
+    unlabeled = valid & (~pos) & (~cb)
+
+    p = torch.sigmoid(logits_f)
+    l_pos = (p - float(cfg.brier_y_hi)).pow(2)
+    l_neg = (p - float(cfg.brier_y_lo)).pow(2)
+    eff_alpha = max(1.05, float(cfg.brier_alpha) * float(cfg.brier_rho))
+
+    losses = []
+    n_clamped = 0
+    neg_risks: list[float] = []
+    pis: list[float] = []
+
+    if cfg.brier_batch_neg_risk:
+        n_p = float(pos.sum().item())
+        n_u = float(unlabeled.sum().item())
+        if n_p >= cfg.brier_min_pos_px and n_u >= cfg.brier_min_unlabeled_px:
+            n_v = n_p + n_u
+            frac_u = n_u / n_v
+            pi_u = min(float(cfg.brier_pi_u_cap), max(0.0, (eff_alpha - 1.0) * n_p / n_u))
+            pi_tot = min(float(cfg.brier_pi_tot_cap), max(0.01, eff_alpha * n_p / n_v))
+            r_neg = l_neg[unlabeled].mean() - pi_u * l_neg[pos].mean()
+            if float(r_neg.item()) < 0.0:
+                n_clamped = 1
+            neg_risks.append(float(r_neg.item()))
+            pis.append(pi_u)
+            losses.append(pi_tot * l_pos[pos].mean() + frac_u * torch.clamp(r_neg, min=0.0))
+    else:
+        for i in range(p.shape[0]):
+            pi_m, ui_m = pos[i], unlabeled[i]
+            n_p, n_u = float(pi_m.sum().item()), float(ui_m.sum().item())
+            if n_p < cfg.brier_min_pos_px or n_u < cfg.brier_min_unlabeled_px:
+                continue
+            n_v = n_p + n_u
+            frac_u = n_u / n_v
+            pi_u = min(float(cfg.brier_pi_u_cap), max(0.0, (eff_alpha - 1.0) * n_p / n_u))
+            pi_tot = min(float(cfg.brier_pi_tot_cap), max(0.01, eff_alpha * n_p / n_v))
+            r_neg = l_neg[i][ui_m].mean() - pi_u * l_neg[i][pi_m].mean()
+            if float(r_neg.item()) < 0.0:
+                n_clamped += 1
+            neg_risks.append(float(r_neg.item()))
+            pis.append(pi_u)
+            losses.append(pi_tot * l_pos[i][pi_m].mean() + frac_u * torch.clamp(r_neg, min=0.0))
+
+    pu_loss = torch.stack(losses).mean() if losses else (logits_f.sum() * 0.0)
+
+    blank_terms = []
+    if cb.any():
+        blank_terms.append(l_neg[cb].mean())
+    if hn_logits is not None and hn_valid_mask is not None:
+        hn_f = hn_logits[:, 0].float() if hn_logits.ndim == 4 else hn_logits.float()
+        hn_m = hn_valid_mask > 0.5
+        if hn_m.any():
+            hn_p = torch.sigmoid(hn_f)
+            blank_terms.append((hn_p[hn_m] - float(cfg.brier_y_lo)).pow(2).mean())
+
+    w_blank = float(cfg.brier_w_blank)
+    if blank_terms and w_blank > 0.0:
+        blank_loss = sum(blank_terms) / float(len(blank_terms))
+        total = (1.0 - w_blank) * pu_loss + w_blank * blank_loss
+    else:
+        blank_loss = logits_f.new_tensor(0.0)
+        total = pu_loss
+
+    aux = {
+        "loss_brier_nnpu": float(total.detach().item()),
+        "brier_clamped_frac": float(n_clamped / max(len(losses), 1)),
+        "brier_neg_risk": float(sum(neg_risks) / len(neg_risks)) if neg_risks else 0.0,
+        "brier_pi_u": float(sum(pis) / len(pis)) if pis else 0.0,
+        "brier_blank_loss": float(blank_loss.detach().item()),
+    }
+    return total, aux
 
 
 def compute_composite_loss(
@@ -1842,40 +2252,75 @@ def compute_composite_loss(
     logits_hn_fwd=None,
     hn_valid_mask=None,
     logits_hn_rev=None,
+    centerline_target=None,
+    certain_blank_mask=None,
+    ring_neg_mask=None,
     model=None,
     init_params: dict[str, Any] | None = None,
     cfg: LossConfig,
 ) -> tuple[Any, dict[str, float]]:
-    """Compute composite supervised + hard-negative OHEM + reversed-depth + polarity + L2-SP loss."""
+    """Compute composite supervised (BCE+Dice or Brier-nnPU) + dynamic hard-neg + rev + polarity + L2-SP loss."""
     import torch
     import torch.nn.functional as F
 
     eps = 1e-6
+    mode = str(cfg.loss_mode).strip().lower()
+    if mode not in {"bce_dice", "brier_nnpu", "hybrid_nnpu"}:
+        raise TrainingGuardError(f"unsupported loss_mode {cfg.loss_mode!r}")
+
     logits_f = logits_sup_fwd[:, 0].float()
     mask = sup_mask.float()
     mask_sum = mask.sum().clamp_min(1.0)
     y_raw = ink_target.float()
     smooth = float(cfg.bce_label_smoothing)
     y_smooth = y_raw * (1.0 - smooth) + 0.5 * smooth
-
-    # 1. Supervised masked BCE + Soft Dice
-    bce_map = F.binary_cross_entropy_with_logits(logits_f, y_smooth, reduction="none")
-    loss_sup_bce = (bce_map * mask).sum() / mask_sum
-
     probs_f = torch.sigmoid(logits_f)
+
+    # 1. Supervised masked BCE (with optional Prodigle dynamic hard-neg weight w_bg = 1 + k*p.detach() & ring negs)
+    bce_map = F.binary_cross_entropy_with_logits(logits_f, y_smooth, reduction="none")
+    if cfg.dynamic_bg_weight > 0.0 or (cfg.ring_neg_weight > 0.0 and ring_neg_mask is not None):
+        bg_mask = (y_raw <= 0.5) & (mask > 0.5)
+        pix_weight = torch.ones_like(logits_f)
+        if cfg.dynamic_bg_weight > 0.0:
+            pix_weight = pix_weight + float(cfg.dynamic_bg_weight) * probs_f.detach() * bg_mask.float()
+        if cfg.ring_neg_weight > 0.0 and ring_neg_mask is not None:
+            pix_weight = pix_weight + float(cfg.ring_neg_weight) * (ring_neg_mask.float() * bg_mask.float())
+        loss_sup_bce = (bce_map * pix_weight * mask).sum() / (pix_weight * mask).sum().clamp_min(1.0)
+    else:
+        loss_sup_bce = (bce_map * mask).sum() / mask_sum
+
     inter = (probs_f * y_raw * mask).sum()
     denom = ((probs_f + y_raw) * mask).sum()
     loss_sup_dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
-    total = loss_sup_bce + cfg.dice_weight * loss_sup_dice
 
     parts: dict[str, float] = {
         "loss_sup_bce": float(loss_sup_bce.detach().item()),
         "loss_sup_dice": float(loss_sup_dice.detach().item()),
+        "loss_brier_nnpu": 0.0,
         "loss_hardneg": 0.0,
         "loss_rev": 0.0,
         "loss_pol": 0.0,
         "loss_l2sp": 0.0,
     }
+
+    if mode == "bce_dice":
+        total = loss_sup_bce + cfg.dice_weight * loss_sup_dice
+    else:
+        pos_tgt = centerline_target if centerline_target is not None else y_raw
+        nnpu_loss, nnpu_aux = compute_brier_nnpu_loss(
+            logits_sup_fwd,
+            pos_tgt,
+            sup_mask,
+            certain_blank_mask=certain_blank_mask,
+            hn_logits=logits_hn_fwd,
+            hn_valid_mask=hn_valid_mask,
+            cfg=cfg,
+        )
+        parts.update(nnpu_aux)
+        if mode == "brier_nnpu":
+            total = nnpu_loss
+        else:
+            total = nnpu_loss + float(cfg.hybrid_bce_weight) * (loss_sup_bce + cfg.dice_weight * loss_sup_dice)
 
     # 2. Hard-negative OHEM + full-patch suppression loss
     if logits_hn_fwd is not None and hn_valid_mask is not None and cfg.hard_neg_weight > 0.0:
@@ -1951,6 +2396,57 @@ def compute_composite_loss(
 # ------------------------------------------------------------------------------------------
 
 
+def _resolve_extra_checkpoint(
+    spec_name: str,
+    *,
+    data_root: Path | None,
+    download_dir: Path | None,
+    allow_download: bool,
+) -> tuple[Path, str]:
+    """Resolve & SHA-256-verify an extra holdout-clean checkpoint (e.g. reader_v4, ink_8um_v8in)."""
+    meta = EXTRA_CHECKPOINT_SPECS[spec_name]
+    expected_sha = str(meta["sha256"]).lower()
+    relpath = Path(meta["relpath"])
+    fname = str(meta["filename"])
+
+    candidates: list[Path] = []
+    if data_root is not None:
+        candidates.append(Path(data_root) / relpath)
+        candidates.append(Path(data_root) / "checkpoints" / fname)
+        candidates.append(Path(data_root) / "cache" / "diverse_models" / fname)
+    if download_dir is not None:
+        candidates.append(Path(download_dir) / fname)
+
+    for cand in candidates:
+        if cand.is_file():
+            got = _sha256_file(cand)
+            if got != expected_sha:
+                raise TrainingGuardError(
+                    f"SHA-256 mismatch for cached {spec_name!r} at {cand}: got {got}, expected {expected_sha}"
+                )
+            return cand.resolve(), expected_sha
+
+    if not allow_download:
+        raise FileNotFoundError(
+            f"Checkpoint {spec_name!r} not found locally (checked {[str(c) for c in candidates]}); "
+            "pass --allow-download to fetch and SHA-256-verify from Hugging Face."
+        )
+    dst_dir = Path(download_dir) if download_dir is not None else (Path(data_root) / "checkpoints" if data_root else Path("."))
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / fname
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    url = str(meta["url"])
+    print(f"[ckpt] downloading {spec_name} from {url} -> {dst}", flush=True)
+    with urllib.request.urlopen(url, timeout=180) as resp, tmp.open("wb") as out_f:
+        shutil.copyfileobj(resp, out_f, length=1 << 20)
+    got = _sha256_file(tmp)
+    if got != expected_sha:
+        tmp.unlink(missing_ok=True)
+        raise TrainingGuardError(f"Downloaded {spec_name!r} SHA-256 mismatch: got {got}, expected {expected_sha}")
+    tmp.replace(dst)
+    return dst.resolve(), expected_sha
+
+
 def load_init_checkpoint(
     init_spec: str,
     *,
@@ -1958,23 +2454,75 @@ def load_init_checkpoint(
     download_dir: Path | None,
     allow_download: bool,
     device: str,
+    allow_v8in: bool = False,
 ) -> dict[str, Any]:
-    """Load stock ``argus_v3_ik_clean`` / ``reader_v3`` or a custom ``.pth`` for fine-tuning."""
+    """Load holdout-clean ``argus_v3_ik_clean`` / ``reader_v3`` / ``reader_v4`` / custom ``.pth`` (or ``ink_8um_v8in`` for eval)."""
     import torch
+
+    validate_checkpoint_firewall(init_spec)
+
+    # Orthogonal cross-family v8-in (ResNet3D-50 + InstanceNorm3d) for Pareto eval
+    if init_spec == "ink_8um_v8in" or str(init_spec).startswith("v8in:"):
+        if not allow_v8in:
+            raise TrainingGuardError(
+                f"checkpoint {init_spec!r} is a ResNet3D-50 v8-in model (use --pareto-eval-only, not Local3DStem2DUNet --init-checkpoint)"
+            )
+        if init_spec == "ink_8um_v8in":
+            ckpt_path, expected_sha = _resolve_extra_checkpoint(
+                "ink_8um_v8in", data_root=data_root, download_dir=download_dir, allow_download=allow_download
+            )
+        else:
+            ckpt_path = Path(str(init_spec)[len("v8in:") :]).resolve()
+            validate_checkpoint_firewall(str(ckpt_path))
+            if not ckpt_path.is_file():
+                raise FileNotFoundError(f"v8in checkpoint not found: {ckpt_path}")
+            expected_sha = _sha256_file(ckpt_path)
+            validate_checkpoint_firewall(str(ckpt_path), expected_sha256=expected_sha)
+        model = dm.load_v8in(ckpt_path, device=device)
+        return {
+            "model": model,
+            "family": "v8in",
+            "container": "safetensors",
+            "patch": int(model.tile_size),
+            "depth": int(model.in_depth),
+            "stride": 21,
+            "sha256": expected_sha,
+            "aliases_ignored": 0,
+            "arch": {"family": "resnet3d50_v8in", "in_depth": int(model.in_depth), "tile_size": int(model.tile_size)},
+            "checkpoint_path": str(ckpt_path),
+            "raw_config": {"model_type": "resnet3d50_v8in"},
+            "step": None,
+        }
 
     if init_spec in vr.CHECKPOINT_SPECS:
         ckpt_path, expected_sha = vr.resolve_checkpoint(
             init_spec, data_root=data_root, download_dir=download_dir, allow_download=allow_download
         )
+    elif init_spec in EXTRA_CHECKPOINT_SPECS:
+        ckpt_path, expected_sha = _resolve_extra_checkpoint(
+            init_spec, data_root=data_root, download_dir=download_dir, allow_download=allow_download
+        )
     else:
         ckpt_path = Path(init_spec).resolve()
+        validate_checkpoint_firewall(str(ckpt_path))
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"init checkpoint not found: {ckpt_path}")
         expected_sha = None
     loaded = vr.load_flat_model(ckpt_path, expected_sha, device=device)
+    validate_checkpoint_firewall(str(ckpt_path), expected_sha256=loaded["sha256"])
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    raw_cfg = copy.deepcopy(payload.get("config", {}))
+    # Scan loaded checkpoint config metadata against holdout checkpoint firewall (PHerc0841 / PHerc1447 / blocked slugs)
+    if isinstance(raw_cfg, dict):
+        cfg_meta_texts = [
+            str(raw_cfg.get(k))
+            for k in ("description", "init_checkpoint", "hf_repo", "source_repo", "out_dir")
+            if raw_cfg.get(k)
+        ]
+        validate_checkpoint_firewall(str(ckpt_path), extra_texts=cfg_meta_texts)
+    loaded["family"] = "unet"
     loaded["checkpoint_path"] = str(ckpt_path)
-    loaded["raw_config"] = copy.deepcopy(payload.get("config", {}))
+    loaded["raw_config"] = raw_cfg
     loaded["step"] = payload.get("step")
     return loaded
 
@@ -2118,6 +2666,14 @@ def export_villa_compatible_checkpoint(
 def _make_detector_from_reader(name: str, reader: dict[str, Any], *, device: str, batch_size: int = 4) -> sb.Detector:
     import torch
 
+    if reader.get("family") == "v8in":
+        use_cuda = str(device).startswith("cuda")
+        model = reader["model"]
+        tile = int(reader.get("patch", getattr(model, "tile_size", 64)))
+        stride = int(reader.get("stride", 21))
+        v8_bs = max(int(batch_size), 32 if use_cuda else 4)
+        return sb.v8in_detector(name, model, stride=stride, batch_size=v8_bs, context_px=tile)
+
     model = reader["model"]
     patch_size = int(reader["patch"])
     depth = int(reader["depth"])
@@ -2153,6 +2709,7 @@ def evaluate_reader_on_suite(
     pherc0846b_stack_path: Path | None = None,
     pherc0846b_claim_boxes_path: Path | None = None,
     batch_size: int = 4,
+    hn_maps_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run raw un-censored evaluation of one ``villa_reader`` model on dev val, hard-neg val, and PHerc0846B."""
     det = _make_detector_from_reader(name, reader, device=device, batch_size=batch_size)
@@ -2221,7 +2778,16 @@ def evaluate_reader_on_suite(
             window_px=win.window_px,
             margin_px=win.margin_px,
             scroll=win.scroll,
+            return_maps=(hn_maps_out is not None),
         )
+        if hn_maps_out is not None and "_maps" in row_metrics:
+            hn_maps_out[win.source_id] = {
+                **row_metrics.pop("_maps"),
+                "scroll": win.scroll,
+                "mesh": win.mesh,
+                "polarity": win.polarity,
+                "blind_pack_id": win.blind_pack_id or "",
+            }
         hn_rows[win.source_id] = {
             "scroll": win.scroll,
             "mesh": win.mesh,
@@ -2321,7 +2887,7 @@ def _git_head() -> str | None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--init-checkpoint", default="argus_v3_ik_clean", help="argus_v3_ik_clean | reader_v3 | /path/to.pth")
+    p.add_argument("--init-checkpoint", default="argus_v3_ik_clean", help="argus_v3_ik_clean | reader_v3 | reader_v4 | /path/to.pth")
     p.add_argument("--out-dir", type=Path, required=True, help="output directory (MUST be on D: locally or /content on Colab)")
     p.add_argument("--run-id", default=None)
     p.add_argument("--data-root", type=Path, default=None, help="local D:\\vesuvius_data root (optional on Colab)")
@@ -2378,7 +2944,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--eval-checkpoint",
         action="append",
         default=[],
-        help="checkpoint to evaluate in --pareto-eval-only mode: NAME=SPEC or NAME=PATH::SHA256 (repeatable; SPEC may be reader_v3, argus_v3_ik_clean, or .pth path)",
+        help=(
+            "checkpoint to evaluate in --pareto-eval-only mode: NAME=SPEC or NAME=PATH::SHA256 "
+            "(repeatable; SPEC may be reader_v3, reader_v4, argus_v3_ik_clean, ink_8um_v8in, v8in:<path>, or .pth path)"
+        ),
+    )
+    p.add_argument(
+        "--eval-product",
+        action="append",
+        default=[],
+        help="cross-family product consensus pair A*B to score in --pareto-eval-only (e.g. argus_v2_step800*ink_8um_v8in)",
     )
     p.add_argument("--eval-batch-size", type=int, default=None, help="inference tile batch size for Pareto eval (default: 16 CUDA / 4 CPU)")
     p.add_argument("--eval-val-segments", default="", help="comma-separated subset of labeled val segment IDs for Pareto eval (default: all val segments)")
@@ -2404,8 +2979,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
 
     # Loss hyperparameters
+    p.add_argument("--loss-mode", choices=("bce_dice", "brier_nnpu", "hybrid_nnpu"), default="bce_dice")
     p.add_argument("--bce-label-smoothing", type=float, default=0.25)
     p.add_argument("--dice-weight", type=float, default=0.5)
+    p.add_argument("--dynamic-bg-weight", type=float, default=0.0, help="Prodigle dynamic bg BCE weight k in w_bg=1+k*p.detach() (0=off, 4.0=Prodigle)")
+    p.add_argument("--ring-neg-weight", type=float, default=0.0, help="extra BCE weight on 2-6px ring shell around ink strokes (0=off)")
+    p.add_argument("--brier-alpha", type=float, default=7.0, help="VillaBrierNNPULoss positive prior scale alpha (7.0-14.5)")
+    p.add_argument("--brier-rho", type=float, default=0.96, help="VillaBrierNNPULoss centerline coverage rho")
+    p.add_argument("--brier-y-lo", type=float, default=0.25, help="VillaBrierNNPULoss negative target floor y_lo")
+    p.add_argument("--brier-y-hi", type=float, default=0.82, help="VillaBrierNNPULoss positive target ceiling y_hi")
+    p.add_argument("--brier-w-blank", type=float, default=1.0 / 6.0, help="VillaBrierNNPULoss certain-blank anchor weight")
+    p.add_argument("--brier-blank-margin-px", type=int, default=16, help="EDT(~ink) margin in px for certain-blank anchors")
+    p.add_argument("--brier-centerline-px", type=int, default=3, help="medial centerline width in px for PU positive spines")
+    p.add_argument("--brier-pi-u-cap", type=float, default=0.55)
+    p.add_argument("--brier-pi-tot-cap", type=float, default=0.65)
+    p.add_argument("--hybrid-bce-weight", type=float, default=0.25, help="auxiliary BCE+Dice weight when --loss-mode hybrid_nnpu")
     p.add_argument("--hard-neg-weight", type=float, default=0.8)
     p.add_argument("--hard-neg-ohem-frac", type=float, default=0.15)
     p.add_argument("--hard-neg-target", type=float, default=0.05)
@@ -2430,6 +3018,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="probability of applying Z-layer shift jitter (0.0-1.0, default: 1.0; e.g. 0.5 for 50%% shifted / 50%% centered)",
     )
     p.add_argument("--z-snap-prob", type=float, default=0.35)
+    p.add_argument("--scan-transfer-prob", type=float, default=0.0, help="PR #2512 ScanTransfer probability (0=off, 0.5=PR #2512)")
+    p.add_argument("--scan-transfer-kernel", default="builtin:pooled_to_native_pherc0814", help="3D PSF kernel spec (builtin:name, .json, or .npz)")
+    p.add_argument("--scan-transfer-noise-amp", type=float, default=0.5, help="ScanTransfer smooth 3D Gaussian random-field amplitude")
+    p.add_argument("--scan-transfer-sigma-xy", type=float, default=4.0, help="ScanTransfer smooth field XY sigma")
+    p.add_argument("--scan-transfer-sigma-z", type=float, default=1.5, help="ScanTransfer smooth field Z sigma")
+    p.add_argument(
+        "--no-scan-transfer-skip-native",
+        action="store_true",
+        help="disable default skip_datasets=['native9'] guard in ScanTransfer (for ablations only)",
+    )
 
     # Logging, eval, and smoke-test switches
     p.add_argument("--log-every", type=int, default=25)
@@ -2861,6 +3459,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         getattr(args, "z_jitter_max", None),
         float(getattr(args, "z_jitter_prob", 1.0)),
     )
+    scan_transfer_prob = float(getattr(args, "scan_transfer_prob", 0.0))
+    scan_transfer_skip_native = not bool(getattr(args, "no_scan_transfer_skip_native", False))
     aug_cfg = AugConfig(
         patch_size=patch_size,
         input_depth=int(loaded_init["depth"]),
@@ -2872,10 +3472,29 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         z_jitter=z_jitter_max,
         z_jitter_prob=z_jitter_prob,
         z_snap_prob=float(args.z_snap_prob),
+        scan_transfer_prob=scan_transfer_prob,
+        scan_transfer_kernel=str(getattr(args, "scan_transfer_kernel", "builtin:pooled_to_native_pherc0814")),
+        scan_transfer_noise_amp=float(getattr(args, "scan_transfer_noise_amp", 0.5)),
+        scan_transfer_sigma_xy=float(getattr(args, "scan_transfer_sigma_xy", 4.0)),
+        scan_transfer_sigma_z=float(getattr(args, "scan_transfer_sigma_z", 1.5)),
+        scan_transfer_skip_native=scan_transfer_skip_native,
     )
     loss_cfg = LossConfig(
+        loss_mode=str(getattr(args, "loss_mode", "bce_dice")),
         bce_label_smoothing=float(args.bce_label_smoothing),
         dice_weight=float(args.dice_weight),
+        dynamic_bg_weight=float(getattr(args, "dynamic_bg_weight", 0.0)),
+        ring_neg_weight=float(getattr(args, "ring_neg_weight", 0.0)),
+        brier_alpha=float(getattr(args, "brier_alpha", 7.0)),
+        brier_rho=float(getattr(args, "brier_rho", 0.96)),
+        brier_y_lo=float(getattr(args, "brier_y_lo", 0.25)),
+        brier_y_hi=float(getattr(args, "brier_y_hi", 0.82)),
+        brier_w_blank=float(getattr(args, "brier_w_blank", 1.0 / 6.0)),
+        brier_pi_u_cap=float(getattr(args, "brier_pi_u_cap", 0.55)),
+        brier_pi_tot_cap=float(getattr(args, "brier_pi_tot_cap", 0.65)),
+        brier_centerline_px=int(getattr(args, "brier_centerline_px", 3)),
+        brier_blank_margin_px=int(getattr(args, "brier_blank_margin_px", 16)),
+        hybrid_bce_weight=float(getattr(args, "hybrid_bce_weight", 0.25)),
         hard_neg_weight=float(args.hard_neg_weight),
         hard_neg_ohem_frac=float(args.hard_neg_ohem_frac),
         hard_neg_target=float(args.hard_neg_target),
@@ -2885,6 +3504,23 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         polarity_margin=float(args.polarity_margin),
         l2sp_weight=float(args.l2sp_weight),
     )
+
+    scan_transfer_op: ScanTransfer | None = None
+    if aug_cfg.scan_transfer_prob > 0.0:
+        st_gen = torch.Generator(device=device_str)
+        st_gen.manual_seed(int(args.seed) + 1009)
+        scan_transfer_op = ScanTransfer(
+            load_scan_transfer_kernel(aug_cfg.scan_transfer_kernel),
+            probability=aug_cfg.scan_transfer_prob,
+            noise_amplitude=aug_cfg.scan_transfer_noise_amp,
+            noise_sigma_xy=aug_cfg.scan_transfer_sigma_xy,
+            noise_sigma_z=aug_cfg.scan_transfer_sigma_z,
+            device=device,
+            generator=st_gen,
+        )
+    use_pu_masks = loss_cfg.loss_mode in {"brier_nnpu", "hybrid_nnpu"}
+    use_ring_masks = loss_cfg.ring_neg_weight > 0.0
+    scan_transfer_eligible_samples = 0
 
     rng = np.random.default_rng(int(args.seed))
     history: list[dict[str, Any]] = []
@@ -2912,12 +3548,36 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 rng=rng,
                 scroll_weights=scroll_sample_weights,
                 scroll_draw_counts=labeled_scroll_draw_counts,
+                compute_pu_masks=use_pu_masks,
+                brier_centerline_px=loss_cfg.brier_centerline_px,
+                brier_blank_margin_px=loss_cfg.brier_blank_margin_px,
+                compute_ring_masks=use_ring_masks,
             )
             x_sup = torch.from_numpy(sup_batch["image"]).to(device, non_blocking=use_cuda)
+            if scan_transfer_op is not None:
+                is_native = sup_batch["is_native"]
+                elig_np = (~is_native) if aug_cfg.scan_transfer_skip_native else np.ones_like(is_native, dtype=bool)
+                scan_transfer_eligible_samples += int(elig_np.sum())
+                x_sup = scan_transfer_op(x_sup, eligible=torch.from_numpy(elig_np).to(device))
             y_ink = torch.from_numpy(sup_batch["ink"]).to(device, non_blocking=use_cuda)
             y_sup = torch.from_numpy(sup_batch["supervision"]).to(device, non_blocking=use_cuda)
+            y_cline = (
+                torch.from_numpy(sup_batch["centerline"]).to(device, non_blocking=use_cuda)
+                if use_pu_masks
+                else None
+            )
+            y_cblank = (
+                torch.from_numpy(sup_batch["certain_blank"]).to(device, non_blocking=use_cuda)
+                if use_pu_masks
+                else None
+            )
+            y_ring = (
+                torch.from_numpy(sup_batch["ring_neg"]).to(device, non_blocking=use_cuda)
+                if use_ring_masks
+                else None
+            )
 
-            use_hn = bool(tr_hardneg) and hn_batch_size > 0 and loss_cfg.hard_neg_weight > 0.0
+            use_hn = bool(tr_hardneg) and hn_batch_size > 0 and (loss_cfg.hard_neg_weight > 0.0 or use_pu_masks)
             if use_hn:
                 hn_batch = sample_hardneg_batch(
                     tr_hardneg,
@@ -2953,6 +3613,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     logits_hn_fwd=logits_hn_fwd,
                     hn_valid_mask=m_hn,
                     logits_hn_rev=logits_hn_rev,
+                    centerline_target=y_cline,
+                    certain_blank_mask=y_cblank,
+                    ring_neg_mask=y_ring,
                     model=model,
                     init_params=init_params_dev,
                     cfg=loss_cfg,
@@ -3231,6 +3894,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "refused_rescan_volumes": sorted(FORBIDDEN_RESCAN_VOLUMES),
                 "protected_lead_patch_patterns": sorted(PROTECTED_LEAD_PATCH_PATTERNS),
                 "excluded_patch_patterns": list(excluded_patches),
+                "checkpoint_firewall_patterns": sorted(sb.FORBIDDEN_CHECKPOINT_PATTERNS),
                 "first_letters_positive_overlap_blocked": True,
                 "guards_passed": True,
             },
@@ -3239,6 +3903,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "training_stats": {
             "amp_overflow_skips": amp_overflow_skips,
             "max_consecutive_amp_overflows": max_consecutive_overflows_seen,
+            "scan_transfer_eligible_samples": scan_transfer_eligible_samples,
             "labeled_samples_by_scroll": dict(sorted(labeled_scroll_draw_counts.items())),
             "hard_neg_samples_by_scroll": dict(sorted(hardneg_scroll_draw_counts.items())),
         },
@@ -3300,10 +3965,38 @@ def parse_eval_checkpoint_specs(raw_specs: Sequence[str]) -> list[dict[str, Any]
                 raise TrainingGuardError(f"invalid SHA-256 digest {sha_part!r} for --eval-checkpoint {name!r}")
         else:
             spec_str = rhs
+        validate_checkpoint_firewall(spec_str, extra_texts=[name], expected_sha256=expected_sha)
         parsed.append({"name": name, "spec": spec_str, "expected_sha256": expected_sha})
     if not parsed:
         raise TrainingGuardError("--pareto-eval-only requires at least one --eval-checkpoint NAME=SPEC entry")
     return parsed
+
+
+def parse_eval_product_specs(
+    raw_specs: Sequence[str],
+    available_names: set[str],
+) -> list[tuple[str, str]]:
+    """Parse ``--eval-product A*B`` pairs referencing evaluated model names."""
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in raw_specs:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if "*" not in text:
+            raise TrainingGuardError(f"malformed --eval-product {text!r}; expected MODEL_A*MODEL_B")
+        left, right = (part.strip() for part in text.split("*", 1))
+        if not left or not right or left == right:
+            raise TrainingGuardError(f"invalid --eval-product pair {text!r}; must name two distinct models")
+        for m in (left, right):
+            if m not in available_names:
+                raise TrainingGuardError(
+                    f"--eval-product {text!r} references unknown model {m!r}; available: {sorted(available_names)}"
+                )
+        if (left, right) not in seen:
+            seen.add((left, right))
+            pairs.append((left, right))
+    return pairs
 
 
 def _save_pareto_panel_png(prob_map: np.ndarray, out_path: Path, scale: float = 0.5) -> None:
@@ -3512,8 +4205,8 @@ def _evaluate_pherc0846b_anchor_detailed(
         yc0, yc1 = max(0, 1640 - c0), min(fwd_map.shape[1], 4060 - c0)
         _save_pareto_panel_png(fwd_map[yr0:yr1, yc0:yc1], panel_dir / f"{name}_yellow_green_fwd.png", scale=0.5)
 
-    # Fast Gate-1 depth sweep (-4..+4) on the 384x384 magenta core when full-sized anchor is loaded
-    if h >= 3100 and w >= 3500 and stack.shape[0] >= 25:
+    # Fast Gate-1 depth sweep (-4..+4) on the 384x384 magenta core for 17-layer UNet models
+    if reader.get("family", "unet") == "unet" and h >= 3100 and w >= 3500 and stack.shape[0] >= 25:
         gr0, gr1, gc0, gc1 = 2680, 3064, 3080, 3464
         gstack = np.ascontiguousarray(stack[:, gr0:gr1, gc0:gc1])
         model = reader["model"]
@@ -3547,25 +4240,27 @@ def _evaluate_pherc0846b_anchor_detailed(
         }
 
     summary["wall_seconds"] = round(time.perf_counter() - t0, 2)
-    return summary, (np.asarray(fwd_map, dtype=np.float32), scored, (r0, r1, c0, c1))
+    return summary, (
+        np.clip(np.asarray(fwd_map, dtype=np.float32), 0.0, 1.0),
+        np.clip(np.asarray(rev_map, dtype=np.float32), 0.0, 1.0),
+        scored,
+        (r0, r1, c0, c1),
+    )
 
 
 def _attach_consensus_stroke_preservation(
     pherc0846b_by_model: dict[str, dict[str, Any]],
-    maps_by_model: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]],
+    maps_by_model: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]],
     claim_boxes: dict[str, dict[str, Any]] | None,
 ) -> None:
     """Attach stroke-preservation AUC/recall vs reader_v3 & argus consensus when both baselines are present."""
     if "reader_v3" not in maps_by_model or "argus_v3_ik_clean" not in maps_by_model:
         return
-    r3_map, scored, (r0, _r1, c0, _c1) = maps_by_model["reader_v3"]
-    ag_map, _, _ = maps_by_model["argus_v3_ik_clean"]
-    ref_r3 = (r3_map >= 0.50) & scored
-    ref_cons = (r3_map >= 0.50) & (ag_map >= 0.50) & scored
-    y_r3 = ref_r3[scored]
-    y_cons = ref_cons[scored]
-    r3_v = r3_map[scored].astype(np.float64)
-    ag_v = ag_map[scored].astype(np.float64)
+    r3_map, _r3_rev, r3_scored, (r0, r1, c0, c1) = maps_by_model["reader_v3"]
+    ag_map, _ag_rev, ag_scored, (ar0, ar1, ac0, ac1) = maps_by_model["argus_v3_ik_clean"]
+    if (r0, r1, c0, c1) != (ar0, ar1, ac0, ac1):
+        return
+    base_scored = r3_scored & ag_scored
 
     def _safe_auc(vals: np.ndarray, labels: np.ndarray) -> float | None:
         return round(float(metrics.roc_auc(vals, labels)), 6) if (labels.any() and not labels.all()) else None
@@ -3575,8 +4270,27 @@ def _attach_consensus_stroke_preservation(
             return None
         return round(float(np.corrcoef(a, b)[0, 1]), 6)
 
-    for mname, (fmap, _, _) in maps_by_model.items():
-        mv = np.clip(fmap[scored].astype(np.float32), 0.0, 1.0)
+    for mname, (fmap, _rmap, mscored, (mr0, mr1, mc0, mc1)) in maps_by_model.items():
+        # Align onto intersection bounding box if context_px differed (e.g. 64-px v8in vs 384-px UNet)
+        ir0, ir1 = max(r0, mr0), min(r1, mr1)
+        ic0, ic1 = max(c0, mc0), min(c1, mc1)
+        if ir1 <= ir0 or ic1 <= ic0:
+            continue
+        r3_sub = r3_map[ir0 - r0 : ir1 - r0, ic0 - c0 : ic1 - c0]
+        ag_sub = ag_map[ir0 - r0 : ir1 - r0, ic0 - c0 : ic1 - c0]
+        m_sub = fmap[ir0 - mr0 : ir1 - mr0, ic0 - mc0 : ic1 - mc0]
+        scored = base_scored[ir0 - r0 : ir1 - r0, ic0 - c0 : ic1 - c0] & mscored[
+            ir0 - mr0 : ir1 - mr0, ic0 - mc0 : ic1 - mc0
+        ]
+        if not scored.any():
+            continue
+        ref_r3 = (r3_sub >= 0.50) & scored
+        ref_cons = (r3_sub >= 0.50) & (ag_sub >= 0.50) & scored
+        y_r3 = ref_r3[scored]
+        y_cons = ref_cons[scored]
+        r3_v = r3_sub[scored].astype(np.float64)
+        ag_v = ag_sub[scored].astype(np.float64)
+        mv = np.clip(m_sub[scored].astype(np.float32), 0.0, 1.0)
         entry = pherc0846b_by_model[mname]
         entry["stroke_preservation"] = {
             "vs_reader_v3_ge_0p50": {
@@ -3599,13 +4313,15 @@ def _attach_consensus_stroke_preservation(
         for bname, b in (claim_boxes or {}).items():
             if bname not in entry.get("per_box", {}):
                 continue
-            br0, br1 = int(b["rows"][0]) - r0, int(b["rows"][1]) - r0
-            bc0, bc1 = int(b["cols"][0]) - c0, int(b["cols"][1]) - c0
+            br0, br1 = int(b["rows"][0]) - ir0, int(b["rows"][1]) - ir0
+            bc0, bc1 = int(b["cols"][0]) - ic0, int(b["cols"][1]) - ic0
             bmask = np.zeros_like(scored)
             bmask[max(0, br0) : min(scored.shape[0], br1), max(0, bc0) : min(scored.shape[1], bc1)] = True
             bm = bmask & scored
+            if not bm.any():
+                continue
             by_cons = ref_cons[bm]
-            bmv = np.clip(fmap[bm].astype(np.float32), 0.0, 1.0)
+            bmv = np.clip(m_sub[bm].astype(np.float32), 0.0, 1.0)
             entry["per_box"][bname]["consensus_stroke_auc"] = _safe_auc(bmv, by_cons)
             entry["per_box"][bname]["consensus_stroke_recall@0.50"] = (
                 round(float((bmv[by_cons] >= 0.50).mean()), 6) if by_cons.any() else None
@@ -3613,6 +4329,160 @@ def _attach_consensus_stroke_preservation(
             entry["per_box"][bname]["consensus_stroke_recall@0.35"] = (
                 round(float((bmv[by_cons] >= 0.35).mean()), 6) if by_cons.any() else None
             )
+
+
+def _evaluate_cross_family_product(
+    left: str,
+    right: str,
+    *,
+    anchor_maps: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]],
+    hn_maps_by_model: dict[str, dict[str, dict[str, Any]]],
+    claim_boxes: dict[str, dict[str, Any]] | None,
+) -> tuple[dict[str, Any], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]] | None]:
+    """Evaluate geometric-mean consensus ``sqrt(p_A * p_B)`` on PHerc0846B & disjoint HN val windows."""
+
+    def _rat(num: float, den: float) -> float | str | None:
+        return round(num / den, 4) if den > 0.0 else ("inf" if num > 0.0 else None)
+
+    anchor_summary: dict[str, Any] | None = None
+    prod_anchor_bundle = None
+    if left in anchor_maps and right in anchor_maps:
+        lf, lr, lsc, (lr0, lr1, lc0, lc1) = anchor_maps[left]
+        rf, rr, rsc, (rr0, rr1, rc0, rc1) = anchor_maps[right]
+        ir0, ir1 = max(lr0, rr0), min(lr1, rr1)
+        ic0, ic1 = max(lc0, rc0), min(lc1, rc1)
+        if ir1 > ir0 and ic1 > ic0:
+            lf_s = lf[ir0 - lr0 : ir1 - lr0, ic0 - lc0 : ic1 - lc0]
+            lr_s = lr[ir0 - lr0 : ir1 - lr0, ic0 - lc0 : ic1 - lc0]
+            rf_s = rf[ir0 - rr0 : ir1 - rr0, ic0 - rc0 : ic1 - rc0]
+            rr_s = rr[ir0 - rr0 : ir1 - rr0, ic0 - rc0 : ic1 - rc0]
+            scored = lsc[ir0 - lr0 : ir1 - lr0, ic0 - lc0 : ic1 - lc0] & rsc[
+                ir0 - rr0 : ir1 - rr0, ic0 - rc0 : ic1 - rc0
+            ]
+            if scored.any():
+                gf = np.sqrt(np.clip(lf_s * rf_s, 0.0, 1.0)).astype(np.float32)
+                gr = np.sqrt(np.clip(lr_s * rr_s, 0.0, 1.0)).astype(np.float32)
+                fv, rv = gf[scored], gr[scored]
+                f35, f50, f65 = float((fv >= 0.35).mean()), float((fv >= 0.50).mean()), float((fv >= 0.65).mean())
+                r35, r50, r65 = float((rv >= 0.35).mean()), float((rv >= 0.50).mean()), float((rv >= 0.65).mean())
+                anchor_summary = {
+                    "fusion": "geometric_mean_sqrt_pA_pB",
+                    "scored_px": int(scored.sum()),
+                    "positive_rate@0.35_fwd": round(f35, 6),
+                    "positive_rate@0.50_fwd": round(f50, 6),
+                    "positive_rate@0.65_fwd": round(f65, 6),
+                    "positive_rate@0.35_rev": round(r35, 6),
+                    "positive_rate@0.50_rev": round(r50, 6),
+                    "positive_rate@0.65_rev": round(r65, 6),
+                    "fwd_rev_ratio@0.35": _rat(f35, r35),
+                    "fwd_rev_ratio@0.50": _rat(f50, r50),
+                    "fwd_rev_ratio@0.65": _rat(f65, r65),
+                    "mean_prob_fwd": round(float(fv.mean()), 6),
+                    "mean_prob_rev": round(float(rv.mean()), 6),
+                    "gate2_claim_boxes_pass": bool(f50 > 0.0 and (r50 == 0.0 or f50 / r50 >= 2.0)),
+                    "per_box": {},
+                }
+                for bname, b in (claim_boxes or {}).items():
+                    br0, br1 = int(b["rows"][0]) - ir0, int(b["rows"][1]) - ir0
+                    bc0, bc1 = int(b["cols"][0]) - ic0, int(b["cols"][1]) - ic0
+                    bmask = np.zeros_like(scored)
+                    bmask[max(0, br0) : min(scored.shape[0], br1), max(0, bc0) : min(scored.shape[1], bc1)] = True
+                    bm = bmask & scored
+                    if bm.any():
+                        bf, br = gf[bm], gr[bm]
+                        bf50, br50 = float((bf >= 0.50).mean()), float((br >= 0.50).mean())
+                        anchor_summary["per_box"][bname] = {
+                            "px": int(bm.sum()),
+                            "fwd@0.50": round(bf50, 6),
+                            "rev@0.50": round(br50, 6),
+                            "ratio@0.50": _rat(bf50, br50),
+                            "gate2_pass": bool(bf50 > 0.0 and (br50 == 0.0 or bf50 / br50 >= 2.0)),
+                        }
+                prod_anchor_bundle = (gf, gr, scored, (ir0, ir1, ic0, ic1))
+
+    # Disjoint hard-negative val product consensus
+    hn_rows: dict[str, Any] = {}
+    all_r50, w1_r50, w46_r50 = [], [], []
+    all_g2 = w1_g2 = w46_g2 = 0
+    l_hn = hn_maps_by_model.get(left, {})
+    r_hn = hn_maps_by_model.get(right, {})
+    for sid in sorted(set(l_hn) & set(r_hn)):
+        lm, rm = l_hn[sid], r_hn[sid]
+        lr0, lr1, lc0, lc1 = lm["crop_bounds"]
+        rr0, rr1, rc0, rc1 = rm["crop_bounds"]
+        ir0, ir1 = max(lr0, rr0), min(lr1, rr1)
+        ic0, ic1 = max(lc0, rc0), min(lc1, rc1)
+        if ir1 <= ir0 or ic1 <= ic0:
+            continue
+        sc = lm["scored"][ir0 - lr0 : ir1 - lr0, ic0 - lc0 : ic1 - lc0] & rm["scored"][
+            ir0 - rr0 : ir1 - rr0, ic0 - rc0 : ic1 - rc0
+        ]
+        if not sc.any():
+            continue
+        pf = np.sqrt(
+            np.clip(
+                lm["fwd"][ir0 - lr0 : ir1 - lr0, ic0 - lc0 : ic1 - lc0][sc]
+                * rm["fwd"][ir0 - rr0 : ir1 - rr0, ic0 - rc0 : ic1 - rc0][sc],
+                0.0,
+                1.0,
+            )
+        )
+        pr = np.sqrt(
+            np.clip(
+                lm["rev"][ir0 - lr0 : ir1 - lr0, ic0 - lc0 : ic1 - lc0][sc]
+                * rm["rev"][ir0 - rr0 : ir1 - rr0, ic0 - rc0 : ic1 - rc0][sc],
+                0.0,
+                1.0,
+            )
+        )
+        f50, r50 = float((pf >= 0.50).mean()), float((pr >= 0.50).mean())
+        g2 = bool(f50 > 0.0 and (r50 == 0.0 or f50 / r50 >= 2.0))
+        hn_rows[sid] = {
+            "scroll": lm["scroll"],
+            "mesh": lm["mesh"],
+            "interior_px": int(sc.sum()),
+            "positive_rate@0.50": round(f50, 6),
+            "reversed_positive_rate@0.50": round(r50, 6),
+            "fwd_rev_ratio@0.50": _rat(f50, r50),
+            "gate2_style_pass": g2,
+        }
+        all_r50.append(f50)
+        all_g2 += int(g2)
+        if lm["blind_pack_id"] == "fast_triage_20261127":
+            w1_r50.append(f50)
+            w1_g2 += int(g2)
+        elif lm["blind_pack_id"]:
+            w46_r50.append(f50)
+            w46_g2 += int(g2)
+
+    out = {
+        "members": [left, right],
+        "fusion": "geometric_mean_sqrt_pA_pB",
+        "container": "product",
+        "pherc0846b_anchor": anchor_summary,
+        "hard_neg_val": {
+            "windows": hn_rows,
+            "count": len(hn_rows),
+            "mean_positive_rate@0.50": round(float(np.mean(all_r50)), 6) if all_r50 else None,
+            "max_positive_rate@0.50": round(float(np.max(all_r50)), 6) if all_r50 else None,
+            "gate2_style_false_passes": all_g2,
+            "wave1_subset": {
+                "count": len(w1_r50),
+                "mean_positive_rate@0.50": round(float(np.mean(w1_r50)), 6) if w1_r50 else None,
+                "max_positive_rate@0.50": round(float(np.max(w1_r50)), 6) if w1_r50 else None,
+                "gate2_style_false_passes": w1_g2,
+            },
+            "wave46_subset": {
+                "count": len(w46_r50),
+                "mean_positive_rate@0.50": round(float(np.mean(w46_r50)), 6) if w46_r50 else None,
+                "max_positive_rate@0.50": round(float(np.max(w46_r50)), 6) if w46_r50 else None,
+                "gate2_style_false_passes": w46_g2,
+            },
+        },
+        "labeled_val": {},
+        "labeled_val_macro_auc": None,
+    }
+    return out, prod_anchor_bundle
 
 
 def _format_pareto_markdown(report: dict[str, Any]) -> str:
@@ -3712,6 +4582,10 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
         pass
 
     ckpt_specs = parse_eval_checkpoint_specs(getattr(args, "eval_checkpoint", None) or [])
+    product_pairs = parse_eval_product_specs(
+        getattr(args, "eval_product", None) or [],
+        {item["name"] for item in ckpt_specs},
+    )
     use_cuda = (args.device == "cuda") or (args.device == "auto" and torch.cuda.is_available())
     if args.device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("CUDA requested (--device cuda) but torch.cuda.is_available() is False")
@@ -3830,8 +4704,10 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
 
     panel_dir = (run_dir / "pherc0846b_panels") if bool(getattr(args, "save_pareto_panels", False)) else None
     models_out: dict[str, Any] = {}
-    anchor_maps: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]] = {}
+    anchor_maps: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]] = {}
     pherc0846b_by_model: dict[str, dict[str, Any]] = {}
+    hn_maps_by_model: dict[str, dict[str, dict[str, Any]]] = {}
+    product_members = {m for pair in product_pairs for m in pair}
 
     for item in ckpt_specs:
         mname = item["name"]
@@ -3841,15 +4717,17 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             download_dir=cache_dir / "checkpoints",
             allow_download=bool(args.allow_download),
             device=device_str,
+            allow_v8in=True,
         )
         if item["expected_sha256"] is not None and loaded["sha256"].lower() != item["expected_sha256"]:
             raise TrainingGuardError(
                 f"SHA-256 mismatch for {mname!r}: observed {loaded['sha256']} != expected {item['expected_sha256']}"
             )
-        if args.synthetic_smoke:
+        if args.synthetic_smoke and loaded.get("family", "unet") == "unet":
             loaded["patch"] = patch_size
 
         t_m = time.perf_counter()
+        hn_maps_curr: dict[str, dict[str, Any]] | None = {} if mname in product_members else None
         suite = evaluate_reader_on_suite(
             mname,
             loaded,
@@ -3859,7 +4737,10 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             pherc0846b_stack_path=None,
             pherc0846b_claim_boxes_path=None,
             batch_size=eval_batch,
+            hn_maps_out=hn_maps_curr,
         )
+        if hn_maps_curr is not None:
+            hn_maps_by_model[mname] = hn_maps_curr
         anchor_summary = None
         if anchor_bundle is not None:
             st_a, va_a, cb_a = anchor_bundle
@@ -3874,6 +4755,7 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
 
         models_out[mname] = {
             "spec": item["spec"],
+            "family": loaded.get("family", "unet"),
             "checkpoint_path": loaded["checkpoint_path"],
             "checkpoint_sha256": loaded["sha256"],
             "container": loaded["container"],
@@ -3886,7 +4768,7 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             "pherc0846b_anchor": anchor_summary,
         }
         print(
-            f"[pareto] {mname:18s} ({loaded['container']:9s}) macro_auc={suite['labeled_val_macro_auc']} "
+            f"[pareto] {mname:18s} ({loaded['container']:11s}) macro_auc={suite['labeled_val_macro_auc']} "
             f"hn_all={suite['hard_neg_val'].get('mean_positive_rate@0.50')} "
             f"hn_g2_fp={suite['hard_neg_val'].get('gate2_style_false_passes')}/{suite['hard_neg_val'].get('count')} "
             f"0846b_fwd50={anchor_summary['positive_rate@0.50_fwd'] if anchor_summary else None} "
@@ -3897,6 +4779,22 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
         gc.collect()
         if use_cuda:
             torch.cuda.empty_cache()
+
+    products_out: dict[str, Any] = {}
+    for left, right in product_pairs:
+        pname = f"{left}*{right}"
+        prod_summary, prod_bundle = _evaluate_cross_family_product(
+            left,
+            right,
+            anchor_maps=anchor_maps,
+            hn_maps_by_model=hn_maps_by_model,
+            claim_boxes=anchor_bundle[2] if anchor_bundle is not None else None,
+        )
+        products_out[pname] = prod_summary
+        models_out[pname] = prod_summary
+        if prod_bundle is not None and prod_summary.get("pherc0846b_anchor") is not None:
+            pherc0846b_by_model[pname] = prod_summary["pherc0846b_anchor"]
+            anchor_maps[pname] = prod_bundle
 
     if anchor_bundle is not None:
         _attach_consensus_stroke_preservation(pherc0846b_by_model, anchor_maps, anchor_bundle[2])
@@ -3922,10 +4820,12 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             "pherc0841_touched": False,
             "pherc0846b_role": "unseen_eval_anchor",
             "protected_lead_patch_patterns": sorted(PROTECTED_LEAD_PATCH_PATTERNS),
+            "checkpoint_firewall_patterns": sorted(sb.FORBIDDEN_CHECKPOINT_PATTERNS),
             "censoring_disabled_report_all": True,
         },
         "hard_neg_split_audit": hard_neg_split_audit,
         "models": models_out,
+        "products": products_out,
     }
     json_path = run_dir / "checkpoint_pareto_eval.json"
     md_path = run_dir / "checkpoint_pareto_eval.md"

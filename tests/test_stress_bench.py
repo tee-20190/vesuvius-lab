@@ -953,3 +953,41 @@ def test_benchmark_receipt_is_emitted_with_model_audit(runner, monkeypatch, tmp_
     assert "PHerc1447" in receipt["refused_scrolls"] and "PHerc0841" in receipt["refused_scrolls"]
     assert "argus_v3_ik_clean" in receipt["models"]
 
+
+@pytest.mark.parametrize(
+    "bad_spec",
+    [
+        "paranke/vesuvius-studio-multiscroll-cpt-20261023",
+        "https://huggingface.co/paranke/vesuvius-studio-multiscroll-cpt-20261023/resolve/main/model.safetensors",
+        r"D:\vesuvius_data\checkpoints\studio-softloss-20261023-ema.safetensors",
+        "Prodigle/pherc0306b-ink-ahn",
+        "/content/checkpoints/Prodigle--pherc0306b-ink-ahn/seed0/model.safetensors",
+        "YoussefMoNader/ink-8um-v8in-pherc1447-loo-w062",
+        "/content/ink-8um-v8in-pherc1447-loo-w062/model.safetensors",
+        "/tmp/custom_pherc0841_ft.pth",
+        "/tmp/custom_PHerc1447_ft.pth",
+    ],
+)
+def test_checkpoint_holdout_firewall_blocks_contaminated_checkpoints(bad_spec: str) -> None:
+    with pytest.raises(sb.StressError, match="holdout checkpoint firewall"):
+        sb.validate_checkpoint_firewall(bad_spec)
+
+
+def test_checkpoint_holdout_firewall_blocks_contaminated_sha256_and_allows_clean() -> None:
+    with pytest.raises(sb.StressError, match="holdout checkpoint firewall"):
+        sb.validate_checkpoint_firewall(
+            "/tmp/renamed_checkpoint.safetensors",
+            expected_sha256="96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90",
+        )
+    # Clean holdout-compliant checkpoints pass cleanly
+    for clean_spec in (
+        "reader_v3",
+        "reader_v4",
+        "argus_v3_ik_clean",
+        "ink_8um_v8in",
+        "domenicor046/reader-v4",
+        "YoussefMoNader/ink-8um-v8in",
+        r"D:\vesuvius_data\outputs\detector-ml-v2-20261128\colab_runs\argus_hardneg_v2\checkpoint_step800.pth",
+    ):
+        sb.validate_checkpoint_firewall(clean_spec)
+
