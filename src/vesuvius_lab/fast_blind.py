@@ -61,6 +61,168 @@ class PanelSpec:
     polarity: str = ""
     map_is_window_crop: bool = False
     model_name: str = ""
+    is_upright: bool = False
+    orientation_tag: str = ""
+    fusion_method: str = ""
+
+
+def _corner_zero_wedge_stats(image: np.ndarray, *, corner_px: int = 48) -> tuple[float, float, int]:
+    """Measure exact-zero fraction inside the 4 corner triangles (detects symmetric rotated black wedges).
+
+    Returns ``(mean_frac, min_corner_frac, zero_corner_count)``. Natural mesh boundaries touch 1-2
+    adjacent corners; unpadded rotation produces symmetric black wedges across all 4 corners.
+    """
+    h, w = image.shape[:2]
+    c = min(int(corner_px), h // 4, w // 4)
+    if c < 4:
+        return 0.0, 0.0, 0
+    yy, xx = np.indices((c, c))
+    tri = (yy + xx) < c
+    per_corner = [
+        float((image[:c, :c][tri] == 0).mean()),
+        float((image[:c, w - c :][:, ::-1][tri] == 0).mean()),
+        float((image[h - c :, :c][::-1, :][tri] == 0).mean()),
+        float((image[h - c :, w - c :][::-1, ::-1][tri] == 0).mean()),
+    ]
+    mean_f = round(float(np.mean(per_corner)), 6)
+    min_f = round(float(min(per_corner)), 6)
+    cnt = sum(1 for v in per_corner if v > 0.25)
+    return mean_f, min_f, cnt
+
+
+def audit_pack_symmetry(
+    rendered: list[dict[str, Any]],
+    *,
+    enforce_unique_window_orientation: bool = True,
+    strict_symmetry: bool = False,
+    max_corner_wedge_frac: float = 0.15,
+) -> dict[str, Any]:
+    """Audit blind-pack anti-giveaway symmetries across all 4 groups (dimensions, wedges, models, orientations)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    # 1. One orientation per window: reject duplicate (category, scroll, mesh, row, col) with non-empty mesh
+    seen_windows: dict[tuple[str, str, str, int, int], list[str]] = {}
+    dup_windows: list[dict[str, Any]] = []
+    for item in rendered:
+        spec: PanelSpec = item["spec"]
+        if not spec.mesh:
+            continue
+        key = (spec.category, spec.scroll, spec.mesh, int(spec.row), int(spec.col))
+        seen_windows.setdefault(key, []).append(spec.source_id)
+    for key, sids in seen_windows.items():
+        if len(sids) > 1:
+            dup_windows.append(
+                {
+                    "category": key[0],
+                    "scroll": key[1],
+                    "mesh": key[2],
+                    "row": key[3],
+                    "col": key[4],
+                    "source_ids": sids,
+                }
+            )
+    if dup_windows:
+        msg = f"Duplicate window orientations detected in blind pack (one orientation per window required): {dup_windows}"
+        if enforce_unique_window_orientation or strict_symmetry:
+            errors.append(msg)
+        else:
+            warnings.append(msg)
+
+    # 2. Uniform panel dimensions across all panels
+    shapes = sorted({tuple(int(v) for v in item["shape"]) for item in rendered})
+    if len(shapes) > 1:
+        msg = f"Mismatched panel shapes across blind pack: {shapes}"
+        (errors if strict_symmetry else warnings).append(msg)
+
+    # 3. Corner black rotation wedges (symmetric exact-0 wedges across >=3 or all 4 corners)
+    wedge_panels: list[dict[str, Any]] = []
+    for item in rendered:
+        spec = item["spec"]
+        cfrac = float(item.get("corner_zero_frac", 0.0))
+        cmin = float(item.get("corner_zero_min", 0.0))
+        ccnt = int(item.get("corner_zero_count", 0))
+        med = float(item.get("median_u8", 0.0))
+        is_rot_wedge = (cmin > float(max_corner_wedge_frac)) or (ccnt >= 3 and cfrac > float(max_corner_wedge_frac))
+        if is_rot_wedge and med > 5.0:
+            wedge_panels.append(
+                {
+                    "source_id": spec.source_id,
+                    "category": spec.category,
+                    "corner_zero_frac": cfrac,
+                    "corner_zero_min": cmin,
+                    "corner_zero_count": ccnt,
+                }
+            )
+    if wedge_panels:
+        msg = f"Rotated black corner wedges detected (>{max_corner_wedge_frac:.0%} symmetric zero corners): {wedge_panels}"
+        (errors if strict_symmetry else warnings).append(msg)
+
+    # 4. Cross-group pipeline symmetry (is_upright, model_name, fusion_method, orientation_tag)
+    by_cat: dict[str, dict[str, Any]] = {}
+    for item in rendered:
+        spec = item["spec"]
+        grp = by_cat.setdefault(
+            spec.category,
+            {
+                "count": 0,
+                "shapes": set(),
+                "is_upright": set(),
+                "models": set(),
+                "fusions": set(),
+                "orientations": set(),
+                "p10_bg": [],
+            },
+        )
+        grp["count"] += 1
+        grp["shapes"].add(tuple(int(v) for v in item["shape"]))
+        grp["is_upright"].add(bool(spec.is_upright))
+        grp["models"].add(str(spec.model_name or ""))
+        grp["fusions"].add(str(spec.fusion_method or ""))
+        grp["orientations"].add(str(spec.orientation_tag or ""))
+        grp["p10_bg"].append(float(item.get("p10_prob", 0.0)))
+
+    all_upright = {bool(item["spec"].is_upright) for item in rendered}
+    if len(all_upright) > 1:
+        msg = f"Asymmetric upright alignment across groups: { {k: sorted(v['is_upright']) for k, v in by_cat.items()} }"
+        (errors if strict_symmetry else warnings).append(msg)
+
+    all_models = {str(item["spec"].model_name or "") for item in rendered}
+    if len(all_models) > 1:
+        msg = f"Asymmetric model_name across groups: { {k: sorted(v['models']) for k, v in by_cat.items()} }"
+        (errors if strict_symmetry else warnings).append(msg)
+
+    all_fusions = {str(item["spec"].fusion_method or "") for item in rendered}
+    if len(all_fusions) > 1:
+        msg = f"Asymmetric fusion_method across groups: { {k: sorted(v['fusions']) for k, v in by_cat.items()} }"
+        (errors if strict_symmetry else warnings).append(msg)
+
+    summary_by_cat = {
+        cat: {
+            "count": info["count"],
+            "shapes": [list(s) for s in sorted(info["shapes"])],
+            "is_upright": sorted(info["is_upright"]),
+            "models": sorted(info["models"]),
+            "fusions": sorted(info["fusions"]),
+            "orientations": sorted(info["orientations"]),
+            "mean_p10_prob": round(float(np.mean(info["p10_bg"])), 5) if info["p10_bg"] else None,
+        }
+        for cat, info in sorted(by_cat.items())
+    }
+    audit = {
+        "passed": not errors,
+        "strict_symmetry": bool(strict_symmetry),
+        "enforce_unique_window_orientation": bool(enforce_unique_window_orientation),
+        "unique_shapes": [list(s) for s in shapes],
+        "duplicate_window_orientations": dup_windows,
+        "corner_wedge_panels": wedge_panels,
+        "by_category": summary_by_cat,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if errors:
+        raise ValueError("Blind-pack symmetry check failed: " + " | ".join(errors))
+    return audit
 
 
 def _load_uint8_crop(map_path: Path, row: int, col: int, window_px: int) -> np.ndarray:
@@ -182,6 +344,8 @@ def build_fast_blind_pack(
     reader_slots: tuple[str, ...] = ("reader_a", "reader_b"),
     scale: float = 0.5,
     seed: int | None = None,
+    enforce_unique_window_orientation: bool = True,
+    strict_symmetry: bool = False,
 ) -> dict[str, Any]:
     """Render and write a multi-reader fast blind triage pack with independent panel orders."""
     if not panels:
@@ -189,7 +353,6 @@ def build_fast_blind_pack(
     rng = np.random.default_rng(secrets.randbits(64) if seed is None else int(seed))
     pack_root = Path(readers_root) / pack_id
     key_dir = Path(key_dir)
-    key_dir.mkdir(parents=True, exist_ok=True)
     has_shuffled = any(spec.category == "control_shuffled" for spec in panels)
 
     # Render canonical panel PNG bytes once so every reader sees bit-identical images.
@@ -207,17 +370,32 @@ def build_fast_blind_pack(
         img = _downsample_uniform(crop, scale)
         mean_val = round(float(img.mean()) / 255.0, 5)
         share_05 = round(float((img >= 128).mean()), 5)
+        p10_val = round(float(np.percentile(img, 10.0)) / 255.0, 5)
+        med_u8 = float(np.median(img))
+        c_wedge, c_min, c_cnt = _corner_zero_wedge_stats(img)
         rendered.append(
             {
                 "spec": spec,
                 "array": img,
                 "shape": list(img.shape),
                 "mean_prob": mean_val,
+                "p10_prob": p10_val,
+                "median_u8": med_u8,
+                "corner_zero_frac": c_wedge,
+                "corner_zero_min": c_min,
+                "corner_zero_count": c_cnt,
                 "share_ge_0p5": share_05,
                 "source_map_path": str(mpath),
                 "source_map_sha256": source_sha_cache[mpath],
             }
         )
+
+    symmetry_audit = audit_pack_symmetry(
+        rendered,
+        enforce_unique_window_orientation=enforce_unique_window_orientation,
+        strict_symmetry=strict_symmetry,
+    )
+    key_dir.mkdir(parents=True, exist_ok=True)
 
     reader_keys: dict[str, dict[str, Any]] = {}
     for slot in reader_slots:
@@ -246,6 +424,10 @@ def build_fast_blind_pack(
                 "shift": spec.shift,
                 "polarity": spec.polarity,
                 "model_name": spec.model_name,
+                "is_upright": bool(spec.is_upright),
+                "orientation_tag": spec.orientation_tag,
+                "fusion_method": spec.fusion_method,
+                "corner_zero_frac": item["corner_zero_frac"],
                 "source_map_path": item["source_map_path"],
                 "source_map_sha256": item["source_map_sha256"],
                 "map_is_window_crop": bool(spec.map_is_window_crop),
@@ -287,6 +469,7 @@ def build_fast_blind_pack(
         "scale": float(scale),
         "panel_count": len(panels),
         "counts_by_category": counts_by_cat,
+        "symmetry_audit": symmetry_audit,
         "readers": reader_keys,
     }
     key_path = key_dir / "key.json"
@@ -295,6 +478,7 @@ def build_fast_blind_pack(
         "pack_id": pack_id,
         "panel_count": len(panels),
         "counts_by_category": counts_by_cat,
+        "symmetry_audit": symmetry_audit,
         "readers_root": str(pack_root),
         "reader_dirs": {slot: info["reader_dir"] for slot, info in reader_keys.items()},
         "key_path": str(key_path),

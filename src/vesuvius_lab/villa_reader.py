@@ -19,6 +19,7 @@ import os
 import time
 import urllib.request
 from collections import deque
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -869,6 +870,99 @@ def estimate_zpeak_offset_field(
     }
 
 
+VALID_Z_INTERP_MODES = ("linear", "cubic", "catmull_rom")
+
+
+def _validate_z_interp(z_interp: str) -> str:
+    mode = str(z_interp).strip().lower()
+    if mode not in VALID_Z_INTERP_MODES:
+        raise ValueError(f"Unsupported z_interp {z_interp!r}; expected one of {VALID_Z_INTERP_MODES}")
+    return mode
+
+
+def _eval_z_interp_scalar(
+    strip: np.ndarray,
+    coeffs: np.ndarray | None,
+    pos_c: float,
+    z_interp: str,
+) -> np.ndarray:
+    depth = strip.shape[0]
+    i0 = math.floor(pos_c)
+    frac = pos_c - i0
+    if frac <= 1e-7 or depth == 1:
+        return strip[min(i0, depth - 1)]
+    if frac >= 1.0 - 1e-7:
+        return strip[min(i0 + 1, depth - 1)]
+    if z_interp == "linear":
+        i1 = min(i0 + 1, depth - 1)
+        return strip[i0] * (1.0 - frac) + strip[i1] * frac
+    im1 = max(0, i0 - 1)
+    ip1 = min(depth - 1, i0 + 1)
+    ip2 = min(depth - 1, i0 + 2)
+    t = float(frac)
+    t2 = t * t
+    t3 = t2 * t
+    if z_interp == "catmull_rom":
+        w_m1 = -0.5 * t + t2 - 0.5 * t3
+        w_0 = 1.0 - 2.5 * t2 + 1.5 * t3
+        w_p1 = 0.5 * t + 2.0 * t2 - 1.5 * t3
+        w_p2 = -0.5 * t2 + 0.5 * t3
+        return w_m1 * strip[im1] + w_0 * strip[i0] + w_p1 * strip[ip1] + w_p2 * strip[ip2]
+    assert coeffs is not None
+    omt = 1.0 - t
+    b_m1 = (omt * omt * omt) / 6.0
+    b_0 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    b_p1 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0
+    b_p2 = t3 / 6.0
+    return b_m1 * coeffs[im1] + b_0 * coeffs[i0] + b_p1 * coeffs[ip1] + b_p2 * coeffs[ip2]
+
+
+def _eval_z_interp_field(
+    strip: np.ndarray,
+    coeffs: np.ndarray | None,
+    pos_c: np.ndarray,
+    z_interp: str,
+) -> np.ndarray:
+    depth, rows_n, width = strip.shape
+    if depth == 1:
+        return strip[0]
+    i0 = np.floor(pos_c).astype(np.int64)
+    t = (pos_c - i0).astype(np.float32)
+    rr = np.arange(rows_n)[:, None]
+    cc = np.arange(width)[None, :]
+    if z_interp == "linear":
+        i1 = np.minimum(i0 + 1, depth - 1)
+        return strip[i0, rr, cc] * (1.0 - t) + strip[i1, rr, cc] * t
+    im1 = np.maximum(i0 - 1, 0)
+    ip1 = np.minimum(i0 + 1, depth - 1)
+    ip2 = np.minimum(i0 + 2, depth - 1)
+    t2 = t * t
+    t3 = t2 * t
+    if z_interp == "catmull_rom":
+        w_m1 = -0.5 * t + t2 - 0.5 * t3
+        w_0 = 1.0 - 2.5 * t2 + 1.5 * t3
+        w_p1 = 0.5 * t + 2.0 * t2 - 1.5 * t3
+        w_p2 = -0.5 * t2 + 0.5 * t3
+        return (
+            w_m1 * strip[im1, rr, cc]
+            + w_0 * strip[i0, rr, cc]
+            + w_p1 * strip[ip1, rr, cc]
+            + w_p2 * strip[ip2, rr, cc]
+        )
+    assert coeffs is not None
+    omt = 1.0 - t
+    b_m1 = (omt * omt * omt) * (1.0 / 6.0)
+    b_0 = (3.0 * t3 - 6.0 * t2 + 4.0) * (1.0 / 6.0)
+    b_p1 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * (1.0 / 6.0)
+    b_p2 = t3 * (1.0 / 6.0)
+    return (
+        b_m1 * coeffs[im1, rr, cc]
+        + b_0 * coeffs[i0, rr, cc]
+        + b_p1 * coeffs[ip1, rr, cc]
+        + b_p2 * coeffs[ip2, rr, cc]
+    )
+
+
 def _resample_stack_along_z_offsets(
     stack: np.ndarray,
     in_offsets: list[int],
@@ -876,11 +970,15 @@ def _resample_stack_along_z_offsets(
     dz_full: np.ndarray | None = None,
     *,
     band_rows: int = BAND_ROWS,
+    z_interp: str = "linear",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Resample ``stack[Z, H, W]`` along depth at ``out_off + dz_full`` using linear interpolation.
+    """Resample ``stack[Z, H, W]`` along depth at ``out_off + dz_full``.
 
+    Supports ``z_interp="linear"`` (legacy default), ``"cubic"`` (order=3 B-spline along Z,
+    preserving 99.1% of ``|dCT/dz|``), and ``"catmull_rom"`` (local 4-tap cubic convolution).
     Returns ``(resampled_uint8_stack, in_bounds_all_layers_mask)``.
     """
+    interp_mode = _validate_z_interp(z_interp)
     depth, height, width = stack.shape
     if depth < 1:
         raise ValueError("stack must have depth >= 1")
@@ -898,6 +996,11 @@ def _resample_stack_along_z_offsets(
     for r0 in range(0, height, max(1, int(band_rows))):
         r1 = min(height, r0 + max(1, int(band_rows)))
         strip = np.asarray(stack[:, r0:r1, :], dtype=np.float32)
+        coeffs = (
+            ndimage.spline_filter1d(strip, order=3, axis=0, mode="nearest")
+            if (interp_mode == "cubic" and depth > 1)
+            else None
+        )
         dz_strip = None if dz_arr is None else dz_arr[r0:r1]
         for k_out, o_val in enumerate(out_offsets):
             pos = (float(o_val) - off0) if dz_strip is None else ((float(o_val) - off0) + dz_strip)
@@ -905,19 +1008,11 @@ def _resample_stack_along_z_offsets(
                 if pos < 0.0 or pos > max_idx:
                     in_bounds[r0:r1] = False
                 pos_c = min(max(pos, 0.0), max_idx)
-                i0 = math.floor(pos_c)
-                i1 = min(i0 + 1, depth - 1)
-                frac = pos_c - i0
-                val = strip[i0] if frac == 0.0 else (strip[i0] * (1.0 - frac) + strip[i1] * frac)
+                val = _eval_z_interp_scalar(strip, coeffs, pos_c, interp_mode)
             else:
                 in_bounds[r0:r1] &= (pos >= -1e-5) & (pos <= max_idx + 1e-5)
                 pos_c = np.clip(pos, 0.0, max_idx)
-                i0 = np.floor(pos_c).astype(np.int64)
-                i1 = np.minimum(i0 + 1, depth - 1)
-                frac = (pos_c - i0).astype(np.float32)
-                rr = np.arange(r1 - r0)[:, None]
-                cc = np.arange(width)[None, :]
-                val = strip[i0, rr, cc] * (1.0 - frac) + strip[i1, rr, cc] * frac
+                val = _eval_z_interp_field(strip, coeffs, pos_c, interp_mode)
             out[k_out, r0:r1, :] = np.rint(np.clip(val, 0.0, 255.0)).astype(np.uint8)
     return out, in_bounds
 
@@ -941,6 +1036,7 @@ def refine_surface_stack(
     bp_iterations: int = 24,
     band_rows: int = BAND_ROWS,
     pixel_um: float = 9.362,
+    z_interp: str = "linear",
 ) -> dict[str, Any]:
     """Refine a rendered CT surface stack by snapping smoothly onto the local papyrus z-peak."""
     in_off = _default_offsets(stack.shape[0]) if offsets is None else [int(v) for v in offsets]
@@ -969,7 +1065,7 @@ def refine_surface_stack(
         in_bounds = np.ones(good.shape, dtype=bool)
     else:
         refined, in_bounds = _resample_stack_along_z_offsets(
-            stack, in_off, dst_off, est["dz_full"], band_rows=band_rows
+            stack, in_off, dst_off, est["dz_full"], band_rows=band_rows, z_interp=z_interp
         )
     refined_good = np.asarray(good, dtype=bool) & in_bounds
     good_n = int(np.asarray(good, dtype=bool).sum())
@@ -1089,6 +1185,7 @@ def resample_surface_stack(
     out_offsets: list[int] | None = None,
     resample_depth: bool = True,
     identity_rtol: float = 1e-6,
+    z_interp: str = "linear",
 ) -> dict[str, Any]:
     """Resample a ``uint8 [Z, H, W]`` surface stack and masks from ``src_um`` to ``dst_um``.
 
@@ -1140,9 +1237,9 @@ def resample_surface_stack(
 
     # Step 1: depth resampling along normal axis (preserving normal orientation)
     if resample_depth and not is_id:
-        z_stack, _ = _resample_stack_along_z_offsets(stack, in_off, src_sampled_offsets)
+        z_stack, _ = _resample_stack_along_z_offsets(stack, in_off, src_sampled_offsets, z_interp=z_interp)
     elif dst_off != in_off:
-        z_stack, _ = _resample_stack_along_z_offsets(stack, in_off, dst_off)
+        z_stack, _ = _resample_stack_along_z_offsets(stack, in_off, dst_off, z_interp=z_interp)
     else:
         z_stack = np.asarray(stack, dtype=np.uint8)
 
@@ -1592,12 +1689,14 @@ def slice_stack_at_shift(
     *,
     model_depth: int = 17,
     band_rows: int = BAND_ROWS,
+    z_interp: str = "linear",
 ) -> np.ndarray:
     """Extract a ``[model_depth, H, W]`` uint8 sub-stack centered at ``shift`` voxels along the normal.
 
     Preserves bit-exact zero-interpolation slicing for integer shifts (including ``villa@b29f310``
-    parity at ``shift=0``) and uses linear depth interpolation for fractional sub-voxel shifts.
+    parity at ``shift=0``) and supports ``z_interp="linear"|"cubic"|"catmull_rom"`` for fractional shifts.
     """
+    interp_mode = _validate_z_interp(z_interp)
     if stack.ndim != 3:
         raise ValueError(f"stack must be 3D [Z, H, W], got {stack.shape}")
     depth = int(stack.shape[0])
@@ -1623,8 +1722,168 @@ def slice_stack_at_shift(
         idx = [in_off.index(o + s_int) for o in rel_offs]
         return np.ascontiguousarray(stack[idx], dtype=np.uint8)
     target_offs = [float(o) + shift_f for o in rel_offs]
-    sub, _ = _resample_stack_along_z_offsets(stack, in_off, target_offs, band_rows=band_rows)
+    sub, _ = _resample_stack_along_z_offsets(
+        stack, in_off, target_offs, band_rows=band_rows, z_interp=interp_mode
+    )
     return sub
+
+
+def compute_ct_microtopography_diagnostic(
+    stack: np.ndarray,
+    valid: np.ndarray,
+    prob: np.ndarray,
+    *,
+    offsets: list[int] | None = None,
+    ink_threshold: float = 0.60,
+    blank_threshold: float = 0.20,
+    excl_px: int = 10,
+    ring_px: int = 45,
+    min_pixels: int = 100,
+) -> dict[str, Any]:
+    """Purely physical, detector-free CT micro-topography check on high-prob ink vs local blank ring.
+
+    Compares ink pixels (``prob >= ink_threshold``) against nearby blank papyrus
+    (``prob <= blank_threshold`` at Euclidean distance ``(excl_px, ring_px]`` from ``prob >= 0.35``)
+    to separate subtle carbon-ink micro-relief/crackle (e.g. ``PHerc0846B``: ``|d_core| <= 0.06``,
+    ``roughness_d ~ +0.25``) from macro wrap-adhesion/air-gap-closure anomalies.
+    """
+    if stack.ndim != 3:
+        raise ValueError(f"stack must be 3D [Z, H, W], got {stack.shape}")
+    depth, height, width = stack.shape
+    off = _default_offsets(depth) if offsets is None else [int(v) for v in offsets]
+    if len(off) != depth:
+        raise ValueError(f"offsets length {len(off)} != stack depth {depth}")
+    v = np.asarray(valid, dtype=bool)
+    p = np.asarray(prob, dtype=np.float32)
+    if v.shape != (height, width) or p.shape != (height, width):
+        raise ValueError(f"shape mismatch: stack={stack.shape}, valid={v.shape}, prob={p.shape}")
+
+    ink = (p >= float(ink_threshold)) & v
+    seed_mask = p >= 0.35
+    if seed_mask.any():
+        dist = ndimage.distance_transform_edt(~seed_mask)
+        blank = (p <= float(blank_threshold)) & v & (dist > float(excl_px)) & (dist <= float(ring_px))
+        if int(blank.sum()) < int(min_pixels):
+            blank = (p <= float(blank_threshold)) & v & (dist > float(excl_px))
+    else:
+        blank = (p <= float(blank_threshold)) & v
+
+    n_ink, n_blk = int(ink.sum()), int(blank.sum())
+    if n_ink < int(min_pixels) or n_blk < int(min_pixels):
+        return {
+            "evaluable": False,
+            "n_ink_px": n_ink,
+            "n_blank_px": n_blk,
+            "blk_peak_offset": None,
+            "ct_dipole_core": None,
+            "ct_dipole_recto": None,
+            "roughness_d": None,
+            "air_gap_closure_sigma": None,
+            "delta_z_vx": None,
+        }
+
+    st_f = np.asarray(stack, dtype=np.float32)
+    prof_ink = st_f[:, ink].mean(axis=1)
+    prof_blk = st_f[:, blank].mean(axis=1)
+    std_blk = st_f[:, blank].std(axis=1) + 1e-6
+    d_prof = (prof_ink - prof_blk) / std_blk
+
+    # Locate blank papyrus peak within inner offsets (fallback to full depth for short stacks)
+    sm_blk = ndimage.uniform_filter1d(prof_blk, size=min(3, depth))
+    lo_search = next((i for i, o in enumerate(off) if o >= -7), 0)
+    hi_search = next((i for i in range(depth - 1, -1, -1) if off[i] <= 7), depth - 1)
+    if hi_search < lo_search:
+        lo_search, hi_search = 0, depth - 1
+    pk_idx = int(np.argmax(sm_blk[lo_search : hi_search + 1]) + lo_search)
+    pk_off = int(off[pk_idx])
+
+    core_idx = [k for k, o in enumerate(off) if -2 <= (o - pk_off) <= 0]
+    recto_idx = [k for k, o in enumerate(off) if 2 <= (o - pk_off) <= 4]
+    gap_idx = [k for k, o in enumerate(off) if 2 <= (o - pk_off) <= 6]
+
+    ct_dipole_core = round(float(np.mean(d_prof[core_idx])), 4) if core_idx else None
+    ct_dipole_recto = round(float(np.mean(d_prof[recto_idx])), 4) if recto_idx else None
+    if gap_idx:
+        gap_k = gap_idx[int(np.argmin(prof_blk[gap_idx]))]
+        air_gap_closure = round(float(d_prof[gap_k]), 4)
+        air_gap_rel_off = int(off[gap_k] - pk_off)
+    else:
+        air_gap_closure = None
+        air_gap_rel_off = None
+
+    # Local 7x7 roughness std at blank surface peak layer
+    s0 = st_f[pk_idx]
+    lm = ndimage.uniform_filter(s0, size=7)
+    lstd = np.sqrt(np.maximum(ndimage.uniform_filter(s0 * s0, size=7) - lm * lm, 0.0))
+    rough_d = round(
+        float((lstd[ink].mean() - lstd[blank].mean()) / (float(lstd[blank].std()) + 1e-6)),
+        4,
+    )
+
+    # Pixel-wise 3-layer smoothed CT peak offset delta (ink - blank)
+    if depth >= 5:
+        sm3 = (st_f[:-2] + st_f[1:-1] + st_f[2:]) / 3.0
+        off_mid = np.asarray(off[1:-1], dtype=np.float32)
+        p_off = off_mid[np.argmax(sm3, axis=0)]
+    else:
+        off_arr = np.asarray(off, dtype=np.float32)
+        p_off = off_arr[np.argmax(st_f, axis=0)]
+    delta_z_vx = round(float(p_off[ink].mean() - p_off[blank].mean()), 4)
+
+    dipole_by_rel = {
+        str(int(off[k] - pk_off)): round(float(d_prof[k]), 4)
+        for k in range(depth)
+        if -4 <= (off[k] - pk_off) <= 4
+    }
+    return {
+        "evaluable": True,
+        "n_ink_px": n_ink,
+        "n_blank_px": n_blk,
+        "blk_peak_offset": pk_off,
+        "ct_dipole_core": ct_dipole_core,
+        "ct_dipole_recto": ct_dipole_recto,
+        "roughness_d": rough_d,
+        "air_gap_closure_sigma": air_gap_closure,
+        "air_gap_rel_offset": air_gap_rel_off,
+        "delta_z_vx": delta_z_vx,
+        "dipole_by_rel_offset": dipole_by_rel,
+    }
+
+
+def fuse_probability_maps(
+    prob_maps: Sequence[np.ndarray],
+    *,
+    method: str = "auto",
+) -> tuple[np.ndarray, str]:
+    """Fuse probability rasters across multiple checkpoints (median for >=3, mean for 2)."""
+    if not prob_maps:
+        raise ValueError("prob_maps must be non-empty")
+    arrs = [np.asarray(p, dtype=np.float32) for p in prob_maps]
+    shape0 = arrs[0].shape
+    for idx, arr in enumerate(arrs[1:], 1):
+        if arr.shape != shape0:
+            raise ValueError(f"prob_maps[{idx}] shape {arr.shape} != {shape0}")
+    m = str(method).strip().lower()
+    if m == "auto":
+        if len(arrs) == 1:
+            return np.clip(arrs[0].copy(), 0.0, 1.0), "single"
+        eff = "median" if len(arrs) >= 3 else "mean"
+    elif m in ("median", "mean", "geom_mean"):
+        eff = m
+    else:
+        raise ValueError(f"Unsupported fusion method {method!r}; expected auto, median, mean, or geom_mean")
+
+    stacked = np.stack(arrs, axis=0)
+    if eff == "median":
+        fused = np.median(stacked, axis=0).astype(np.float32)
+    elif eff == "mean":
+        fused = np.mean(stacked, axis=0, dtype=np.float64).astype(np.float32)
+    else:
+        fused = np.power(np.prod(np.clip(stacked, 1e-6, 1.0), axis=0, dtype=np.float64), 1.0 / len(arrs)).astype(
+            np.float32
+        )
+    np.clip(fused, 0.0, 1.0, out=fused)
+    return fused, eff
 
 
 def extract_window_crop(
@@ -2016,6 +2275,8 @@ def build_gates_summary(
             "tta_mode",
             "window_stats_shift0",
             "window_stats_best_shift",
+            "ct_microtopography",
+            "upright_alignment",
         ):
             if opt_key in g1_doc:
                 row[opt_key] = g1_doc[opt_key]
@@ -2441,21 +2702,30 @@ def _eval_upright_angles(
     return scored
 
 
+VALID_UPRIGHT_CONVENTIONS = ("pos_z_down", "neg_z_down")
+
+
 def estimate_upright_angle(
     mesh: tifxyz.Tifxyz,
     *,
     step_deg: float = 1.0,
     min_valid_grad: int = 50,
+    convention: str = "pos_z_down",
 ) -> dict[str, Any]:
-    """Estimate in-plane angle (deg, for ``scipy.ndimage.rotate``) making ``+z`` run down rows (PR #2664).
+    """Estimate in-plane angle (deg, for ``scipy.ndimage.rotate``) aligning scroll axis down rows.
 
-    Uses the exact PR #2664 objective ``median(dz/drow) - 2 * median(|dz/dcol|)`` over rotated
-    ``z.tif`` so sign conventions and mirrored grids are handled by construction.
+    - ``convention="pos_z_down"`` (PR #2664 legacy default): makes ``+z`` run down rows.
+    - ``convention="neg_z_down"``: makes ``-z`` run down rows (matching awarded ``PHerc0846B``
+      native ``0°`` upright Greek text orientation).
     """
+    conv = str(convention).strip().lower()
+    if conv not in VALID_UPRIGHT_CONVENTIONS:
+        raise ValueError(f"Unsupported upright convention {convention!r}; expected one of {VALID_UPRIGHT_CONVENTIONS}")
     step = float(step_deg)
     if step <= 0.0 or step > 90.0:
         raise ValueError(f"step_deg must be in (0, 90], got {step_deg!r}")
-    z = np.asarray(mesh.xyz[2], dtype=np.float64)
+    z_raw = np.asarray(mesh.xyz[2], dtype=np.float64)
+    z = -z_raw if conv == "neg_z_down" else z_raw
     valid = villa_node_valid(mesh)
     if int(valid.sum()) < max(16, int(min_valid_grad)):
         raise ValueError("too few valid grid points to estimate the surface orientation")
@@ -2500,11 +2770,13 @@ def estimate_upright_angle(
         best_angle = 180.0 if abs(abs(best_angle) - 180.0) < 1e-6 else 0.0
     rem90 = abs(best_angle) % 90.0
     off_90 = min(rem90, 90.0 - rem90)
+    signed_dz_per_row = -down if conv == "neg_z_down" else down
     return {
         "angle_deg": round(float(best_angle), 4),
-        "dz_per_row": round(float(down), 4),
+        "dz_per_row": round(float(signed_dz_per_row), 4),
         "abs_dz_per_col": round(float(side), 4),
         "off_90_deg": round(float(off_90), 2),
+        "convention": conv,
         "is_identity": abs(float(best_angle)) < 1e-6,
     }
 
@@ -2606,6 +2878,74 @@ def rotate_map_from_upright(
         else:
             out = np.where(m, out, float(pad_value)).astype(np.float32)
     return out
+
+
+def compute_upright_padded_crop_bounds(
+    row: int,
+    col: int,
+    window_px: int,
+    height: int,
+    width: int,
+    angle_deg: float,
+    *,
+    read_margin: int = READ_MARGIN_PX,
+) -> tuple[int, int, int, int]:
+    """Compute parent-mesh crop bounds ``(r0, r1, c0, c1)`` with ``~1.42x`` rotation halo (0 wedges)."""
+    ang = float(angle_deg)
+    win = int(window_px)
+    if abs(ang) <= 1e-6:
+        extra_half = 0
+    else:
+        c = abs(float(special.cosdg(ang)))
+        s = abs(float(special.sindg(ang)))
+        rot_span = math.ceil(win * (c + s))
+        extra_half = math.ceil(0.5 * max(0, rot_span - win)) + 4
+    halo = int(read_margin) + extra_half
+    r0 = max(0, int(row) - halo)
+    c0 = max(0, int(col) - halo)
+    r1 = min(int(height), int(row) + win + halo)
+    c1 = min(int(width), int(col) + win + halo)
+    return r0, r1, c0, c1
+
+
+def extract_upright_center_crop(
+    arr_rot: np.ndarray,
+    *,
+    orig_shape: tuple[int, int],
+    angle_deg: float,
+    center_rc_in_orig: tuple[float, float],
+    window_px: int,
+    pad_value: float = 0,
+) -> np.ndarray:
+    """Extract an axis-aligned ``(window_px, window_px)`` crop centered at the rotated window center."""
+    arr = np.asarray(arr_rot)
+    if arr.ndim != 2:
+        raise ValueError(f"arr_rot must be 2D, got {arr.shape}")
+    rh, rw = arr.shape
+    h, w = int(orig_shape[0]), int(orig_shape[1])
+    ang = float(angle_deg)
+    win = int(window_px)
+    p_orig = np.array([float(center_rc_in_orig[0]), float(center_rc_in_orig[1])], dtype=np.float64)
+    if abs(ang) <= 1e-6 and (rh, rw) == (h, w):
+        p_rot = p_orig
+    else:
+        c = float(special.cosdg(ang))
+        s = float(special.sindg(ang))
+        fwd = np.array([[c, -s], [s, c]], dtype=np.float64)
+        p_rot = (np.array([rh, rw], dtype=np.float64) - 1.0) / 2.0 + fwd @ (
+            p_orig - (np.array([h, w], dtype=np.float64) - 1.0) / 2.0
+        )
+    r_start = round(float(p_rot[0]) - (win - 1) / 2.0)
+    c_start = round(float(p_rot[1]) - (win - 1) / 2.0)
+    return extract_window_crop(
+        arr,
+        row=r_start,
+        col=c_start,
+        region_r0=0,
+        region_c0=0,
+        window_px=win,
+        pad_value=pad_value,
+    )
 
 
 # ------------------------------------------------------------------------------------------
@@ -3183,14 +3523,19 @@ def read_stack_at_shift(
     autocast_dtype: Any = None,
     tta: bool | str = False,
     upright_angle_deg: float = 0.0,
+    z_interp: str = "linear",
+    upright_order: int = 1,
+    return_upright: bool = False,
 ) -> dict[str, Any]:
     """Run ``flat_read`` at an integer or sub-voxel normal shift with optional upright rotation, TTA & scale back-projection."""
     model_depth = int(reader.get("depth", 17))
-    sub = slice_stack_at_shift(stack, offsets, shift, model_depth=model_depth)
+    sub = slice_stack_at_shift(stack, offsets, shift, model_depth=model_depth, z_interp=z_interp)
     eff_input_mask = mask if input_mask is None else input_mask
     ang = float(upright_angle_deg)
     if abs(ang) > 1e-6:
-        rot = rotate_stack_upright(sub, ang, masks={"mask": mask, "input_mask": eff_input_mask})
+        rot = rotate_stack_upright(
+            sub, ang, masks={"mask": mask, "input_mask": eff_input_mask}, order=int(upright_order)
+        )
         run_sub = rot["stack"]
         run_mask = rot["masks"]["mask"]
         run_in_mask = rot["masks"]["input_mask"]
@@ -3211,8 +3556,9 @@ def read_stack_at_shift(
     if tta is not False and str(tta).strip().lower() != "off":
         flat_kw["tta"] = tta
     res = flat_read(run_sub, run_mask, reader, direction, **flat_kw)
+    prob_work = res["probability"]
     if abs(ang) > 1e-6:
-        prob_back = rotate_map_from_upright(res["probability"], mask.shape, ang, orig_mask=mask)
+        prob_back = rotate_map_from_upright(prob_work, mask.shape, ang, orig_mask=mask)
         res = {
             **res,
             "probability": prob_back,
@@ -3234,6 +3580,10 @@ def read_stack_at_shift(
             "probability": prob_native,
             "uint8": (np.clip(prob_native, 0.0, 1.0) * 255.0).astype(np.uint8),
         }
+    if return_upright:
+        res["probability_upright"] = prob_work
+        res["uint8_upright"] = (np.clip(prob_work, 0.0, 1.0) * 255.0).astype(np.uint8)
+        res["upright_mask"] = np.asarray(run_mask, dtype=bool)
     res["shift"] = _canonical_shift_value(shift)
     return res
 
@@ -3287,6 +3637,7 @@ def local_autofocus_read(
     anchor_shift: float | None = None,
     tta: bool | str = False,
     evaluate_control: bool = True,
+    independent_control: bool = False,
     src_um: float = 9.362,
     dst_um: float = 9.362,
     mask_native: np.ndarray | None = None,
@@ -3297,19 +3648,27 @@ def local_autofocus_read(
     gpu_normalize: bool = False,
     autocast_dtype: Any = None,
     upright_angle_deg: float = 0.0,
+    z_interp: str = "linear",
+    upright_order: int = 1,
+    direct_sample_fn: Callable[[np.ndarray, list[float]], tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> dict[str, Any]:
-    """Two-stage sub-voxel local depth autofocus with optional upright rotation & 8-way D4 TTA.
+    """Two-stage sub-voxel local depth autofocus with optional upright rotation, direct 3D Zarr & D4 TTA.
 
-    Stage 1 sweeps ``shifts`` (e.g. ``-3.0..+2.0`` in ``0.5 vx`` steps, non-TTA) and solves a
-    smooth, Lipschitz-bounded, confidence-gated continuous shift field ``shift_full[H, W]``.
-    Stage 2 resamples the CT stack along ``target_offsets + shift_full`` (zero tile seams!) and
-    runs a single inference pass (with optional 8-way D4 TTA) on the genuinely refocused CT
-    surface (plus optional matched opposite-polarity control on the exact same refocused surface).
+    Stage 1 sweeps ``shifts`` (non-TTA, using ``z_interp``) and solves a smooth, Lipschitz-bounded,
+    confidence-gated continuous shift field ``shift_full[H, W]``.
+    Stage 2 resamples the CT stack along ``target_offsets + shift_full`` via ``direct_sample_fn``
+    (single-pass 3D Zarr sampling, zero double Z-interpolation) or ``z_interp`` (``"cubic"``,
+    ``"catmull_rom"``, or legacy ``"linear"``), then runs a single inference pass with optional TTA.
+    When ``independent_control=True``, the opposite-polarity control solves its own symmetric
+    Stage-1 shift field and Stage-2 refocused render (eliminating forward-only DOF inflation).
+    Always returns upright probability maps (``probability_upright`` / ``control_probability_upright``)
+    directly before inverse rotation (zero double XY rotation blur).
     """
     if mode not in ("surface_resample", "prob_blend"):
         raise ValueError(f"mode must be 'surface_resample' or 'prob_blend', got {mode!r}")
     if direction not in ("forward", "reverse"):
         raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+    interp_mode = _validate_z_interp(z_interp)
 
     tick = time.perf_counter()
     in_off = _default_offsets(stack.shape[0]) if offsets is None else [int(v) for v in offsets]
@@ -3321,52 +3680,116 @@ def local_autofocus_read(
     opp_direction = "reverse" if direction == "forward" else "forward"
 
     ang = float(upright_angle_deg)
+    rot_order = int(upright_order)
     orig_dst_shape = (int(mask.shape[0]), int(mask.shape[1]))
     orig_dst_mask = np.asarray(mask, dtype=bool)
     if abs(ang) > 1e-6:
-        rot_in = rotate_stack_upright(stack, ang, masks={"mask": orig_dst_mask})
+        rot_in = rotate_stack_upright(stack, ang, masks={"mask": orig_dst_mask}, order=rot_order)
         work_stack = rot_in["stack"]
         work_mask = rot_in["masks"]["mask"]
     else:
         work_stack = stack
         work_mask = orig_dst_mask
 
-    # Stage 1: fast non-TTA sweep across sub-voxel shifts in working (upright dst) coordinates
-    prob_list: list[np.ndarray] = []
-    per_shift_summary: list[dict[str, Any]] = []
     m_bool = np.asarray(work_mask, dtype=bool)
-    for sh in shifts_sorted:
-        sub = slice_stack_at_shift(work_stack, in_off, sh, model_depth=model_depth)
-        out = flat_read(
-            sub,
-            work_mask,
-            reader,
-            direction,
-            batch=batch,
-            log_every=0,
-            input_mask=work_mask,
-            device=device,
-            workers=workers,
-            gpu_normalize=gpu_normalize,
-            autocast_dtype=autocast_dtype,
-        )
-        p_dst = out["probability"]
-        prob_list.append(p_dst)
-        if m_bool.any():
-            vals = p_dst[m_bool]
-            per_shift_summary.append(
-                {
-                    "shift": sh,
-                    "share_ge_0p35": round(float((vals >= 0.35).mean()), 6),
-                    "share_ge_0p50": round(float((vals >= DEFAULT_THRESHOLD).mean()), 6),
-                    "mean": round(float(vals.mean()), 6),
-                    "max": round(float(vals.max()), 6),
-                }
+
+    def _stage1_sweep(sweep_dir: str) -> tuple[np.ndarray, list[dict[str, Any]]]:
+        p_list: list[np.ndarray] = []
+        summary: list[dict[str, Any]] = []
+        for sh in shifts_sorted:
+            sub = slice_stack_at_shift(
+                work_stack, in_off, sh, model_depth=model_depth, z_interp=interp_mode
+            )
+            out = flat_read(
+                sub,
+                work_mask,
+                reader,
+                sweep_dir,
+                batch=batch,
+                log_every=0,
+                input_mask=work_mask,
+                device=device,
+                workers=workers,
+                gpu_normalize=gpu_normalize,
+                autocast_dtype=autocast_dtype,
+            )
+            p_dst = out["probability"]
+            p_list.append(p_dst)
+            if m_bool.any():
+                vals = p_dst[m_bool]
+                summary.append(
+                    {
+                        "shift": sh,
+                        "share_ge_0p35": round(float((vals >= 0.35).mean()), 6),
+                        "share_ge_0p50": round(float((vals >= DEFAULT_THRESHOLD).mean()), 6),
+                        "mean": round(float(vals.mean()), 6),
+                        "max": round(float(vals.max()), 6),
+                    }
+                )
+            else:
+                summary.append(
+                    {"shift": sh, "share_ge_0p35": None, "share_ge_0p50": None, "mean": None, "max": None}
+                )
+        return np.stack(p_list, axis=0), summary
+
+    def _build_refocused_work_stack(
+        shift_field_work: np.ndarray,
+        pad_anchor: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if direct_sample_fn is None:
+            return _resample_stack_along_z_offsets(
+                work_stack, in_off, target_offs, dz_full=shift_field_work, z_interp=interp_mode
+            )
+        if abs(ang) > 1e-6:
+            sf_dst = rotate_map_from_upright(
+                shift_field_work,
+                orig_dst_shape,
+                ang,
+                orig_mask=orig_dst_mask,
+                clip_prob=False,
+                pad_value=float(pad_anchor),
             )
         else:
-            per_shift_summary.append({"shift": sh, "share_ge_0p35": None, "share_ge_0p50": None, "mean": None, "max": None})
+            sf_dst = shift_field_work
+        if is_identity:
+            sf_native = sf_dst
+            sample_offs = [float(o) for o in target_offs]
+        else:
+            if mask_native is None:
+                raise ValueError("mask_native is required when is_identity=False with direct_sample_fn")
+            inv_scale = float(dst_um) / float(src_um)
+            sf_native = (
+                _resample_float_field_to_source(
+                    sf_dst, mask_native.shape, src_um=src_um, dst_um=dst_um, is_identity=False
+                )
+                * inv_scale
+            )
+            sample_offs = [float(o) * inv_scale for o in target_offs]
+        direct_native, direct_bounds_native = direct_sample_fn(sf_native, sample_offs)
+        if is_identity:
+            direct_dst = direct_native
+            direct_bounds_dst = np.asarray(direct_bounds_native, dtype=bool)
+        else:
+            rs_xy = resample_surface_stack(
+                direct_native,
+                src_um=src_um,
+                dst_um=dst_um,
+                masks={"in_bounds": np.asarray(direct_bounds_native, dtype=bool)},
+                offsets=target_offs,
+                out_offsets=target_offs,
+                resample_depth=False,
+            )
+            direct_dst = rs_xy["stack"]
+            direct_bounds_dst = rs_xy["masks"]["in_bounds"]
+        if abs(ang) > 1e-6:
+            rot_dir = rotate_stack_upright(
+                direct_dst, ang, masks={"in_bounds": direct_bounds_dst}, order=rot_order
+            )
+            return rot_dir["stack"], rot_dir["masks"]["in_bounds"]
+        return direct_dst, direct_bounds_dst
 
-    prob_stack = np.stack(prob_list, axis=0)
+    # Stage 1: primary non-TTA sweep across shifts in working (upright dst) coordinates
+    prob_stack, per_shift_summary = _stage1_sweep(direction)
     field_res = solve_local_focus_shift_field(
         prob_stack,
         m_bool,
@@ -3381,9 +3804,9 @@ def local_autofocus_read(
     )
     shift_full_work = field_res["shift_full"]
 
-    # Stage 2: resample CT smoothly along shift_full_work and read with optional TTA (or direct prob_blend)
-    refocused_stack, in_bounds = _resample_stack_along_z_offsets(
-        work_stack, in_off, target_offs, dz_full=shift_full_work
+    # Stage 2: direct 3D Zarr or cubic/linear resampling along shift_full_work + inference
+    refocused_stack, in_bounds = _build_refocused_work_stack(
+        shift_full_work, float(field_res["anchor_shift"])
     )
     refocused_ct_work = refocused_stack[half]
 
@@ -3409,10 +3832,39 @@ def local_autofocus_read(
         eff_tta_views = 1
 
     ctrl_prob_work: np.ndarray | None = None
+    ctrl_field_res: dict[str, Any] | None = None
+    ctrl_shift_full_work: np.ndarray | None = None
     if evaluate_control:
-        ctrl_kw = flat_kw if mode == "surface_resample" else {k: v for k, v in flat_kw.items() if k != "tta"}
-        ctrl_res = flat_read(refocused_stack, work_mask, reader, opp_direction, **ctrl_kw)
-        ctrl_prob_work = ctrl_res["probability"]
+        if independent_control:
+            ctrl_prob_stack, _ = _stage1_sweep(opp_direction)
+            ctrl_field_res = solve_local_focus_shift_field(
+                ctrl_prob_stack,
+                m_bool,
+                shifts_sorted,
+                block_px=block_px,
+                prob_floor=prob_floor,
+                smooth_lambda=smooth_lambda,
+                anchor_lambda=anchor_lambda,
+                max_block_step=max_block_step,
+                gaussian_sigma_blocks=gaussian_sigma_blocks,
+                anchor_shift=None,
+            )
+            ctrl_shift_full_work = ctrl_field_res["shift_full"]
+            if mode == "surface_resample":
+                ctrl_refocused_stack, _ = _build_refocused_work_stack(
+                    ctrl_shift_full_work, float(ctrl_field_res["anchor_shift"])
+                )
+                ctrl_res = flat_read(ctrl_refocused_stack, work_mask, reader, opp_direction, **flat_kw)
+                ctrl_prob_work = ctrl_res["probability"]
+            else:
+                ctrl_prob_work = interpolate_prob_stack_at_shift_field(
+                    ctrl_prob_stack, shifts_sorted, ctrl_shift_full_work
+                )
+                ctrl_prob_work *= m_bool
+        else:
+            ctrl_kw = flat_kw if mode == "surface_resample" else {k: v for k, v in flat_kw.items() if k != "tta"}
+            ctrl_res = flat_read(refocused_stack, work_mask, reader, opp_direction, **ctrl_kw)
+            ctrl_prob_work = ctrl_res["probability"]
 
     # Inverse-rotate back onto dst mesh grid when upright rotation was applied
     if abs(ang) > 1e-6:
@@ -3430,6 +3882,18 @@ def local_autofocus_read(
             clip_prob=False,
             pad_value=float(field_res["anchor_shift"]),
         )
+        ctrl_shift_full_dst = (
+            rotate_map_from_upright(
+                ctrl_shift_full_work,
+                orig_dst_shape,
+                ang,
+                orig_mask=orig_dst_mask,
+                clip_prob=False,
+                pad_value=float(ctrl_field_res["anchor_shift"]),
+            )
+            if (ctrl_shift_full_work is not None and ctrl_field_res is not None)
+            else None
+        )
         ct_f32_rot = rotate_map_from_upright(
             refocused_ct_work.astype(np.float32),
             orig_dst_shape,
@@ -3443,6 +3907,7 @@ def local_autofocus_read(
         prob_dst = prob_work
         ctrl_prob_dst = ctrl_prob_work
         shift_full_dst = shift_full_work
+        ctrl_shift_full_dst = ctrl_shift_full_work
         refocused_ct_dst = refocused_ct_work
 
     # Map back to native source grid when src_um != dst_um
@@ -3450,6 +3915,7 @@ def local_autofocus_read(
         prob_native = prob_dst
         ctrl_native = ctrl_prob_dst
         shift_full_native = shift_full_dst
+        ctrl_shift_full_native = ctrl_shift_full_dst
         ct_native = refocused_ct_dst
     else:
         if mask_native is None:
@@ -3467,17 +3933,32 @@ def local_autofocus_read(
         shift_full_native = _resample_float_field_to_source(
             shift_full_dst, mask_native.shape, src_um=src_um, dst_um=dst_um, is_identity=False
         )
+        ctrl_shift_full_native = (
+            _resample_float_field_to_source(
+                ctrl_shift_full_dst, mask_native.shape, src_um=src_um, dst_um=dst_um, is_identity=False
+            )
+            if ctrl_shift_full_dst is not None
+            else None
+        )
         ct_f32 = _resample_float_field_to_source(
             refocused_ct_dst.astype(np.float32), mask_native.shape, src_um=src_um, dst_um=dst_um, is_identity=False
         )
         ct_native = np.rint(np.clip(ct_f32, 0.0, 255.0)).astype(np.uint8)
 
-    return {
+    out_dict: dict[str, Any] = {
         "probability": prob_native,
         "uint8": (np.clip(prob_native, 0.0, 1.0) * 255.0).astype(np.uint8),
         "control_probability": ctrl_native,
         "control_uint8": (np.clip(ctrl_native, 0.0, 1.0) * 255.0).astype(np.uint8) if ctrl_native is not None else None,
+        "probability_upright": prob_work,
+        "uint8_upright": (np.clip(prob_work, 0.0, 1.0) * 255.0).astype(np.uint8),
+        "control_probability_upright": ctrl_prob_work,
+        "control_uint8_upright": (
+            (np.clip(ctrl_prob_work, 0.0, 1.0) * 255.0).astype(np.uint8) if ctrl_prob_work is not None else None
+        ),
+        "upright_mask": m_bool,
         "refocused_ct_center": ct_native,
+        "refocused_ct_center_upright": refocused_ct_work,
         "shift_coarse": field_res["shift_coarse"],
         "shift_full": shift_full_native,
         "anchor_shift": field_res["anchor_shift"],
@@ -3489,8 +3970,17 @@ def local_autofocus_read(
         "direction": direction,
         "tta_views": eff_tta_views,
         "upright_angle_deg": round(ang, 4),
+        "upright_order": rot_order,
+        "z_interp": "direct" if direct_sample_fn is not None else interp_mode,
+        "used_direct_sample": direct_sample_fn is not None,
+        "independent_control": bool(independent_control and evaluate_control),
         "seconds": round(time.perf_counter() - tick, 1),
     }
+    if ctrl_field_res is not None:
+        out_dict["control_shift_full"] = ctrl_shift_full_native
+        out_dict["control_anchor_shift"] = ctrl_field_res["anchor_shift"]
+        out_dict["control_guard"] = ctrl_field_res["guard"]
+    return out_dict
 
 
 def sweep_window_focus(
@@ -3516,6 +4006,8 @@ def sweep_window_focus(
     tta: bool | str = False,
     upright_angle_deg: float = 0.0,
     keep_all_maps: bool = False,
+    z_interp: str = "linear",
+    upright_order: int = 1,
 ) -> dict[str, Any]:
     """Sweep integer or sub-voxel normal shifts on a window crop and retain optimal-shift maps.
 
@@ -3558,6 +4050,8 @@ def sweep_window_focus(
                 autocast_dtype=autocast_dtype,
                 tta=tta,
                 upright_angle_deg=upright_angle_deg,
+                z_interp=z_interp,
+                upright_order=upright_order,
             )
             prob = out["probability"]
             pair_probs[key] = prob

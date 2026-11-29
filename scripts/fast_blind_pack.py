@@ -143,6 +143,248 @@ def _select_clean_blank_window(mesh_info: dict[str, Any]) -> tuple[int, int, int
     return int(best.get("row", 0)), int(best.get("col", 0)), win_px, score
 
 
+def _resolve_window_map_paths(
+    out_dir: Path,
+    meta: dict[str, Any] | None,
+    *,
+    prefer_upright: bool = False,
+    prefer_fused: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve primary/control map paths and symmetry tags from an autofocus or optimal-shift metadata dict."""
+    if not isinstance(meta, dict):
+        return None
+    fused = meta.get("fused")
+    use_fused = bool(prefer_fused and isinstance(fused, dict))
+    src: dict[str, Any] = fused if use_fused else meta
+    fusion_method = str(src.get("method") or "") if use_fused else ""
+    model_name = str(src.get("model") or meta.get("model") or "")
+    is_crop = bool(meta.get("is_window_crop", True))
+
+    if prefer_upright and src.get("upright_primary_map_path"):
+        prim = _resolve_out_relpath(out_dir, src["upright_primary_map_path"])
+        if prim.is_file():
+            ctrl: Path | None = None
+            if src.get("upright_control_map_path"):
+                cand_ctrl = _resolve_out_relpath(out_dir, src["upright_control_map_path"])
+                if cand_ctrl.is_file():
+                    ctrl = cand_ctrl
+            win_px = int(
+                src.get("upright_window_px")
+                or meta.get("upright_window_px")
+                or meta.get("window_px")
+                or 2136
+            )
+            conv = str(src.get("upright_convention") or meta.get("upright_convention") or "upright")
+            return {
+                "primary": prim,
+                "control": ctrl,
+                "is_crop": is_crop,
+                "window_px": win_px,
+                "model_name": model_name,
+                "fusion_method": fusion_method,
+                "is_upright": True,
+                "orientation_tag": f"upright:{conv}",
+            }
+
+    if src.get("primary_map_path"):
+        prim = _resolve_out_relpath(out_dir, src["primary_map_path"])
+        if prim.is_file():
+            ctrl = None
+            if src.get("control_map_path"):
+                cand_ctrl = _resolve_out_relpath(out_dir, src["control_map_path"])
+                if cand_ctrl.is_file():
+                    ctrl = cand_ctrl
+            win_px = int(meta.get("window_px") or 2136)
+            return {
+                "primary": prim,
+                "control": ctrl,
+                "is_crop": is_crop,
+                "window_px": win_px,
+                "model_name": model_name,
+                "fusion_method": fusion_method,
+                "is_upright": False,
+                "orientation_tag": "native",
+            }
+    return None
+
+
+_CANONICAL_0846B_ANCHORS: tuple[tuple[int, int, str, str], ...] = (
+    (512, 2048, "PHerc0846B_pos_yellow_green", "covers yellow + green awarded groups"),
+    (2048, 2048, "PHerc0846B_pos_magenta_orange", "covers magenta + orange awarded groups"),
+    (2560, 2048, "PHerc0846B_pos_orange_blue", "covers magenta/orange/blue awarded passage (rank 3)"),
+    (0, 2560, "PHerc0846B_pos_yellow_top", "covers yellow/green top-ranked claim window (rank 2)"),
+)
+
+
+def _extract_positive_anchor_panels_from_pipeline(
+    out_dir: Path,
+    *,
+    prefer_autofocus: bool = False,
+    prefer_optimal_shift: bool = True,
+    prefer_upright: bool = False,
+    prefer_fused: bool = False,
+) -> tuple[list[fb.PanelSpec], fb.PanelSpec | None]:
+    """Load PHerc0846B positive anchors + matched reversed control from a pipeline ``out/`` dir."""
+    out_dir = Path(out_dir)
+    res_path = out_dir / "results.json"
+    if not res_path.is_file():
+        return [], None
+    results = json.loads(res_path.read_text(encoding="utf-8"))
+    canon_by_rc = {(r, c): (sid, note) for r, c, sid, note in _CANONICAL_0846B_ANCHORS}
+
+    pos_panels: list[fb.PanelSpec] = []
+    rev_panel: fb.PanelSpec | None = None
+    seen_rc: set[tuple[str, int, int]] = set()
+
+    for mesh, info in sorted(results.items()):
+        if str(info.get("scroll", "")).strip().upper() != "PHERC0846B" or info.get("excluded"):
+            continue
+        af_wins = info.get("autofocus_windows") or {}
+        opt_wins = info.get("optimal_shift_windows") or {}
+        g1_by_label: dict[str, dict[str, Any]] = {}
+        g1_dir = out_dir / "gate1"
+        if g1_dir.is_dir():
+            for gf in sorted(g1_dir.glob(f"{mesh}_r*_c*.json")):
+                doc = json.loads(gf.read_text(encoding="utf-8"))
+                g1_by_label[str(doc.get("label") or gf.stem)] = doc
+
+        all_labels = sorted(set(af_wins.keys()) | set(opt_wins.keys()) | set(g1_by_label.keys()))
+        win_records: list[tuple[int, int, str, dict[str, Any] | None, dict[str, Any] | None]] = []
+        for lbl in all_labels:
+            af_m = af_wins.get(lbl) or (g1_by_label.get(lbl) or {}).get("autofocus")
+            opt_m = opt_wins.get(lbl) or (g1_by_label.get(lbl) or {}).get("optimal_shift_map")
+            src_m = af_m or opt_m or g1_by_label.get(lbl) or {}
+            origin = src_m.get("crop_origin")
+            if isinstance(origin, list) and len(origin) == 2:
+                r_px, c_px = int(origin[0]), int(origin[1])
+            elif "row" in src_m and "col" in src_m:
+                r_px, c_px = int(src_m["row"]), int(src_m["col"])
+            else:
+                continue
+            win_records.append((r_px, c_px, lbl, af_m, opt_m))
+
+        canon_order = {(r, c): idx for idx, (r, c, _, _) in enumerate(_CANONICAL_0846B_ANCHORS)}
+        win_records.sort(key=lambda t: (canon_order.get((t[0], t[1]), 999), t[0], t[1]))
+
+        fwd0, rev0 = _resolve_mesh_shift0_maps(out_dir, mesh, info)
+        default_win = int((info.get("statistics") or {}).get("window_px") or 2136)
+        default_model = str(info.get("primary_model") or "reader_v3")
+
+        if not win_records and fwd0.is_file():
+            for r_px, c_px, sid, note in _CANONICAL_0846B_ANCHORS:
+                pos_panels.append(
+                    fb.PanelSpec(
+                        sid,
+                        "positive_anchor",
+                        fwd0,
+                        r_px,
+                        c_px,
+                        window_px=default_win,
+                        scroll="PHerc0846B",
+                        mesh=mesh,
+                        polarity="fwd",
+                        model_name=default_model,
+                        note=note,
+                    )
+                )
+            if rev0.is_file():
+                rev_panel = fb.PanelSpec(
+                    "PHerc0846B_r2560_c2048__reversed",
+                    "control_reversed",
+                    rev0,
+                    2560,
+                    2048,
+                    window_px=default_win,
+                    scroll="PHerc0846B",
+                    mesh=mesh,
+                    polarity="rev",
+                    model_name=default_model,
+                    note="reversed control of awarded passage",
+                )
+            continue
+
+        for r_px, c_px, lbl, af_m, opt_m in win_records:
+            if (mesh, r_px, c_px) in seen_rc:
+                continue
+            resolved: dict[str, Any] | None = None
+            shift_val: int | float = 0
+            meta_pol = "fwd"
+            if prefer_autofocus and isinstance(af_m, dict):
+                resolved = _resolve_window_map_paths(
+                    out_dir, af_m, prefer_upright=prefer_upright, prefer_fused=prefer_fused
+                )
+                if resolved is not None:
+                    shift_val = af_m.get("anchor_shift", 0)
+                    meta_pol = str(af_m.get("polarity") or "fwd").strip().lower()
+            if resolved is None and prefer_optimal_shift and isinstance(opt_m, dict):
+                resolved = _resolve_window_map_paths(
+                    out_dir, opt_m, prefer_upright=prefer_upright, prefer_fused=prefer_fused
+                )
+                if resolved is not None:
+                    shift_val = opt_m.get("best_shift", 0)
+                    meta_pol = str(opt_m.get("polarity") or "fwd").strip().lower()
+            if resolved is None:
+                if not fwd0.is_file():
+                    continue
+                resolved = {
+                    "primary": fwd0,
+                    "control": rev0 if rev0.is_file() else None,
+                    "is_crop": False,
+                    "window_px": default_win,
+                    "model_name": default_model,
+                    "fusion_method": "",
+                    "is_upright": False,
+                    "orientation_tag": "native",
+                }
+            # Ensure positive anchor uses forward polarity when available
+            prim_path = resolved["primary"]
+            ctrl_path = resolved["control"]
+            if meta_pol == "rev" and ctrl_path is not None:
+                prim_path, ctrl_path = ctrl_path, prim_path
+            sid, note = canon_by_rc.get((r_px, c_px), (f"PHerc0846B_pos_r{r_px}_c{c_px}", f"PHerc0846B anchor ({lbl})"))
+            seen_rc.add((mesh, r_px, c_px))
+            pos_panels.append(
+                fb.PanelSpec(
+                    sid,
+                    "positive_anchor",
+                    prim_path,
+                    r_px,
+                    c_px,
+                    window_px=resolved["window_px"],
+                    scroll="PHerc0846B",
+                    mesh=mesh,
+                    note=note,
+                    shift=shift_val,
+                    polarity="fwd",
+                    map_is_window_crop=resolved["is_crop"],
+                    model_name=resolved["model_name"] or default_model,
+                    is_upright=resolved["is_upright"],
+                    orientation_tag=resolved["orientation_tag"],
+                    fusion_method=resolved["fusion_method"],
+                )
+            )
+            if ctrl_path is not None and ((r_px, c_px) == (2560, 2048) or rev_panel is None):
+                rev_panel = fb.PanelSpec(
+                    f"PHerc0846B_r{r_px}_c{c_px}__reversed",
+                    "control_reversed",
+                    ctrl_path,
+                    r_px,
+                    c_px,
+                    window_px=resolved["window_px"],
+                    scroll="PHerc0846B",
+                    mesh=mesh,
+                    note="reversed control of awarded passage",
+                    shift=shift_val,
+                    polarity="rev",
+                    map_is_window_crop=resolved["is_crop"],
+                    model_name=resolved["model_name"] or default_model,
+                    is_upright=resolved["is_upright"],
+                    orientation_tag=resolved["orientation_tag"],
+                    fusion_method=resolved["fusion_method"],
+                )
+    return pos_panels, rev_panel
+
+
 def _wave_panels_from_pipelines(
     pipeline_out_dirs: list[Path],
     data_root: Path,
@@ -152,19 +394,22 @@ def _wave_panels_from_pipelines(
     negative_control_mode: str = "blank",
     prefer_optimal_shift: bool = True,
     prefer_autofocus: bool = False,
+    prefer_upright: bool = False,
+    prefer_fused: bool = False,
     num_blank_controls: int = 4,
     positive_anchor_fwd: Path | None = None,
     positive_anchor_rev: Path | None = None,
+    positive_anchor_pipeline_dir: Path | None = None,
 ) -> list[fb.PanelSpec]:
     """Assemble candidate windows from one or more completed pipeline ``out/`` directories.
 
     Includes every Gate-2 pass, plus optional high-excess Gate-1 passes (e.g. ``shift in {-2..+2}``
     with large reader excess and moderate verifier excess), matched depth-reversed controls,
     genuine disjoint non-candidate blank-patch controls (default ``negative_control_mode="blank"``,
-    zero mosaic seams; legacy ``"shuffled"`` fallback available explicitly), and 4 calibrated
-    PHerc0846B known-answer positive anchors. Automatically routes candidates (and matched
-    reversed controls) to saved optimal-shift ``.tif`` maps when present and
-    ``prefer_optimal_shift=True``.
+    zero mosaic seams; legacy ``"shuffled"`` fallback available explicitly), and calibrated
+    PHerc0846B known-answer positive anchors. When ``prefer_upright=True`` and/or
+    ``prefer_fused=True`` are enabled, routes all four groups symmetrically through the same
+    upright/fused map resolver so zero blind-review pipeline giveaway is introduced.
     """
     neg_mode = str(negative_control_mode).strip().lower()
     if neg_mode not in ("blank", "shuffled"):
@@ -182,6 +427,36 @@ def _wave_panels_from_pipelines(
         if positive_anchor_rev is not None
         else p0846b / "PHerc0846B-s20mm-b03-g08-t2-01-grow20261020153902-grow20261021205750_reader-v3_raw_cpu_reversed.tif"
     )
+
+    # Collect pipeline-rendered PHerc0846B positive anchors when requested or present in a unified Wave run
+    pipe_pos_panels: list[fb.PanelSpec] = []
+    pipe_rev_anchor: fb.PanelSpec | None = None
+    if positive_anchor_pipeline_dir is not None:
+        pipe_pos_panels, pipe_rev_anchor = _extract_positive_anchor_panels_from_pipeline(
+            Path(positive_anchor_pipeline_dir),
+            prefer_autofocus=prefer_autofocus,
+            prefer_optimal_shift=prefer_optimal_shift,
+            prefer_upright=prefer_upright,
+            prefer_fused=prefer_fused,
+        )
+        if not pipe_pos_panels:
+            raise ValueError(
+                f"No PHerc0846B positive anchor windows found in {positive_anchor_pipeline_dir}"
+            )
+    elif positive_anchor_fwd is None:
+        for out_dir in pipeline_out_dirs:
+            found_pos, found_rev = _extract_positive_anchor_panels_from_pipeline(
+                Path(out_dir),
+                prefer_autofocus=prefer_autofocus,
+                prefer_optimal_shift=prefer_optimal_shift,
+                prefer_upright=prefer_upright,
+                prefer_fused=prefer_fused,
+            )
+            if found_pos:
+                pipe_pos_panels.extend(found_pos)
+                if pipe_rev_anchor is None and found_rev is not None:
+                    pipe_rev_anchor = found_rev
+    skip_0846b_as_cand = bool(pipe_pos_panels or positive_anchor_pipeline_dir is not None)
 
     candidates: list[dict[str, Any]] = []
     seen_sids: set[str] = set()
@@ -220,10 +495,12 @@ def _wave_panels_from_pipelines(
             sid = str(entry["label"])
             if sid in seen_sids:
                 continue
-            seen_sids.add(sid)
             mesh = str(g2.get("mesh") or sid.rsplit("_r", 1)[0])
             mesh_info = results.get(mesh, {})
             scroll = str(g2.get("scroll") or mesh_info.get("scroll", ""))
+            if skip_0846b_as_cand and scroll.strip().upper() == "PHERC0846B":
+                continue
+            seen_sids.add(sid)
             row_px = int(g2["row"])
             col_px = int(g2["col"])
             polarity = str(
@@ -241,6 +518,9 @@ def _wave_panels_from_pipelines(
             ctrl_is_crop = False
             win_px = int((mesh_info.get("statistics") or {}).get("window_px") or 2136)
             model_name = str(entry.get("primary_model") or mesh_info.get("primary_model") or "reader_v3")
+            is_upright = False
+            orientation_tag = ""
+            fusion_method = ""
 
             g1_file_doc: dict[str, Any] | None = None
             opt_meta = entry.get("optimal_shift_map")
@@ -259,40 +539,44 @@ def _wave_panels_from_pipelines(
                 af_meta = (mesh_info.get("autofocus_windows") or {}).get(sid)
 
             routed_autofocus = False
-            if prefer_autofocus and isinstance(af_meta, dict) and af_meta.get("primary_map_path"):
-                af_prim = _resolve_out_relpath(out_dir, af_meta["primary_map_path"])
-                if af_prim.is_file():
-                    cand_map = af_prim
+            if prefer_autofocus and isinstance(af_meta, dict):
+                af_res = _resolve_window_map_paths(
+                    out_dir, af_meta, prefer_upright=prefer_upright, prefer_fused=prefer_fused
+                )
+                if af_res is not None:
+                    cand_map = af_res["primary"]
                     cand_shift = af_meta.get("anchor_shift", g1.get("forward_peak_shift", 0))
-                    cand_is_crop = bool(af_meta.get("is_window_crop", True))
-                    if af_meta.get("window_px"):
-                        win_px = int(af_meta["window_px"])
-                    if af_meta.get("model"):
-                        model_name = str(af_meta["model"])
-                    if af_meta.get("control_map_path"):
-                        af_ctrl = _resolve_out_relpath(out_dir, af_meta["control_map_path"])
-                        if af_ctrl.is_file():
-                            ctrl_map = af_ctrl
-                            ctrl_shift = cand_shift
-                            ctrl_is_crop = cand_is_crop
+                    cand_is_crop = af_res["is_crop"]
+                    win_px = af_res["window_px"]
+                    if af_res["model_name"]:
+                        model_name = af_res["model_name"]
+                    is_upright = af_res["is_upright"]
+                    orientation_tag = af_res["orientation_tag"]
+                    fusion_method = af_res["fusion_method"]
+                    if af_res["control"] is not None:
+                        ctrl_map = af_res["control"]
+                        ctrl_shift = cand_shift
+                        ctrl_is_crop = cand_is_crop
                     routed_autofocus = True
 
-            if (not routed_autofocus) and prefer_optimal_shift and isinstance(opt_meta, dict) and opt_meta.get("primary_map_path"):
-                opt_prim = _resolve_out_relpath(out_dir, opt_meta["primary_map_path"])
-                if opt_prim.is_file():
-                    cand_map = opt_prim
+            if (not routed_autofocus) and prefer_optimal_shift and isinstance(opt_meta, dict):
+                opt_res = _resolve_window_map_paths(
+                    out_dir, opt_meta, prefer_upright=prefer_upright, prefer_fused=prefer_fused
+                )
+                if opt_res is not None:
+                    cand_map = opt_res["primary"]
                     cand_shift = opt_meta.get("best_shift", g1.get("forward_peak_shift", 0))
-                    cand_is_crop = bool(opt_meta.get("is_window_crop", True))
-                    if opt_meta.get("window_px"):
-                        win_px = int(opt_meta["window_px"])
-                    if opt_meta.get("model"):
-                        model_name = str(opt_meta["model"])
-                    if opt_meta.get("control_map_path"):
-                        opt_ctrl = _resolve_out_relpath(out_dir, opt_meta["control_map_path"])
-                        if opt_ctrl.is_file():
-                            ctrl_map = opt_ctrl
-                            ctrl_shift = cand_shift
-                            ctrl_is_crop = cand_is_crop
+                    cand_is_crop = opt_res["is_crop"]
+                    win_px = opt_res["window_px"]
+                    if opt_res["model_name"]:
+                        model_name = opt_res["model_name"]
+                    is_upright = opt_res["is_upright"]
+                    orientation_tag = opt_res["orientation_tag"]
+                    fusion_method = opt_res["fusion_method"]
+                    if opt_res["control"] is not None:
+                        ctrl_map = opt_res["control"]
+                        ctrl_shift = cand_shift
+                        ctrl_is_crop = cand_is_crop
 
             pol_tag = " [polarity=rev]" if polarity == "rev" else ""
             if routed_autofocus:
@@ -301,11 +585,13 @@ def _wave_panels_from_pipelines(
                 shift_tag = f" [opt_shift={cand_shift}]"
             else:
                 shift_tag = ""
+            fuse_tag = f" [fused={fusion_method}]" if fusion_method else ""
+            up_tag = " [upright]" if is_upright else ""
             ratio_str = "inf" if raw_ratio == "inf" else f"{g2_ratio:.2f}x"
             note = (
-                f"Gate2 PASS (shift {g1.get('forward_peak_shift')}, argus {ratio_str}){pol_tag}{shift_tag}"
+                f"Gate2 PASS (shift {g1.get('forward_peak_shift')}, argus {ratio_str}){pol_tag}{shift_tag}{fuse_tag}{up_tag}"
                 if g2_pass
-                else f"High-excess Gate1 PASS (shift {g1.get('forward_peak_shift')}, g1_excess {g1_excess:.3f}, argus {ratio_str}){pol_tag}{shift_tag}"
+                else f"High-excess Gate1 PASS (shift {g1.get('forward_peak_shift')}, g1_excess {g1_excess:.3f}, argus {ratio_str}){pol_tag}{shift_tag}{fuse_tag}{up_tag}"
             )
             candidates.append(
                 {
@@ -324,6 +610,9 @@ def _wave_panels_from_pipelines(
                     "cand_is_crop": cand_is_crop,
                     "ctrl_is_crop": ctrl_is_crop,
                     "model_name": model_name,
+                    "is_upright": is_upright,
+                    "orientation_tag": orientation_tag,
+                    "fusion_method": fusion_method,
                     "note": note,
                 }
             )
@@ -333,21 +622,90 @@ def _wave_panels_from_pipelines(
         for mesh, info in sorted(results.items()):
             if mesh in cand_meshes or info.get("excluded"):
                 continue
-            fwd0, _ = _resolve_mesh_shift0_maps(out_dir, mesh, info)
-            if fwd0.is_file():
-                br, bc, bwin, bscore = _select_clean_blank_window(info)
+            if skip_0846b_as_cand and str(info.get("scroll", "")).strip().upper() == "PHERC0846B":
+                continue
+
+            # Route blank controls symmetrically through autofocus/optimal-shift upright/fused maps when present
+            blank_resolved: dict[str, Any] | None = None
+            blank_row, blank_col, blank_win, blank_score = _select_clean_blank_window(info)
+            blank_shift: int | float = 0
+            blank_pol = "fwd"
+            af_wins = info.get("autofocus_windows") or {}
+            opt_wins = info.get("optimal_shift_windows") or {}
+            if (prefer_autofocus or prefer_upright or prefer_fused) and af_wins:
+                for lbl in sorted(af_wins.keys()):
+                    meta_b = af_wins[lbl]
+                    res_b = _resolve_window_map_paths(
+                        out_dir, meta_b, prefer_upright=prefer_upright, prefer_fused=prefer_fused
+                    )
+                    if res_b is not None:
+                        blank_resolved = res_b
+                        origin = meta_b.get("crop_origin")
+                        if isinstance(origin, list) and len(origin) == 2:
+                            blank_row, blank_col = int(origin[0]), int(origin[1])
+                        blank_shift = meta_b.get("anchor_shift", 0)
+                        blank_pol = str(meta_b.get("polarity") or "fwd").strip().lower()
+                        break
+            if blank_resolved is None and (prefer_optimal_shift or prefer_upright or prefer_fused) and opt_wins:
+                for lbl in sorted(opt_wins.keys()):
+                    meta_b = opt_wins[lbl]
+                    res_b = _resolve_window_map_paths(
+                        out_dir, meta_b, prefer_upright=prefer_upright, prefer_fused=prefer_fused
+                    )
+                    if res_b is not None:
+                        blank_resolved = res_b
+                        origin = meta_b.get("crop_origin")
+                        if isinstance(origin, list) and len(origin) == 2:
+                            blank_row, blank_col = int(origin[0]), int(origin[1])
+                        blank_shift = meta_b.get("best_shift", 0)
+                        blank_pol = str(meta_b.get("polarity") or "fwd").strip().lower()
+                        break
+
+            if blank_resolved is not None:
+                b_map = blank_resolved["primary"]
+                b_pol = blank_pol
+                if blank_pol == "rev" and blank_resolved["control"] is not None:
+                    b_map = blank_resolved["control"]
+                    b_pol = "fwd"
                 non_candidate_pool.append(
                     {
                         "mesh": mesh,
                         "scroll": str(info.get("scroll", "")),
-                        "map_path": fwd0,
-                        "row": br,
-                        "col": bc,
-                        "window_px": bwin,
-                        "blank_score": bscore,
-                        "model_name": str(info.get("primary_model") or "reader_v3"),
+                        "map_path": b_map,
+                        "row": blank_row,
+                        "col": blank_col,
+                        "window_px": blank_resolved["window_px"],
+                        "blank_score": blank_score,
+                        "shift": blank_shift,
+                        "polarity": b_pol,
+                        "is_crop": blank_resolved["is_crop"],
+                        "model_name": blank_resolved["model_name"] or str(info.get("primary_model") or "reader_v3"),
+                        "is_upright": blank_resolved["is_upright"],
+                        "orientation_tag": blank_resolved["orientation_tag"],
+                        "fusion_method": blank_resolved["fusion_method"],
                     }
                 )
+            else:
+                fwd0, _ = _resolve_mesh_shift0_maps(out_dir, mesh, info)
+                if fwd0.is_file():
+                    non_candidate_pool.append(
+                        {
+                            "mesh": mesh,
+                            "scroll": str(info.get("scroll", "")),
+                            "map_path": fwd0,
+                            "row": blank_row,
+                            "col": blank_col,
+                            "window_px": blank_win,
+                            "blank_score": blank_score,
+                            "shift": 0,
+                            "polarity": "fwd",
+                            "is_crop": False,
+                            "model_name": str(info.get("primary_model") or "reader_v3"),
+                            "is_upright": False,
+                            "orientation_tag": "",
+                            "fusion_method": "",
+                        }
+                    )
 
     if not candidates:
         raise ValueError("No Gate-2 or high-excess Gate-1 candidates found in provided pipeline dirs.")
@@ -373,6 +731,9 @@ def _wave_panels_from_pipelines(
                 polarity=c["polarity"],
                 map_is_window_crop=c["cand_is_crop"],
                 model_name=c["model_name"],
+                is_upright=c["is_upright"],
+                orientation_tag=c["orientation_tag"],
+                fusion_method=c["fusion_method"],
             )
         )
 
@@ -395,22 +756,28 @@ def _wave_panels_from_pipelines(
                     polarity=c["ctrl_polarity"],
                     map_is_window_crop=c["ctrl_is_crop"],
                     model_name=c["model_name"],
+                    is_upright=c["is_upright"],
+                    orientation_tag=c["orientation_tag"],
+                    fusion_method=c["fusion_method"],
                 )
             )
             rev_count_by_mesh[mesh] = rev_count_by_mesh.get(mesh, 0) + 1
-    panels.append(
-        fb.PanelSpec(
-            "PHerc0846B_r2560_c2048__reversed",
-            "control_reversed",
-            p0846b_rev,
-            2560,
-            2048,
-            scroll="PHerc0846B",
-            mesh="awarded_surface",
-            polarity="rev",
-            note="reversed control of awarded passage",
+    if pipe_rev_anchor is not None:
+        panels.append(pipe_rev_anchor)
+    else:
+        panels.append(
+            fb.PanelSpec(
+                "PHerc0846B_r2560_c2048__reversed",
+                "control_reversed",
+                p0846b_rev,
+                2560,
+                2048,
+                scroll="PHerc0846B",
+                mesh="awarded_surface",
+                polarity="rev",
+                note="reversed control of awarded passage",
+            )
         )
-    )
 
     # Disjoint non-candidate negative controls: genuine blank papyrus patches by default (zero mosaic seams)
     if neg_mode == "blank":
@@ -425,9 +792,13 @@ def _wave_panels_from_pipelines(
                     window_px=item["window_px"],
                     scroll=item["scroll"],
                     mesh=item["mesh"],
-                    shift=0,
-                    polarity="fwd",
+                    shift=item["shift"],
+                    polarity=item["polarity"],
+                    map_is_window_crop=item["is_crop"],
                     model_name=item["model_name"],
+                    is_upright=item["is_upright"],
+                    orientation_tag=item["orientation_tag"],
+                    fusion_method=item["fusion_method"],
                     note="disjoint non-candidate blank-patch control (zero mosaic seams)",
                 )
             )
@@ -445,33 +816,35 @@ def _wave_panels_from_pipelines(
                     mesh=item["mesh"],
                     shuffle_block_px=128,
                     shuffle_seed=20261128 + idx,
-                    shift=0,
-                    polarity="fwd",
+                    shift=item["shift"],
+                    polarity=item["polarity"],
+                    map_is_window_crop=item["is_crop"],
                     model_name=item["model_name"],
+                    is_upright=item["is_upright"],
+                    orientation_tag=item["orientation_tag"],
+                    fusion_method=item["fusion_method"],
                     note="legacy shuffled non-candidate control",
                 )
             )
 
-    # 4 calibrated PHerc0846B positive anchors
-    for sid, r, c, note in [
-        ("PHerc0846B_pos_yellow_green", 512, 2048, "covers yellow + green awarded groups"),
-        ("PHerc0846B_pos_magenta_orange", 2048, 2048, "covers magenta + orange awarded groups"),
-        ("PHerc0846B_pos_orange_blue", 2560, 2048, "covers magenta/orange/blue awarded passage (rank 3)"),
-        ("PHerc0846B_pos_yellow_top", 0, 2560, "covers yellow/green top-ranked claim window (rank 2)"),
-    ]:
-        panels.append(
-            fb.PanelSpec(
-                sid,
-                "positive_anchor",
-                p0846b_fwd,
-                r,
-                c,
-                scroll="PHerc0846B",
-                mesh="awarded_surface",
-                polarity="fwd",
-                note=note,
+    # Calibrated PHerc0846B positive anchors (pipeline-matched when available, else legacy fallback)
+    if pipe_pos_panels:
+        panels.extend(pipe_pos_panels)
+    else:
+        for r, c, sid, note in _CANONICAL_0846B_ANCHORS:
+            panels.append(
+                fb.PanelSpec(
+                    sid,
+                    "positive_anchor",
+                    p0846b_fwd,
+                    r,
+                    c,
+                    scroll="PHerc0846B",
+                    mesh="awarded_surface",
+                    polarity="fwd",
+                    note=note,
+                )
             )
-        )
     return panels
 
 
@@ -510,6 +883,30 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Prefer sub-voxel local autofocus .tif maps (with matched autofocus reversed controls) when present.",
     )
+    p_bw.add_argument(
+        "--prefer-upright",
+        action="store_true",
+        default=False,
+        help="Prefer upright-aligned maps (*_upright_raw.tif, zero double rotation) symmetrically across all groups.",
+    )
+    p_bw.add_argument(
+        "--prefer-fused",
+        action="store_true",
+        default=False,
+        help="Prefer multi-checkpoint fused maps (autofocus['fused']) symmetrically across all groups.",
+    )
+    p_bw.add_argument(
+        "--strict-symmetry",
+        action="store_true",
+        default=False,
+        help="Fail build if any cross-group pipeline asymmetry (upright, model, fusion, dimensions, 4-corner wedges) is detected.",
+    )
+    p_bw.add_argument(
+        "--positive-anchor-pipeline-dir",
+        type=Path,
+        default=None,
+        help="Optional pipeline out/ dir containing PHerc0846B rendered through the identical autofocus/upright/fused pipeline.",
+    )
     p_bw.add_argument("--positive-anchor-fwd", type=Path, default=None, help="Optional PHerc0846B positive anchor forward .tif.")
     p_bw.add_argument("--positive-anchor-rev", type=Path, default=None, help="Optional PHerc0846B positive anchor reversed .tif.")
     p_bw.add_argument("--readers-root", type=Path, default=Path("C:/vesuvius_readers"))
@@ -540,9 +937,12 @@ def main(argv: list[str] | None = None) -> int:
                 negative_control_mode=args.negative_control_mode,
                 prefer_optimal_shift=not bool(args.use_shift0),
                 prefer_autofocus=bool(args.prefer_autofocus),
+                prefer_upright=bool(args.prefer_upright),
+                prefer_fused=bool(args.prefer_fused),
                 num_blank_controls=args.num_blank_controls,
                 positive_anchor_fwd=args.positive_anchor_fwd,
                 positive_anchor_rev=args.positive_anchor_rev,
+                positive_anchor_pipeline_dir=args.positive_anchor_pipeline_dir,
             )
         missing = [str(p.map_path) for p in panels if not p.map_path.is_file()]
         if missing:
@@ -554,6 +954,7 @@ def main(argv: list[str] | None = None) -> int:
             key_dir=data_root / "outputs" / args.pack_id,
             scale=args.scale,
             seed=args.seed,
+            strict_symmetry=bool(getattr(args, "strict_symmetry", False)),
         )
         print(json.dumps(report, indent=2))
         return 0
