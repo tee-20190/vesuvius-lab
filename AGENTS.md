@@ -10,6 +10,10 @@ Simplicity and execution velocity are king. Keep this repository clean, modular,
 - **Never install PyTorch / CUDA wheels or download multi-GB volumes onto `C:`.**
 - **Local CPU PyTorch is enabled from `D:` cache:** `torch 2.10.0+cpu` (cp313) lives unpacked in `D:\vesuvius_data\cache\uv_cpu_audit\archive-v0`. Wire it cleanly via `uv run vesuvius-lab torch-env` (sets `PYTHONPATH`; zero `C:` installation, zero `sys.path.insert`). Use it freely for parity checks, single-patch reads, unit verification, and fast stress-bench slices.
 - **Heavy VC3D growth, multi-patch GPU reads, and training run on Google Colab Pro+** (`scripts/colab_pipeline/colab_driver.py`), streaming directly from `s3://vesuvius-challenge-open-data` (`us-east-1`, `--no-sign-request`).
+- **Colab Ultra Max-Velocity Policy:**
+  - Always prioritize top-tier Colab Ultra GPUs FIRST (**`A100` / `H100` / `Blackwell` [highest available] -> `G4` -> `L4` -> `T4-hm` -> `T4`**) — optimize for wall-clock velocity over penny-pinching CU when surplus CU is available.
+  - Saturate up to 3 concurrent Colab Ultra slots whenever independent jobs are queued (sequential WSL `colab_driver.py` calls, `<= 7`-min heartbeats, SHA-256 verification before extract/stop, `0` idle VMs).
+  - Offload heavy reads, evals, and training off local CPU to top-tier Colab GPUs.
 - Run `uv run vesuvius-lab doctor` before any heavy job; refuse execution if `C:` drops below `15 GB` free.
 
 ## 2. Anti-Sprawl Repo Rules
