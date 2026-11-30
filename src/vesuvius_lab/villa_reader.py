@@ -3353,10 +3353,14 @@ def flat_read(
     gpu_normalize: bool = False,
     autocast_dtype: Any = None,
     tta: bool | str = False,
+    overlap: float = OVERLAP,
 ) -> dict[str, Any]:
     """Run ``villa@b29f310`` flat tiled inference on CPU or CUDA GPU (optional 8-way D4 TTA)."""
     import torch
 
+    ov = float(overlap)
+    if not (0.0 <= ov < 1.0):
+        raise ValueError(f"overlap must be in [0.0, 1.0), got {overlap!r}")
     tta_transforms = resolve_tta_transforms(tta)
     model, patch = reader["model"], int(reader["patch"])
     depth, height, width = stack.shape
@@ -3365,7 +3369,7 @@ def flat_read(
     idx = select_layer_indices(depth, int(reader["depth"]), direction)
     if idx.size != int(reader["depth"]):
         raise ValueError(f"need {reader['depth']} layers, stack has {depth}")
-    stride = max(1, round(patch * (1.0 - OVERLAP)))
+    stride = max(1, round(patch * (1.0 - ov)))
     weight = hann_window_2d(patch)
     mask_f32 = mask.astype(np.float32)
 
@@ -3496,6 +3500,7 @@ def flat_read(
         "patches_run": run,
         "patches_skipped_empty": skipped,
         "stride": stride,
+        "overlap": round(ov, 6),
         "tta_views": len(tta_transforms),
         "seconds": round(time.perf_counter() - tick, 1),
     }

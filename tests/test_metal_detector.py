@@ -472,3 +472,250 @@ def test_render_chunk_shift0_with_axis_and_tilted_upright_align(
     assert abs(abs(float(by_piece["tilted_piece"]["upright_angle_deg"])) - 30.0) <= 2.0
     assert float(by_piece["tiny_piece"]["upright_angle_deg"]) == 0.0
 
+
+def test_erode_interior_mask_4x_edt_conservative_accuracy() -> None:
+    """4x-downsampled EDT is strictly conservative (zero border leakage) and matches exact EDT closely."""
+    h, w = 512, 512
+    yy, xx = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+    mask = ((yy - 256.0) ** 2 + (xx - 256.0) ** 2) <= (220.0**2)
+    # Add an interior hole to exercise non-convex boundaries
+    mask[(yy - 220.0) ** 2 + (xx - 280.0) ** 2 <= (24.0**2)] = False
+
+    exact = md._erode_interior_mask(mask, 96, downsample=1)
+    fast = md._erode_interior_mask(mask, 96, downsample=4)
+    assert exact.any() and fast.any()
+    # Strictly conservative: never admits a pixel outside exact 1x interior
+    assert int((fast & ~exact).sum()) == 0
+    iou_thin = float((fast & exact).sum()) / float((fast | exact).sum())
+    assert iou_thin > 0.65
+
+    # On a realistic chunk-sized mask, 4x EDT matches exact 1x EDT to >97% IoU with 0 border leakage
+    big = np.ones((1024, 1024), dtype=bool)
+    big[:40, :] = False
+    big[:, -40:] = False
+    exact_big = md._erode_interior_mask(big, 128, downsample=1)
+    fast_big = md._erode_interior_mask(big, 128, downsample=4)
+    assert int((fast_big & ~exact_big).sum()) == 0
+    iou_big = float((fast_big & exact_big).sum()) / float((fast_big | exact_big).sum())
+    assert iou_big > 0.97
+
+    # Tiny masks (< 128 px) automatically stay exact 1x
+    tiny = np.ones((64, 64), dtype=bool)
+    np.testing.assert_array_equal(
+        md._erode_interior_mask(tiny, 8), md._erode_interior_mask(tiny, 8, downsample=1)
+    )
+
+
+def test_render_chunk_shift0_banded_bit_exact_parity() -> None:
+    """Banded render_chunk_shift0 (bounding RAM on 12288x12288 chunks) is bit-exact to monolithic."""
+    vol_arr = np.full((64, 160, 400), 40, dtype=np.uint8)
+    z_idx = np.arange(64, dtype=np.float32)
+    prof = 40.0 + 160.0 * np.exp(-0.5 * ((z_idx - 32.0) / 2.0) ** 2)
+    vol_arr[:, :, :] = np.rint(prof).astype(np.uint8)[:, None, None]
+    # Add spatial variation so every band samples distinct values
+    vol_arr[:, :, :] = np.clip(
+        vol_arr.astype(np.int16) + (np.arange(400)[None, None, :] % 19), 0, 255
+    ).astype(np.uint8)
+    vol = _make_mem_volume(vol_arr)
+
+    # 41 x 17 nodes at stride=8 -> 320 x 128 px (> band_px=256 -> triggers 2 bands!)
+    yy = 16.0 + np.arange(41, dtype=np.float32) * 8.0
+    xx = 16.0 + np.arange(17, dtype=np.float32) * 8.0
+    xg, yg = np.meshgrid(xx, yy)
+    zg = np.full((41, 17), 32.0, dtype=np.float32)
+    xyz = np.stack([yg, xg, zg], axis=0)  # (x_vol=row, y_vol=col, z_vol=32)
+    mesh = tifxyz.Tifxyz(
+        xyz=xyz,
+        valid=np.ones((41, 17), dtype=bool),
+        stride=8.0,
+        meta={"format": "tifxyz", "scale": [0.125, 0.125], "uuid": "banded_test"},
+    )
+
+    mono = md.render_chunk_shift0(mesh, vol, 0, 320, 0, 128, band_px=1024)
+    banded = md.render_chunk_shift0(mesh, vol, 0, 320, 0, 128, band_px=256)
+    np.testing.assert_array_equal(banded["stack"], mono["stack"])
+    np.testing.assert_array_equal(banded["geometric"], mono["geometric"])
+    np.testing.assert_array_equal(banded["good"], mono["good"])
+    np.testing.assert_array_equal(banded["villa"], mono["villa"])
+
+
+def test_flat_read_configurable_overlap_without_torch_leak(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify vr.flat_read(..., overlap=0.125) cuts tile count ~3x vs 0.5 with zero torch leak."""
+    from contextlib import nullcontext
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = np.asarray(arr, dtype=np.float32)
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self.arr.shape
+
+        def __getitem__(self, item):
+            return _FakeTensor(self.arr[item])
+
+        def to(self, _dev: str) -> _FakeTensor:
+            return self
+
+        def float(self) -> _FakeTensor:
+            return self
+
+        def sigmoid_(self) -> _FakeTensor:
+            self.arr = 1.0 / (1.0 + np.exp(-self.arr))
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self.arr
+
+        def all(self) -> bool:
+            return bool(self.arr.all())
+
+    class _FakeTorch:
+        @staticmethod
+        def from_numpy(arr: np.ndarray) -> _FakeTensor:
+            return _FakeTensor(arr)
+
+        @staticmethod
+        def inference_mode():
+            return nullcontext()
+
+        @staticmethod
+        def isfinite(t: _FakeTensor) -> _FakeTensor:
+            return _FakeTensor(np.isfinite(t.arr))
+
+    monkeypatch.setitem(sys.modules, "torch", _FakeTorch())
+
+    def _const_model(x: _FakeTensor) -> _FakeTensor:
+        b, _c, _d, h, w = x.shape
+        return _FakeTensor(np.full((b, 1, h, w), 1.2, dtype=np.float32))
+
+    reader = {"model": _const_model, "patch": 384, "depth": 17}
+    stack = np.full((17, 1024, 1024), 128, dtype=np.uint8)
+    mask = np.ones((1024, 1024), dtype=bool)
+
+    res_default = vr.flat_read(stack, mask, reader, "forward", batch=8)
+    res_turbo = vr.flat_read(stack, mask, reader, "forward", batch=8, overlap=0.125)
+
+    assert res_default["stride"] == 192
+    assert res_default["overlap"] == 0.5
+    assert res_turbo["stride"] == 336
+    assert res_turbo["overlap"] == 0.125
+    assert res_turbo["patches_scheduled"] * 2 <= res_default["patches_scheduled"]
+    assert float(res_turbo["weight_sum"].min()) > 0.0
+    np.testing.assert_allclose(res_turbo["probability"], res_default["probability"], atol=1e-5)
+
+    with pytest.raises(ValueError, match="overlap must be in"):
+        vr.flat_read(stack, mask, reader, "forward", overlap=1.0)
+    with pytest.raises(ValueError, match="overlap must be in"):
+        vr.flat_read(stack, mask, reader, "forward", overlap=-0.1)
+
+
+def test_job_metal_detector_turbo_chunk_overlap_tile_overlap_and_prefetch_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --chunk-overlap-px, --tile-overlap 0.125, and --prefetch vs --no-prefetch bit-parity."""
+    jmd = _load_job_metal_detector()
+
+    vol_arr = np.full((160, 500, 64), 45, dtype=np.uint8)
+    x_idx = np.arange(64, dtype=np.float32)
+    prof = 45.0 + 165.0 * np.exp(-0.5 * ((x_idx - 32.0) / 1.8) ** 2)
+    vol_arr[:, :, :] = np.rint(prof).astype(np.uint8)[None, None, :]
+    vol = _make_mem_volume(vol_arr)
+
+    # 17 x 57 nodes at stride=8 -> 128 x 448 px -> 2 chunks at ov=32 vs 3 chunks at ov=128 (max_chunk_px=256)!
+    pieces_root = tmp_path / "pieces_turbo"
+    wide_mesh = _make_plane_mesh(17, 57, stride=8, origin_xyz=(32.0, 20.0, 140.0), z_down_sign=-1.0)
+    _write_tifxyz_dir(pieces_root / "wide_piece", wide_mesh)
+
+    # Confirm smaller chunk_overlap_px reduces chunk count vs large overlap
+    chunks_big_ov, _ = md.iter_valid_piece_chunks(wide_mesh, max_chunk_px=256, overlap_px=128)
+    chunks_small_ov, _ = md.iter_valid_piece_chunks(wide_mesh, max_chunk_px=256, overlap_px=32)
+    assert len(chunks_small_ov) < len(chunks_big_ov)
+    assert len(chunks_small_ov) >= 2
+
+    ckpt = tmp_path / "argus.pth"
+    ckpt.write_bytes(b"fake-argus-weights")
+    ckpt_sha = vr.sha256_file(ckpt)
+
+    monkeypatch.setattr(md, "DEFAULT_WINDOW_MM", 0.55)
+    monkeypatch.setattr(vr, "PRIMARY_MARGIN_PX", 4)
+    monkeypatch.setattr(vr, "SECONDARY_MARGIN_PX", 0)
+    monkeypatch.setattr(cs, "open_s3_volume", lambda *a, **k: vol)
+    monkeypatch.setattr(
+        vr,
+        "load_flat_model",
+        lambda path, sha=None, **k: {"depth": 17, "sha256": sha or ckpt_sha, "container": "fake"},
+    )
+
+    seen_overlaps: list[float] = []
+
+    def _fake_flat_read(stack, mask, model, direction, **kwargs):
+        seen_overlaps.append(float(kwargs.get("overlap", -1.0)))
+        m = np.asarray(mask, dtype=bool)
+        prob = np.full(m.shape, 0.08, dtype=np.float32)
+        if direction == "forward":
+            for rb in range(8, m.shape[0] - 12, 16):
+                for cb in range(8, m.shape[1] - 12, 14):
+                    prob[rb : rb + 6, cb : cb + 6] = 0.88
+        prob *= m
+        return {"probability": prob, "uint8": (prob * 255.0).astype(np.uint8)}
+
+    monkeypatch.setattr(vr, "flat_read", _fake_flat_read)
+    monkeypatch.setitem(sys.modules, "torch", type("FakeTorch", (), {"float16": None})())
+
+    base_cli = [
+        "--scroll",
+        "PHerc0846B",
+        "--pieces-dir",
+        str(pieces_root),
+        "--volume",
+        "s3://vesuvius-challenge-open-data/PHerc0846B/volumes/mock/0",
+        "--checkpoint",
+        str(ckpt),
+        "--checkpoint-sha256",
+        ckpt_sha,
+        "--device",
+        "cpu",
+        "--min-piece-cm2",
+        "0.0001",
+        "--max-chunk-px",
+        "256",
+        "--chunk-overlap-px",
+        "32",
+        "--tile-overlap",
+        "0.125",
+        "--lattice-px",
+        "64",
+        "--nms-radius-mm",
+        "0.2",
+        "--skip-protocol",
+    ]
+
+    out_pref = tmp_path / "out_prefetch"
+    out_sync = tmp_path / "out_noprefetch"
+    assert jmd.main([*base_cli, "--out-dir", str(out_pref), "--prefetch"]) == 0
+    assert jmd.main([*base_cli, "--out-dir", str(out_sync), "--no-prefetch"]) == 0
+
+    assert seen_overlaps and all(ov == pytest.approx(0.125) for ov in seen_overlaps)
+
+    recs_pref = [
+        json.loads(ln) for ln in (out_pref / "screened_chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    recs_sync = [
+        json.loads(ln) for ln in (out_sync / "screened_chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [r["chunk_key"] for r in recs_pref] == [r["chunk_key"] for r in recs_sync]
+    assert [r["candidates"] for r in recs_pref] == [r["candidates"] for r in recs_sync]
+
+    topk_pref = json.loads((out_pref / "metal_detector_topk.json").read_text(encoding="utf-8"))
+    topk_sync = json.loads((out_sync / "metal_detector_topk.json").read_text(encoding="utf-8"))
+    assert topk_pref["runtime"]["chunk_overlap_px"] == 32
+    assert topk_pref["runtime"]["tile_overlap"] == 0.125
+    assert topk_pref["runtime"]["prefetch"] is True
+    assert topk_sync["runtime"]["prefetch"] is False
+    assert topk_pref["selection"] == topk_sync["selection"]
+
+

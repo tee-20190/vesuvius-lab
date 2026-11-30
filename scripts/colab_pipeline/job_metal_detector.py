@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -116,7 +117,25 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Score forward polarity only instead of symmetric fwd/rev max (dual-polarity enabled by default).",
     )
-    parser.add_argument("--max-chunk-px", type=int, default=md.DEFAULT_MAX_CHUNK_PX, help="Max spatial chunk size in px (default: 4096).")
+    parser.add_argument("--max-chunk-px", type=int, default=md.DEFAULT_MAX_CHUNK_PX, help="Max spatial chunk size in px (default: 4096; 12288 recommended on High-RAM Blackwell).")
+    parser.add_argument(
+        "--chunk-overlap-px",
+        type=int,
+        default=None,
+        help="Spatial overlap in px between adjacent chunks (default: 20 mm window_px ~2136; pass 512 or 1024 on large chunks for ~5x fewer pixels).",
+    )
+    parser.add_argument(
+        "--tile-overlap",
+        type=float,
+        default=vr.OVERLAP,
+        help="Sliding-tile overlap fraction in [0.0, 1.0) for vr.flat_read (default: 0.5; pass 0.125 for 3.1x faster Stage-1 beacon).",
+    )
+    parser.add_argument(
+        "--prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prefetch next chunk's render_chunk_shift0 (S3 + pixel_surface) in a 1-chunk background thread while GPU runs flat_read (default: enabled).",
+    )
     parser.add_argument("--min-chunk-valid", type=float, default=0.15, help="Skip sparse/empty mega-sheet chunks below this valid fraction.")
     parser.add_argument("--min-piece-cm2", type=float, default=0.5, help="Skip tiny pieces below this approximate area in cm^2.")
     parser.add_argument("--lattice-px", type=int, default=md.DEFAULT_LATTICE_PX, help="Window lattice stride in px (default: 512).")
@@ -200,6 +219,21 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
     if args.no_dual_polarity:
         dual_polarity = False
 
+    raw_chunk_ov = args.chunk_overlap_px if args.chunk_overlap_px is not None else cfg.get("chunk_overlap_px")
+    chunk_overlap_px = int(raw_chunk_ov) if raw_chunk_ov is not None else None
+    if chunk_overlap_px is not None and chunk_overlap_px < 0:
+        raise ValueError(f"--chunk-overlap-px must be >= 0, got {chunk_overlap_px}")
+
+    tile_overlap = float(cfg.get("tile_overlap", args.tile_overlap))
+    if args.tile_overlap != vr.OVERLAP:
+        tile_overlap = float(args.tile_overlap)
+    if not (0.0 <= tile_overlap < 1.0):
+        raise ValueError(f"--tile-overlap must be in [0.0, 1.0), got {tile_overlap}")
+
+    prefetch = bool(cfg.get("prefetch", args.prefetch))
+    if not args.prefetch:
+        prefetch = False
+
     return {
         "scroll": scroll,
         "pieces_dirs": pieces_dirs,
@@ -225,6 +259,9 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
         "upright_order": int(cfg.get("upright_order", args.upright_order)),
         "dual_polarity": dual_polarity,
         "max_chunk_px": int(cfg.get("max_chunk_px", args.max_chunk_px)),
+        "chunk_overlap_px": chunk_overlap_px,
+        "tile_overlap": tile_overlap,
+        "prefetch": prefetch,
         "min_chunk_valid": float(cfg.get("min_chunk_valid", args.min_chunk_valid)),
         "min_piece_cm2": float(cfg.get("min_piece_cm2", args.min_piece_cm2)),
         "lattice_px": int(cfg.get("lattice_px", args.lattice_px)),
@@ -278,15 +315,17 @@ def _screen_single_chunk(
     render_offsets: list[int],
     use_cuda: bool,
     autocast_dtype: Any,
+    rendered: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     t_chunk = time.perf_counter()
     pixel_um = float(cfg["pixel_um"])
     dst_um = float(cfg["target_pixel_um"])
     window_px = round(md.DEFAULT_WINDOW_MM * 1000.0 / pixel_um)
 
-    rendered = md.render_chunk_shift0(
-        mesh, volume, r0, r1, c0, c1, axis=axis, offsets=render_offsets
-    )
+    if rendered is None:
+        rendered = md.render_chunk_shift0(
+            mesh, volume, r0, r1, c0, c1, axis=axis, offsets=render_offsets
+        )
     stack_nat = rendered["stack"]
     villa_nat = rendered["villa"]
     good_nat = rendered["good"]
@@ -358,6 +397,7 @@ def _screen_single_chunk(
             workers=cfg["workers"],
             gpu_normalize=use_cuda,
             autocast_dtype=autocast_dtype,
+            overlap=cfg["tile_overlap"],
         )
         prob_work = out["probability"]
         if abs(upright_angle_deg) > 1e-6 and back_shape is not None:
@@ -396,7 +436,7 @@ def _screen_single_chunk(
         lattice_px=cfg["lattice_px"],
         dual_polarity=cfg["dual_polarity"],
         upright_angle_deg=upright_angle_deg,
-        min_composite_score=0.0,
+        min_composite_score=1e-9,
         ct_offsets=ct_offs,
     )
     w_stats["chunk"] = [r0, r1, c0, c1]
@@ -454,6 +494,11 @@ def main(argv: list[str] | None = None) -> int:
         prefetch_workers=cfg["prefetch_workers"],
     )
 
+    window_px = round(md.DEFAULT_WINDOW_MM * 1000.0 / float(cfg["pixel_um"]))
+    eff_chunk_overlap = (
+        int(cfg["chunk_overlap_px"]) if cfg["chunk_overlap_px"] is not None else int(window_px)
+    )
+
     _note(
         "start",
         scroll=cfg["scroll"],
@@ -469,6 +514,10 @@ def main(argv: list[str] | None = None) -> int:
         upright_align=cfg["upright_align"],
         upright_convention=cfg["upright_convention"],
         dual_polarity=cfg["dual_polarity"],
+        max_chunk_px=cfg["max_chunk_px"],
+        chunk_overlap_px=eff_chunk_overlap,
+        tile_overlap=cfg["tile_overlap"],
+        prefetch=cfg["prefetch"],
         render_offsets=len(render_offsets),
     )
 
@@ -485,7 +534,6 @@ def main(argv: list[str] | None = None) -> int:
                 completed_chunk_keys.add(ckey)
             all_candidates.extend(rec.get("candidates") or [])
 
-    window_px = round(md.DEFAULT_WINDOW_MM * 1000.0 / float(cfg["pixel_um"]))
     pieces_screened = 0
     pieces_skipped_small = 0
     chunks_screened = 0
@@ -510,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
         valid_chunks, n_sparse = md.iter_valid_piece_chunks(
             mesh,
             max_chunk_px=cfg["max_chunk_px"],
-            overlap_px=window_px,
+            overlap_px=eff_chunk_overlap,
             min_chunk_valid=cfg["min_chunk_valid"],
         )
         chunks_skipped_sparse += n_sparse
@@ -522,13 +570,27 @@ def main(argv: list[str] | None = None) -> int:
         total_area_cm2 += area_cm2
         piece_cands = 0
 
-        for r0, r1, c0, c1 in valid_chunks:
-            ckey = f"{pref.name}:{r0}:{r1}:{c0}:{c1}"
-            if ckey in completed_chunk_keys:
-                continue
+        pending_chunks = [
+            (r0, r1, c0, c1)
+            for (r0, r1, c0, c1) in valid_chunks
+            if f"{pref.name}:{r0}:{r1}:{c0}:{c1}" not in completed_chunk_keys
+        ]
+
+        def _commit_chunk(
+            r0: int,
+            r1: int,
+            c0: int,
+            c1: int,
+            rendered_chunk: dict[str, Any] | None,
+            *,
+            _piece_name: str = pref.name,
+            _mesh: tifxyz.Tifxyz = mesh,
+        ) -> None:
+            nonlocal chunks_screened, total_windows_eval, piece_cands
+            ckey = f"{_piece_name}:{r0}:{r1}:{c0}:{c1}"
             cands, cstats = _screen_single_chunk(
-                piece_name=pref.name,
-                mesh=mesh,
+                piece_name=_piece_name,
+                mesh=_mesh,
                 volume=volume,
                 axis=axis,
                 model=model,
@@ -540,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
                 render_offsets=render_offsets,
                 use_cuda=use_cuda,
                 autocast_dtype=autocast_dtype,
+                rendered=rendered_chunk,
             )
             chunks_screened += 1
             total_windows_eval += int(cstats.get("windows_evaluated", 0))
@@ -552,6 +615,49 @@ def main(argv: list[str] | None = None) -> int:
             gc.collect()
             if use_cuda and hasattr(torch, "cuda") and torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+        if cfg["prefetch"] and len(pending_chunks) > 1:
+            prefetch_pool = ThreadPoolExecutor(max_workers=1)
+            next_fut: Future[dict[str, Any]] | None = None
+            try:
+                r0, r1, c0, c1 = pending_chunks[0]
+                next_fut = prefetch_pool.submit(
+                    md.render_chunk_shift0,
+                    mesh,
+                    volume,
+                    r0,
+                    r1,
+                    c0,
+                    c1,
+                    axis=axis,
+                    offsets=render_offsets,
+                )
+                for idx, (r0, r1, c0, c1) in enumerate(pending_chunks):
+                    assert next_fut is not None
+                    cur_rendered = next_fut.result()
+                    next_fut = None
+                    if idx + 1 < len(pending_chunks):
+                        nr0, nr1, nc0, nc1 = pending_chunks[idx + 1]
+                        next_fut = prefetch_pool.submit(
+                            md.render_chunk_shift0,
+                            mesh,
+                            volume,
+                            nr0,
+                            nr1,
+                            nc0,
+                            nc1,
+                            axis=axis,
+                            offsets=render_offsets,
+                        )
+                    _commit_chunk(r0, r1, c0, c1, cur_rendered)
+                    del cur_rendered
+            finally:
+                if next_fut is not None:
+                    next_fut.cancel()
+                prefetch_pool.shutdown(wait=True)
+        else:
+            for r0, r1, c0, c1 in pending_chunks:
+                _commit_chunk(r0, r1, c0, c1, None)
 
         _note(
             "piece_done",
@@ -639,6 +745,10 @@ def main(argv: list[str] | None = None) -> int:
             "chunks_screened": chunks_screened,
             "chunks_resumed": chunks_resumed,
             "chunks_skipped_sparse": chunks_skipped_sparse,
+            "max_chunk_px": cfg["max_chunk_px"],
+            "chunk_overlap_px": eff_chunk_overlap,
+            "tile_overlap": cfg["tile_overlap"],
+            "prefetch": cfg["prefetch"],
             "total_area_cm2": round(total_area_cm2, 2),
             "total_windows_evaluated": total_windows_eval,
             "cm2_per_min": round(total_area_cm2 / max(elapsed / 60.0, 1e-6), 2),
