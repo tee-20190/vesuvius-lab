@@ -1172,8 +1172,113 @@ def test_native_2p4um_argus_end_to_end_pyramid_telemetry_and_firewalls(
     assert edge_side["metrics"]["valid_px"] == 0
     assert edge_side["thin_ink_metrics"] is None
 
+    # 7. Verify crash-safe chunk_progress.jsonl flushed cleanly with exact per-chunk JSON lines
+    prog_path = out_dir / "native_2p4um_argus" / "chunk_progress.jsonl"
+    assert prog_path.is_file()
+    prog_rows = [json.loads(ln) for ln in prog_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(prog_rows) == 2
+    assert [r["segment_id"] for r in prog_rows] == [seg_ctrl, seg_tgt]
+    assert "reservoir_samples" in rep["thin_ink_calibration"]["recto"]
+
     # Confirm zero top-level torch import
     assert "torch" not in p4.__dict__
     assert "torch" not in job_p4.__dict__
+
+
+# ------------------------------------------------------------------------------------------
+# 8. O(1)-RAM StreamingScoreAccumulator (Chan Moments + Algorithm-R Reservoir)
+# ------------------------------------------------------------------------------------------
+
+
+def test_streaming_score_accumulator_exact_chan_moments_and_algorithm_r_parity() -> None:
+    """Verify exact Chan moments, bit-exact Algorithm-R reservoir, O(1) bound, & calibration parity."""
+    with pytest.raises(TypeError, match="must be an integer"):
+        p4.StreamingScoreAccumulator(True)
+    with pytest.raises(ValueError, match=">= 1"):
+        p4.StreamingScoreAccumulator(0)
+
+    # 1. Bit-exact parity against pure-Python sequential Algorithm-R on same seed
+    k = 128
+    seed = 4242
+    rng_data = np.random.default_rng(7)
+    chunks = [rng_data.normal(loc=i * 0.3, scale=1.2, size=317).astype(np.float32) for i in range(5)]
+    acc_small = p4.StreamingScoreAccumulator(max_samples=k, seed=seed)
+    for ch in chunks:
+        acc_small.add(ch)
+
+    flat = np.concatenate(chunks)
+    ref_rng = np.random.default_rng(seed)
+    ref_buf = flat[:k].copy()
+    for t in range(k, flat.size):
+        j = int(ref_rng.random() * (t + 1))
+        if j < k:
+            ref_buf[j] = flat[t]
+    assert np.array_equal(acc_small.sample(), ref_buf)
+    assert acc_small.count == flat.size
+    assert acc_small.mean == pytest.approx(float(flat.astype(np.float64).mean()), abs=1e-10)
+    assert acc_small.std == pytest.approx(float(flat.astype(np.float64).std()), abs=1e-10)
+
+    # 2. Exact parity with calibrate_against_controls when n <= max_samples
+    pos_small = rng_data.normal(2.5, 0.8, size=512).astype(np.float32)
+    neg_small = rng_data.normal(0.5, 0.9, size=640).astype(np.float32)
+    acc_p = p4.StreamingScoreAccumulator(max_samples=4096, seed=1)
+    acc_n = p4.StreamingScoreAccumulator(max_samples=4096, seed=2)
+    acc_p.add(pos_small[:200])
+    acc_p.add(np.array([np.nan, np.inf], dtype=np.float32))
+    acc_p.add(pos_small[200:])
+    acc_n.add(neg_small)
+
+    cal_exact = p4.calibrate_against_controls(pos_small, neg_small)
+    cal_stream = p4.calibrate_streaming_controls(acc_p, acc_n)
+    for key in (
+        "n_positive",
+        "n_blank",
+        "positive_mean",
+        "blank_mean",
+        "positive_p95",
+        "blank_p95",
+        "p95_ratio",
+        "share_above_blank_p95",
+        "cohens_d",
+        "roc_auc",
+        "calibrated_pass",
+    ):
+        assert cal_stream[key] == cal_exact[key], f"Mismatch on {key}"
+
+    # 3. Large-stream O(1)-RAM bound + zero early-chunk bias across 400,000 samples (8 chunks)
+    acc_pos_big = p4.StreamingScoreAccumulator(max_samples=65_536, seed=201)
+    acc_neg_big = p4.StreamingScoreAccumulator(max_samples=65_536, seed=202)
+    pos_chunks = []
+    neg_chunks = []
+    for c_idx in range(8):
+        # Deliberately put a different value regime in late chunks to prove zero early-chunk bias
+        pc = rng_data.normal(1.8 + 0.05 * c_idx, 0.7, size=50_000).astype(np.float32)
+        nc = rng_data.normal(0.4 + 0.02 * c_idx, 0.6, size=50_000).astype(np.float32)
+        pos_chunks.append(pc)
+        neg_chunks.append(nc)
+        acc_pos_big.add(pc)
+        acc_neg_big.add(nc)
+
+    assert acc_pos_big.count == 400_000
+    assert acc_neg_big.count == 400_000
+    assert acc_pos_big.sample_count == 65_536
+    assert acc_pos_big._buf.nbytes == 65_536 * 4  # strictly 256 KiB!
+
+    full_pos = np.concatenate(pos_chunks)
+    full_neg = np.concatenate(neg_chunks)
+    cal_big_ref = p4.calibrate_against_controls(full_pos, full_neg)
+    cal_big_stream = p4.calibrate_streaming_controls(acc_pos_big, acc_neg_big)
+
+    # Exact Chan moments match full 400k array to 1e-4; reservoir quantiles & AUC match within 0.015
+    assert cal_big_stream["n_positive"] == 400_000
+    assert cal_big_stream["n_blank"] == 400_000
+    assert cal_big_stream["positive_mean"] == pytest.approx(cal_big_ref["positive_mean"], abs=1e-4)
+    assert cal_big_stream["blank_mean"] == pytest.approx(cal_big_ref["blank_mean"], abs=1e-4)
+    assert cal_big_stream["cohens_d"] == pytest.approx(cal_big_ref["cohens_d"], abs=1e-3)
+    assert cal_big_stream["positive_p95"] == pytest.approx(cal_big_ref["positive_p95"], abs=0.02)
+    assert cal_big_stream["blank_p95"] == pytest.approx(cal_big_ref["blank_p95"], abs=0.02)
+    assert cal_big_stream["roc_auc"] == pytest.approx(cal_big_ref["roc_auc"], abs=0.01)
+    assert cal_big_stream["reservoir_samples"] == {"positive": 65_536, "blank": 65_536}
+
 
 

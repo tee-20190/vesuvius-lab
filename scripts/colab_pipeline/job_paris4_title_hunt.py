@@ -548,78 +548,79 @@ def _run_micro_dual_energy(
 
     seg_reports: list[dict[str, Any]] = []
     exported_outputs: list[dict[str, Any]] = []
-    pos_scores: list[np.ndarray] = []
-    blank_scores: list[np.ndarray] = []
-    target_scores: list[np.ndarray] = []
+    pos_scores = p4.StreamingScoreAccumulator(seed=101)
+    blank_scores = p4.StreamingScoreAccumulator(seed=102)
+    target_scores = p4.StreamingScoreAccumulator(seed=103)
     sample_device = cfg["device"] if str(cfg["device"]).startswith("cuda") else None
+    progress_path = out_dir / "chunk_progress.jsonl"
 
     try:
-        for seg_token in cfg["segments"]:
-            seg_id, mesh_path, spec = _resolve_segment_mesh_path(seg_token, cfg, download_root=dl_dir)
-            mesh = tifxyz.read_tifxyz(mesh_path)
-            u_range = _resolve_u_range(seg_id, spec, cfg)
-            v_range = (float(cfg["v_min"]), float(cfg["v_max"]))
-            bounds = p4.slice_mesh_uv_bounds(
-                mesh, u_range=u_range, v_range=v_range, z_range=(z_lo, z_hi)
-            )
-            if bounds is None:
-                seg_reports.append({"segment_id": seg_id, "skipped": True, "reason": "outside_137keV_z_slab"})
-                continue
-
-            chunks = p4.iter_node_chunks(
-                bounds,
-                effective_stride=mesh.stride,
-                max_chunk_px=int(cfg["max_chunk_px"]),
-                step=int(cfg["step"]),
-            )
-            cap = cfg.get("max_chunks_per_segment")
-            if cap is not None and int(cap) > 0:
-                chunks = chunks[: int(cap)]
-
-            chunk_entries: list[dict[str, Any]] = []
-            for idx, nb in enumerate(chunks):
-                res = p4.render_dual_energy_surface_chunk(
-                    mesh,
-                    vol_78,
-                    vol_137,
-                    transform_78_to_137=tf,
-                    node_bounds=nb,
-                    step=int(cfg["step"]),
-                    refine_2d_flow=bool(cfg["refine_2d_flow"]),
-                    device=sample_device,
+        with progress_path.open("w", encoding="utf-8") as progress_fh:
+            for seg_token in cfg["segments"]:
+                seg_id, mesh_path, spec = _resolve_segment_mesh_path(seg_token, cfg, download_root=dl_dir)
+                mesh = tifxyz.read_tifxyz(mesh_path)
+                u_range = _resolve_u_range(seg_id, spec, cfg)
+                v_range = (float(cfg["v_min"]), float(cfg["v_max"]))
+                bounds = p4.slice_mesh_uv_bounds(
+                    mesh, u_range=u_range, v_range=v_range, z_range=(z_lo, z_hi)
                 )
-                sub = res["subtraction"]
-                valid = res["valid_mask"]
-                chunk_name = f"{seg_id}_chunk{idx:03d}"
+                if bounds is None:
+                    seg_reports.append({"segment_id": seg_id, "skipped": True, "reason": "outside_137keV_z_slab"})
+                    continue
 
-                if valid.any():
-                    # Compare UNTRUNCATED valid pixels of positive-control wraps vs non-control wraps
-                    abs_z_vals = np.abs(sub["z_map"][valid])
-                    if spec is not None and spec.role == "positive_control":
-                        pos_scores.append(abs_z_vals)
-                    else:
-                        target_scores.append(abs_z_vals)
-                        blank_scores.append(abs_z_vals)
+                chunks = p4.iter_node_chunks(
+                    bounds,
+                    effective_stride=mesh.stride,
+                    max_chunk_px=int(cfg["max_chunk_px"]),
+                    step=int(cfg["step"]),
+                )
+                cap = cfg.get("max_chunks_per_segment")
+                if cap is not None and int(cap) > 0:
+                    chunks = chunks[: int(cap)]
 
-                for chan_key, map_key in (
-                    ("de_fe_cu_78gt137", "fe_cu_blind_u8"),
-                    ("de_hg_pb_kedge_137gt78", "hg_pb_kedge_blind_u8"),
-                    ("de_abs_z", "abs_z_blind_u8"),
-                ):
-                    meta = p4.export_blind_linear_map(
-                        sub[map_key],
-                        blind_dir,
-                        mesh_name=chunk_name,
-                        channel=chan_key,
-                        pixel_um=res["pixel_um"],
-                        volume_ids=("20260411134726", "20260323153942"),
-                        side="recto",
-                        write_tiff=bool(cfg["write_tiff"]),
+                chunk_entries: list[dict[str, Any]] = []
+                for idx, nb in enumerate(chunks):
+                    res = p4.render_dual_energy_surface_chunk(
+                        mesh,
+                        vol_78,
+                        vol_137,
+                        transform_78_to_137=tf,
+                        node_bounds=nb,
+                        step=int(cfg["step"]),
+                        refine_2d_flow=bool(cfg["refine_2d_flow"]),
+                        device=sample_device,
                     )
-                    exported_outputs.append(meta)
+                    sub = res["subtraction"]
+                    valid = res["valid_mask"]
+                    chunk_name = f"{seg_id}_chunk{idx:03d}"
 
-                chunk_entries.append(
-                    {
+                    if valid.any():
+                        # O(1)-RAM exact moments + unbiased reservoir over ALL untruncated valid pixels
+                        abs_z_vals = np.abs(sub["z_map"][valid])
+                        if spec is not None and spec.role == "positive_control":
+                            pos_scores.add(abs_z_vals)
+                        else:
+                            target_scores.add(abs_z_vals)
+                            blank_scores.add(abs_z_vals)
+
+                    for chan_key, map_key in (
+                        ("de_fe_cu_78gt137", "fe_cu_blind_u8"),
+                        ("de_hg_pb_kedge_137gt78", "hg_pb_kedge_blind_u8"),
+                        ("de_abs_z", "abs_z_blind_u8"),
+                    ):
+                        meta = p4.export_blind_linear_map(
+                            sub[map_key],
+                            blind_dir,
+                            mesh_name=chunk_name,
+                            channel=chan_key,
+                            pixel_um=res["pixel_um"],
+                            volume_ids=("20260411134726", "20260323153942"),
+                            side="recto",
+                            write_tiff=bool(cfg["write_tiff"]),
+                        )
+                        exported_outputs.append(meta)
+
+                    entry = {
                         "chunk_index": idx,
                         "node_bounds": list(nb),
                         "shape_hw": res["shape_hw"],
@@ -629,30 +630,41 @@ def _run_micro_dual_energy(
                         "metrics": sub["metrics"],
                         "top_clusters": sub["clusters"][:5],
                     }
-                )
-                del res, sub
-                gc.collect()
+                    chunk_entries.append(entry)
+                    progress_fh.write(
+                        json.dumps(
+                            {
+                                "segment_id": seg_id,
+                                "role": spec.role if spec is not None else "custom",
+                                **entry,
+                            }
+                        )
+                        + "\n"
+                    )
+                    progress_fh.flush()
+                    del res, sub
+                    gc.collect()
 
-            seg_reports.append(
-                {
-                    "segment_id": seg_id,
-                    "role": spec.role if spec is not None else "custom",
-                    "u_range": list(u_range),
-                    "z_range_2p4um": [z_lo, z_hi],
-                    "num_chunks": len(chunk_entries),
-                    "chunks": chunk_entries,
-                }
-            )
+                seg_reports.append(
+                    {
+                        "segment_id": seg_id,
+                        "role": spec.role if spec is not None else "custom",
+                        "u_range": list(u_range),
+                        "z_range_2p4um": [z_lo, z_hi],
+                        "num_chunks": len(chunk_entries),
+                        "chunks": chunk_entries,
+                    }
+                )
     finally:
         vol_78.close()
         vol_137.close()
 
     calibration = None
     if pos_scores and blank_scores:
-        calibration = p4.calibrate_against_controls(
-            np.concatenate(pos_scores),
-            np.concatenate(blank_scores),
-            target_scores=np.concatenate(target_scores) if target_scores else None,
+        calibration = p4.calibrate_streaming_controls(
+            pos_scores,
+            blank_scores,
+            target_acc=target_scores if target_scores else None,
         )
 
     report = {
@@ -662,6 +674,7 @@ def _run_micro_dual_energy(
         "z_range_2p4um": [z_lo, z_hi],
         "transform": tf.metadata(),
         "calibration": calibration,
+        "chunk_progress_jsonl": str(progress_path),
         "segments": seg_reports,
         "num_exported_maps": len(exported_outputs),
     }
@@ -769,107 +782,144 @@ def _run_native_surface_sweep(
     vol = open_volume(target_volume_id, open_cfg)
     seg_reports: list[dict[str, Any]] = []
     exported_outputs: list[dict[str, Any]] = []
-    pos_scores_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
-    blank_scores_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
-    ink_pos_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
-    ink_blank_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
+    pos_scores_by_side: dict[str, p4.StreamingScoreAccumulator] = {
+        "recto": p4.StreamingScoreAccumulator(seed=201),
+        "verso": p4.StreamingScoreAccumulator(seed=202),
+    }
+    blank_scores_by_side: dict[str, p4.StreamingScoreAccumulator] = {
+        "recto": p4.StreamingScoreAccumulator(seed=203),
+        "verso": p4.StreamingScoreAccumulator(seed=204),
+    }
+    ink_pos_by_side: dict[str, p4.StreamingScoreAccumulator] = {
+        "recto": p4.StreamingScoreAccumulator(seed=301),
+        "verso": p4.StreamingScoreAccumulator(seed=302),
+    }
+    ink_blank_by_side: dict[str, p4.StreamingScoreAccumulator] = {
+        "recto": p4.StreamingScoreAccumulator(seed=303),
+        "verso": p4.StreamingScoreAccumulator(seed=304),
+    }
     thin_ink_chunk_rank: list[dict[str, Any]] = []
     sample_device = cfg["device"] if str(cfg["device"]).startswith("cuda") else None
     layer_voxel_um = spec_vol.pixel_um_at_level(zarr_level)
     skip_topo = bool(cfg.get("skip_topo_maps", False))
+    progress_path = out_dir / "chunk_progress.jsonl"
     t_start = time.perf_counter()
 
     try:
-        for seg_token in cfg["segments"]:
-            seg_id, mesh_path, spec = _resolve_segment_mesh_path(seg_token, cfg, download_root=dl_dir)
-            mesh = tifxyz.read_tifxyz(mesh_path)
-            u_range = _resolve_u_range(seg_id, spec, cfg)
-            v_range = (float(cfg["v_min"]), float(cfg["v_max"]))
-            bounds = p4.slice_mesh_uv_bounds(
-                mesh, u_range=u_range, v_range=v_range, z_range=z_filter
-            )
-            if bounds is None:
-                seg_reports.append(
-                    {"segment_id": seg_id, "skipped": True, "reason": f"outside_{mode_name}_z_slab"}
+        with progress_path.open("w", encoding="utf-8") as progress_fh:
+            for seg_token in cfg["segments"]:
+                seg_id, mesh_path, spec = _resolve_segment_mesh_path(seg_token, cfg, download_root=dl_dir)
+                mesh = tifxyz.read_tifxyz(mesh_path)
+                u_range = _resolve_u_range(seg_id, spec, cfg)
+                v_range = (float(cfg["v_min"]), float(cfg["v_max"]))
+                bounds = p4.slice_mesh_uv_bounds(
+                    mesh, u_range=u_range, v_range=v_range, z_range=z_filter
                 )
-                continue
+                if bounds is None:
+                    seg_reports.append(
+                        {"segment_id": seg_id, "skipped": True, "reason": f"outside_{mode_name}_z_slab"}
+                    )
+                    continue
 
-            pyramid_scale = float(1 << zarr_level)
-            eff_stride = (
-                mesh.stride * (tf.affine.isotropic_scale if tf is not None else 1.0)
-            ) / pyramid_scale
-            chunks = p4.iter_node_chunks(
-                bounds,
-                effective_stride=eff_stride,
-                max_chunk_px=int(cfg["max_chunk_px"]),
-                step=int(cfg["step"]),
-            )
-            cap = cfg.get("max_chunks_per_segment")
-            if cap is not None and int(cap) > 0:
-                chunks = chunks[: int(cap)]
-
-            chunk_entries: list[dict[str, Any]] = []
-            for idx, nb in enumerate(chunks):
-                side_metrics: dict[str, Any] = {}
-                first_side = cfg["sides"][0]
-                first_samp = p4.sample_native_surface_chunk(
-                    mesh,
-                    vol,
-                    target_volume_id=target_volume_id,
-                    mesh_volume_id=mesh_space,
-                    zarr_level=zarr_level,
-                    transform_to_target=tf,
-                    node_bounds=nb,
-                    side=first_side,
-                    z_half_layers=int(cfg["z_half_layers"]),
-                    layer_step=float(cfg["layer_step"]),
+                pyramid_scale = float(1 << zarr_level)
+                eff_stride = (
+                    mesh.stride * (tf.affine.isotropic_scale if tf is not None else 1.0)
+                ) / pyramid_scale
+                chunks = p4.iter_node_chunks(
+                    bounds,
+                    effective_stride=eff_stride,
+                    max_chunk_px=int(cfg["max_chunk_px"]),
                     step=int(cfg["step"]),
-                    device=sample_device,
                 )
+                cap = cfg.get("max_chunks_per_segment")
+                if cap is not None and int(cap) > 0:
+                    chunks = chunks[: int(cap)]
 
-                for side in cfg["sides"]:
-                    if side == first_side:
-                        samp = first_samp
-                    else:
-                        # Symmetric offsets [-H..+H] along -normal are bit-exact Z-reversal of +normal;
-                        # materialize contiguous copy so downstream torch.from_numpy never sees negative strides.
-                        samp = {
-                            **first_samp,
-                            "stack": np.ascontiguousarray(first_samp["stack"][::-1]),
-                            "side": side,
-                            "normal_sign": -int(first_samp["normal_sign"]),
-                            "normals": -first_samp["normals"],
-                        }
+                chunk_entries: list[dict[str, Any]] = []
+                for idx, nb in enumerate(chunks):
+                    side_metrics: dict[str, Any] = {}
+                    first_side = cfg["sides"][0]
+                    first_samp = p4.sample_native_surface_chunk(
+                        mesh,
+                        vol,
+                        target_volume_id=target_volume_id,
+                        mesh_volume_id=mesh_space,
+                        zarr_level=zarr_level,
+                        transform_to_target=tf,
+                        node_bounds=nb,
+                        side=first_side,
+                        z_half_layers=int(cfg["z_half_layers"]),
+                        layer_step=float(cfg["layer_step"]),
+                        step=int(cfg["step"]),
+                        device=sample_device,
+                    )
 
-                    valid = samp["valid"]
-                    chunk_name = f"{seg_id}_chunk{idx:03d}"
-                    topo_metrics: dict[str, Any] | None = None
+                    for side in cfg["sides"]:
+                        if side == first_side:
+                            samp = first_samp
+                        else:
+                            # Symmetric offsets [-H..+H] along -normal are bit-exact Z-reversal of +normal;
+                            # materialize contiguous copy so downstream torch.from_numpy never sees negative strides.
+                            samp = {
+                                **first_samp,
+                                "stack": np.ascontiguousarray(first_samp["stack"][::-1]),
+                                "side": side,
+                                "normal_sign": -int(first_samp["normal_sign"]),
+                                "normals": -first_samp["normals"],
+                            }
 
-                    if not skip_topo:
-                        topo = p4.compute_microtopography_maps(
-                            samp["stack"], valid, offsets=samp["offsets"]
-                        )
-                        topo_metrics = topo["metrics"]
-                        if valid.any():
-                            # Compare UNTRUNCATED valid pixels per side separately (no percentile
-                            # slicing and no assumption about which normal sign carries recto ink)
-                            tz = topo["topo_anomaly_z"][valid]
-                            if spec is not None and spec.role == "positive_control":
-                                pos_scores_by_side[side].append(tz)
-                            else:
-                                blank_scores_by_side[side].append(tz)
+                        valid = samp["valid"]
+                        chunk_name = f"{seg_id}_chunk{idx:03d}"
+                        topo_metrics: dict[str, Any] | None = None
 
-                        for chan_key, map_key in (
-                            ("topo_anomaly", "topo_blind_u8"),
-                            ("micro_relief", "relief_blind_u8"),
-                            ("surface_roughness", "roughness_blind_u8"),
-                            ("raw_surface_linear", "raw_surface_linear_u8"),
-                        ):
+                        if not skip_topo:
+                            topo = p4.compute_microtopography_maps(
+                                samp["stack"], valid, offsets=samp["offsets"]
+                            )
+                            topo_metrics = topo["metrics"]
+                            if valid.any():
+                                # O(1)-RAM exact moments + unbiased reservoir per side separately
+                                tz = topo["topo_anomaly_z"][valid]
+                                if spec is not None and spec.role == "positive_control":
+                                    pos_scores_by_side[side].add(tz)
+                                else:
+                                    blank_scores_by_side[side].add(tz)
+
+                            for chan_key, map_key in (
+                                ("topo_anomaly", "topo_blind_u8"),
+                                ("micro_relief", "relief_blind_u8"),
+                                ("surface_roughness", "roughness_blind_u8"),
+                                ("raw_surface_linear", "raw_surface_linear_u8"),
+                            ):
+                                meta = p4.export_blind_linear_map(
+                                    topo[map_key],
+                                    blind_dir,
+                                    mesh_name=chunk_name,
+                                    channel=chan_key,
+                                    pixel_um=samp["pixel_um"],
+                                    volume_ids=(target_volume_id,),
+                                    side=side,
+                                    write_tiff=bool(cfg["write_tiff"]),
+                                )
+                                exported_outputs.append(meta)
+
+                            if cfg["save_diagnostic_stretched"]:
+                                diag_path = diag_dir / f"{chunk_name}__{side}__DIAGNOSTIC_STRETCHED.png"
+                                Image.fromarray(
+                                    topo["raw_surface_diagnostic_stretched_u8"], mode="L"
+                                ).save(diag_path, format="PNG")
+                            del topo
+                        else:
+                            mid = int(samp["stack"].shape[0]) // 2
+                            sl = samp["stack"][max(0, mid - 1) : min(samp["stack"].shape[0], mid + 2)]
+                            raw_lin = np.where(
+                                valid, np.rint(np.clip(sl.astype(np.float32).mean(axis=0), 0.0, 255.0)), 0
+                            ).astype(np.uint8)
                             meta = p4.export_blind_linear_map(
-                                topo[map_key],
+                                raw_lin,
                                 blind_dir,
                                 mesh_name=chunk_name,
-                                channel=chan_key,
+                                channel="raw_surface_linear",
                                 pixel_um=samp["pixel_um"],
                                 volume_ids=(target_volume_id,),
                                 side=side,
@@ -877,138 +927,124 @@ def _run_native_surface_sweep(
                             )
                             exported_outputs.append(meta)
 
-                        if cfg["save_diagnostic_stretched"]:
-                            diag_path = diag_dir / f"{chunk_name}__{side}__DIAGNOSTIC_STRETCHED.png"
-                            Image.fromarray(
-                                topo["raw_surface_diagnostic_stretched_u8"], mode="L"
-                            ).save(diag_path, format="PNG")
-                        del topo
-                    else:
-                        mid = int(samp["stack"].shape[0]) // 2
-                        sl = samp["stack"][max(0, mid - 1) : min(samp["stack"].shape[0], mid + 2)]
-                        raw_lin = np.where(
-                            valid, np.rint(np.clip(sl.astype(np.float32).mean(axis=0), 0.0, 255.0)), 0
-                        ).astype(np.uint8)
-                        meta = p4.export_blind_linear_map(
-                            raw_lin,
-                            blind_dir,
-                            mesh_name=chunk_name,
-                            channel="raw_surface_linear",
-                            pixel_um=samp["pixel_um"],
-                            volume_ids=(target_volume_id,),
-                            side=side,
-                            write_tiff=bool(cfg["write_tiff"]),
-                        )
-                        exported_outputs.append(meta)
+                        thin_ink_z_meta: dict[str, Any] | None = None
+                        thin_ink_metrics: dict[str, Any] | None = None
+                        if reader is not None and valid.any():
+                            prob_u8, thin_ink_z_meta = _score_optional_thin_ink(
+                                samp["stack"],
+                                valid,
+                                offsets_vox=samp["offsets"],
+                                pixel_um=samp["pixel_um"],
+                                layer_voxel_um=layer_voxel_um,
+                                reader=reader,
+                                cfg=cfg,
+                            )
+                            thin_ink_metrics = _summarize_thin_ink_prob(prob_u8, valid)
+                            prob_vals = prob_u8[valid].astype(np.float32) / 255.0
+                            if spec is not None and spec.role == "positive_control":
+                                ink_pos_by_side[side].add(prob_vals)
+                            else:
+                                ink_blank_by_side[side].add(prob_vals)
+                            thin_ink_chunk_rank.append(
+                                {
+                                    "segment_id": seg_id,
+                                    "role": spec.role if spec is not None else "custom",
+                                    "chunk_index": idx,
+                                    "side": side,
+                                    "node_bounds": list(nb),
+                                    "shape_hw": samp["shape_hw"],
+                                    "pixel_um": samp["pixel_um"],
+                                    **thin_ink_metrics,
+                                    "depth_in_bounds": thin_ink_z_meta["depth_in_bounds"],
+                                }
+                            )
+                            meta = p4.export_blind_linear_map(
+                                prob_u8,
+                                blind_dir,
+                                mesh_name=chunk_name,
+                                channel="thin_ink_detector",
+                                pixel_um=samp["pixel_um"],
+                                volume_ids=(target_volume_id,),
+                                side=side,
+                                write_tiff=bool(cfg["write_tiff"]),
+                            )
+                            exported_outputs.append(meta)
 
-                    thin_ink_z_meta: dict[str, Any] | None = None
-                    thin_ink_metrics: dict[str, Any] | None = None
-                    if reader is not None and valid.any():
-                        prob_u8, thin_ink_z_meta = _score_optional_thin_ink(
-                            samp["stack"],
-                            valid,
-                            offsets_vox=samp["offsets"],
-                            pixel_um=samp["pixel_um"],
-                            layer_voxel_um=layer_voxel_um,
-                            reader=reader,
-                            cfg=cfg,
+                        side_metrics[side] = {
+                            "normal_sign": samp["normal_sign"],
+                            "shape_hw": samp["shape_hw"],
+                            "pixel_um": samp["pixel_um"],
+                            "one_cm_px": samp["one_cm_px"],
+                            "metrics": topo_metrics,
+                            "thin_ink_metrics": thin_ink_metrics,
+                            "thin_ink_z_meta": thin_ink_z_meta,
+                        }
+
+                        ink_str = (
+                            f" ink_p99={thin_ink_metrics['prob_p99']:.3f} "
+                            f"ink_max={thin_ink_metrics['prob_max']:.3f} "
+                            f"p>=0.5={thin_ink_metrics['share_p_ge_05']:.4f}"
+                            if thin_ink_metrics is not None and "prob_p99" in thin_ink_metrics
+                            else ""
                         )
-                        thin_ink_metrics = _summarize_thin_ink_prob(prob_u8, valid)
-                        prob_vals = prob_u8[valid].astype(np.float32) / 255.0
-                        if spec is not None and spec.role == "positive_control":
-                            ink_pos_by_side[side].append(prob_vals)
-                        else:
-                            ink_blank_by_side[side].append(prob_vals)
-                        thin_ink_chunk_rank.append(
+                        topo_str = (
+                            f" topo_p99={topo_metrics['topo_z_p99']:.2f}"
+                            if topo_metrics is not None and "topo_z_p99" in topo_metrics
+                            else f" valid_px={topo_metrics.get('valid_px', 0)}"
+                            if topo_metrics is not None
+                            else ""
+                        )
+                        print(
+                            f"[paris4-title-hunt] {mode_name} L={zarr_level} {seg_id} "
+                            f"chunk={idx + 1}/{len(chunks)} side={side} hw={samp['shape_hw']}"
+                            f"{topo_str}{ink_str} elapsed={time.perf_counter() - t_start:.1f}s",
+                            flush=True,
+                        )
+
+                    del first_samp
+                    gc.collect()
+                    chunk_entry = {"chunk_index": idx, "node_bounds": list(nb), "sides": side_metrics}
+                    chunk_entries.append(chunk_entry)
+                    progress_fh.write(
+                        json.dumps(
                             {
                                 "segment_id": seg_id,
                                 "role": spec.role if spec is not None else "custom",
-                                "chunk_index": idx,
-                                "side": side,
-                                "node_bounds": list(nb),
-                                "shape_hw": samp["shape_hw"],
-                                "pixel_um": samp["pixel_um"],
-                                **thin_ink_metrics,
-                                "depth_in_bounds": thin_ink_z_meta["depth_in_bounds"],
+                                **chunk_entry,
                             }
                         )
-                        meta = p4.export_blind_linear_map(
-                            prob_u8,
-                            blind_dir,
-                            mesh_name=chunk_name,
-                            channel="thin_ink_detector",
-                            pixel_um=samp["pixel_um"],
-                            volume_ids=(target_volume_id,),
-                            side=side,
-                            write_tiff=bool(cfg["write_tiff"]),
-                        )
-                        exported_outputs.append(meta)
+                        + "\n"
+                    )
+                    progress_fh.flush()
 
-                    side_metrics[side] = {
-                        "normal_sign": samp["normal_sign"],
-                        "shape_hw": samp["shape_hw"],
-                        "pixel_um": samp["pixel_um"],
-                        "one_cm_px": samp["one_cm_px"],
-                        "metrics": topo_metrics,
-                        "thin_ink_metrics": thin_ink_metrics,
-                        "thin_ink_z_meta": thin_ink_z_meta,
+                seg_reports.append(
+                    {
+                        "segment_id": seg_id,
+                        "role": spec.role if spec is not None else "custom",
+                        "u_range": list(u_range),
+                        "z_filter": list(z_filter) if z_filter is not None else None,
+                        "num_chunks": len(chunk_entries),
+                        "chunks": chunk_entries,
                     }
-
-                    ink_str = (
-                        f" ink_p99={thin_ink_metrics['prob_p99']:.3f} "
-                        f"ink_max={thin_ink_metrics['prob_max']:.3f} "
-                        f"p>=0.5={thin_ink_metrics['share_p_ge_05']:.4f}"
-                        if thin_ink_metrics is not None and "prob_p99" in thin_ink_metrics
-                        else ""
-                    )
-                    topo_str = (
-                        f" topo_p99={topo_metrics['topo_z_p99']:.2f}"
-                        if topo_metrics is not None and "topo_z_p99" in topo_metrics
-                        else f" valid_px={topo_metrics.get('valid_px', 0)}"
-                        if topo_metrics is not None
-                        else ""
-                    )
-                    print(
-                        f"[paris4-title-hunt] {mode_name} L={zarr_level} {seg_id} "
-                        f"chunk={idx + 1}/{len(chunks)} side={side} hw={samp['shape_hw']}"
-                        f"{topo_str}{ink_str} elapsed={time.perf_counter() - t_start:.1f}s",
-                        flush=True,
-                    )
-
-                del first_samp
-                gc.collect()
-                chunk_entries.append(
-                    {"chunk_index": idx, "node_bounds": list(nb), "sides": side_metrics}
                 )
-
-            seg_reports.append(
-                {
-                    "segment_id": seg_id,
-                    "role": spec.role if spec is not None else "custom",
-                    "u_range": list(u_range),
-                    "z_filter": list(z_filter) if z_filter is not None else None,
-                    "num_chunks": len(chunk_entries),
-                    "chunks": chunk_entries,
-                }
-            )
     finally:
         vol.close()
 
     calibration_by_side: dict[str, Any] = {}
     for side in cfg["sides"]:
         if pos_scores_by_side[side] and blank_scores_by_side[side]:
-            calibration_by_side[side] = p4.calibrate_against_controls(
-                np.concatenate(pos_scores_by_side[side]),
-                np.concatenate(blank_scores_by_side[side]),
+            calibration_by_side[side] = p4.calibrate_streaming_controls(
+                pos_scores_by_side[side],
+                blank_scores_by_side[side],
             )
     calibration = calibration_by_side if calibration_by_side else None
 
     thin_ink_cal_by_side: dict[str, Any] = {}
     for side in cfg["sides"]:
         if ink_pos_by_side[side] and ink_blank_by_side[side]:
-            thin_ink_cal_by_side[side] = p4.calibrate_against_controls(
-                np.concatenate(ink_pos_by_side[side]),
-                np.concatenate(ink_blank_by_side[side]),
+            thin_ink_cal_by_side[side] = p4.calibrate_streaming_controls(
+                ink_pos_by_side[side],
+                ink_blank_by_side[side],
             )
     thin_ink_calibration = thin_ink_cal_by_side if thin_ink_cal_by_side else None
 
@@ -1033,6 +1069,7 @@ def _run_native_surface_sweep(
         "transform": tf.metadata() if tf is not None else None,
         "calibration": calibration,
         "thin_ink_calibration": thin_ink_calibration,
+        "chunk_progress_jsonl": str(progress_path),
         "top_thin_ink_chunks": thin_ink_chunk_rank[:50],
         "segments": seg_reports,
         "num_exported_maps": len(exported_outputs),

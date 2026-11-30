@@ -2158,6 +2158,179 @@ def _roc_auc_binary(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float | N
     return float(u_stat / (n_pos * n_neg))
 
 
+class StreamingScoreAccumulator:
+    """O(1)-RAM exact moment tracker (Chan parallel update) + unbiased seeded Algorithm-R reservoir.
+
+    Computes **exact** ``count``, ``mean``, and population ``std`` over all untruncated finite
+    pixels ever added (zero approximation regardless of chunk count), while retaining at most
+    ``max_samples`` ``float32`` values (default ``65,536`` = ``256 KiB``) via uniform Algorithm-R
+    reservoir sampling with a fixed deterministic seed (zero early-chunk bias, ``< 1 MiB``
+    peak temporary working memory even on multi-million-pixel chunks).
+    """
+
+    def __init__(self, max_samples: int = 65_536, *, seed: int = 20261130) -> None:
+        if isinstance(max_samples, bool) or not isinstance(max_samples, (int, np.integer)):
+            raise TypeError(f"max_samples must be an integer, got {type(max_samples).__name__}")
+        if int(max_samples) < 1:
+            raise ValueError(f"max_samples must be >= 1, got {max_samples}")
+        self.max_samples: int = int(max_samples)
+        self._buf: np.ndarray = np.empty(self.max_samples, dtype=np.float32)
+        self._filled: int = 0
+        self.count: int = 0
+        self._mean: float = 0.0
+        self._m2: float = 0.0
+        self._rng: np.random.Generator = np.random.default_rng(int(seed))
+
+    def add(self, values: np.ndarray) -> None:
+        """Ingest one chunk of scores in bounded ``<= 65,536`` sub-batches."""
+        arr = np.asarray(values).ravel()
+        if arr.size == 0:
+            return
+        k = self.max_samples
+        batch_len = 65_536
+        for start in range(0, int(arr.size), batch_len):
+            chunk_f64 = np.asarray(arr[start : start + batch_len], dtype=np.float64)
+            finite_f64 = chunk_f64[np.isfinite(chunk_f64)]
+            m = int(finite_f64.size)
+            if m == 0:
+                continue
+
+            # 1. Exact Chan, Golub & LeVeque (1979) parallel moment update over all finite pixels
+            n_a = self.count
+            mean_b = float(finite_f64.mean())
+            diff_b = finite_f64 - mean_b
+            m2_b = float(np.dot(diff_b, diff_b))
+            if n_a == 0:
+                self.count = m
+                self._mean = mean_b
+                self._m2 = m2_b
+            else:
+                n_tot = n_a + m
+                delta = mean_b - self._mean
+                self._mean += delta * (m / n_tot)
+                self._m2 += m2_b + delta * delta * (n_a * m / n_tot)
+                self.count = n_tot
+
+            # 2. Exact vectorized Algorithm-R reservoir update (bit-identical to sequential loop)
+            finite_f32 = finite_f64.astype(np.float32)
+            stream_start = n_a
+            rem_start = 0
+            if self._filled < k:
+                take = min(k - self._filled, m)
+                self._buf[self._filled : self._filled + take] = finite_f32[:take]
+                self._filled += take
+                stream_start += take
+                rem_start = take
+
+            rem_m = m - rem_start
+            if rem_m > 0:
+                rem = finite_f32[rem_start:]
+                t = np.arange(stream_start, stream_start + rem_m, dtype=np.int64)
+                j = (self._rng.random(rem_m) * (t + 1)).astype(np.int64)
+                keep = j < k
+                if keep.any():
+                    self._buf[j[keep]] = rem[keep]
+
+    @property
+    def mean(self) -> float:
+        return self._mean if self.count > 0 else 0.0
+
+    @property
+    def std(self) -> float:
+        if self.count <= 0:
+            return 0.0
+        return math.sqrt(max(self._m2 / self.count, 0.0))
+
+    @property
+    def sample_count(self) -> int:
+        return self._filled
+
+    def sample(self) -> np.ndarray:
+        return self._buf[: self._filled].copy()
+
+    def __bool__(self) -> bool:
+        return self.count > 0
+
+
+def calibrate_streaming_controls(
+    positive_acc: StreamingScoreAccumulator,
+    blank_acc: StreamingScoreAccumulator,
+    *,
+    target_acc: StreamingScoreAccumulator | None = None,
+    min_cohens_d: float = 0.5,
+) -> dict[str, Any]:
+    """Compute control calibration in O(1) RAM using exact Chan moments + unbiased reservoirs.
+
+    Preserves the exact output schema of ``calibrate_against_controls`` (with exact ``n``,
+    ``mean``, and ``cohens_d`` over all untruncated valid pixels, plus unbiased reservoir
+    quantiles & ROC-AUC) and records ``reservoir_samples`` for auditability.
+    """
+    n_pos = int(positive_acc.count)
+    n_neg = int(blank_acc.count)
+    warnings_list: list[str] = []
+    if n_pos < 32:
+        warnings_list.append(f"low_positive_support: n={n_pos}")
+    if n_neg < 32:
+        warnings_list.append(f"low_blank_support: n={n_neg}")
+
+    pos_mean = positive_acc.mean
+    neg_mean = blank_acc.mean
+    pos_std = positive_acc.std
+    neg_std = blank_acc.std
+    pooled = math.sqrt(0.5 * (pos_std * pos_std + neg_std * neg_std))
+    cohens_d = (pos_mean - neg_mean) / pooled if pooled > 1e-9 else 0.0
+
+    pos_samp = positive_acc.sample().astype(np.float64)
+    neg_samp = blank_acc.sample().astype(np.float64)
+    auc = _roc_auc_binary(pos_samp, neg_samp)
+
+    pos_p95 = float(np.percentile(pos_samp, 95)) if pos_samp.size else 0.0
+    neg_p95 = float(np.percentile(neg_samp, 95)) if neg_samp.size else 0.0
+    p95_ratio = pos_p95 / max(neg_p95, 1e-6) if (pos_samp.size and neg_samp.size) else 0.0
+    share_above_blank_p95 = (
+        float((pos_samp > neg_p95).mean()) if (pos_samp.size and neg_samp.size) else 0.0
+    )
+
+    out: dict[str, Any] = {
+        "n_positive": n_pos,
+        "n_blank": n_neg,
+        "positive_mean": round(pos_mean, 6),
+        "blank_mean": round(neg_mean, 6),
+        "positive_p95": round(pos_p95, 6),
+        "blank_p95": round(neg_p95, 6),
+        "p95_ratio": round(float(p95_ratio), 4),
+        "share_above_blank_p95": round(share_above_blank_p95, 6),
+        "cohens_d": round(float(cohens_d), 4),
+        "roc_auc": round(float(auc), 6) if auc is not None else None,
+        "calibrated_pass": bool(cohens_d >= float(min_cohens_d) and (auc is not None and auc >= 0.65)),
+        "support_warnings": warnings_list,
+        "reservoir_samples": {
+            "positive": int(positive_acc.sample_count),
+            "blank": int(blank_acc.sample_count),
+        },
+    }
+    if target_acc is not None:
+        tgt_samp = target_acc.sample().astype(np.float64)
+        tgt_p95 = float(np.percentile(tgt_samp, 95)) if tgt_samp.size else 0.0
+        tgt_p99 = float(np.percentile(tgt_samp, 99)) if tgt_samp.size else 0.0
+        out["target"] = {
+            "n_target": int(target_acc.count),
+            "target_mean": round(target_acc.mean, 6) if target_acc.count else 0.0,
+            "target_p95": round(tgt_p95, 6),
+            "target_p99": round(tgt_p99, 6),
+            "target_vs_blank_auc": (
+                round(float(_roc_auc_binary(tgt_samp, neg_samp) or 0.0), 6)
+                if tgt_samp.size and neg_samp.size
+                else None
+            ),
+            "target_above_blank_p95_share": (
+                round(float((tgt_samp > neg_p95).mean()), 6) if tgt_samp.size else 0.0
+            ),
+        }
+        out["reservoir_samples"]["target"] = int(target_acc.sample_count)
+    return out
+
+
 def calibrate_against_controls(
     positive_scores: np.ndarray,
     blank_scores: np.ndarray,
