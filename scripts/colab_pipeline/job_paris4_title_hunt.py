@@ -958,11 +958,13 @@ def _run_native_surface_sweep(
                         f" ink_p99={thin_ink_metrics['prob_p99']:.3f} "
                         f"ink_max={thin_ink_metrics['prob_max']:.3f} "
                         f"p>=0.5={thin_ink_metrics['share_p_ge_05']:.4f}"
-                        if thin_ink_metrics is not None
+                        if thin_ink_metrics is not None and "prob_p99" in thin_ink_metrics
                         else ""
                     )
                     topo_str = (
                         f" topo_p99={topo_metrics['topo_z_p99']:.2f}"
+                        if topo_metrics is not None and "topo_z_p99" in topo_metrics
+                        else f" valid_px={topo_metrics.get('valid_px', 0)}"
                         if topo_metrics is not None
                         else ""
                     )

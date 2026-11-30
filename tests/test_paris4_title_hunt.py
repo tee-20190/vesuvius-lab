@@ -1133,6 +1133,45 @@ def test_native_2p4um_argus_end_to_end_pyramid_telemetry_and_firewalls(
     # Synthetic mesh sits at z=64.5 (outside default [42128, 75784]), confirming default full-title Z filter!
     assert rep_defz["segments"][0]["skipped"] is True
 
+    # 6. Regression (#253): all-invalid edge chunk (valid_px == 0) must complete cleanly without KeyError
+    out_empty = tmp_path / "out_2p4_empty_chunk"
+    # Mesh at z=120.0 (inside z_filter [0, 128] -> passes slice_mesh_uv_bounds, but maps to L=1 z=59.75
+    # which is within margin=18 of L=1 shape[0]=64 -> valid_px == 0!)
+    mesh_edge = _planar_mesh((10, 10), x0=24.0, y0=24.0, z_const=120.0, stride=8.0)
+    tifxyz.write_tifxyz(mesh_root / "20260603042357-5753_-3", mesh_edge)
+    args_empty = job_p4._parse_args(
+        [
+            "--mode",
+            "native_2p4um_argus",
+            "--zarr-level",
+            "1",
+            "--out-dir",
+            str(out_empty),
+            "--mesh-dir",
+            str(mesh_root),
+            "--segments",
+            "20260603042357-5753_-3",
+            "--z-min",
+            "0",
+            "--z-max",
+            "128",
+            "--z-half-layers",
+            "16",
+            "--layer-step",
+            "1.0",
+            "--no-tiff",
+            "--thin-ink-checkpoint",
+            str(ckpt_file),
+        ]
+    )
+    job_p4.run_job(job_p4._merge_config(args_empty), volume_opener=fake_open)
+    rep_empty = json.loads(
+        (out_empty / "native_2p4um_argus" / "native_2p4um_argus_report.json").read_text(encoding="utf-8")
+    )
+    edge_side = rep_empty["segments"][0]["chunks"][0]["sides"]["recto"]
+    assert edge_side["metrics"]["valid_px"] == 0
+    assert edge_side["thin_ink_metrics"] is None
+
     # Confirm zero top-level torch import
     assert "torch" not in p4.__dict__
     assert "torch" not in job_p4.__dict__
