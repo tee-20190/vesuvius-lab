@@ -2641,6 +2641,233 @@ def test_v8in_e2e_synthetic_training_periodic_bn_freeze_and_pareto_product(
     assert torch.isfinite(torch.tensor(prod_args.lr))
 
 
+def test_pos_boundary_ignore_mask_wide_and_thin_strokes(trainer) -> None:
+    """Verify --pos-boundary-ignore-px strips 12px bloom shell on wide strokes without erasing thin strokes."""
+    h, w = 160, 160
+    ink = np.zeros((h, w), dtype=bool)
+    sup = np.ones((h, w), dtype=bool)
+    # 1. Wide 64x64 stroke (half-width = 32 > 12 -> outer 12px + inner 12px ignored, ~40x40 core preserved)
+    ink[20:84, 20:84] = True
+    # 2. Thin 6px stroke (half-width = 3 <= 12 -> NEVER eroded away!)
+    ink[115:121, 20:90] = True
+    # 3. Hairline 2px stroke (half-width = 1 <= 12 -> 100% preserved!)
+    ink[140:142, 20:90] = True
+
+    eff = trainer.apply_pos_boundary_ignore_mask(ink, sup, ignore_px=12)
+    # Wide stroke: deep center (52, 52) kept; inner boundary edge (24, 52) ignored; outer bloom ring (14, 52) ignored; far blank (2, 2) kept
+    assert bool(eff[52, 52]) is True
+    assert bool(eff[24, 52]) is False
+    assert bool(eff[14, 52]) is False
+    assert bool(eff[2, 2]) is True
+    wide_core_px = int((eff & ink)[20:84, 20:84].sum())
+    assert 1200 < wide_core_px < 2000  # ~40x40 = 1600 px core
+
+    # Thin strokes MUST NOT be erased!
+    thin_core_px = int((eff & ink)[115:121, 20:90].sum())
+    hair_core_px = int((eff & ink)[140:142, 20:90].sum())
+    assert thin_core_px >= 100
+    assert hair_core_px == int(ink[140:142, 20:90].sum())
+
+
+def test_canonical_z_peak_offset_and_shift_alignment(trainer) -> None:
+    """Verify label-free papyrus peak registration recovers exact offsets {-2,-1,+1,+2} and aligns to k=0."""
+    rng = np.random.default_rng(123)
+    valid = np.ones((64, 64), dtype=bool)
+    for true_off in (-2, -1, 0, 1, 2):
+        st = rng.normal(70.0, 2.0, size=(25, 64, 64)).astype(np.float32)
+        pk = 12 + true_off
+        st[pk - 1] += 25.0
+        st[pk] += 55.0
+        st[pk + 1] += 25.0
+        st_u8 = np.clip(np.rint(st), 0, 255).astype(np.uint8)
+        est = trainer.compute_canonical_z_peak_offset(st_u8, valid, max_shift=4)
+        assert est == true_off
+        aligned = trainer.shift_stack_z_canonical(st_u8, est)
+        assert trainer.compute_canonical_z_peak_offset(aligned, valid, max_shift=4) == 0
+
+
+def test_pcgrad_projection_math_and_v8in_scroll_norm_sd_floor(trainer) -> None:
+    """Verify exact Q4 PCGrad orthogonal projection + hn_budget cap, scale invariance, & scroll-norm sd_floor."""
+    torch = pytest.importorskip("torch")
+
+    # 1. Conflicting gradients: g_pos=[3, 0], g_neg=[-4, 3] -> g_neg_perp=[0, 3], capped at 0.35*3 = 1.05
+    p1 = torch.nn.Parameter(torch.zeros(2))
+    gp = [torch.tensor([3.0, 0.0])]
+    gn = [torch.tensor([-4.0, 3.0])]
+    st = trainer.project_conflicting_negative_gradients([p1], gp, gn, hn_budget=0.35)
+    assert st["projected"] is True
+    assert st["budget_clipped"] is True
+    assert abs(st["cos_before"] - (-0.8)) < 1e-6
+    assert st["cos_after"] == 0.0
+    assert torch.allclose(p1.grad, torch.tensor([3.0, 1.05]), atol=1e-5)
+
+    # 2. Scale invariance (simulating FP16 GradScaler factor s=1024)
+    p_sc = torch.nn.Parameter(torch.zeros(2))
+    trainer.project_conflicting_negative_gradients([p_sc], [gp[0] * 1024.0], [gn[0] * 1024.0], hn_budget=0.35)
+    assert torch.allclose(p_sc.grad / 1024.0, p1.grad, atol=1e-4)
+
+    # 3. Aligned gradients under budget remain untouched
+    p2 = torch.nn.Parameter(torch.zeros(2))
+    st2 = trainer.project_conflicting_negative_gradients(
+        [p2], [torch.tensor([3.0, 0.0])], [torch.tensor([0.6, 0.0])], hn_budget=0.35
+    )
+    assert st2["projected"] is False
+    assert st2["budget_clipped"] is False
+    assert torch.allclose(p2.grad, torch.tensor([3.6, 0.0]), atol=1e-6)
+
+    # 4. Non-invasive set_v8in_scroll_norm preserves 100% of state_dict keys & enforces sd_floor=0.12
+    v8 = trainer.dm._build_v8in_module().float().eval()
+    orig_keys = list(v8.state_dict().keys())
+    with torch.no_grad():
+        v8.normalization.weight.fill_(1.0)
+        v8.normalization.bias.fill_(0.0)
+    trainer.set_v8in_scroll_norm(v8, True, sd_floor=0.12)
+    assert list(v8.state_dict().keys()) == orig_keys
+
+    x = torch.full((2, 1, 4, 8, 8), 0.40, dtype=torch.float32)
+    x[0, :, :, :4, :] = 0.52  # tile std ~0.06
+    # Low scroll ref_std=0.08 MUST clamp to sd_floor=0.12; high ref_std=0.20 stays 0.20
+    ref_mu = torch.tensor([0.40, 0.30])
+    ref_sd = torch.tensor([0.08, 0.20])
+    with trainer.v8in_scroll_norm_context(v8, ref_mu, ref_sd):
+        y = v8.normalization(x)
+    exp0 = (x[0] - 0.40) / 0.12
+    exp1 = (x[1] - 0.30) / 0.20
+    assert torch.allclose(y[0], exp0, atol=1e-5)
+    assert torch.allclose(y[1], exp1, atol=1e-5)
+
+
+def test_v8in_q4_canon_v2_e2e_smoke_reload_and_cli_parse(trainer, tmp_path: Path, monkeypatch) -> None:
+    """E2E synthetic CPU smoke verifying all 5 v8in_q4_canon_v2 flags, reload persistence, & Pareto eval."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    orig_build = trainer.dm._build_v8in_module
+
+    def _fast_build_v8in():
+        m = orig_build()
+        m.input_upsample_depth = 4
+        return m
+
+    seen_strides: list[int] = []
+    orig_v8_det = trainer.sb.v8in_detector
+
+    def _spy_v8_det(name, model, *, stride, batch_size, context_px, blend_norm="weight"):
+        seen_strides.append(int(stride))
+        return orig_v8_det(name, model, stride=64, batch_size=batch_size, context_px=context_px, blend_norm=blend_norm)
+
+    monkeypatch.setattr(trainer.dm, "_build_v8in_module", _fast_build_v8in)
+    monkeypatch.setattr(trainer.sb, "v8in_detector", _spy_v8_det)
+
+    out_dir = tmp_path / "v8in_q4_smoke"
+    args = trainer.parse_args(
+        [
+            "--arch", "resnet3d50_v8in",
+            "--init-checkpoint", "scratch",
+            "--freeze-bn-stats",
+            "--grad-checkpointing",
+            "--pos-boundary-ignore-px", "12",
+            "--grad-project-hn",
+            "--grad-hn-budget", "0.35",
+            "--v8in-scroll-norm",
+            "--v8in-scroll-norm-sd-floor", "0.12",
+            "--canonical-z-center",
+            "--v8in-eval-stride", "42",
+            "--out-dir", str(out_dir),
+            "--run-id", "v8in_q4_canon_smoke",
+            "--device", "cpu",
+            "--amp", "off",
+            "--synthetic-smoke",
+            "--smoke-test",
+            "--steps", "2",
+            "--eval-every", "1",
+            "--log-every", "1",
+            "--batch-size", "1",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--lr", "2e-3",
+            "--warmup-steps", "0",
+            "--ema-decay", "0.9",
+            "--hard-neg-weight", "0.8",
+            "--rev-suppression-weight", "0.4",
+            "--polarity-margin-weight", "0.15",
+            "--z-resample-order", "3",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    hp = receipt["hyperparameters"]
+    assert hp["pos_boundary_ignore_px"] == 12
+    assert hp["grad_project_hn"] is True
+    assert hp["grad_hn_budget"] == 0.35
+    assert hp["v8in_scroll_norm"] is True
+    assert hp["v8in_scroll_norm_sd_floor"] == 0.12
+    assert hp["canonical_z_center"] is True
+    assert hp["v8in_eval_stride"] == 42
+    assert hp["bn_layers_frozen_count"] == 56
+    assert receipt["model_audit"]["weight_update_proof"]["all_trainable_updated"] is True
+    gp_sum = receipt["training_stats"]["grad_projection_summary"]
+    assert gp_sum["enabled"] is True and gp_sum["steps_measured"] == 2
+    assert len(receipt["training_stats"]["canonical_z_offsets"]) > 0
+    assert len(receipt["training_stats"]["v8in_scroll_norm_stats"]) > 0
+
+    v8_ckpt = Path(receipt["model_audit"]["exported_checkpoint"]["path"])
+    v8_sha = receipt["model_audit"]["exported_checkpoint"]["sha256"]
+    reloaded = trainer.load_init_checkpoint(
+        str(v8_ckpt),
+        data_root=None,
+        download_dir=None,
+        allow_download=False,
+        device="cpu",
+        allow_v8in=True,
+    )
+    assert reloaded["v8in_scroll_norm"] is True
+    assert reloaded["v8in_scroll_norm_sd_floor"] == 0.12
+    assert reloaded["canonical_z_center"] is True
+    assert reloaded["stride"] == 21  # exact stride=21 preserved by default for Pareto eval!
+    assert getattr(reloaded["model"], "_v8in_scroll_norm_enabled", False) is True
+
+    # Run --pareto-eval-only on exported v8in_q4_canon checkpoint (verifying auto-restored preprocessing!)
+    pareto_args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", str(tmp_path / "v8in_q4_pareto"),
+            "--run-id", "v8in_q4_pareto_smoke",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--patch-size", "64",
+            "--eval-batch-size", "2",
+            "--v8in-batch-size", "2",
+            "--eval-checkpoint", f"v8in_q4={v8_ckpt}::{v8_sha}",
+        ]
+    )
+    p_rep = trainer.run_pareto_eval(pareto_args)
+    assert p_rep["models"]["v8in_q4"]["v8in_scroll_norm"] is True
+    assert p_rep["models"]["v8in_q4"]["canonical_z_center"] is True
+    assert p_rep["models"]["v8in_q4"]["stride"] == 21
+    assert 42 in seen_strides and 21 in seen_strides
+    for pth in out_dir.rglob("*.pth"):
+        pth.unlink(missing_ok=True)
+
+    # Verify non-v8in arch cleanly refuses --v8in-scroll-norm
+    bad_args = trainer.parse_args(
+        [
+            "--arch", "full3d_gn_resunet",
+            "--init-checkpoint", "scratch",
+            "--v8in-scroll-norm",
+            "--out-dir", str(tmp_path / "bad_sn"),
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--smoke-test",
+            "--steps", "1",
+            "--patch-size", "64",
+        ]
+    )
+    with pytest.raises(trainer.TrainingGuardError, match="v8in-scroll-norm"):
+        trainer.run_training(bad_args)
+    assert torch.isfinite(torch.tensor(hp["grad_hn_budget"]))
+
+
 
 
 

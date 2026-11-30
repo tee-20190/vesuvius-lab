@@ -43,7 +43,7 @@ import time
 import urllib.request
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1626,6 +1626,8 @@ class AugConfig:
     native_psf_noise_amp: float = 0.25
     z_resample_order: int = 1
     norm_mode: str = "robust_mad"  # "robust_mad" (UNet/Full3D/DinoVol) | "v8in_clip200" (resnet3d50_v8in)
+    pos_boundary_ignore_px: int = 0
+    canonical_z_center: bool = False
 
 
 # Exact 5x9x9 least-squares 3D PSF kernel (ScrollPrize/villa PR #2512: PHerc0814 pooled 2.4um -> native 9.362um)
@@ -1946,6 +1948,134 @@ def build_ring_negative_mask(
     return sup2d & (~ink2d) & (dist >= float(gap_px)) & (dist <= float(shell_px))
 
 
+def apply_pos_boundary_ignore_mask(
+    ink_labels: np.ndarray,
+    supervision_mask: np.ndarray,
+    *,
+    ignore_px: int = 12,
+) -> np.ndarray:
+    """Exclude ambiguous brush-bloom boundary band (``<= ignore_px``) while NEVER erasing thin strokes.
+
+    - Outside strokes: blank pixels with ``0 < EDT(~ink) <= ignore_px`` are ignored.
+    - Inside strokes: wide components (``max_EDT > ignore_px``, i.e. width ``> 2 * ignore_px``) keep their
+      interior core ``EDT(ink) > ignore_px``; thin components (``max_EDT <= ignore_px``) fall back cleanly
+      to their inner medial core ``EDT(ink) >= max(1.0, 0.5 * max_EDT)`` so thin strokes are never eroded away.
+    """
+    ign = int(ignore_px)
+    ink2d = np.asarray(ink_labels, dtype=bool)
+    sup2d = np.asarray(supervision_mask, dtype=bool)
+    if ign <= 0 or not ink2d.any() or not sup2d.any():
+        return sup2d
+
+    dist_out = ndimage.distance_transform_edt(~ink2d)
+    outer_ignore = (~ink2d) & (dist_out <= float(ign))
+
+    dist_in = ndimage.distance_transform_edt(ink2d)
+    labeled, n_comp = ndimage.label(ink2d)
+    ink_keep = np.zeros_like(ink2d, dtype=bool)
+    if n_comp > 0:
+        slices = ndimage.find_objects(labeled)
+        for comp_id, sl in enumerate(slices, start=1):
+            if sl is None:
+                continue
+            comp = labeled[sl] == comp_id
+            d_sub = dist_in[sl]
+            r_max = float(d_sub[comp].max())
+            if r_max > float(ign):
+                keep_sub = comp & (d_sub > float(ign))
+            else:
+                keep_sub = comp & (d_sub >= max(1.0, 0.5 * r_max))
+            if not keep_sub.any():
+                keep_sub = comp
+            ink_keep[sl] |= keep_sub
+
+    inner_ignore = ink2d & (~ink_keep)
+    eff_sup = sup2d & (~outer_ignore) & (~inner_ignore)
+    if not eff_sup.any():
+        fallback = sup2d & ink_keep
+        return fallback if fallback.any() else sup2d
+    return eff_sup
+
+
+def compute_canonical_z_peak_offset(
+    stack_zyx: np.ndarray,
+    valid_hw: np.ndarray | None = None,
+    *,
+    max_shift: int = 4,
+    max_pixels: int = 16384,
+) -> int:
+    """Label-free blank-surface papyrus peak offset ``pk_idx - (Z // 2)`` (zero-copy on uint8 mmap)."""
+    st = np.asarray(stack_zyx)
+    z_depth = int(st.shape[0])
+    if z_depth < 5:
+        return 0
+    if valid_hw is not None:
+        val = np.asarray(valid_hw, dtype=bool)
+        ys, xs = np.nonzero(val)
+    else:
+        ys = np.arange(0, st.shape[1], max(1, st.shape[1] // 64), dtype=np.int64)
+        xs = np.arange(0, st.shape[2], max(1, st.shape[2] // 64), dtype=np.int64)
+        gy, gx = np.meshgrid(ys, xs, indexing="ij")
+        ys, xs = gy.ravel(), gx.ravel()
+    if ys.size == 0:
+        return 0
+    if ys.size > int(max_pixels):
+        step = max(1, ys.size // int(max_pixels))
+        ys, xs = ys[::step], xs[::step]
+    prof = st[:, ys, xs].astype(np.float32).mean(axis=1)
+    sm = ndimage.uniform_filter1d(prof, size=min(3, z_depth))
+    center = z_depth // 2
+    lo = max(0, center - int(max_shift))
+    hi = min(z_depth - 1, center + int(max_shift))
+    pk_idx = int(np.argmax(sm[lo : hi + 1]) + lo)
+    return int(pk_idx - center)
+
+
+def shift_stack_z_canonical(stack_zyx: np.ndarray, offset: int) -> np.ndarray:
+    """Shift a ``[Z, H, W]`` stack so slice ``center + offset`` moves to ``center`` (edge-clamped)."""
+    off = int(offset)
+    if off == 0:
+        return stack_zyx
+    z_depth = int(stack_zyx.shape[0])
+    idx = np.clip(np.arange(z_depth, dtype=np.int64) + off, 0, z_depth - 1)
+    return stack_zyx[idx]
+
+
+def compute_v8in_scroll_norm_stats(
+    stack_zyx: np.ndarray,
+    valid_hw: np.ndarray | None = None,
+    *,
+    clip_max: int = 200,
+    in_depth: int = 24,
+    max_pixels: int = 16384,
+) -> tuple[float, float]:
+    """Compute label-free scroll/volume reference ``(mean, std)`` in ``v8in`` ``[0, clip_max]/255`` space."""
+    st = np.asarray(stack_zyx)
+    z_depth = int(st.shape[0])
+    if z_depth > int(in_depth):
+        z0 = (z_depth - int(in_depth)) // 2
+        z_sl = slice(z0, z0 + int(in_depth))
+    else:
+        z_sl = slice(0, z_depth)
+    if valid_hw is not None:
+        val = np.asarray(valid_hw, dtype=bool)
+        ys, xs = np.nonzero(val)
+    else:
+        ys = np.arange(0, st.shape[1], max(1, st.shape[1] // 64), dtype=np.int64)
+        xs = np.arange(0, st.shape[2], max(1, st.shape[2] // 64), dtype=np.int64)
+        gy, gx = np.meshgrid(ys, xs, indexing="ij")
+        ys, xs = gy.ravel(), gx.ravel()
+    if ys.size == 0:
+        return 0.0, 1.0
+    if ys.size > int(max_pixels):
+        step = max(1, ys.size // int(max_pixels))
+        ys, xs = ys[::step], xs[::step]
+    vals = np.clip(st[z_sl, ys, xs].astype(np.float32), 0.0, float(clip_max)) / 255.0
+    mu = float(vals.mean())
+    sd = float(vals.std())
+    return mu, sd
+
+
 def resolve_z_jitter_config(
     z_jitter: int | None,
     z_jitter_max: int | None,
@@ -2110,6 +2240,7 @@ def augment_training_sample(
     src_pixel_um: float,
     cfg: AugConfig,
     rng: np.random.Generator,
+    canonical_z_offset: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Apply cross-scroll voxel-scale, single-pass affine, D4, z-snap/z-jitter, and robust_mad norm.
 
@@ -2157,6 +2288,12 @@ def augment_training_sample(
             for m in masks
         ]
 
+    # 2b. Optional positive brush-bloom boundary ignore band computed on oversize crop (before final crop!)
+    if int(getattr(cfg, "pos_boundary_ignore_px", 0)) > 0:
+        masks[1] = apply_pos_boundary_ignore_mask(
+            masks[0], masks[1], ignore_px=int(cfg.pos_boundary_ignore_px)
+        )
+
     # 3. Center crop/pad to target patch_size
     slab, masks = _center_crop_or_pad(slab, masks, cfg.patch_size)
     ink_m, sup_m, valid_m = masks
@@ -2175,9 +2312,10 @@ def augment_training_sample(
             sup_m = sup_m[:, ::-1]
             valid_m = valid_m[:, ::-1]
 
-    # 5. Depth selection: resample shorter pooled donor stacks (e.g. 21 slices @ 9.6 um = 201.6 um
-    #    matching 24 slices @ 8.0 um = 192 um) cleanly along Z when depth < cfg.input_depth;
-    #    otherwise select exact centered window with optional z-peak snap + z-shift jitter.
+    # 5. Depth selection: optional label-free canonical papyrus-peak centering, then resample shorter
+    #    pooled donor stacks cleanly along Z when depth < cfg.input_depth, then z-snap + z-jitter.
+    if bool(getattr(cfg, "canonical_z_center", False)) and int(canonical_z_offset) != 0:
+        slab = shift_stack_z_canonical(slab, int(canonical_z_offset))
     depth = slab.shape[0]
     if depth < cfg.input_depth:
         if int(cfg.z_resample_order) == 3:
@@ -2251,6 +2389,9 @@ class LabeledVolume:
     ink_coords: np.ndarray  # int32 [N, 2] subsampled centers
     blank_coords: np.ndarray  # int32 [M, 2] subsampled centers
     scan_type: str = "native9"  # "native9" (native 8.6-9.4 um) or "pooled" (pooled 2.4->9.6 um)
+    canonical_z_offset: int = 0
+    v8in_ref_mean: float = 0.0
+    v8in_ref_std: float = 0.0
 
 
 @dataclass
@@ -2270,6 +2411,9 @@ class HardNegWindow:
     sample_coords: np.ndarray  # int32 [K, 2] interior centers inside stack
     polarity: str = "fwd"  # "fwd" or "rev" (firing polarity in blind pack)
     blind_pack_id: str = ""  # source blind pack id (for wave-subset reporting)
+    canonical_z_offset: int = 0
+    v8in_ref_mean: float = 0.0
+    v8in_ref_std: float = 0.0
 
 
 def _subsample_coords(mask: np.ndarray, *, max_points: int = 200_000, step: int = 4) -> np.ndarray:
@@ -2991,7 +3135,14 @@ def _execute_labeled_sample_job(
         vol.stack, [vol.ink, vol.supervision, vol.valid], center_rc, oversize
     )
     x_p, ink_p, sup_p, val_p = augment_training_sample(
-        slab, ink_c, sup_c, val_c, src_pixel_um=vol.pixel_size_um, cfg=aug_cfg, rng=sample_rng
+        slab,
+        ink_c,
+        sup_c,
+        val_c,
+        src_pixel_um=vol.pixel_size_um,
+        cfg=aug_cfg,
+        rng=sample_rng,
+        canonical_z_offset=int(getattr(vol, "canonical_z_offset", 0)),
     )
     item: dict[str, Any] = {
         "image": x_p,
@@ -2999,6 +3150,8 @@ def _execute_labeled_sample_job(
         "supervision": sup_p,
         "valid": val_p,
         "is_native": str(vol.scan_type).lower() == "native9",
+        "v8in_ref_mean": float(getattr(vol, "v8in_ref_mean", 0.0)),
+        "v8in_ref_std": float(getattr(vol, "v8in_ref_std", 0.0)),
     }
     if compute_pu_masks:
         ink_b = ink_p > 0.5
@@ -3025,6 +3178,8 @@ def _collate_labeled_items(
         "supervision": np.stack([it["supervision"] for it in items], axis=0),
         "valid": np.stack([it["valid"] for it in items], axis=0),
         "is_native": np.asarray([it["is_native"] for it in items], dtype=bool),
+        "v8in_ref_mean": np.asarray([it["v8in_ref_mean"] for it in items], dtype=np.float32),
+        "v8in_ref_std": np.asarray([it["v8in_ref_std"] for it in items], dtype=np.float32),
     }
     if compute_pu_masks:
         out["centerline"] = np.stack([it["centerline"] for it in items], axis=0)
@@ -3126,7 +3281,7 @@ def _execute_hardneg_sample_job(
     *,
     aug_cfg: AugConfig,
     oversize: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, float, float]:
     win, center_rc, child_seed = job
     sample_rng = np.random.default_rng(child_seed)
     zeros = np.zeros(win.valid.shape, dtype=bool)
@@ -3136,9 +3291,16 @@ def _execute_hardneg_sample_job(
     if win.polarity == "rev":
         slab = np.ascontiguousarray(slab[::-1])
     x_p, _ink_p, _sup_p, val_p = augment_training_sample(
-        slab, _ink_c, _sup_c, val_c, src_pixel_um=win.pixel_size_um, cfg=aug_cfg, rng=sample_rng
+        slab,
+        _ink_c,
+        _sup_c,
+        val_c,
+        src_pixel_um=win.pixel_size_um,
+        cfg=aug_cfg,
+        rng=sample_rng,
+        canonical_z_offset=int(getattr(win, "canonical_z_offset", 0)),
     )
-    return x_p, val_p
+    return x_p, val_p, float(getattr(win, "v8in_ref_mean", 0.0)), float(getattr(win, "v8in_ref_std", 0.0))
 
 
 def sample_hardneg_batch(
@@ -3165,7 +3327,7 @@ def sample_hardneg_batch(
         scroll_draw_counts=scroll_draw_counts,
     )
 
-    def _run_job(job: tuple[HardNegWindow, tuple[int, int], int]) -> tuple[np.ndarray, np.ndarray]:
+    def _run_job(job: tuple[HardNegWindow, tuple[int, int], int]) -> tuple[np.ndarray, np.ndarray, float, float]:
         return _execute_hardneg_sample_job(job, aug_cfg=aug_cfg, oversize=oversize)
 
     if executor is not None and len(jobs) > 1:
@@ -3175,6 +3337,8 @@ def sample_hardneg_batch(
     return {
         "image": np.stack([p[0] for p in pairs], axis=0),
         "valid": np.stack([p[1] for p in pairs], axis=0),
+        "v8in_ref_mean": np.asarray([p[2] for p in pairs], dtype=np.float32),
+        "v8in_ref_std": np.asarray([p[3] for p in pairs], dtype=np.float32),
     }
 
 
@@ -3268,6 +3432,8 @@ def _sample_training_step_microbatches(
             hn_b: dict[str, np.ndarray] | None = {
                 "image": np.stack([p[0] for p in hpairs], axis=0),
                 "valid": np.stack([p[1] for p in hpairs], axis=0),
+                "v8in_ref_mean": np.asarray([p[2] for p in hpairs], dtype=np.float32),
+                "v8in_ref_std": np.asarray([p[3] for p in hpairs], dtype=np.float32),
             }
         else:
             hn_b = None
@@ -3602,6 +3768,191 @@ def compute_composite_loss(
     return total, parts
 
 
+def compute_negative_suppression_loss(
+    *,
+    sup_mask=None,
+    logits_sup_rev=None,
+    logits_hn_fwd=None,
+    hn_valid_mask=None,
+    logits_hn_rev=None,
+    cfg: LossConfig,
+) -> tuple[Any | None, dict[str, float]]:
+    """Compute strictly negative-suppression loss (OHEM+mean HN BCE + reversed-Z BCE/hinge; ZERO Dice on HN).
+
+    Matches terms 2 & 3 of :func:`compute_composite_loss` identically so ``--grad-project-hn`` can
+    backpropagate negative suppression separately and project out any component opposing ``g_pos``.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    mode = str(cfg.loss_mode).strip().lower()
+    use_nnpu = mode in {"brier_nnpu", "hybrid_nnpu"}
+    align_targets = bool(use_nnpu and cfg.align_nnpu_targets)
+    eff_hn_target = float(cfg.brier_y_lo) if align_targets else float(cfg.hard_neg_target)
+    eff_rev_target = float(cfg.brier_y_lo) if align_targets else float(cfg.rev_target)
+    r_hinge_floor = max(0.35, float(cfg.brier_y_lo) + 0.10) if align_targets else 0.35
+
+    total = None
+    parts: dict[str, float] = {"loss_hardneg": 0.0, "loss_rev": 0.0}
+
+    if logits_hn_fwd is not None and hn_valid_mask is not None and float(cfg.hard_neg_weight) > 0.0:
+        hn_logits = logits_hn_fwd[:, 0].float()
+        hn_valid_bool = hn_valid_mask.float() > 0.5
+        if hn_valid_bool.any():
+            hn_target = torch.full_like(hn_logits, eff_hn_target)
+            valid_losses = F.binary_cross_entropy_with_logits(hn_logits, hn_target, reduction="none")[hn_valid_bool]
+            full_mean = valid_losses.mean()
+            k = max(1, math.ceil(valid_losses.numel() * float(cfg.hard_neg_ohem_frac)))
+            ohem_mean = torch.topk(valid_losses, k=k, sorted=False).values.mean()
+            loss_hn = 0.5 * full_mean + 0.5 * ohem_mean
+        else:
+            loss_hn = hn_logits.sum() * 0.0
+        term = float(cfg.hard_neg_weight) * loss_hn
+        total = term if total is None else (total + term)
+        parts["loss_hardneg"] = float(loss_hn.detach().item())
+
+    if float(cfg.rev_suppression_weight) > 0.0 and (logits_sup_rev is not None or logits_hn_rev is not None):
+        rev_terms = []
+        if logits_sup_rev is not None and sup_mask is not None:
+            mask = sup_mask.float()
+            mask_sum = mask.sum().clamp_min(1.0)
+            r_log = logits_sup_rev[:, 0].float()
+            r_tgt = torch.full_like(r_log, eff_rev_target)
+            r_bce = (F.binary_cross_entropy_with_logits(r_log, r_tgt, reduction="none") * mask).sum() / mask_sum
+            r_hinge = (F.relu(torch.sigmoid(r_log) - r_hinge_floor).pow(2) * mask).sum() / mask_sum
+            rev_terms.append(r_bce + 2.0 * r_hinge)
+        if logits_hn_rev is not None and hn_valid_mask is not None:
+            hr_log = logits_hn_rev[:, 0].float()
+            hr_mask = hn_valid_mask.float()
+            hr_sum = hr_mask.sum().clamp_min(1.0)
+            hr_tgt = torch.full_like(hr_log, eff_rev_target)
+            hr_bce = (F.binary_cross_entropy_with_logits(hr_log, hr_tgt, reduction="none") * hr_mask).sum() / hr_sum
+            rev_terms.append(hr_bce)
+        if rev_terms:
+            loss_rev = sum(rev_terms) / float(len(rev_terms))
+            term = float(cfg.rev_suppression_weight) * loss_rev
+            total = term if total is None else (total + term)
+            parts["loss_rev"] = float(loss_rev.detach().item())
+
+    return total, parts
+
+
+def project_conflicting_negative_gradients(
+    trainable_params: Sequence[Any],
+    pos_grads: Sequence[Any | None],
+    neg_grads: Sequence[Any | None],
+    *,
+    hn_budget: float = 0.35,
+) -> dict[str, Any]:
+    """Apply exact Q4 PCGrad orthogonal projection + norm budget cap and assign combined ``p.grad``.
+
+    Computes ``g_neg_perp = g_neg - (min(0, <g_neg, g_pos>) / ||g_pos||^2) * g_pos`` globally over
+    shared trainable parameters, then caps ``||g_neg_perp|| <= hn_budget * ||g_pos||`` before setting
+    ``p.grad = g_pos + g_neg_final``. Scale-invariant under FP16 ``GradScaler``; passes non-finite
+    gradients through cleanly so ``step_optimizer_with_amp`` detects and skips overflows.
+    """
+    import torch
+
+    if len(trainable_params) != len(pos_grads) or len(trainable_params) != len(neg_grads):
+        raise ValueError("trainable_params, pos_grads, and neg_grads must have equal length")
+
+    norm_pos_sq = 0.0
+    norm_neg_sq = 0.0
+    dot_pn = 0.0
+    nonfinite = False
+
+    for gp, gn in zip(pos_grads, neg_grads, strict=True):
+        if gp is not None:
+            gpf = gp.float()
+            psq = float(torch.dot(gpf.reshape(-1), gpf.reshape(-1)).item())
+            if not math.isfinite(psq):
+                nonfinite = True
+            norm_pos_sq += psq
+        if gn is not None:
+            gnf = gn.float()
+            nsq = float(torch.dot(gnf.reshape(-1), gnf.reshape(-1)).item())
+            if not math.isfinite(nsq):
+                nonfinite = True
+            norm_neg_sq += nsq
+        if gp is not None and gn is not None:
+            d = float(torch.dot(gp.float().reshape(-1), gn.float().reshape(-1)).item())
+            if not math.isfinite(d):
+                nonfinite = True
+            dot_pn += d
+
+    if nonfinite:
+        for p, gp, gn in zip(trainable_params, pos_grads, neg_grads, strict=True):
+            if gp is not None and gn is not None:
+                p.grad = (gp + gn).to(dtype=p.dtype)
+            elif gp is not None:
+                p.grad = gp.to(dtype=p.dtype)
+            elif gn is not None:
+                p.grad = gn.to(dtype=p.dtype)
+            else:
+                p.grad = None
+        return {
+            "nonfinite": True,
+            "projected": False,
+            "budget_clipped": False,
+            "cos_before": None,
+            "cos_after": None,
+            "norm_pos": None,
+            "norm_neg_raw": None,
+            "norm_neg_final": None,
+        }
+
+    norm_pos = math.sqrt(max(norm_pos_sq, 0.0))
+    norm_neg = math.sqrt(max(norm_neg_sq, 0.0))
+    cos_before = (dot_pn / (norm_pos * norm_neg)) if (norm_pos > 1e-12 and norm_neg > 1e-12) else 0.0
+
+    # Exact Q4 projection: remove negative projection along g_pos when <g_neg, g_pos> < 0
+    projected = bool(dot_pn < 0.0 and norm_pos_sq > 1e-18)
+    proj_coeff = (dot_pn / norm_pos_sq) if projected else 0.0
+
+    # Compute exact norm of g_neg_perp algebraically: ||g_neg - proj_coeff * g_pos||^2 = ||g_neg||^2 - dot^2/||g_pos||^2
+    if projected:
+        norm_perp_sq = max(0.0, norm_neg_sq - (dot_pn * dot_pn) / norm_pos_sq)
+    else:
+        norm_perp_sq = norm_neg_sq
+    norm_perp = math.sqrt(norm_perp_sq)
+
+    budget = float(hn_budget)
+    budget_clipped = False
+    neg_scale = 1.0
+    if budget >= 0.0 and norm_pos > 1e-12 and norm_perp > (budget * norm_pos):
+        neg_scale = (budget * norm_pos) / max(norm_perp, 1e-12)
+        budget_clipped = True
+    elif budget == 0.0:
+        neg_scale = 0.0
+        budget_clipped = bool(norm_perp > 0.0)
+
+    # Write combined p.grad = g_pos + neg_scale * (g_neg - proj_coeff * g_pos)
+    pos_coeff = 1.0 - (neg_scale * proj_coeff)
+    for p, gp, gn in zip(trainable_params, pos_grads, neg_grads, strict=True):
+        if gp is not None and gn is not None:
+            comb = gp.float().mul(pos_coeff).add(gn.float(), alpha=neg_scale)
+            p.grad = comb.to(dtype=p.dtype)
+        elif gp is not None:
+            p.grad = gp.float().mul(pos_coeff).to(dtype=p.dtype)
+        elif gn is not None:
+            p.grad = gn.float().mul(neg_scale).to(dtype=p.dtype)
+        else:
+            p.grad = None
+
+    norm_neg_final = norm_perp * neg_scale
+    cos_after = 0.0 if projected else cos_before
+    return {
+        "nonfinite": False,
+        "projected": projected,
+        "budget_clipped": budget_clipped,
+        "cos_before": float(cos_before),
+        "cos_after": float(cos_after),
+        "norm_pos": float(norm_pos),
+        "norm_neg_raw": float(norm_neg),
+        "norm_neg_final": float(norm_neg_final),
+    }
+
+
 # ------------------------------------------------------------------------------------------
 # Model loading, parameter inventory, EMA, and villa_reader drop-in export
 # ------------------------------------------------------------------------------------------
@@ -3692,6 +4043,75 @@ def set_v8in_grad_checkpointing(model: Any, enabled: bool) -> None:
     bb.forward = types.MethodType(_ckpt_forward, bb)
 
 
+def set_v8in_scroll_norm(model: Any, enabled: bool, *, sd_floor: float = 0.12) -> None:
+    """Non-invasively replace ``V8InDetector.normalization`` with scroll-ref / ``sd_floor`` norm.
+
+    Preserves 100% of ``state_dict`` parameter keys (reuses exact ``normalization.weight`` & ``bias``)
+    and leaves frozen ``vesuvius_lab.diverse_models`` completely untouched. When a caller enters
+    :func:`v8in_scroll_norm_context`, normalizes tiles by scroll-level ``(ref_mean, clamp(ref_std, sd_floor))``;
+    otherwise falls back to per-tile ``sd_floor``-clamped InstanceNorm so flat ``0.08``-std tiles are
+    never noise-amplified.
+    """
+    import types
+
+    import torch
+
+    floor_val = float(sd_floor)
+    if not math.isfinite(floor_val) or floor_val <= 0.0:
+        raise TrainingGuardError(f"--v8in-scroll-norm-sd-floor must be > 0 (got {sd_floor!r})")
+
+    norm_mod = model.normalization
+    if not hasattr(norm_mod, "_orig_v8in_norm_forward"):
+        norm_mod._orig_v8in_norm_forward = norm_mod.forward
+    model._v8in_scroll_norm_enabled = bool(enabled)
+    model._v8in_scroll_norm_sd_floor = floor_val
+    norm_mod._v8in_scroll_norm_sd_floor = floor_val
+    norm_mod._v8in_scroll_ref = None
+
+    if not enabled:
+        norm_mod.forward = norm_mod._orig_v8in_norm_forward
+        return
+
+    def _scroll_norm_forward(self, x):
+        floor = float(getattr(self, "_v8in_scroll_norm_sd_floor", 0.12))
+        ref = getattr(self, "_v8in_scroll_ref", None)
+        xf = x.float()
+        if ref is not None:
+            ref_mu, ref_sd = ref
+            if torch.is_tensor(ref_mu):
+                mu = ref_mu.to(device=xf.device, dtype=torch.float32).reshape(-1, 1, 1, 1, 1)
+                sd = ref_sd.to(device=xf.device, dtype=torch.float32).reshape(-1, 1, 1, 1, 1).clamp_min(floor)
+            else:
+                mu = xf.new_tensor(float(ref_mu)).reshape(1, 1, 1, 1, 1)
+                sd = xf.new_tensor(max(float(ref_sd), floor)).reshape(1, 1, 1, 1, 1)
+        else:
+            mu = xf.mean(dim=(2, 3, 4), keepdim=True)
+            sd = torch.sqrt(xf.var(dim=(2, 3, 4), unbiased=False, keepdim=True) + float(self.eps)).clamp_min(floor)
+        y = (xf - mu) / sd
+        if self.weight is not None:
+            y = y * self.weight.float().reshape(1, -1, 1, 1, 1)
+        if self.bias is not None:
+            y = y + self.bias.float().reshape(1, -1, 1, 1, 1)
+        return y.to(dtype=x.dtype)
+
+    norm_mod.forward = types.MethodType(_scroll_norm_forward, norm_mod)
+
+
+@contextmanager
+def v8in_scroll_norm_context(model: Any, ref_mean: Any | None, ref_std: Any | None):
+    """Attach scroll-level reference stats ``(ref_mean, ref_std)`` onto ``model`` for the scope of a call."""
+    if not bool(getattr(model, "_v8in_scroll_norm_enabled", False)) or ref_mean is None or ref_std is None:
+        yield
+        return
+    norm_mod = model.normalization
+    prev = getattr(norm_mod, "_v8in_scroll_ref", None)
+    norm_mod._v8in_scroll_ref = (ref_mean, ref_std)
+    try:
+        yield
+    finally:
+        norm_mod._v8in_scroll_ref = prev
+
+
 def freeze_batchnorm_stats(model: Any) -> int:
     """Set every ``BatchNorm{1,2,3}d`` / ``SyncBatchNorm`` layer to ``.eval()`` so running stats stay frozen.
 
@@ -3754,11 +4174,19 @@ def load_v8in_checkpoint(
         from safetensors.torch import load_file
 
         state = load_file(str(path), device="cpu")
+        loaded_cfg: dict[str, Any] = {}
     else:
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        _container, raw_state, _cfg = _extract_v8in_state_from_pth(payload, prefer_container=prefer_container)
+        _container, raw_state, loaded_cfg = _extract_v8in_state_from_pth(payload, prefer_container=prefer_container)
         state = {k: (v.float() if v.is_floating_point() else v) for k, v in raw_state.items()}
     model.load_state_dict(state, strict=True)
+    img_norm = loaded_cfg.get("image_normalization") if isinstance(loaded_cfg, dict) else None
+    if isinstance(img_norm, dict) and bool(img_norm.get("v8in_scroll_norm", False)):
+        set_v8in_scroll_norm(
+            model,
+            True,
+            sd_floor=float(img_norm.get("v8in_scroll_norm_sd_floor", 0.12)),
+        )
     if grad_checkpointing:
         set_v8in_grad_checkpointing(model, True)
     if trainable:
@@ -3774,6 +4202,9 @@ def export_v8in_checkpoint(
     training_meta: dict[str, Any] | None = None,
     ema_state: dict[str, Any] | None = None,
     verify_reload: bool = True,
+    v8in_scroll_norm: bool = False,
+    v8in_scroll_norm_sd_floor: float = 0.12,
+    canonical_z_center: bool = False,
 ) -> dict[str, Any]:
     """Export a ``weights_only=True``-safe ``resnet3d50_v8in`` ``.pth`` checkpoint and self-verify reload."""
     import torch
@@ -3796,6 +4227,9 @@ def export_v8in_checkpoint(
             "mode": "v8in_clip200",
             "clip_max": int(getattr(model, "clip_max", 200)),
             "divisor": 255.0,
+            "v8in_scroll_norm": bool(v8in_scroll_norm),
+            "v8in_scroll_norm_sd_floor": float(v8in_scroll_norm_sd_floor),
+            "canonical_z_center": bool(canonical_z_center),
         },
     }
     if training_meta is not None:
@@ -3891,6 +4325,7 @@ def load_init_checkpoint(
                 container_v8 = "ema_model" if isinstance(payload_v8.get("ema_model"), dict) else "model"
                 step_v8 = payload_v8.get("step")
         model = load_v8in_checkpoint(ckpt_path, device=device, trainable=trainable_v8in, expected_sha256=expected_sha)
+        img_norm_v8 = raw_cfg_v8.get("image_normalization") if isinstance(raw_cfg_v8, dict) else None
         return {
             "model": model,
             "family": "v8in",
@@ -3904,6 +4339,9 @@ def load_init_checkpoint(
             "checkpoint_path": str(ckpt_path),
             "raw_config": raw_cfg_v8,
             "step": step_v8,
+            "v8in_scroll_norm": bool(img_norm_v8.get("v8in_scroll_norm", False)) if isinstance(img_norm_v8, dict) else False,
+            "v8in_scroll_norm_sd_floor": float(img_norm_v8.get("v8in_scroll_norm_sd_floor", 0.12)) if isinstance(img_norm_v8, dict) else 0.12,
+            "canonical_z_center": bool(img_norm_v8.get("canonical_z_center", False)) if isinstance(img_norm_v8, dict) else False,
         }
 
     if init_spec in vr.CHECKPOINT_SPECS:
@@ -3943,6 +4381,7 @@ def load_init_checkpoint(
         validate_checkpoint_firewall(str(ckpt_path), expected_sha256=digest)
         model = load_v8in_checkpoint(ckpt_path, device=device, trainable=trainable_v8in, expected_sha256=digest)
         container_v8 = "ema_model" if isinstance(payload.get("ema_model"), dict) else "model"
+        img_norm_v8 = raw_cfg.get("image_normalization") if isinstance(raw_cfg, dict) else None
         return {
             "model": model,
             "family": "v8in",
@@ -3956,6 +4395,9 @@ def load_init_checkpoint(
             "checkpoint_path": str(ckpt_path),
             "raw_config": raw_cfg,
             "step": payload.get("step"),
+            "v8in_scroll_norm": bool(img_norm_v8.get("v8in_scroll_norm", False)) if isinstance(img_norm_v8, dict) else False,
+            "v8in_scroll_norm_sd_floor": float(img_norm_v8.get("v8in_scroll_norm_sd_floor", 0.12)) if isinstance(img_norm_v8, dict) else 0.12,
+            "canonical_z_center": bool(img_norm_v8.get("canonical_z_center", False)) if isinstance(img_norm_v8, dict) else False,
         }
 
     if isinstance(raw_cfg, dict) and raw_cfg.get("model_type") in m3.FULL3D_MODEL_TYPES:
@@ -3973,6 +4415,8 @@ def load_init_checkpoint(
         loaded["checkpoint_path"] = str(ckpt_path)
         loaded["raw_config"] = raw_cfg
         loaded["step"] = payload.get("step")
+        img_norm_f3d = raw_cfg.get("image_normalization") if isinstance(raw_cfg, dict) else None
+        loaded["canonical_z_center"] = bool(img_norm_f3d.get("canonical_z_center", False)) if isinstance(img_norm_f3d, dict) else False
         return loaded
 
     loaded = vr.load_flat_model(ckpt_path, expected_sha, device=device)
@@ -3981,6 +4425,8 @@ def load_init_checkpoint(
     loaded["checkpoint_path"] = str(ckpt_path)
     loaded["raw_config"] = raw_cfg
     loaded["step"] = payload.get("step")
+    img_norm_u = raw_cfg.get("image_normalization") if isinstance(raw_cfg, dict) else None
+    loaded["canonical_z_center"] = bool(img_norm_u.get("canonical_z_center", False)) if isinstance(img_norm_u, dict) else False
     return loaded
 
 
@@ -4053,6 +4499,7 @@ def export_villa_compatible_checkpoint(
     training_meta: dict[str, Any],
     ema_state: dict[str, Any] | None = None,
     verify_reload: bool = True,
+    canonical_z_center: bool = False,
 ) -> dict[str, Any]:
     """Export a ``villa_reader.load_flat_model`` drop-in checkpoint and self-verify reload."""
     import torch
@@ -4071,6 +4518,7 @@ def export_villa_compatible_checkpoint(
             "mode": "robust_mad",
             "percentile_lower": 1.0,
             "percentile_upper": 99.0,
+            "canonical_z_center": bool(canonical_z_center),
         },
         "mixed_precision": str((base_config or {}).get("mixed_precision", "fp16")),
     }
@@ -4159,6 +4607,81 @@ def resolve_v8in_batch_size(
     return base  # A100 (40/80 GiB) / H100 (80 GiB)
 
 
+def _wrap_detector_with_preprocessing(
+    base_det: sb.Detector,
+    *,
+    model: Any,
+    v8in_scroll_norm: bool = False,
+    canonical_z_center: bool = False,
+) -> sb.Detector:
+    """Wrap a ``stress_bench.Detector`` with label-free canonical Z centering and/or ``v8in`` scroll-norm."""
+    if not v8in_scroll_norm and not canonical_z_center:
+        return base_det
+
+    def _predict_wrapped(stack, valid, *, reverse=False, eval_hw=None, tta=1):
+        val_b = np.asarray(valid, dtype=bool)
+        st_in = stack
+        val_in = val_b
+        ev_in = eval_hw
+        crop_box: tuple[int, int, int, int] | None = None
+
+        z_off = compute_canonical_z_peak_offset(st_in, val_in, max_shift=4) if canonical_z_center else 0
+        if z_off != 0:
+            h, w = int(st_in.shape[1]), int(st_in.shape[2])
+            if ev_in is not None:
+                ev_b = np.asarray(ev_in, dtype=bool)
+                ys, xs = np.nonzero(ev_b)
+                if ys.size == 0:
+                    return np.zeros((h, w), dtype=np.float32), np.zeros((h, w), dtype=bool)
+                pad = int(base_det.context_px)
+                r0, r1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + 1 + pad)
+                c0, c1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + 1 + pad)
+                st_sub = st_in[:, r0:r1, c0:c1]
+                val_sub = val_in[r0:r1, c0:c1]
+                ev_sub = ev_b[r0:r1, c0:c1]
+                crop_box = (r0, r1, c0, c1)
+                st_work = shift_stack_z_canonical(st_sub, z_off)
+                val_work = val_sub
+                ev_work = ev_sub
+            else:
+                st_work = shift_stack_z_canonical(st_in, z_off)
+                val_work = val_in
+                ev_work = None
+        else:
+            st_work = st_in
+            val_work = val_in
+            ev_work = ev_in
+
+        if v8in_scroll_norm:
+            ref_mu, ref_sd = compute_v8in_scroll_norm_stats(
+                st_in, val_in, clip_max=int(getattr(model, "clip_max", 200)), in_depth=int(getattr(model, "in_depth", 24))
+            )
+            ctx = v8in_scroll_norm_context(model, ref_mu, ref_sd)
+        else:
+            ctx = nullcontext()
+
+        with ctx:
+            prob_sub, cov_sub = base_det.predict(st_work, val_work, reverse=reverse, eval_hw=ev_work, tta=tta)
+
+        if crop_box is None:
+            return prob_sub, cov_sub
+        r0, r1, c0, c1 = crop_box
+        h, w = int(st_in.shape[1]), int(st_in.shape[2])
+        prob_full = np.zeros((h, w), dtype=np.float32)
+        cov_full = np.zeros((h, w), dtype=bool)
+        prob_full[r0:r1, c0:c1] = prob_sub
+        cov_full[r0:r1, c0:c1] = cov_sub
+        return prob_full, cov_full
+
+    return sb.Detector(
+        base_det.name,
+        base_det.kind,
+        base_det.context_px,
+        _predict_wrapped,
+        base_det.layer_span,
+    )
+
+
 def _make_detector_from_reader(
     name: str,
     reader: dict[str, Any],
@@ -4169,13 +4692,25 @@ def _make_detector_from_reader(
 ) -> sb.Detector:
     import torch
 
+    canon_z = bool(reader.get("canonical_z_center", False))
+
     if reader.get("family") == "v8in":
         use_cuda = str(device).startswith("cuda")
         model = reader["model"]
         tile = int(reader.get("patch", getattr(model, "tile_size", 64)))
         stride = int(reader.get("stride", 21))
         v8_bs = resolve_v8in_batch_size(batch_size, v8in_batch_size, use_cuda=use_cuda)
-        return sb.v8in_detector(name, model, stride=stride, batch_size=v8_bs, context_px=tile)
+        use_sn = bool(reader.get("v8in_scroll_norm", getattr(model, "_v8in_scroll_norm_enabled", False)))
+        if use_sn and not bool(getattr(model, "_v8in_scroll_norm_enabled", False)):
+            set_v8in_scroll_norm(
+                model,
+                True,
+                sd_floor=float(reader.get("v8in_scroll_norm_sd_floor", 0.12)),
+            )
+        base_det = sb.v8in_detector(name, model, stride=stride, batch_size=v8_bs, context_px=tile)
+        return _wrap_detector_with_preprocessing(
+            base_det, model=model, v8in_scroll_norm=use_sn, canonical_z_center=canon_z
+        )
 
     model = reader["model"]
     patch_size = int(reader["patch"])
@@ -4196,7 +4731,7 @@ def _make_detector_from_reader(
             probs = torch.sigmoid(logits)[:, 0]
         return probs.cpu().numpy()
 
-    return sb.unet_detector(
+    base_det = sb.unet_detector(
         name,
         lambda _tta: predict_batch,
         patch_size=patch_size,
@@ -4205,6 +4740,9 @@ def _make_detector_from_reader(
         context_px=patch_size,
         input_depth=depth,
         workers=2,
+    )
+    return _wrap_detector_with_preprocessing(
+        base_det, model=model, v8in_scroll_norm=False, canonical_z_center=canon_z
     )
 
 
@@ -4578,6 +5116,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="optional ResNet3D-50 ink_8um_v8in tile batch size override (default: VRAM-safe cap <=16 on L4 / <=8 on T4 / eval-batch-size on A100/H100)",
     )
+    p.add_argument(
+        "--v8in-eval-stride",
+        type=int,
+        default=None,
+        help="optional tile stride override for ResNet3D-50 v8-in eval (default: 21; e.g. 42 for 4x faster periodic eval while keeping exact stride=21 for Pareto eval)",
+    )
+    p.add_argument(
+        "--v8in-scroll-norm",
+        action="store_true",
+        help="replace per-tile v8in InstanceNorm3d with label-free scroll-level reference stats + sd_floor in both train and eval (non-invasive hook)",
+    )
+    p.add_argument(
+        "--v8in-scroll-norm-sd-floor",
+        type=float,
+        default=0.12,
+        help="minimum standard-deviation floor for --v8in-scroll-norm (default: 0.12, preventing flat-tile noise amplification on HN scrolls)",
+    )
     p.add_argument("--eval-val-segments", default="", help="comma-separated subset of labeled val segment IDs for Pareto eval (default: all val segments)")
     p.add_argument("--save-pareto-panels", action="store_true", help="save 0.5x linear grayscale PHerc0846B inspection PNGs during Pareto eval")
 
@@ -4612,6 +5167,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dice-weight", type=float, default=0.5)
     p.add_argument("--dynamic-bg-weight", type=float, default=0.0, help="Prodigle dynamic bg BCE weight k in w_bg=1+k*p.detach() (0=off, 4.0=Prodigle)")
     p.add_argument("--ring-neg-weight", type=float, default=0.0, help="extra BCE weight on 2-6px ring shell around ink strokes (0=off)")
+    p.add_argument(
+        "--pos-boundary-ignore-px",
+        type=int,
+        default=0,
+        help="brush-bloom boundary ignore radius in px around positive strokes (0=off; e.g. 12 removes -0.97 ring collision without eroding thin strokes)",
+    )
+    p.add_argument(
+        "--grad-project-hn",
+        action="store_true",
+        help="enable exact Q4 PCGrad orthogonal projection of negative-suppression gradients onto positive supervised gradients + norm budget cap",
+    )
+    p.add_argument(
+        "--grad-hn-budget",
+        type=float,
+        default=0.35,
+        help="max projected negative gradient norm relative to ||g_pos|| when --grad-project-hn is enabled (default: 0.35)",
+    )
     p.add_argument("--brier-alpha", type=float, default=7.0, help="VillaBrierNNPULoss positive prior scale alpha (7.0-14.5)")
     p.add_argument("--brier-rho", type=float, default=0.96, help="VillaBrierNNPULoss centerline coverage rho")
     p.add_argument("--brier-y-lo", type=float, default=0.25, help="VillaBrierNNPULoss negative target floor y_lo")
@@ -4664,6 +5236,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="probability of applying Z-layer shift jitter (0.0-1.0, default: 1.0; e.g. 0.5 for 50%% shifted / 50%% centered)",
     )
     p.add_argument("--z-snap-prob", type=float, default=0.35)
+    p.add_argument(
+        "--canonical-z-center",
+        action="store_true",
+        help="label-free blank-surface papyrus peak registration per scroll/segment aligning inter-scroll Z-spread to k=0 in both train and eval",
+    )
     p.add_argument("--z-resample-order", type=int, choices=(1, 3), default=1, help="spline order for 3D scale resampling (1=linear, 3=cubic)")
     p.add_argument("--scan-transfer-prob", type=float, default=0.0, help="PR #2512 ScanTransfer probability (0=off, 0.5=PR #2512)")
     p.add_argument("--scan-transfer-kernel", default="builtin:pooled_to_native_pherc0814", help="3D PSF kernel spec (builtin:name, .json, or .npz)")
@@ -5133,6 +5710,27 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     freeze_bn_stats = (arch == MODEL_TYPE_V8IN) if raw_freeze_bn is None else bool(raw_freeze_bn)
     bn_layers_frozen_count = 0
 
+    pos_boundary_ignore_px = int(getattr(args, "pos_boundary_ignore_px", 0) or 0)
+    if pos_boundary_ignore_px < 0:
+        raise TrainingGuardError(f"--pos-boundary-ignore-px must be >= 0 (got {pos_boundary_ignore_px!r})")
+    grad_project_hn = bool(getattr(args, "grad_project_hn", False))
+    grad_hn_budget = float(getattr(args, "grad_hn_budget", 0.35))
+    if not math.isfinite(grad_hn_budget) or grad_hn_budget < 0.0:
+        raise TrainingGuardError(f"--grad-hn-budget must be finite and >= 0 (got {grad_hn_budget!r})")
+    v8in_scroll_norm = bool(getattr(args, "v8in_scroll_norm", False))
+    v8in_scroll_norm_sd_floor = float(getattr(args, "v8in_scroll_norm_sd_floor", 0.12))
+    if not math.isfinite(v8in_scroll_norm_sd_floor) or v8in_scroll_norm_sd_floor <= 0.0:
+        raise TrainingGuardError(f"--v8in-scroll-norm-sd-floor must be finite and > 0 (got {v8in_scroll_norm_sd_floor!r})")
+    if v8in_scroll_norm and loaded_init.get("family") != "v8in":
+        raise TrainingGuardError("--v8in-scroll-norm is only supported with --arch resnet3d50_v8in")
+    canonical_z_center = bool(getattr(args, "canonical_z_center", False))
+    raw_v8_stride = getattr(args, "v8in_eval_stride", None)
+    v8in_eval_stride = int(raw_v8_stride) if raw_v8_stride is not None else int(loaded_init.get("stride", 21))
+    if v8in_eval_stride < 1:
+        raise TrainingGuardError(f"--v8in-eval-stride must be >= 1 (got {raw_v8_stride!r})")
+    if loaded_init.get("family") == "v8in":
+        set_v8in_scroll_norm(model, v8in_scroll_norm, sd_floor=v8in_scroll_norm_sd_floor)
+
     freeze_prefixes = tuple(p.strip() for p in args.freeze_prefix if p.strip())
     if arch == m3.MODEL_TYPE_DINOVOL_FULL3D:
         model.apply_freeze_policy()
@@ -5182,6 +5780,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 training_meta=training_meta,
                 ema_state=ema_dict,
                 verify_reload=verify_reload,
+                v8in_scroll_norm=v8in_scroll_norm,
+                v8in_scroll_norm_sd_floor=v8in_scroll_norm_sd_floor,
+                canonical_z_center=canonical_z_center,
             )
         return export_villa_compatible_checkpoint(
             model,
@@ -5191,6 +5792,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             training_meta=training_meta,
             ema_state=ema_dict,
             verify_reload=verify_reload,
+            canonical_z_center=canonical_z_center,
         )
 
     # 2. Assemble and guard datasets
@@ -5468,6 +6070,43 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     }
     dataset_manifest_sha256 = _canonical_sha256(dataset_manifest)
 
+    canonical_z_offsets_audit: dict[str, int] = {}
+    v8in_scroll_norm_stats_audit: dict[str, dict[str, float]] = {}
+    if canonical_z_center or v8in_scroll_norm:
+        v8_clip = int(getattr(model, "clip_max", 200))
+        v8_depth = int(getattr(model, "in_depth", 24))
+        for vol in (*tr_labeled, *va_labeled):
+            if canonical_z_center:
+                vol.canonical_z_offset = compute_canonical_z_peak_offset(vol.stack, vol.valid, max_shift=4)
+                canonical_z_offsets_audit[f"labeled:{vol.seg_id}"] = int(vol.canonical_z_offset)
+            if v8in_scroll_norm:
+                mu_v, sd_v = compute_v8in_scroll_norm_stats(
+                    vol.stack, vol.valid, clip_max=v8_clip, in_depth=v8_depth
+                )
+                vol.v8in_ref_mean = mu_v
+                vol.v8in_ref_std = sd_v
+                v8in_scroll_norm_stats_audit[f"labeled:{vol.seg_id}"] = {
+                    "mean": round(mu_v, 6),
+                    "std": round(sd_v, 6),
+                    "eff_std": round(max(sd_v, v8in_scroll_norm_sd_floor), 6),
+                }
+        for win in (*tr_hardneg, *va_hardneg):
+            w_st = win.stack[::-1] if win.polarity == "rev" else win.stack
+            if canonical_z_center:
+                win.canonical_z_offset = compute_canonical_z_peak_offset(w_st, win.valid, max_shift=4)
+                canonical_z_offsets_audit[f"hn:{win.source_id}"] = int(win.canonical_z_offset)
+            if v8in_scroll_norm:
+                mu_w, sd_w = compute_v8in_scroll_norm_stats(
+                    w_st, win.valid, clip_max=v8_clip, in_depth=v8_depth
+                )
+                win.v8in_ref_mean = mu_w
+                win.v8in_ref_std = sd_w
+                v8in_scroll_norm_stats_audit[f"hn:{win.source_id}"] = {
+                    "mean": round(mu_w, 6),
+                    "std": round(sd_w, 6),
+                    "eff_std": round(max(sd_w, v8in_scroll_norm_sd_floor), 6),
+                }
+
     # 3. Optimizer, AMP, EMA, augmentation & loss configs
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     if args.optimizer == "adamw":
@@ -5539,6 +6178,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         native_psf_noise_amp=float(getattr(args, "native_psf_noise_amp", 0.25)),
         z_resample_order=int(getattr(args, "z_resample_order", 1)),
         norm_mode=input_norm_mode,
+        pos_boundary_ignore_px=pos_boundary_ignore_px,
+        canonical_z_center=canonical_z_center,
     )
     loss_cfg = LossConfig(
         loss_mode=str(getattr(args, "loss_mode", "bce_dice")),
@@ -5628,6 +6269,16 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     amp_overflow_skips = 0
     consecutive_overflows = 0
     max_consecutive_overflows_seen = 0
+    loss_cfg_pos = (
+        LossConfig(**{**asdict(loss_cfg), "hard_neg_weight": 0.0, "rev_suppression_weight": 0.0})
+        if grad_project_hn
+        else loss_cfg
+    )
+    grad_proj_cos_before_vals: list[float] = []
+    grad_proj_cos_after_vals: list[float] = []
+    grad_proj_projected_steps = 0
+    grad_proj_clipped_steps = 0
+    grad_proj_total_steps = 0
     model.train()
     if freeze_bn_stats:
         bn_layers_frozen_count = freeze_batchnorm_stats(model)
@@ -5682,6 +6333,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             optimizer.zero_grad(set_to_none=True)
 
             step_parts: dict[str, float] = {}
+            pos_grad_accum: list[Any | None] | None = ([None] * len(trainable_params)) if grad_project_hn else None
+            neg_grad_accum: list[Any | None] | None = ([None] * len(trainable_params)) if grad_project_hn else None
+
             for sup_batch, hn_batch in micro_batches:
                 x_sup = torch.from_numpy(sup_batch["image"]).to(device, non_blocking=use_cuda)
                 if scan_transfer_op is not None:
@@ -5723,59 +6377,188 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     else None
                 )
 
+                sup_ref_mu = (
+                    torch.from_numpy(sup_batch["v8in_ref_mean"]).to(device, non_blocking=use_cuda)
+                    if v8in_scroll_norm
+                    else None
+                )
+                sup_ref_sd = (
+                    torch.from_numpy(sup_batch["v8in_ref_std"]).to(device, non_blocking=use_cuda)
+                    if v8in_scroll_norm
+                    else None
+                )
+
                 if hn_batch is not None:
                     x_hn = torch.from_numpy(hn_batch["image"]).to(device, non_blocking=use_cuda)
                     m_hn = torch.from_numpy(hn_batch["valid"]).to(device, non_blocking=use_cuda)
+                    hn_ref_mu = (
+                        torch.from_numpy(hn_batch["v8in_ref_mean"]).to(device, non_blocking=use_cuda)
+                        if v8in_scroll_norm
+                        else None
+                    )
+                    hn_ref_sd = (
+                        torch.from_numpy(hn_batch["v8in_ref_std"]).to(device, non_blocking=use_cuda)
+                        if v8in_scroll_norm
+                        else None
+                    )
                 else:
-                    x_hn = m_hn = None
+                    x_hn = m_hn = hn_ref_mu = hn_ref_sd = None
 
                 amp_ctx = torch.autocast("cuda", dtype=amp_dtype) if amp_enabled else nullcontext()
-                with amp_ctx:
-                    if use_aux_fiber:
-                        aux_sup = model(x_sup, return_aux=True)
-                        logits_sup_fwd = aux_sup["logits"]
-                        aux_fiber_logits = aux_sup["fiber_logits"]
+                if grad_project_hn:
+                    assert pos_grad_accum is not None and neg_grad_accum is not None
+                    # Sub-pass A: Supervised positive/blank (+ polarity margin + aux fiber + L2-SP)
+                    with amp_ctx, v8in_scroll_norm_context(model, sup_ref_mu, sup_ref_sd):
+                        if use_aux_fiber:
+                            aux_sup = model(x_sup, return_aux=True)
+                            logits_sup_fwd = aux_sup["logits"]
+                            aux_fiber_logits = aux_sup["fiber_logits"]
+                        else:
+                            logits_sup_fwd = model(x_sup)
+                            aux_fiber_logits = None
+                        logits_sup_rev_pos = (
+                            model(torch.flip(x_sup, dims=[2]))
+                            if loss_cfg.polarity_margin_weight > 0.0
+                            else None
+                        )
+                        loss_pos, parts = compute_composite_loss(
+                            logits_sup_fwd,
+                            y_ink,
+                            y_sup,
+                            logits_sup_rev=logits_sup_rev_pos,
+                            logits_hn_fwd=None,
+                            hn_valid_mask=None,
+                            logits_hn_rev=None,
+                            centerline_target=y_cline,
+                            certain_blank_mask=y_cblank,
+                            ring_neg_mask=y_ring,
+                            aux_fiber_logits=aux_fiber_logits,
+                            aux_fiber_target=y_fiber,
+                            valid_mask=y_val,
+                            model=model,
+                            init_params=init_params_dev,
+                            cfg=loss_cfg_pos,
+                        )
+                        scaled_pos = loss_pos / float(grad_accum)
+                    if scaler is not None and use_grad_scaler:
+                        scaler.scale(scaled_pos).backward()
                     else:
-                        logits_sup_fwd = model(x_sup)
-                        aux_fiber_logits = None
-                    logits_sup_rev = (
-                        model(torch.flip(x_sup, dims=[2]))
-                        if (loss_cfg.rev_suppression_weight > 0.0 or loss_cfg.polarity_margin_weight > 0.0)
-                        else None
-                    )
-                    logits_hn_fwd = model(x_hn) if x_hn is not None else None
-                    logits_hn_rev = (
-                        model(torch.flip(x_hn, dims=[2]))
-                        if (x_hn is not None and loss_cfg.rev_suppression_weight > 0.0)
-                        else None
-                    )
-                    loss, parts = compute_composite_loss(
-                        logits_sup_fwd,
-                        y_ink,
-                        y_sup,
-                        logits_sup_rev=logits_sup_rev,
-                        logits_hn_fwd=logits_hn_fwd,
-                        hn_valid_mask=m_hn,
-                        logits_hn_rev=logits_hn_rev,
-                        centerline_target=y_cline,
-                        certain_blank_mask=y_cblank,
-                        ring_neg_mask=y_ring,
-                        aux_fiber_logits=aux_fiber_logits,
-                        aux_fiber_target=y_fiber,
-                        valid_mask=y_val,
-                        model=model,
-                        init_params=init_params_dev,
-                        cfg=loss_cfg,
-                    )
-                    scaled_loss = loss / float(grad_accum)
+                        scaled_pos.backward()
+                    for pi, p in enumerate(trainable_params):
+                        if p.grad is not None:
+                            gf = p.grad.detach().float()
+                            pos_grad_accum[pi] = gf.clone() if pos_grad_accum[pi] is None else (pos_grad_accum[pi] + gf)
+                    optimizer.zero_grad(set_to_none=True)
 
-                if scaler is not None and use_grad_scaler:
-                    scaler.scale(scaled_loss).backward()
+                    # Sub-pass B: Negative suppression (HN OHEM+mean BCE + reversed-Z suppression; ZERO Dice on HN!)
+                    want_neg_hn = x_hn is not None and float(loss_cfg.hard_neg_weight) > 0.0
+                    want_neg_rev = float(loss_cfg.rev_suppression_weight) > 0.0
+                    if want_neg_hn or want_neg_rev:
+                        with amp_ctx:
+                            if want_neg_rev:
+                                with v8in_scroll_norm_context(model, sup_ref_mu, sup_ref_sd):
+                                    logits_sup_rev_neg = model(torch.flip(x_sup, dims=[2]))
+                            else:
+                                logits_sup_rev_neg = None
+                            if x_hn is not None and (want_neg_hn or want_neg_rev):
+                                with v8in_scroll_norm_context(model, hn_ref_mu, hn_ref_sd):
+                                    logits_hn_fwd = model(x_hn) if want_neg_hn else None
+                                    logits_hn_rev = model(torch.flip(x_hn, dims=[2])) if want_neg_rev else None
+                            else:
+                                logits_hn_fwd = logits_hn_rev = None
+                            loss_neg, neg_parts = compute_negative_suppression_loss(
+                                sup_mask=y_sup,
+                                logits_sup_rev=logits_sup_rev_neg,
+                                logits_hn_fwd=logits_hn_fwd,
+                                hn_valid_mask=m_hn,
+                                logits_hn_rev=logits_hn_rev,
+                                cfg=loss_cfg,
+                            )
+                        if loss_neg is not None:
+                            scaled_neg = loss_neg / float(grad_accum)
+                            if scaler is not None and use_grad_scaler:
+                                scaler.scale(scaled_neg).backward()
+                            else:
+                                scaled_neg.backward()
+                            for pi, p in enumerate(trainable_params):
+                                if p.grad is not None:
+                                    gf = p.grad.detach().float()
+                                    neg_grad_accum[pi] = gf.clone() if neg_grad_accum[pi] is None else (neg_grad_accum[pi] + gf)
+                            optimizer.zero_grad(set_to_none=True)
+                            parts["loss_hardneg"] = neg_parts["loss_hardneg"]
+                            parts["loss_rev"] = neg_parts["loss_rev"]
+                            parts["loss_total"] = float(parts["loss_total"] + float(loss_neg.detach().item()))
                 else:
-                    scaled_loss.backward()
+                    with amp_ctx:
+                        with v8in_scroll_norm_context(model, sup_ref_mu, sup_ref_sd):
+                            if use_aux_fiber:
+                                aux_sup = model(x_sup, return_aux=True)
+                                logits_sup_fwd = aux_sup["logits"]
+                                aux_fiber_logits = aux_sup["fiber_logits"]
+                            else:
+                                logits_sup_fwd = model(x_sup)
+                                aux_fiber_logits = None
+                            logits_sup_rev = (
+                                model(torch.flip(x_sup, dims=[2]))
+                                if (loss_cfg.rev_suppression_weight > 0.0 or loss_cfg.polarity_margin_weight > 0.0)
+                                else None
+                            )
+                        with v8in_scroll_norm_context(model, hn_ref_mu, hn_ref_sd):
+                            logits_hn_fwd = model(x_hn) if x_hn is not None else None
+                            logits_hn_rev = (
+                                model(torch.flip(x_hn, dims=[2]))
+                                if (x_hn is not None and loss_cfg.rev_suppression_weight > 0.0)
+                                else None
+                            )
+                        loss, parts = compute_composite_loss(
+                            logits_sup_fwd,
+                            y_ink,
+                            y_sup,
+                            logits_sup_rev=logits_sup_rev,
+                            logits_hn_fwd=logits_hn_fwd,
+                            hn_valid_mask=m_hn,
+                            logits_hn_rev=logits_hn_rev,
+                            centerline_target=y_cline,
+                            certain_blank_mask=y_cblank,
+                            ring_neg_mask=y_ring,
+                            aux_fiber_logits=aux_fiber_logits,
+                            aux_fiber_target=y_fiber,
+                            valid_mask=y_val,
+                            model=model,
+                            init_params=init_params_dev,
+                            cfg=loss_cfg,
+                        )
+                        scaled_loss = loss / float(grad_accum)
+
+                    if scaler is not None and use_grad_scaler:
+                        scaler.scale(scaled_loss).backward()
+                    else:
+                        scaled_loss.backward()
 
                 for k, v in parts.items():
                     step_parts[k] = step_parts.get(k, 0.0) + v / float(grad_accum)
+
+            if grad_project_hn:
+                assert pos_grad_accum is not None and neg_grad_accum is not None
+                proj_stats = project_conflicting_negative_gradients(
+                    trainable_params,
+                    pos_grad_accum,
+                    neg_grad_accum,
+                    hn_budget=grad_hn_budget,
+                )
+                pos_grad_accum = None
+                neg_grad_accum = None
+                if not proj_stats["nonfinite"]:
+                    grad_proj_total_steps += 1
+                    grad_proj_cos_before_vals.append(float(proj_stats["cos_before"]))
+                    grad_proj_cos_after_vals.append(float(proj_stats["cos_after"]))
+                    if proj_stats["projected"]:
+                        grad_proj_projected_steps += 1
+                    if proj_stats["budget_clipped"]:
+                        grad_proj_clipped_steps += 1
+                    step_parts["grad_cos_pos_neg"] = float(proj_stats["cos_before"])
+                    step_parts["grad_projected"] = 1.0 if proj_stats["projected"] else 0.0
+                    step_parts["grad_budget_clipped"] = 1.0 if proj_stats["budget_clipped"] else 0.0
 
             stepped, grad_norm, consecutive_overflows = step_optimizer_with_amp(
                 optimizer,
@@ -5809,11 +6592,17 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 }
                 history.append(row)
                 gnorm_str = f"{grad_norm:.3f}" if math.isfinite(grad_norm) else "inf(skipped)"
+                proj_str = (
+                    f" cos={row['grad_cos_pos_neg']:.3f} proj={int(row.get('grad_projected', 0))}"
+                    f" clip={int(row.get('grad_budget_clipped', 0))}"
+                    if "grad_cos_pos_neg" in row
+                    else ""
+                )
                 print(
                     f"[train] step {step + 1}/{steps} lr={lr_now:.2e} "
                     f"total={row['loss_total']:.4f} bce={row['loss_sup_bce']:.4f} "
                     f"dice={row['loss_sup_dice']:.4f} hn={row['loss_hardneg']:.4f} "
-                    f"rev={row['loss_rev']:.4f} pol={row['loss_pol']:.4f} gnorm={gnorm_str}",
+                    f"rev={row['loss_rev']:.4f} pol={row['loss_pol']:.4f} gnorm={gnorm_str}{proj_str}",
                     flush=True,
                 )
 
@@ -5849,7 +6638,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         "family": loaded_init.get("family", "unet"),
                         "patch": patch_size if args.synthetic_smoke else int(loaded_init["patch"]),
                         "depth": int(loaded_init["depth"]),
-                        "stride": int(loaded_init.get("stride", 21)),
+                        "stride": v8in_eval_stride if loaded_init.get("family") == "v8in" else int(loaded_init.get("stride", 21)),
+                        "v8in_scroll_norm": v8in_scroll_norm,
+                        "v8in_scroll_norm_sd_floor": v8in_scroll_norm_sd_floor,
+                        "canonical_z_center": canonical_z_center,
                     }
                     pe = evaluate_reader_on_suite(
                         f"step_{step + 1}",
@@ -5923,6 +6715,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "freeze_bn_stats": bool(freeze_bn_stats),
         "bn_layers_frozen_count": int(bn_layers_frozen_count),
         "input_norm_mode": input_norm_mode,
+        "pos_boundary_ignore_px": int(pos_boundary_ignore_px),
+        "grad_project_hn": bool(grad_project_hn),
+        "grad_hn_budget": float(grad_hn_budget),
+        "v8in_scroll_norm": bool(v8in_scroll_norm),
+        "v8in_scroll_norm_sd_floor": float(v8in_scroll_norm_sd_floor),
+        "canonical_z_center": bool(canonical_z_center),
+        "v8in_eval_stride": int(v8in_eval_stride),
         "pherc0009b_weight": getattr(args, "pherc0009b_weight", None),
         "scroll_sample_weights": scroll_sample_weights,
         "labeled_scroll_sampling_probs": {k: round(v, 6) for k, v in sorted(labeled_scroll_sampling_probs.items())},
@@ -6004,14 +6803,18 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "container": "ema_model" if ema_state is not None else "model",
                 "patch": int(v8_reloaded.tile_size),
                 "depth": int(v8_reloaded.in_depth),
-                "stride": 21,
+                "stride": v8in_eval_stride,
                 "sha256": export_report["sha256"],
+                "v8in_scroll_norm": v8in_scroll_norm,
+                "v8in_scroll_norm_sd_floor": v8in_scroll_norm_sd_floor,
+                "canonical_z_center": canonical_z_center,
             }
         else:
             trained_reader = vr.load_flat_model(
                 export_path, expected_sha256=export_report["sha256"], device=device_str
             )
             trained_reader["family"] = "unet"
+            trained_reader["canonical_z_center"] = canonical_z_center
         if args.synthetic_smoke and trained_reader.get("family") != "v8in":
             trained_reader["patch"] = patch_size
         eval_comparison["trained"] = evaluate_reader_on_suite(
@@ -6110,6 +6913,23 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "native_psf_blur_applied_samples": native_psf_blur_applied_samples,
             "labeled_samples_by_scroll": dict(sorted(labeled_scroll_draw_counts.items())),
             "hard_neg_samples_by_scroll": dict(sorted(hardneg_scroll_draw_counts.items())),
+            "canonical_z_offsets": canonical_z_offsets_audit,
+            "v8in_scroll_norm_stats": v8in_scroll_norm_stats_audit,
+            "grad_projection_summary": (
+                {
+                    "enabled": True,
+                    "hn_budget": float(grad_hn_budget),
+                    "steps_measured": int(grad_proj_total_steps),
+                    "projected_steps": int(grad_proj_projected_steps),
+                    "budget_clipped_steps": int(grad_proj_clipped_steps),
+                    "projected_step_frac": round(grad_proj_projected_steps / max(1, grad_proj_total_steps), 4),
+                    "budget_clipped_step_frac": round(grad_proj_clipped_steps / max(1, grad_proj_total_steps), 4),
+                    "mean_cos_before": round(float(np.mean(grad_proj_cos_before_vals)), 5) if grad_proj_cos_before_vals else None,
+                    "mean_cos_after": round(float(np.mean(grad_proj_cos_after_vals)), 5) if grad_proj_cos_after_vals else None,
+                }
+                if grad_project_hn
+                else {"enabled": False}
+            ),
         },
         "training_history": history,
         "periodic_evals": periodic_evals,
@@ -6953,6 +7773,11 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             )
         if args.synthetic_smoke and loaded.get("family", "unet") in {"unet", *m3.FULL3D_MODEL_TYPES}:
             loaded["patch"] = patch_size
+        if getattr(args, "v8in_eval_stride", None) is not None and loaded.get("family") == "v8in":
+            v8_s = int(args.v8in_eval_stride)
+            if v8_s < 1:
+                raise TrainingGuardError(f"--v8in-eval-stride must be >= 1 (got {args.v8in_eval_stride!r})")
+            loaded["stride"] = v8_s
 
         t_m = time.perf_counter()
         hn_maps_curr: dict[str, dict[str, Any]] | None = {} if mname in product_members else None
@@ -6991,6 +7816,9 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             "checkpoint_sha256": loaded["sha256"],
             "container": loaded["container"],
             "step": loaded.get("step"),
+            "stride": loaded.get("stride"),
+            "v8in_scroll_norm": bool(loaded.get("v8in_scroll_norm", False)),
+            "canonical_z_center": bool(loaded.get("canonical_z_center", False)),
             "aliases_ignored": loaded["aliases_ignored"],
             "wall_seconds": round(time.perf_counter() - t_m, 2),
             "labeled_val": suite["labeled_val"],
