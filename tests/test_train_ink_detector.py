@@ -2113,4 +2113,143 @@ def test_pooled_isotropic_2p4_donor_guards_pooling_and_shift(trainer, tmp_path: 
     assert np.array_equal(trainer._shift_mask_2d(m, 0, 0), m)
 
 
+def test_dinovol_full3d_synthetic_smoke_lora_4class_firewall_and_pareto_eval(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify --arch dinovol_full3d E2E smoke training (frozen ViT + LoRA + 4-class fiber head), firewall, & Pareto eval."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    # 1. Contaminated v3 DinoVol backbones MUST be refused by train_ink_detector's firewall
+    for bad_dino in (
+        "scrollprize/dinovol_ps8_9.6um_101626",
+        "scrollprize/dinovol_8um_ps192_102126",
+        "scrollprize/g256_compassrope_qknorm_step_781000",
+        "scrollprize/dinov2_ps8",
+    ):
+        with pytest.raises(trainer.TrainingGuardError, match="REFUSED DinoVol backbone"):
+            trainer.validate_checkpoint_firewall(bad_dino)
+
+    bad_args = trainer.parse_args(
+        [
+            "--arch", "dinovol_full3d",
+            "--init-checkpoint", "scratch",
+            "--dinovol-backbone", "scrollprize/dinovol_ps8_9.6um_101626",
+            "--out-dir", str(tmp_path / "bad_dino_run"),
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "1",
+        ]
+    )
+    with pytest.raises(trainer.TrainingGuardError, match="REFUSED DinoVol backbone"):
+        trainer.run_training(bad_args)
+
+    # 2. Full 2-step offline smoke training with frozen DinoVol + LoRA + 4-class fiber_ink_4class head
+    out_dir = tmp_path / "dinovol_smoke"
+    args = trainer.parse_args(
+        [
+            "--arch", "dinovol_full3d",
+            "--init-checkpoint", "scratch",
+            "--dinovol-backbone", "mock",
+            "--dinovol-freeze",
+            "--dinovol-lora-rank", "4",
+            "--dinovol-lora-alpha", "8.0",
+            "--dinovol-lora-blocks", "1",
+            "--dinovol-fusion-dim", "16",
+            "--full3d-widths", "8,16",
+            "--full3d-blocks", "1,1",
+            "--aux-fiber-weight", "0.15",
+            "--aux-fiber-mode", "fiber_ink_4class",
+            "--out-dir", str(out_dir),
+            "--run-id", "dinovol_smoke_lora4",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--smoke-test",
+            "--steps", "2",
+            "--batch-size", "2",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--lr", "5e-2",
+            "--warmup-steps", "0",
+            "--ema-decay", "0.9",
+            "--seed", "42",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    assert receipt["hyperparameters"]["arch"] == "dinovol_full3d"
+    assert receipt["hyperparameters"]["aux_fiber_mode"] == "fiber_ink_4class"
+    assert receipt["hyperparameters"]["aux_fiber_channels"] == 4
+    assert receipt["hyperparameters"]["dinovol"]["lora_rank"] == 4
+    assert receipt["hyperparameters"]["dinovol"]["freeze_backbone"] is True
+    assert receipt["model_audit"]["parameters"]["frozen_param_count"] > 0
+    assert receipt["model_audit"]["parameters"]["trainable_param_count"] > 0
+    assert receipt["model_audit"]["weight_update_proof"]["all_trainable_updated"] is True
+    assert receipt["training_history"][-1]["loss_aux_fiber"] > 0.0
+    assert "dinovol_ps8_9.6um_101626" in receipt["dataset_manifest"]["holdout_guards"]["checkpoint_firewall_patterns"]
+
+    ckpt_path = Path(receipt["model_audit"]["exported_checkpoint"]["path"])
+    ckpt_sha = receipt["model_audit"]["exported_checkpoint"]["sha256"]
+    assert ckpt_path.is_file()
+
+    # Verify exported checkpoint reloads cleanly and runs in --pareto-eval-only mode
+    pareto_args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", str(tmp_path / "dinovol_pareto"),
+            "--run-id", "dinovol_pareto_smoke",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--patch-size", "64",
+            "--eval-batch-size", "2",
+            "--eval-checkpoint", f"dinovol_smoke={ckpt_path}::{ckpt_sha}",
+        ]
+    )
+    pareto_rep = trainer.run_pareto_eval(pareto_args)
+    assert "dinovol_smoke" in pareto_rep["models"]
+    assert pareto_rep["models"]["dinovol_smoke"]["family"] == "dinovol_full3d"
+    assert "dinovol_ps8_9.6um_101626" in pareto_rep["holdout_guards"]["checkpoint_firewall_patterns"]
+
+    # 3. Verify Blackwell 95 GB production launch command parses cleanly via parse_args
+    prod_args = trainer.parse_args(
+        [
+            "--arch", "dinovol_full3d",
+            "--init-checkpoint", "scratch",
+            "--dinovol-backbone", "dinovol_v2_ps8_paris4",
+            "--dinovol-freeze",
+            "--dinovol-lora-rank", "8",
+            "--dinovol-lora-alpha", "16.0",
+            "--dinovol-lora-blocks", "6",
+            "--dinovol-fusion-dim", "256",
+            "--full3d-widths", "32,64,128,256,384",
+            "--full3d-blocks", "2,2,3,4,3",
+            "--grad-checkpointing",
+            "--aux-fiber-weight", "0.15",
+            "--aux-fiber-mode", "fiber_ink_4class",
+            "--train-manifest", "/content/multiscroll_native_shiftfixed_v2.json",
+            "--pooled-donor-manifest", "/content/multiscroll_clean_donors_v2.json",
+            "--scroll-sample-weights", "PHerc0139=1.0,PHerc1667=0.85,PHercParis4=0.70,PHerc0009B=0.35",
+            "--out-dir", "/content/detector_runs",
+            "--run-id", "dinovol_full3d_v1_multiscroll",
+            "--device", "cuda",
+            "--amp", "bf16",
+            "--batch-size", "8",
+            "--hard-neg-batch-size", "4",
+            "--grad-accum", "2",
+            "--patch-size", "128",
+            "--steps", "5000",
+            "--eval-every", "1000",
+            "--lr", "2e-4",
+            "--allow-download",
+        ]
+    )
+    assert prod_args.arch == "dinovol_full3d"
+    assert prod_args.dinovol_backbone == "dinovol_v2_ps8_paris4"
+    assert prod_args.dinovol_freeze is True
+    assert prod_args.dinovol_lora_rank == 8
+    assert prod_args.aux_fiber_mode == "fiber_ink_4class"
+    assert torch.isfinite(torch.tensor(prod_args.lr))
+
+
+
 

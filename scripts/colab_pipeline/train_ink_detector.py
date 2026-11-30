@@ -196,7 +196,7 @@ def validate_checkpoint_firewall(
     extra_texts: Sequence[str] = (),
     expected_sha256: str | None = None,
 ) -> None:
-    """Hard Holdout Checkpoint Firewall — refuses PHerc0841 / PHerc1447-trained checkpoints everywhere."""
+    """Hard Holdout Checkpoint Firewall — refuses PHerc0841 / PHerc1447-trained checkpoints & contaminated DinoVol everywhere."""
     try:
         sb.validate_checkpoint_firewall(
             checkpoint_spec,
@@ -204,6 +204,14 @@ def validate_checkpoint_firewall(
             expected_sha256=expected_sha256,
         )
     except sb.StressError as exc:
+        raise TrainingGuardError(str(exc)) from exc
+    try:
+        m3.validate_dinovol_backbone_firewall(
+            checkpoint_spec,
+            expected_sha256=expected_sha256,
+            extra_texts=extra_texts,
+        )
+    except ValueError as exc:
         raise TrainingGuardError(str(exc)) from exc
 
 
@@ -3537,13 +3545,22 @@ def compute_composite_loss(
         total = total + cfg.polarity_margin_weight * loss_pol
         parts["loss_pol"] = float(loss_pol.detach().item())
 
-    # 5. Optional auxiliary orthogonal papyrus-fiber factorization loss (Full-3D backbone)
+    # 5. Optional auxiliary papyrus-fiber factorization loss (2-ch ortho2 BCE or 4-class fiber_ink_4class CE)
     if aux_fiber_logits is not None and aux_fiber_target is not None and float(cfg.aux_fiber_weight) > 0.0:
         fib_logits = aux_fiber_logits.float()
         fib_tgt = aux_fiber_target.float()
-        fib_mask = (valid_mask.float() if valid_mask is not None else mask).unsqueeze(1).expand_as(fib_logits)
-        fib_bce = F.binary_cross_entropy_with_logits(fib_logits, fib_tgt, reduction="none")
-        loss_aux_fiber = (fib_bce * fib_mask).sum() / fib_mask.sum().clamp_min(1.0)
+        if int(fib_logits.shape[1]) == 4:
+            cls_target = m3.build_fiber_ink_4class_targets(fib_tgt, y_raw.unsqueeze(1), mask.unsqueeze(1))
+            if (cls_target != -100).any():
+                loss_aux_fiber = F.cross_entropy(
+                    fib_logits, cls_target, ignore_index=-100, label_smoothing=0.05
+                )
+            else:
+                loss_aux_fiber = fib_logits.sum() * 0.0
+        else:
+            fib_mask = (valid_mask.float() if valid_mask is not None else mask).unsqueeze(1).expand_as(fib_logits)
+            fib_bce = F.binary_cross_entropy_with_logits(fib_logits, fib_tgt, reduction="none")
+            loss_aux_fiber = (fib_bce * fib_mask).sum() / fib_mask.sum().clamp_min(1.0)
         total = total + float(cfg.aux_fiber_weight) * loss_aux_fiber
         parts["loss_aux_fiber"] = float(loss_aux_fiber.detach().item())
 
@@ -3695,12 +3712,18 @@ def load_init_checkpoint(
         ]
         validate_checkpoint_firewall(str(ckpt_path), extra_texts=cfg_meta_texts)
 
-    if isinstance(raw_cfg, dict) and raw_cfg.get("model_type") == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+    if isinstance(raw_cfg, dict) and raw_cfg.get("model_type") in m3.FULL3D_MODEL_TYPES:
         digest = _sha256_file(ckpt_path)
         if expected_sha is not None and digest != expected_sha.lower():
             raise TrainingGuardError(f"SHA-256 mismatch for {ckpt_path}: got {digest}, expected {expected_sha}")
         validate_checkpoint_firewall(str(ckpt_path), expected_sha256=digest)
-        loaded = m3.load_full3d_model(ckpt_path, expected_sha256=digest, device=device)
+        loaded = m3.load_full3d_model(
+            ckpt_path,
+            expected_sha256=digest,
+            device=device,
+            backbone_cache_dir=download_dir,
+            allow_backbone_download=allow_download,
+        )
         loaded["checkpoint_path"] = str(ckpt_path)
         loaded["raw_config"] = raw_cfg
         loaded["step"] = payload.get("step")
@@ -3914,7 +3937,7 @@ def _make_detector_from_reader(
     use_cuda = str(device).startswith("cuda")
     use_bf16 = bool(
         use_cuda
-        and reader.get("family") == m3.MODEL_TYPE_FULL3D_GN_RESUNET
+        and reader.get("family") in m3.FULL3D_MODEL_TYPES
         and detect_native_bf16_support(use_cuda)
     )
     infer_dtype = torch.bfloat16 if use_bf16 else torch.float16
@@ -4145,22 +4168,71 @@ def _parse_int_tuple(raw: str, flag_name: str) -> tuple[int, ...]:
     return tuple(out)
 
 
+def _parse_nonneg_int_tuple(raw: str, flag_name: str) -> tuple[int, ...]:
+    parts = [p.strip() for p in str(raw or "").split(",") if p.strip()]
+    if not parts:
+        return ()
+    out: list[int] = []
+    for part in parts:
+        try:
+            val = int(part)
+        except ValueError as exc:
+            raise TrainingGuardError(f"{flag_name} contains non-integer value {part!r}") from exc
+        if val < 0:
+            raise TrainingGuardError(f"{flag_name} values must be >= 0, got {val}")
+        out.append(val)
+    return tuple(out)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument(
         "--arch",
-        choices=("local3d_2d_unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET),
+        choices=("local3d_2d_unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET, m3.MODEL_TYPE_DINOVOL_FULL3D),
         default="local3d_2d_unet",
-        help="detector architecture: stock 2.5D Local3DStem2DUNet or scratch/resumed Full-3D GroupNorm ResUNet",
+        help="detector architecture: 2.5D Local3DStem2DUNet, Full-3D GroupNorm ResUNet, or DinoVol-Full3D fusion",
     )
     p.add_argument(
         "--init-checkpoint",
         default="argus_v3_ik_clean",
-        help="argus_v3_ik_clean | reader_v3 | reader_v4 | scratch (for full3d_gn_resunet) | /path/to.pth",
+        help="argus_v3_ik_clean | reader_v3 | reader_v4 | scratch (for full3d_gn_resunet / dinovol_full3d) | /path/to.pth",
     )
-    p.add_argument("--full3d-widths", default="32,64,128,256,384", help="comma-separated channel widths for --arch full3d_gn_resunet")
-    p.add_argument("--full3d-blocks", default="2,2,3,4,3", help="comma-separated ResBlock3D counts per stage for --arch full3d_gn_resunet")
-    p.add_argument("--grad-checkpointing", action="store_true", help="enable activation checkpointing on Full-3D stages (saves GPU VRAM)")
+    p.add_argument("--full3d-widths", default="32,64,128,256,384", help="comma-separated channel widths for Full-3D architectures")
+    p.add_argument("--full3d-blocks", default="2,2,3,4,3", help="comma-separated ResBlock3D counts per stage for Full-3D architectures")
+    p.add_argument(
+        "--dinovol-backbone",
+        default=m3.DINOVOL_V2_PS8_PARIS4_SPEC,
+        help=(
+            f"holdout-clean DinoVol v2 backbone preset ({m3.DINOVOL_V2_PS8_PARIS4_SPEC} | "
+            f"{m3.DINOVOL_V2_PS8_SUPCON3CLASS_SPEC} | mock) or local .pt path for --arch dinovol_full3d"
+        ),
+    )
+    p.add_argument(
+        "--dinovol-freeze",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="freeze base DinoVol 3D ViT weights during training (default: True; LoRA adapters stay trainable if --dinovol-lora-rank > 0)",
+    )
+    p.add_argument(
+        "--dinovol-lora-rank",
+        type=int,
+        default=0,
+        help="LoRA rank on top DinoVol ViT blocks' QKV/proj projections (0=pure frozen ViT, 8 or 16 recommended for Blackwell)",
+    )
+    p.add_argument("--dinovol-lora-alpha", type=float, default=16.0, help="LoRA scaling alpha (default: 16.0)")
+    p.add_argument("--dinovol-lora-blocks", type=int, default=6, help="number of top DinoVol ViT blocks adapted with LoRA (default: 6)")
+    p.add_argument("--dinovol-fusion-dim", type=int, default=256, help="3D DinoVol adapter projection channels (default: 256)")
+    p.add_argument(
+        "--dinovol-fusion-stages",
+        default="",
+        help="comma-separated CNN encoder stage indices (0-based) to inject DinoVol features (default: top 3 stages)",
+    )
+    p.add_argument(
+        "--dinovol-tap-blocks",
+        default="",
+        help="comma-separated DinoVol ViT block indices (0-based) to tap for multi-scale fusion (default: 11,17,23)",
+    )
+    p.add_argument("--grad-checkpointing", action="store_true", help="enable activation checkpointing on Full-3D/DinoVol stages (saves GPU VRAM)")
     p.add_argument("--out-dir", type=Path, required=True, help="output directory (MUST be on D: locally or /content on Colab)")
     p.add_argument("--run-id", default=None)
     p.add_argument("--data-root", type=Path, default=None, help="local D:\\vesuvius_data root (optional on Colab)")
@@ -4315,7 +4387,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--aux-fiber-weight",
         type=float,
         default=0.0,
-        help="weight on optional 2-ch auxiliary orthogonal papyrus-fiber factorization head (default: 0.0; requires --arch full3d_gn_resunet)",
+        help="weight on optional auxiliary papyrus-fiber factorization head (default: 0.0; requires full3d_gn_resunet or dinovol_full3d)",
+    )
+    p.add_argument(
+        "--aux-fiber-mode",
+        choices=("ortho2", "fiber_ink_4class"),
+        default="ortho2",
+        help="auxiliary fiber head formulation: 2-ch orthogonal fiber BCE (ortho2) or 4-class bg/v-fiber/h-fiber/ink CE (fiber_ink_4class)",
     )
     p.add_argument("--l2sp-weight", type=float, default=1e-4)
 
@@ -4535,12 +4613,16 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     arch = str(getattr(args, "arch", "local3d_2d_unet")).strip().lower()
     grad_checkpointing = bool(getattr(args, "grad_checkpointing", False))
     aux_fiber_weight = float(getattr(args, "aux_fiber_weight", 0.0))
+    aux_fiber_mode = str(getattr(args, "aux_fiber_mode", "ortho2")).strip().lower()
     if aux_fiber_weight < 0.0:
         raise TrainingGuardError(f"--aux-fiber-weight must be >= 0.0, got {aux_fiber_weight!r}")
-    if aux_fiber_weight > 0.0 and arch != m3.MODEL_TYPE_FULL3D_GN_RESUNET:
-        raise TrainingGuardError("--aux-fiber-weight > 0 requires --arch full3d_gn_resunet")
+    if aux_fiber_weight > 0.0 and arch not in m3.FULL3D_MODEL_TYPES:
+        raise TrainingGuardError("--aux-fiber-weight > 0 requires --arch full3d_gn_resunet or dinovol_full3d")
+    aux_fiber_channels = 0 if aux_fiber_weight <= 0.0 else (4 if aux_fiber_mode == "fiber_ink_4class" else 2)
 
     is_scratch_init = False
+    dinovol_backbone_path: Path | None = None
+    dinovol_backbone_audit: dict[str, Any] | None = None
     effective_init_spec = str(args.init_checkpoint)
     if arch == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
         if effective_init_spec in {"scratch", "argus_v3_ik_clean"}:
@@ -4553,7 +4635,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     "input_depth": 17,
                     "widths": widths,
                     "blocks_per_stage": blocks,
-                    "aux_fiber_channels": 2 if aux_fiber_weight > 0.0 else 0,
+                    "aux_fiber_channels": aux_fiber_channels,
                     "grad_checkpointing": grad_checkpointing,
                 }
             )
@@ -4595,9 +4677,141 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 raise TrainingGuardError(
                     "Resumed full3d_gn_resunet checkpoint has aux_fiber_channels=0; cannot enable --aux-fiber-weight > 0"
                 )
+    elif arch == m3.MODEL_TYPE_DINOVOL_FULL3D:
+        if effective_init_spec in {"scratch", "argus_v3_ik_clean"}:
+            is_scratch_init = True
+            effective_init_spec = "scratch"
+            widths = _parse_int_tuple(str(getattr(args, "full3d_widths", "32,64,128,256,384")), "--full3d-widths")
+            blocks = _parse_int_tuple(str(getattr(args, "full3d_blocks", "2,2,3,4,3")), "--full3d-blocks")
+            raw_dino_spec = str(getattr(args, "dinovol_backbone", m3.DINOVOL_V2_PS8_PARIS4_SPEC)).strip()
+            if args.synthetic_smoke and raw_dino_spec == m3.DINOVOL_V2_PS8_PARIS4_SPEC and not bool(args.allow_download):
+                raw_dino_spec = "mock"
+            validate_checkpoint_firewall(raw_dino_spec)
+            dino_freeze = bool(getattr(args, "dinovol_freeze", True))
+            dino_lora_rank = int(getattr(args, "dinovol_lora_rank", 0))
+            dino_lora_alpha = float(getattr(args, "dinovol_lora_alpha", 16.0))
+            dino_lora_blocks = int(getattr(args, "dinovol_lora_blocks", 6))
+            dino_fusion_dim = int(getattr(args, "dinovol_fusion_dim", 256))
+            raw_fstages = _parse_nonneg_int_tuple(
+                str(getattr(args, "dinovol_fusion_stages", "") or ""), "--dinovol-fusion-stages"
+            )
+            raw_taps = _parse_nonneg_int_tuple(
+                str(getattr(args, "dinovol_tap_blocks", "") or ""), "--dinovol-tap-blocks"
+            )
+            try:
+                bb_path, bb_sha, bb_preset = m3.resolve_dinovol_backbone_path(
+                    raw_dino_spec,
+                    cache_dir=cache_dir / "checkpoints",
+                    allow_download=bool(args.allow_download),
+                )
+            except ValueError as exc:
+                raise TrainingGuardError(str(exc)) from exc
+
+            if bb_path is None:
+                tiny_bb = m3.DinoVolBackboneConfig.tiny_mock(
+                    freeze_backbone=dino_freeze,
+                    lora_rank=dino_lora_rank,
+                    lora_num_blocks=min(2, dino_lora_blocks),
+                )
+                bb_dict = tiny_bb.to_dict()
+                bb_dict["lora_alpha"] = dino_lora_alpha
+                bb_dict["grad_checkpointing"] = grad_checkpointing
+                if raw_taps:
+                    bb_dict["tap_blocks"] = list(raw_taps)
+                dino_cfg = m3.DinoVolBackboneConfig.from_dict(bb_dict)
+                eff_fusion_dim = min(dino_fusion_dim, max(16, widths[-1]))
+            else:
+                base_arch = dict((bb_preset or m3.APPROVED_DINOVOL_BACKBONES[m3.DINOVOL_V2_PS8_PARIS4_SPEC])["arch"])
+                base_arch.update(
+                    {
+                        "freeze_backbone": dino_freeze,
+                        "lora_rank": dino_lora_rank,
+                        "lora_alpha": dino_lora_alpha,
+                        "lora_num_blocks": dino_lora_blocks,
+                        "grad_checkpointing": grad_checkpointing,
+                        "backbone_spec": raw_dino_spec,
+                        "backbone_repo": bb_preset["repo_id"] if bb_preset else None,
+                        "backbone_filename": bb_preset["filename"] if bb_preset else bb_path.name,
+                        "backbone_sha256": bb_sha,
+                    }
+                )
+                if raw_taps:
+                    base_arch["tap_blocks"] = list(raw_taps)
+                dino_cfg = m3.DinoVolBackboneConfig.from_dict(base_arch)
+                eff_fusion_dim = dino_fusion_dim
+
+            unet_cfg = m3.Full3DResUNetConfig.from_dict(
+                {
+                    "input_depth": 17,
+                    "widths": widths,
+                    "blocks_per_stage": blocks,
+                    "aux_fiber_channels": aux_fiber_channels,
+                    "grad_checkpointing": grad_checkpointing,
+                }
+            )
+            df_dict: dict[str, Any] = {
+                "unet": unet_cfg.to_dict(),
+                "dinovol": dino_cfg.to_dict(),
+                "fusion_dim": eff_fusion_dim,
+            }
+            if raw_fstages:
+                df_dict["fusion_stages"] = list(raw_fstages)
+            df_cfg = m3.DinoVolFull3DConfig.from_dict(df_dict)
+            model = m3.build_dinovol_full3d_resunet(df_cfg)
+            if bb_path is not None:
+                try:
+                    dinovol_backbone_audit = m3.load_dinovol_pretrained_weights(
+                        model.dinovol, bb_path, expected_sha256=bb_sha
+                    )
+                except ValueError as exc:
+                    raise TrainingGuardError(str(exc)) from exc
+                dinovol_backbone_path = bb_path
+            model = model.to(device)
+            loaded_init = {
+                "model": model,
+                "family": m3.MODEL_TYPE_DINOVOL_FULL3D,
+                "container": "dinovol_pretrained" if bb_path is not None else "dinovol_mock",
+                "patch": int(patch_size),
+                "depth": int(df_cfg.unet.input_depth),
+                "sha256": bb_sha,
+                "aliases_ignored": 0,
+                "arch": df_cfg.to_dict(),
+                "checkpoint_path": str(bb_path) if bb_path is not None else None,
+                "raw_config": {"model_type": m3.MODEL_TYPE_DINOVOL_FULL3D, "arch": df_cfg.to_dict()},
+                "step": 0,
+            }
+        else:
+            if effective_init_spec in vr.CHECKPOINT_SPECS or effective_init_spec in EXTRA_CHECKPOINT_SPECS:
+                raise TrainingGuardError(
+                    f"--arch {m3.MODEL_TYPE_DINOVOL_FULL3D} cannot initialize from 2.5D/v8in stock checkpoint "
+                    f"{effective_init_spec!r}; pass --init-checkpoint scratch or a dinovol_full3d .pth path."
+                )
+            loaded_init = load_init_checkpoint(
+                effective_init_spec,
+                data_root=args.data_root,
+                download_dir=cache_dir / "checkpoints",
+                allow_download=bool(args.allow_download),
+                device=device_str,
+            )
+            if loaded_init.get("family") != m3.MODEL_TYPE_DINOVOL_FULL3D:
+                raise TrainingGuardError(
+                    f"--arch {m3.MODEL_TYPE_DINOVOL_FULL3D} received checkpoint of incompatible family "
+                    f"{loaded_init.get('family')!r}: {effective_init_spec}"
+                )
+            model = loaded_init["model"]
+            model.grad_checkpointing = grad_checkpointing
+            model.dinovol.grad_checkpointing = grad_checkpointing
+            bb_info = loaded_init.get("dinovol_backbone_info")
+            if isinstance(bb_info, dict) and bb_info.get("path"):
+                dinovol_backbone_path = Path(bb_info["path"])
+                dinovol_backbone_audit = bb_info
+            if aux_fiber_weight > 0.0 and getattr(model.depth_collapse, "fiber_head_3d", None) is None:
+                raise TrainingGuardError(
+                    "Resumed dinovol_full3d checkpoint has aux_fiber_channels=0; cannot enable --aux-fiber-weight > 0"
+                )
     else:
         if effective_init_spec == "scratch":
-            raise TrainingGuardError("--init-checkpoint scratch is only supported with --arch full3d_gn_resunet")
+            raise TrainingGuardError("--init-checkpoint scratch is only supported with --arch full3d_gn_resunet or dinovol_full3d")
         loaded_init = load_init_checkpoint(
             effective_init_spec,
             data_root=args.data_root,
@@ -4605,18 +4819,25 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             allow_download=bool(args.allow_download),
             device=device_str,
         )
-        if loaded_init.get("family") == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+        if loaded_init.get("family") in m3.FULL3D_MODEL_TYPES:
             raise TrainingGuardError(
-                f"Checkpoint {effective_init_spec!r} is full3d_gn_resunet; pass --arch full3d_gn_resunet to resume it."
+                f"Checkpoint {effective_init_spec!r} is {loaded_init.get('family')}; pass --arch {loaded_init.get('family')} to resume it."
             )
         model = loaded_init["model"]
 
     freeze_prefixes = tuple(p.strip() for p in args.freeze_prefix if p.strip())
-    for name, p in model.named_parameters():
-        p.requires_grad = not any(name.startswith(pref) for pref in freeze_prefixes)
+    if arch == m3.MODEL_TYPE_DINOVOL_FULL3D:
+        model.apply_freeze_policy()
+        if freeze_prefixes:
+            for name, p in model.named_parameters():
+                if any(name.startswith(pref) for pref in freeze_prefixes):
+                    p.requires_grad = False
+    else:
+        for name, p in model.named_parameters():
+            p.requires_grad = not any(name.startswith(pref) for pref in freeze_prefixes)
     param_audit = collect_parameter_audit(model)
     if param_audit["trainable_param_count"] == 0:
-        raise TrainingGuardError("zero trainable parameters after applying --freeze-prefix")
+        raise TrainingGuardError("zero trainable parameters after applying freeze policy")
 
     effective_l2sp_weight = 0.0 if is_scratch_init else float(args.l2sp_weight)
     initial_cpu_state = {name: p.detach().float().cpu().clone() for name, p in model.named_parameters() if p.requires_grad}
@@ -4634,7 +4855,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         ema_dict: dict[str, Any] | None,
         verify_reload: bool,
     ) -> dict[str, Any]:
-        if loaded_init.get("family") == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+        if loaded_init.get("family") in m3.FULL3D_MODEL_TYPES:
             return m3.export_full3d_checkpoint(
                 model,
                 target_path,
@@ -4643,6 +4864,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 training_meta=training_meta,
                 ema_state=ema_dict,
                 verify_reload=verify_reload,
+                dinovol_backbone_path=dinovol_backbone_path,
             )
         return export_villa_compatible_checkpoint(
             model,
@@ -4949,8 +5171,20 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     amp_dtype = torch.bfloat16 if resolved_amp == "bf16" else (torch.float16 if resolved_amp == "fp16" else None)
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if use_cuda else None
 
+    use_slim_dinovol_ema = bool(
+        arch == m3.MODEL_TYPE_DINOVOL_FULL3D
+        and getattr(model, "dinovol_config", None) is not None
+        and model.dinovol_config.freeze_backbone
+        and dinovol_backbone_path is not None
+    )
     ema_state: dict[str, Any] | None = (
-        {k: v.detach().float().clone() for k, v in model.state_dict().items()} if ema_decay > 0.0 else None
+        {
+            k: v.detach().float().clone()
+            for k, v in model.state_dict().items()
+            if (not use_slim_dinovol_ema) or (not m3.is_dinovol_frozen_base_key(k))
+        }
+        if ema_decay > 0.0
+        else None
     )
 
     z_jitter_max, z_jitter_prob = resolve_z_jitter_config(
@@ -5235,8 +5469,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
             if stepped and ema_state is not None:
                 with torch.no_grad():
-                    for k, v in model.state_dict().items():
-                        ema_state[k].mul_(ema_decay).add_(v.detach().float(), alpha=1.0 - ema_decay)
+                    cur_sd = model.state_dict()
+                    for k, ema_val in ema_state.items():
+                        ema_val.mul_(ema_decay).add_(cur_sd[k].detach().float(), alpha=1.0 - ema_decay)
 
             if (step + 1) % log_every == 0 or (step + 1) == steps:
                 row = {
@@ -5358,6 +5593,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "pherc0009b_weight": getattr(args, "pherc0009b_weight", None),
         "scroll_sample_weights": scroll_sample_weights,
         "labeled_scroll_sampling_probs": {k: round(v, 6) for k, v in sorted(labeled_scroll_sampling_probs.items())},
+        "aux_fiber_mode": aux_fiber_mode,
+        "aux_fiber_channels": aux_fiber_channels,
+        "dinovol": (
+            loaded_init["arch"].get("dinovol")
+            if arch == m3.MODEL_TYPE_DINOVOL_FULL3D and isinstance(loaded_init.get("arch"), dict)
+            else None
+        ),
         "loss": asdict(loss_cfg),
         "augmentation": {**asdict(aug_cfg), "z_jitter_max": aug_cfg.z_jitter},
     }
@@ -5411,9 +5653,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     p0846_cb = cand_cb
 
         eval_batch = 8 if use_cuda else 4
-        if loaded_init.get("family") == m3.MODEL_TYPE_FULL3D_GN_RESUNET:
+        if loaded_init.get("family") in m3.FULL3D_MODEL_TYPES:
             trained_reader = m3.load_full3d_model(
-                export_path, expected_sha256=export_report["sha256"], device=device_str
+                export_path,
+                expected_sha256=export_report["sha256"],
+                device=device_str,
+                backbone_path=dinovol_backbone_path,
+                backbone_cache_dir=cache_dir / "checkpoints",
             )
         else:
             trained_reader = vr.load_flat_model(
@@ -5481,6 +5727,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "init_checkpoint_container": loaded_init["container"],
             "init_checkpoint_aliases_ignored": loaded_init["aliases_ignored"],
             "init_checkpoint_arch": loaded_init["arch"],
+            "dinovol_backbone_audit": dinovol_backbone_audit,
             "exported_checkpoint": export_report,
             "periodic_checkpoints": periodic_checkpoints,
             "parameters": param_audit,
@@ -5499,7 +5746,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "min_hardneg_distance_mm": min_hardneg_distance_mm,
                 "hardneg_3d_exclusion_enabled": bool(hard_neg_3d_distance_audit.get("enabled", False)),
                 "hardneg_3d_exclusion_passed": bool(hard_neg_3d_distance_audit.get("passed", True)),
-                "checkpoint_firewall_patterns": sorted(sb.FORBIDDEN_CHECKPOINT_PATTERNS),
+                "checkpoint_firewall_patterns": sorted(
+                    {*sb.FORBIDDEN_CHECKPOINT_PATTERNS, *m3.FORBIDDEN_DINOVOL_PATTERNS}
+                ),
                 "first_letters_positive_overlap_blocked": True,
                 "guards_passed": True,
             },
@@ -5813,13 +6062,19 @@ def _evaluate_pherc0846b_anchor_detailed(
         yc0, yc1 = max(0, 1640 - c0), min(fwd_map.shape[1], 4060 - c0)
         _save_pareto_panel_png(fwd_map[yr0:yr1, yc0:yc1], panel_dir / f"{name}_yellow_green_fwd.png", scale=0.5)
 
-    # Fast Gate-1 depth sweep (-4..+4) on the 384x384 magenta core for 17-layer UNet / Full-3D models
-    if reader.get("family", "unet") in {"unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET} and h >= 3100 and w >= 3500 and stack.shape[0] >= 25:
+    # Fast Gate-1 depth sweep (-4..+4) on the 384x384 magenta core for 17-layer UNet / Full-3D / DinoVol-Full3D models
+    if reader.get("family", "unet") in {"unet", *m3.FULL3D_MODEL_TYPES} and h >= 3100 and w >= 3500 and stack.shape[0] >= 25:
         gr0, gr1, gc0, gc1 = 2680, 3064, 3080, 3464
         gstack = np.ascontiguousarray(stack[:, gr0:gr1, gc0:gc1])
         model = reader["model"]
         model.eval()
         use_cuda = str(device).startswith("cuda")
+        use_bf16 = bool(
+            use_cuda
+            and reader.get("family") in m3.FULL3D_MODEL_TYPES
+            and detect_native_bf16_support(use_cuda)
+        )
+        sweep_dtype = torch.bfloat16 if use_bf16 else torch.float16
         sweep_rows = []
         for sh in range(-4, 5):
             lo = 4 + sh
@@ -5829,7 +6084,7 @@ def _evaluate_pherc0846b_anchor_detailed(
             sub_f = vr.normalize_robust(gstack[lo:hi]).astype(np.float32)
             sub_r = vr.normalize_robust(gstack[lo:hi][::-1].copy()).astype(np.float32)
             x_pair = torch.from_numpy(np.stack([sub_f[None], sub_r[None]], axis=0)).to(device)
-            amp = torch.autocast("cuda", dtype=torch.float16) if use_cuda else nullcontext()
+            amp = torch.autocast("cuda", dtype=sweep_dtype) if use_cuda else nullcontext()
             with torch.inference_mode(), amp:
                 probs = torch.sigmoid(model(x_pair).float())[:, 0].cpu().numpy()
             pf = probs[0, 48:-48, 48:-48]
@@ -6349,7 +6604,7 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             raise TrainingGuardError(
                 f"SHA-256 mismatch for {mname!r}: observed {loaded['sha256']} != expected {item['expected_sha256']}"
             )
-        if args.synthetic_smoke and loaded.get("family", "unet") in {"unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET}:
+        if args.synthetic_smoke and loaded.get("family", "unet") in {"unet", *m3.FULL3D_MODEL_TYPES}:
             loaded["patch"] = patch_size
 
         t_m = time.perf_counter()
@@ -6453,7 +6708,9 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             "min_hardneg_distance_mm": min_hardneg_distance_mm,
             "hardneg_3d_exclusion_enabled": bool(hard_neg_3d_distance_audit.get("enabled", False)),
             "hardneg_3d_exclusion_passed": bool(hard_neg_3d_distance_audit.get("passed", True)),
-            "checkpoint_firewall_patterns": sorted(sb.FORBIDDEN_CHECKPOINT_PATTERNS),
+            "checkpoint_firewall_patterns": sorted(
+                {*sb.FORBIDDEN_CHECKPOINT_PATTERNS, *m3.FORBIDDEN_DINOVOL_PATTERNS}
+            ),
             "censoring_disabled_report_all": True,
         },
         "hard_neg_split_audit": hard_neg_split_audit,

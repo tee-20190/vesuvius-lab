@@ -299,3 +299,311 @@ def _impl_export_and_load_full3d_checkpoint_weights_only_and_ema_parity(tmp_path
 
 def test_export_and_load_full3d_checkpoint_weights_only_and_ema_parity(tmp_path: Path) -> None:
     _run_torch_isolated("_impl_export_and_load_full3d_checkpoint_weights_only_and_ema_parity", tmp_path=tmp_path)
+
+
+def test_dinovol_backbone_firewall_approves_clean_v2_and_blocks_contaminated_v3_and_configs() -> None:
+    # Approved clean MIT v2 presets pass firewall cleanly and reference zero holdout scrolls
+    for spec_name, entry in m3.APPROVED_DINOVOL_BACKBONES.items():
+        m3.validate_dinovol_backbone_firewall(
+            spec_name,
+            expected_sha256=entry["sha256"],
+            extra_texts=[entry["repo_id"], entry["filename"]],
+            embedded_config={"dataset": {"datasets": [{"sample_id": s} for s in entry["pretraining_scrolls"]]}},
+        )
+        assert entry["license"] == "MIT"
+        assert entry["ink_supervision"] is False
+        assert not any(h in entry["pretraining_scrolls"] for h in ("PHerc1447", "PHerc0841", "PHerc0846A", "PHerc0846B"))
+
+    # Contaminated v3 DinoVol checkpoints & v1 dinov2_ps8 MUST be blocked by slug and by SHA-256
+    for bad_slug in (
+        "scrollprize/dinovol_ps8_9.6um_101626",
+        "/tmp/teacher_305k.pt",
+        "scrollprize/dinovol_8um_ps192_102126",
+        "scrollprize/g256_compassrope_qknorm_step_781000",
+        "scrollprize/dinov2_ps8",
+        "scrollprize/ink_3d_dino_guided",
+    ):
+        with pytest.raises(ValueError, match="REFUSED DinoVol backbone"):
+            m3.validate_dinovol_backbone_firewall(bad_slug)
+
+    for bad_sha in m3.FORBIDDEN_DINOVOL_SHA256S:
+        with pytest.raises(ValueError, match="REFUSED DinoVol backbone SHA-256"):
+            m3.validate_dinovol_backbone_firewall("renamed_backbone.pt", expected_sha256=bad_sha)
+
+    # Dynamic embedded-config firewall catches renamed checkpoints with PHerc1447/0841/0846B or ink_weight > 0
+    with pytest.raises(ValueError, match="ink_weight"):
+        m3.validate_dinovol_backbone_firewall(
+            "custom.pt",
+            embedded_config={"object_losses": {"enabled": True, "ink_weight": 0.1}},
+        )
+    with pytest.raises(ValueError, match="ink_weight"):
+        m3.validate_dinovol_backbone_firewall(
+            "custom.pt",
+            embedded_config={"method": {"object_losses": {"enabled": True, "ink_weight": 0.1}}},
+        )
+    for bad_scroll in ("PHerc1447", "PHerc0841", "PHerc0846A", "PHerc0846B", "20260319130212"):
+        with pytest.raises(ValueError, match="forbidden holdout/rescan"):
+            m3.validate_dinovol_backbone_firewall(
+                "custom.pt",
+                embedded_config={"dataset": {"datasets": [{"volume_path": f"s3://bucket/{bad_scroll}/vol.zarr"}]}},
+            )
+
+    # Config validation checks (including aux_fiber_channels=4 and DinoVolFull3DConfig)
+    cfg4 = m3.Full3DResUNetConfig.from_dict({"widths": [8, 16, 24], "blocks_per_stage": [1, 1, 1], "aux_fiber_channels": 4})
+    assert cfg4.aux_fiber_channels == 4
+    df_cfg = m3.DinoVolFull3DConfig.from_dict(
+        {"unet": cfg4.to_dict(), "dinovol": m3.DinoVolBackboneConfig.tiny_mock(lora_rank=4).to_dict()}
+    )
+    assert df_cfg.fusion_stages == (0, 1, 2)
+    assert df_cfg.dinovol.lora_block_indices() == (1,)
+
+
+def _impl_dinovol_v2_exact_463_keys_and_param_budget() -> None:
+    from torch import nn
+
+    cfg = m3.DinoVolBackboneConfig()
+    vit = m3.build_dinovol_3d_vit(cfg)
+    sd = vit.state_dict()
+    assert len(sd) == 463, f"expected exact 463 keys matching dinovol_v2_ps8_paris4, got {len(sd)}"
+    assert tuple(sd["cls_token"].shape) == (1, 1, 864)
+    assert tuple(sd["reg_token"].shape) == (1, 4, 864)
+    assert tuple(sd["mask_token"].shape) == (1, 1, 864)
+    assert tuple(sd["down_projection.proj.weight"].shape) == (864, 1, 8, 8, 8)
+    assert tuple(sd["blocks.0.attn.qkv.weight"].shape) == (2592, 864)
+    assert tuple(sd["blocks.0.rope_embed.mix_frequencies"].shape) == (16, 27, 3)
+    assert tuple(sd["blocks.0.rope_embed.periods"].shape) == (9,)
+    assert tuple(sd["blocks.23.mlp.fc1_g.weight"].shape) == (2304, 864)
+    assert tuple(sd["blocks.23.mlp.norm.weight"].shape) == (2304,)
+
+    n_params = sum(p.numel() for p in vit.parameters())
+    assert 215_000_000 <= n_params <= 217_000_000, f"unexpected DinoVol v2 param count: {n_params:,}"
+    bn_types = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
+    assert [n for n, m in vit.named_modules() if isinstance(m, bn_types)] == []
+
+
+def test_dinovol_v2_exact_463_keys_and_param_budget() -> None:
+    _run_torch_isolated("_impl_dinovol_v2_exact_463_keys_and_param_budget")
+
+
+def _impl_dinovol_full3d_forward_backward_lora_polarity_bf16_and_4class_fiber() -> None:
+    import torch
+    from torch import nn
+
+    torch.manual_seed(13)
+    # Test Z=17 with patch_size=(8, 8, 8) -> replicate pad 17->24 -> Dz=3 patch grid + LoRA + 4-class aux fiber
+    unet_cfg = m3.Full3DResUNetConfig.from_dict(
+        {
+            "input_depth": 17,
+            "widths": [8, 16, 24],
+            "blocks_per_stage": [1, 1, 1],
+            "dropout_per_stage": [0.0, 0.0, 0.0],
+            "aux_fiber_channels": 4,
+            "grad_checkpointing": False,
+        }
+    )
+    dino_cfg = m3.DinoVolBackboneConfig.tiny_mock(
+        embed_dim=24,
+        depth=2,
+        num_heads=2,
+        patch_size=(8, 8, 8),
+        freeze_backbone=True,
+        lora_rank=4,
+        lora_num_blocks=1,
+    )
+    df_cfg = m3.DinoVolFull3DConfig(unet=unet_cfg, dinovol=dino_cfg, fusion_dim=16, fusion_stages=(1, 2))
+    model = m3.build_dinovol_full3d_resunet(df_cfg)
+
+    # Zero BatchNorm anywhere in joint architecture
+    bn_types = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
+    assert [n for n, m in model.named_modules() if isinstance(m, bn_types)] == []
+
+    # Freeze + LoRA policy verification
+    for name, p in model.named_parameters():
+        if name == "dinovol.mask_token":
+            assert p.requires_grad is False
+        elif name.startswith("dinovol.") and ".lora_" not in name:
+            assert p.requires_grad is False, f"expected frozen base DinoVol param: {name}"
+        else:
+            assert p.requires_grad is True, f"expected trainable param: {name}"
+
+    model.train()
+    assert model.dinovol.training is False  # frozen ViT stays deterministic eval()
+
+    x = torch.randn(2, 1, 17, 32, 32)
+    initial_frozen = {n: p.detach().clone() for n, p in model.named_parameters() if not p.requires_grad}
+    initial_trainable = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+    opt = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+
+    # 2 steps so LoRA B updates on step 1 and LoRA A updates on step 2 (100% trainable tensors move!)
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        out = model(x, return_aux=True)
+        assert out["logits"].shape == (2, 1, 32, 32)
+        assert out["logits_3d"].shape == (2, 1, 17, 32, 32)
+        assert out["fiber_logits"].shape == (2, 4, 32, 32)
+        assert out["dino_grid_shape"] == (3, 4, 4)  # 17->24 / 8 = 3, 32 / 8 = 4
+        loss = out["logits"].pow(2).mean() + 0.2 * out["fiber_logits"].pow(2).mean()
+        loss.backward()
+        opt.step()
+
+    for n, p0 in initial_frozen.items():
+        assert torch.equal(dict(model.named_parameters())[n], p0), f"frozen param drifted: {n}"
+    for n, p0 in initial_trainable.items():
+        delta = float((dict(model.named_parameters())[n] - p0).abs().max().item())
+        assert delta > 0.0, f"trainable param did not update after 2 steps: {n}"
+
+    # Z-polarity sensitivity (asymmetric front-vs-back slab gives distinct logits when Z-flipped)
+    model.eval()
+    x_asym = torch.zeros(1, 1, 17, 32, 32)
+    x_asym[:, :, :5, 8:24, 8:24] = 2.5
+    x_asym[:, :, 12:, 8:24, 8:24] = -1.5
+    with torch.inference_mode():
+        y_fwd = model(x_asym)
+        y_rev = model(torch.flip(x_asym, dims=[2]))
+    assert float((y_fwd - y_rev).abs().max().item()) > 1e-3
+
+    # bf16 autocast safety
+    model.train()
+    opt.zero_grad(set_to_none=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out_bf16 = model(x, return_aux=True)
+        loss_bf16 = out_bf16["logits"].float().pow(2).mean() + 0.1 * out_bf16["fiber_logits"].float().pow(2).mean()
+    assert torch.isfinite(out_bf16["logits"]).all()
+    loss_bf16.backward()
+    for n, p in model.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"non-finite bf16 grad on {n}"
+
+    # 4-class fiber/ink target builder verification (ink overrides fiber; unsupervised -> -100)
+    fib2 = torch.zeros(1, 2, 4, 4)
+    fib2[0, 0, 0, 1] = 0.8  # vertical fiber
+    fib2[0, 1, 0, 2] = 0.9  # horizontal fiber
+    fib2[0, 0, 0, 3] = 0.9  # also ink -> ink must win!
+    ink = torch.zeros(1, 1, 4, 4)
+    ink[0, 0, 0, 3] = 1.0
+    sup = torch.ones(1, 1, 4, 4)
+    sup[0, 0, 1, :] = 0.0  # unsupervised row
+    cls4 = m3.build_fiber_ink_4class_targets(fib2, ink, sup)
+    assert int(cls4[0, 0, 0].item()) == 0  # bg
+    assert int(cls4[0, 0, 1].item()) == 1  # vertical fiber
+    assert int(cls4[0, 0, 2].item()) == 2  # horizontal fiber
+    assert int(cls4[0, 0, 3].item()) == 3  # ink overrides fiber
+    assert bool((cls4[0, 1, :] == -100).all().item())
+
+
+def test_dinovol_full3d_forward_backward_lora_polarity_bf16_and_4class_fiber() -> None:
+    _run_torch_isolated("_impl_dinovol_full3d_forward_backward_lora_polarity_bf16_and_4class_fiber")
+
+
+def _impl_dinovol_pretrained_loader_firewall_and_checkpoint_parity(tmp_path: Path) -> None:
+    import torch
+
+    torch.manual_seed(19)
+    # 1. Build a mock clean official-format DinoVol v2 teacher checkpoint (with extra dino_head key)
+    base_bb_cfg = m3.DinoVolBackboneConfig.tiny_mock(embed_dim=24, depth=2, num_heads=2, patch_size=(4, 4, 4))
+    ref_vit = m3.build_dinovol_3d_vit(base_bb_cfg)
+    teacher_sd = {f"backbone.{k}": v.detach().float().cpu() for k, v in ref_vit.state_dict().items()}
+    teacher_sd["dino_head.last_layer.weight"] = torch.zeros(8, 24)
+    clean_bb_path = tmp_path / "clean_dinovol_v2_teacher.pt"
+    torch.save(
+        {
+            "step": 352500,
+            "config": {"dataset": {"datasets": [{"volume_path": "s3://vesuvius-challenge-open-data/PHercParis4/vol.zarr"}]}},
+            "teacher": teacher_sd,
+        },
+        clean_bb_path,
+    )
+    clean_bb_sha = m3._sha256_file(clean_bb_path)
+
+    # 2. Poisoned checkpoints (PHerc1447 in datasets OR object_losses.ink_weight > 0) MUST be refused!
+    bad_1447_path = tmp_path / "sneaky_renamed.pt"
+    torch.save(
+        {
+            "step": 305000,
+            "config": {"dataset": {"datasets": [{"sample_id": "PHerc1447"}]}},
+            "teacher": teacher_sd,
+        },
+        bad_1447_path,
+    )
+    with pytest.raises(ValueError, match="forbidden holdout/rescan"):
+        m3.load_dinovol_pretrained_weights(ref_vit, bad_1447_path)
+
+    bad_ink_path = tmp_path / "sneaky_ink_sup.pt"
+    torch.save(
+        {
+            "step": 305000,
+            "config": {"object_losses": {"enabled": True, "ink_weight": 0.1}},
+            "teacher": teacher_sd,
+        },
+        bad_ink_path,
+    )
+    with pytest.raises(ValueError, match="ink_weight"):
+        m3.load_dinovol_pretrained_weights(ref_vit, bad_ink_path)
+
+    # 3. Load clean pretrained weights into DinoVolFull3DResUNet (with LoRA enabled) & verify strict load
+    lora_bb_cfg = m3.DinoVolBackboneConfig.from_dict(
+        {
+            **base_bb_cfg.to_dict(),
+            "freeze_backbone": True,
+            "lora_rank": 4,
+            "lora_num_blocks": 1,
+            "backbone_spec": str(clean_bb_path),
+            "backbone_sha256": clean_bb_sha,
+        }
+    )
+    unet_cfg = m3.Full3DResUNetConfig.from_dict(
+        {"input_depth": 17, "widths": [8, 16], "blocks_per_stage": [1, 1], "aux_fiber_channels": 2}
+    )
+    df_cfg = m3.DinoVolFull3DConfig(unet=unet_cfg, dinovol=lora_bb_cfg, fusion_dim=12, fusion_stages=(0, 1))
+    model = m3.build_dinovol_full3d_resunet(df_cfg).eval()
+    load_info = m3.load_dinovol_pretrained_weights(model.dinovol, clean_bb_path, expected_sha256=clean_bb_sha)
+    assert load_info["ignored_head_keys"] == 1
+    assert load_info["lora_tensors_preserved"] == 4  # lora_qkv_{A,B} + lora_proj_{A,B}
+
+    # 4. Export in external_pinned mode (slim checkpoint omitting frozen base DinoVol weights) + EMA parity
+    ema_state = {
+        k: (v.detach().float().clone() + 0.02)
+        for k, v in model.state_dict().items()
+        if not m3.is_dinovol_frozen_base_key(k)
+    }
+    ext_ckpt = tmp_path / "dinovol_ext_pinned.pth"
+    rep_ext = m3.export_full3d_checkpoint(
+        model,
+        ext_ckpt,
+        step=100,
+        patch_size=32,
+        ema_state=ema_state,
+        verify_reload=True,
+        dinovol_backbone_path=clean_bb_path,
+    )
+    assert rep_ext["full3d_reload"]["verified"] is True
+    assert rep_ext["full3d_reload"]["dinovol_backbone_state_mode"] == "external_pinned"
+    raw_saved = torch.load(ext_ckpt, map_location="cpu", weights_only=True)
+    assert not any(m3.is_dinovol_frozen_base_key(k) for k in raw_saved["model"])
+    assert any(".lora_" in k for k in raw_saved["model"])
+
+    reloaded_ext = m3.load_full3d_model(
+        ext_ckpt, expected_sha256=rep_ext["sha256"], device="cpu", backbone_path=clean_bb_path
+    )
+    assert reloaded_ext["family"] == m3.MODEL_TYPE_DINOVOL_FULL3D
+    assert reloaded_ext["container"] == "ema_model"
+
+    ema_ref = m3.build_dinovol_full3d_resunet(df_cfg).eval()
+    m3.load_dinovol_pretrained_weights(ema_ref.dinovol, clean_bb_path, expected_sha256=clean_bb_sha)
+    ema_ref.load_state_dict(ema_state, strict=False)
+    x = torch.randn(1, 1, 17, 16, 16)
+    with torch.inference_mode():
+        assert torch.allclose(reloaded_ext["model"](x), ema_ref(x), atol=1e-6)
+
+    # 5. Export in embedded mode (no external backbone_path) -> self-contained reload bit-for-bit parity
+    emb_ckpt = tmp_path / "dinovol_embedded.pth"
+    rep_emb = m3.export_full3d_checkpoint(model, emb_ckpt, step=50, patch_size=32, verify_reload=True)
+    assert rep_emb["full3d_reload"]["verified"] is True
+    assert rep_emb["full3d_reload"]["dinovol_backbone_state_mode"] == "embedded"
+    reloaded_emb = m3.load_full3d_model(emb_ckpt, expected_sha256=rep_emb["sha256"], device="cpu")
+    with torch.inference_mode():
+        assert torch.allclose(reloaded_emb["model"](x), model(x), atol=1e-6)
+
+
+def test_dinovol_pretrained_loader_firewall_and_checkpoint_parity(tmp_path: Path) -> None:
+    _run_torch_isolated("_impl_dinovol_pretrained_loader_firewall_and_checkpoint_parity", tmp_path=tmp_path)
