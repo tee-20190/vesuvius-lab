@@ -339,12 +339,21 @@ def _required_chunks_for_submesh(
     offsets: Sequence[int],
     *,
     tile: int = 256,
+    max_box_voxels: int = cs.BLOCK_VOXEL_BUDGET,
+    max_axis_span: int | None = None,
 ) -> list[cs.ChunkIndex]:
     """Fast O(grid_nodes) exact conservative planner of unique S3 Zarr chunks for a sub-mesh box.
 
-    Mirrors ``ct_sampling.sample_layers(..., tile=tile)`` tile partitioning so every chunk
-    touched by any tile's axis-aligned 3D ``read_box`` is guaranteed to be included (0 unprefetched
-    misses inside ``sample_layers``).
+    Mirrors ``ct_sampling._plan_surface_blocks(..., tile=tile)``:
+    - Filters to 4-corner-valid grid cells (matching ``tifxyz.cell_mask``) so ``valid=False``
+      wrap seams, tear gaps, and stray isolated nodes are skipped cleanly.
+    - Recursively halves any tile whose 3D voxel AABB exceeds ``max_box_voxels``
+      (``cs.BLOCK_VOXEL_BUDGET``) or whose single-axis voxel span exceeds ``max_axis_span``
+      (default ``max(2 * tile, 512)``), preventing mega-sheet wrap-seam / tear discontinuities
+      from exploding into multi-GB whole-scroll Cartesian chunk boxes while retaining 0
+      unprefetched misses inside ``sample_layers`` on continuous surfaces.
+    - Falls back to tight per-corner boxes on any single degenerate stretched grid cell whose
+      own 4 corners still exceed ``max_box_voxels`` or ``max_axis_span``.
     """
     gh, gw = sub_mesh.grid_shape
     if gh < 2 or gw < 2 or loc_r1 <= loc_r0 or loc_c1 <= loc_c0:
@@ -355,43 +364,85 @@ def _required_chunks_for_submesh(
 
     pad = math.ceil(max((abs(float(o)) for o in offsets), default=0.0)) + 2
     tile_px = max(1, int(tile))
+    budget = max(1, int(max_box_voxels))
+    span_cap = max(2 * tile_px, 512) if max_axis_span is None else max(1, int(max_axis_span))
     unique: dict[cs.ChunkIndex, None] = {}
     xyz = sub_mesh.xyz
-    valid = sub_mesh.valid
+    node_ok = np.asarray(sub_mesh.valid, dtype=bool) & np.isfinite(xyz).all(axis=0)
+    cell_ok = node_ok[:-1, :-1] & node_ok[1:, :-1] & node_ok[:-1, 1:] & node_ok[1:, 1:]
+    if not cell_ok.any():
+        return []
+
+    def _plan_cells(ci0: int, ci1: int, cj0: int, cj1: int) -> None:
+        if ci1 <= ci0 or cj1 <= cj0:
+            return
+        sub_cells = cell_ok[ci0:ci1, cj0:cj1]
+        if not sub_cells.any():
+            return
+        n_mask = np.zeros((ci1 - ci0 + 1, cj1 - cj0 + 1), dtype=bool)
+        n_mask[:-1, :-1] |= sub_cells
+        n_mask[1:, :-1] |= sub_cells
+        n_mask[:-1, 1:] |= sub_cells
+        n_mask[1:, 1:] |= sub_cells
+        pts = xyz[:, ci0 : ci1 + 1, cj0 : cj1 + 1][:, n_mask].astype(np.float64)
+        # points are (x, y, z); Zarr chunks are indexed (z, y, x).
+        low_zyx = [
+            math.floor(float(pts[2].min())) - pad,
+            math.floor(float(pts[1].min())) - pad,
+            math.floor(float(pts[0].min())) - pad,
+        ]
+        high_zyx = [
+            math.floor(float(pts[2].max())) + pad + 2,
+            math.floor(float(pts[1].max())) + pad + 2,
+            math.floor(float(pts[0].max())) + pad + 2,
+        ]
+        ext_z = max(0, high_zyx[0] - low_zyx[0])
+        ext_y = max(0, high_zyx[1] - low_zyx[1])
+        ext_x = max(0, high_zyx[2] - low_zyx[2])
+        box_voxels = float(ext_z) * float(ext_y) * float(ext_x)
+        if box_voxels > budget or max(ext_z, ext_y, ext_x) > span_cap:
+            if ci1 - ci0 > 1 or cj1 - cj0 > 1:
+                if ci1 - ci0 >= cj1 - cj0:
+                    mid = (ci0 + ci1) // 2
+                    _plan_cells(ci0, mid, cj0, cj1)
+                    _plan_cells(mid, ci1, cj0, cj1)
+                else:
+                    mid = (cj0 + cj1) // 2
+                    _plan_cells(ci0, ci1, cj0, mid)
+                    _plan_cells(ci0, ci1, mid, cj1)
+                return
+            # Single stretched 1x1 cell still spanning > budget/span_cap across a bridged tear:
+            # emit tight per-corner chunk boxes rather than a huge empty interior Cartesian box.
+            for k in range(pts.shape[1]):
+                c_low = [
+                    math.floor(float(pts[2, k])) - pad,
+                    math.floor(float(pts[1, k])) - pad,
+                    math.floor(float(pts[0, k])) - pad,
+                ]
+                c_high = [
+                    math.floor(float(pts[2, k])) + pad + 2,
+                    math.floor(float(pts[1, k])) + pad + 2,
+                    math.floor(float(pts[0, k])) + pad + 2,
+                ]
+                for idx in _box_chunks_from_spec(volume_spec, c_low, c_high):
+                    unique[idx] = None
+            return
+        for idx in _box_chunks_from_spec(volume_spec, low_zyx, high_zyx):
+            unique[idx] = None
 
     for y0 in range(int(loc_r0), int(loc_r1), tile_px):
         y1 = min(int(loc_r1), y0 + tile_px)
-        i0 = max(0, math.floor(y0 / stride))
-        i1 = min(gh - 1, math.ceil(y1 / stride))
-        if i1 < i0:
+        ci0 = max(0, math.floor(y0 / stride))
+        ci1 = min(gh - 1, math.floor((y1 - 1) / stride) + 1)
+        if ci1 <= ci0:
             continue
         for x0 in range(int(loc_c0), int(loc_c1), tile_px):
             x1 = min(int(loc_c1), x0 + tile_px)
-            j0 = max(0, math.floor(x0 / stride))
-            j1 = min(gw - 1, math.ceil(x1 / stride))
-            if j1 < j0:
+            cj0 = max(0, math.floor(x0 / stride))
+            cj1 = min(gw - 1, math.floor((x1 - 1) / stride) + 1)
+            if cj1 <= cj0:
                 continue
-            v = valid[i0 : i1 + 1, j0 : j1 + 1]
-            if not v.any():
-                continue
-            pts = xyz[:, i0 : i1 + 1, j0 : j1 + 1][:, v].astype(np.float64)
-            finite = np.isfinite(pts).all(axis=0)
-            if not finite.any():
-                continue
-            pts = pts[:, finite]
-            # points are (x, y, z); Zarr chunks are indexed (z, y, x).
-            low_zyx = [
-                math.floor(float(pts[2].min())) - pad,
-                math.floor(float(pts[1].min())) - pad,
-                math.floor(float(pts[0].min())) - pad,
-            ]
-            high_zyx = [
-                math.floor(float(pts[2].max())) + pad + 2,
-                math.floor(float(pts[1].max())) + pad + 2,
-                math.floor(float(pts[0].max())) + pad + 2,
-            ]
-            for idx in _box_chunks_from_spec(volume_spec, low_zyx, high_zyx):
-                unique[idx] = None
+            _plan_cells(ci0, ci1, cj0, cj1)
     return list(unique)
 
 
@@ -962,11 +1013,13 @@ class ParallelChunkPrefetcher:
         if not indices:
             return {"unique_in_bounds": 0}
         has_disk_warm = callable(getattr(getattr(self._volume, "_fetch", None), "warm_to_disk", None))
+        # Cap background lookahead concurrency so warming never starves the active chunk's S3 threads
+        warm_workers = max(1, min(self._prefetch_workers // 2, 16))
         if has_disk_warm:
             return prefetch_s3_zarr_chunks(
                 self._volume,
                 indices,
-                max_workers=self._prefetch_workers,
+                max_workers=warm_workers,
                 max_retries=self._max_retries,
                 backoff_base=self._backoff_base,
                 disk_only=True,
@@ -978,7 +1031,7 @@ class ParallelChunkPrefetcher:
         return prefetch_s3_zarr_chunks(
             self._volume,
             indices,
-            max_workers=self._prefetch_workers,
+            max_workers=warm_workers,
             max_retries=self._max_retries,
             backoff_base=self._backoff_base,
             disk_only=False,

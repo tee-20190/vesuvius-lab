@@ -971,5 +971,84 @@ def test_render_chunk_shift0_parallel_s3_and_lookahead_bit_exact_determinism(tmp
         )
 
 
+def test_required_chunks_for_submesh_prevents_wrap_seam_aabb_explosion() -> None:
+    """Regression for PHerc0846B-hx5 wrap-seam / tear AABB explosion (#34).
+
+    Verifies that tiles straddling huge wrap-seam discontinuities (both > BLOCK_VOXEL_BUDGET and
+    thin 1D jumps > 512 vx), degenerate stretched 1x1 bridged cells, and stray isolated valid
+    nodes NEVER explode into multi-GB whole-scroll Cartesian chunk boxes.
+    """
+    # PHerc0846B-scale 128^3 Zarr spec
+    spec = cs.ArraySpec(shape=(13926, 7859, 7859), chunks=(128, 128, 128))
+    offsets = list(range(-8, 9))
+    stride = 16.0
+
+    # Case A: 256x256 tile straddling a valid=False wrap-seam jumping (+3000, +2500, +400) vx
+    # Un-split AABB would span 24 x 20 x 4 = 1,920 chunks (~3.8 GB) for ONE single tile!
+    gh, gw = 17, 17  # 256x256 px at stride=16
+    xyz = np.zeros((3, gh, gw), dtype=np.float32)
+    valid = np.ones((gh, gw), dtype=bool)
+    ii, jj = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    # Left half (cols 0..7): wrap 1 around (x=1000, y=1000, z=5000)
+    xyz[0, :, :8] = 1000.0 + jj[:, :8] * 16.0
+    xyz[1, :, :8] = 1000.0 + ii[:, :8] * 16.0
+    xyz[2, :, :8] = 5000.0 + ii[:, :8] * 2.0
+    # Seam column (col 8): invalid tear gap
+    valid[:, 8] = False
+    xyz[:, :, 8] = -1.0
+    # Right half (cols 9..16): wrap 2 jumped across scroll to (x=4000, y=3500, z=5400)
+    xyz[0, :, 9:] = 4000.0 + (jj[:, 9:] - 9.0) * 16.0
+    xyz[1, :, 9:] = 3500.0 + ii[:, 9:] * 16.0
+    xyz[2, :, 9:] = 5400.0 + ii[:, 9:] * 2.0
+    mesh_seam = tifxyz.Tifxyz(xyz=xyz, valid=valid, stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]})
+
+    seam_chunks = md.required_chunks_for_mesh_box(mesh_seam, spec, 0, 256, 0, 256, offsets=offsets, tile=256)
+    assert 4 <= len(seam_chunks) <= 48, f"Wrap-seam exploded to {len(seam_chunks)} chunks!"
+    # Verify ZERO bogus empty interior chunks between the two wraps (x in 1500..3500 -> cx in 12..27)
+    assert all(not (12 <= cx <= 27) for (_, _, cx) in seam_chunks)
+
+    # Case B: Thin 1D wrap jump (+3000 in X, 100 in Y, 60 in Z = 18M < BLOCK_VOXEL_BUDGET)
+    # Caught by max_axis_span guard!
+    xyz_1d = xyz.copy()
+    xyz_1d[0, :, 9:] = 4000.0 + (jj[:, 9:] - 9.0) * 16.0
+    xyz_1d[1, :, 9:] = 1000.0 + ii[:, 9:] * 4.0
+    xyz_1d[2, :, 9:] = 5000.0 + ii[:, 9:] * 2.0
+    mesh_1d = tifxyz.Tifxyz(xyz=xyz_1d, valid=valid.copy(), stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]})
+    chunks_1d = md.required_chunks_for_mesh_box(mesh_1d, spec, 0, 256, 0, 256, offsets=offsets, tile=256)
+    assert 4 <= len(chunks_1d) <= 48, f"Thin 1D tear exploded to {len(chunks_1d)} chunks!"
+    assert all(not (12 <= cx <= 27) for (_, _, cx) in chunks_1d)
+
+    # Case C: Degenerate bridged single 1x1 cell with ALL 4 corners valid jumping +3000 vx across scroll
+    xyz_br = np.zeros((3, 2, 2), dtype=np.float32)
+    xyz_br[:, :, 0] = np.array([[1000.0, 1000.0], [1000.0, 1016.0], [5000.0, 5000.0]], dtype=np.float32)
+    xyz_br[:, :, 1] = np.array([[4000.0, 4000.0], [3500.0, 3516.0], [5400.0, 5400.0]], dtype=np.float32)
+    mesh_br = tifxyz.Tifxyz(
+        xyz=xyz_br, valid=np.ones((2, 2), dtype=bool), stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]}
+    )
+    chunks_br = md.required_chunks_for_mesh_box(mesh_br, spec, 0, 16, 0, 16, offsets=offsets, tile=256)
+    assert 2 <= len(chunks_br) <= 32, f"Degenerate 1x1 bridged cell exploded to {len(chunks_br)} chunks!"
+    assert all(not (12 <= cx <= 27) for (_, _, cx) in chunks_br)
+
+    # Case D: Isolated stray valid node 4000 vx away (not part of any 4-corner-valid cell) adds 0 chunks!
+    xyz_stray = np.zeros((3, 5, 5), dtype=np.float32)
+    valid_stray = np.zeros((5, 5), dtype=bool)
+    valid_stray[:3, :3] = True
+    i3, j3 = np.meshgrid(np.arange(3, dtype=np.float32), np.arange(3, dtype=np.float32), indexing="ij")
+    xyz_stray[0, :3, :3] = 1000.0 + j3 * 16.0
+    xyz_stray[1, :3, :3] = 1000.0 + i3 * 16.0
+    xyz_stray[2, :3, :3] = 5000.0
+    mesh_clean = tifxyz.Tifxyz(
+        xyz=xyz_stray.copy(), valid=valid_stray.copy(), stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]}
+    )
+    valid_stray[4, 4] = True
+    xyz_stray[:, 4, 4] = [6000.0, 6000.0, 9000.0]
+    mesh_with_stray = tifxyz.Tifxyz(
+        xyz=xyz_stray, valid=valid_stray, stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]}
+    )
+    assert md.required_chunks_for_mesh_box(mesh_with_stray, spec, 0, 64, 0, 64, offsets=offsets) == (
+        md.required_chunks_for_mesh_box(mesh_clean, spec, 0, 64, 0, 64, offsets=offsets)
+    )
+
+
 
 
