@@ -1625,6 +1625,7 @@ class AugConfig:
     native_psf_sigma_xy: float = 0.6
     native_psf_noise_amp: float = 0.25
     z_resample_order: int = 1
+    norm_mode: str = "robust_mad"  # "robust_mad" (UNet/Full3D/DinoVol) | "v8in_clip200" (resnet3d50_v8in)
 
 
 # Exact 5x9x9 least-squares 3D PSF kernel (ScrollPrize/villa PR #2512: PHerc0814 pooled 2.4um -> native 9.362um)
@@ -2022,6 +2023,7 @@ def _resample_slab_scale(
     *,
     resample_z: bool = True,
     order: int = 1,
+    min_z: int = 17,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Resample ``slab`` ([Z, H, W]) and 2D binary ``masks`` by isotropic physical ``scale_factor``.
 
@@ -2037,7 +2039,7 @@ def _resample_slab_scale(
     z_in, h_in, w_in = slab.shape
     new_h = max(16, round(h_in * scale_factor))
     new_w = max(16, round(w_in * scale_factor))
-    new_z = max(17, round(z_in * scale_factor)) if resample_z else z_in
+    new_z = max(int(min_z), round(z_in * scale_factor)) if resample_z else z_in
     if ord_int == 3:
         from PIL import Image
 
@@ -2131,6 +2133,7 @@ def augment_training_sample(
             scale_factor,
             resample_z=(slab.shape[0] >= cfg.input_depth + 4),
             order=int(cfg.z_resample_order),
+            min_z=int(cfg.input_depth),
         )
 
     # 2. Single-pass continuous small-angle rotation + shear about crop center
@@ -2172,8 +2175,17 @@ def augment_training_sample(
             sup_m = sup_m[:, ::-1]
             valid_m = valid_m[:, ::-1]
 
-    # 5. Depth selection: optional local z-peak snap + configurable z-shift jitter (clamped inside slab, never padded)
+    # 5. Depth selection: resample shorter pooled donor stacks (e.g. 21 slices @ 9.6 um = 201.6 um
+    #    matching 24 slices @ 8.0 um = 192 um) cleanly along Z when depth < cfg.input_depth;
+    #    otherwise select exact centered window with optional z-peak snap + z-shift jitter.
     depth = slab.shape[0]
+    if depth < cfg.input_depth:
+        if int(cfg.z_resample_order) == 3:
+            z_rs = _resample_z_catmull_rom(slab, int(cfg.input_depth))
+        else:
+            z_rs = ndimage.zoom(slab.astype(np.float32), (float(cfg.input_depth) / float(depth), 1.0, 1.0), order=1, mode="nearest")
+        slab = np.clip(np.rint(z_rs), 0.0, 255.0).astype(np.uint8)
+        depth = slab.shape[0]
     lo_off, hi_off = fi.feasible_offset_range(depth, cfg.input_depth)
     z_offset = 0
     if rng.random() < cfg.z_snap_prob:
@@ -2191,7 +2203,7 @@ def augment_training_sample(
     z_indices = fi.select_layer_indices(depth, cfg.input_depth, offset=z_offset, direction="forward")
     sub = np.ascontiguousarray(slab[z_indices]).astype(np.float32)
 
-    # 6. Mild CT photometric jitter (strictly before robust_mad normalization)
+    # 6. Mild CT photometric jitter (strictly before normalization)
     if rng.random() < cfg.photometric_prob:
         gain = float(rng.uniform(*cfg.gain_range))
         bias = float(rng.uniform(*cfg.bias_range))
@@ -2202,8 +2214,15 @@ def augment_training_sample(
             sub += rng.normal(0.0, sigma, size=sub.shape).astype(np.float32)
         sub = np.where(nz, np.clip(sub, 0.0, 255.0), 0.0)
 
-    # 7. Exact villa robust_mad (1/99 percentile clip + median / 1.4826*MAD)
-    norm = vr.normalize_robust(sub)
+    # 7. Exact input normalization matching target model interface
+    norm_mode = str(getattr(cfg, "norm_mode", "robust_mad")).strip().lower()
+    if norm_mode == "v8in_clip200":
+        # Exact YoussefMoNader/ink-8um-v8in preprocessing: clip [0, 200] -> float / 255.0 (before in-model InstanceNorm3d)
+        norm = (np.clip(sub, 0.0, 200.0) / 255.0).astype(np.float32)
+    elif norm_mode == "robust_mad":
+        norm = vr.normalize_robust(sub)
+    else:
+        raise TrainingGuardError(f"unsupported AugConfig.norm_mode {norm_mode!r}")
     valid_m = valid_m & (slab[z_indices].max(axis=0) > 0)
     sup_m = sup_m & valid_m
     ink_m = ink_m & sup_m
@@ -3639,6 +3658,190 @@ def _resolve_extra_checkpoint(
     return dst.resolve(), expected_sha
 
 
+MODEL_TYPE_V8IN = "resnet3d50_v8in"
+_V8IN_WEIGHT_CONTAINERS = ("ema_model", "model")
+
+
+def set_v8in_grad_checkpointing(model: Any, enabled: bool) -> None:
+    """Toggle gradient checkpointing on ``V8InDetector.backbone`` without altering state_dict keys."""
+    import types
+
+    from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+    bb = model.backbone
+    bb.grad_checkpointing = bool(enabled)
+    if not hasattr(bb, "_orig_v8in_forward"):
+        bb._orig_v8in_forward = bb.forward
+
+    def _ckpt_forward(self, x):
+        if not (self.grad_checkpointing and self.training):
+            return self._orig_v8in_forward(x)
+        x = self.maxpool(self.relu(self.bn1(self.conv1(x))))
+        if not x.requires_grad:
+            x1 = self.layer1(x)
+            x2 = self.layer2(x1)
+            x3 = self.layer3(x2)
+            x4 = self.layer4(x3)
+            return [x1, x2, x3, x4]
+        x1 = grad_checkpoint(self.layer1, x, use_reentrant=False)
+        x2 = grad_checkpoint(self.layer2, x1, use_reentrant=False)
+        x3 = grad_checkpoint(self.layer3, x2, use_reentrant=False)
+        x4 = grad_checkpoint(self.layer4, x3, use_reentrant=False)
+        return [x1, x2, x3, x4]
+
+    bb.forward = types.MethodType(_ckpt_forward, bb)
+
+
+def freeze_batchnorm_stats(model: Any) -> int:
+    """Set every ``BatchNorm{1,2,3}d`` / ``SyncBatchNorm`` layer to ``.eval()`` so running stats stay frozen.
+
+    Preserves ``InstanceNorm3d`` per-tile contrast normalization and keeps BN affine ``weight``/``bias``
+    trainable while preventing small-batch or hard-negative running-stat drift across scrolls.
+    """
+    from torch import nn
+
+    bn_types = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
+    count = 0
+    for mod in model.modules():
+        if isinstance(mod, bn_types):
+            mod.eval()
+            count += 1
+    return count
+
+
+def _extract_v8in_state_from_pth(
+    payload: Any,
+    *,
+    prefer_container: str | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("v8in .pth checkpoint must be a non-empty mapping")
+    cfg = payload.get("config")
+    if isinstance(cfg, dict):
+        mtype = cfg.get("model_type")
+        if mtype is not None and mtype != MODEL_TYPE_V8IN:
+            raise ValueError(f"expected model_type={MODEL_TYPE_V8IN!r}, got {mtype!r}")
+    if prefer_container is not None:
+        sub = payload.get(prefer_container)
+        if isinstance(sub, dict) and sub:
+            return prefer_container, sub, dict(cfg) if isinstance(cfg, dict) else {}
+        raise ValueError(f"v8in checkpoint missing requested container {prefer_container!r}")
+    for name in _V8IN_WEIGHT_CONTAINERS:
+        sub = payload.get(name)
+        if isinstance(sub, dict) and sub:
+            return name, sub, dict(cfg) if isinstance(cfg, dict) else {}
+    raise ValueError(f"v8in checkpoint has no model state; expected one of {_V8IN_WEIGHT_CONTAINERS}")
+
+
+def load_v8in_checkpoint(
+    ckpt_path: str | Path,
+    device: Any = "cuda",
+    *,
+    trainable: bool = False,
+    prefer_container: str | None = None,
+    expected_sha256: str | None = None,
+    grad_checkpointing: bool = False,
+):
+    """Load ``YoussefMoNader/ink-8um-v8in`` ``.safetensors`` or exported ``resnet3d50_v8in`` ``.pth`` strictly."""
+    import torch
+
+    path = Path(ckpt_path)
+    if expected_sha256 is not None:
+        dm.verify_sha256(path, expected_sha256)
+
+    model = dm._build_v8in_module()
+    if path.suffix.lower() == ".safetensors":
+        from safetensors.torch import load_file
+
+        state = load_file(str(path), device="cpu")
+    else:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        _container, raw_state, _cfg = _extract_v8in_state_from_pth(payload, prefer_container=prefer_container)
+        state = {k: (v.float() if v.is_floating_point() else v) for k, v in raw_state.items()}
+    model.load_state_dict(state, strict=True)
+    if grad_checkpointing:
+        set_v8in_grad_checkpointing(model, True)
+    if trainable:
+        return model.float().requires_grad_(True).train().to(device)
+    return model.float().requires_grad_(False).eval().to(device)
+
+
+def export_v8in_checkpoint(
+    model: Any,
+    export_path: str | Path,
+    *,
+    step: int,
+    training_meta: dict[str, Any] | None = None,
+    ema_state: dict[str, Any] | None = None,
+    verify_reload: bool = True,
+) -> dict[str, Any]:
+    """Export a ``weights_only=True``-safe ``resnet3d50_v8in`` ``.pth`` checkpoint and self-verify reload."""
+    import torch
+
+    out_path = Path(export_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    model_state = {
+        k: (v.detach().float().cpu() if v.is_floating_point() else v.detach().cpu())
+        for k, v in model.state_dict().items()
+    }
+    cfg: dict[str, Any] = {
+        "model_type": MODEL_TYPE_V8IN,
+        "in_depth": int(getattr(model, "in_depth", 24)),
+        "tile_size": int(getattr(model, "tile_size", 64)),
+        "clip_max": int(getattr(model, "clip_max", 200)),
+        "stride": 21,
+        "input_upsample_depth": int(getattr(model, "input_upsample_depth", 96)),
+        "input_upsample_hw": int(getattr(model, "input_upsample_hw", 256)),
+        "image_normalization": {
+            "mode": "v8in_clip200",
+            "clip_max": int(getattr(model, "clip_max", 200)),
+            "divisor": 255.0,
+        },
+    }
+    if training_meta is not None:
+        cfg["vesuvius_lab_training"] = json.loads(json.dumps(training_meta, default=str))
+
+    payload: dict[str, Any] = {
+        "model": model_state,
+        "config": cfg,
+        "step": int(step),
+    }
+    if ema_state is not None:
+        payload["ema_model"] = {
+            k: (v.detach().float().cpu() if v.is_floating_point() else v.detach().cpu())
+            for k, v in ema_state.items()
+        }
+
+    tmp = out_path.with_suffix(".pth.tmp")
+    torch.save(payload, tmp)
+    tmp.replace(out_path)
+    digest = _sha256_file(out_path)
+
+    reload_info: dict[str, Any] = {"verified": False}
+    if verify_reload:
+        reloaded = load_v8in_checkpoint(out_path, device="cpu", trainable=False, expected_sha256=digest)
+        reload_info = {
+            "verified": True,
+            "container": "ema_model" if ema_state is not None else "model",
+            "patch": int(reloaded.tile_size),
+            "depth": int(reloaded.in_depth),
+            "aliases_ignored": 0,
+            "family": "v8in",
+            "arch": {
+                "family": MODEL_TYPE_V8IN,
+                "in_depth": int(reloaded.in_depth),
+                "tile_size": int(reloaded.tile_size),
+            },
+        }
+    return {
+        "path": str(out_path),
+        "sha256": digest,
+        "size_bytes": out_path.stat().st_size,
+        "v8in_reload": reload_info,
+        "villa_reader_reload": reload_info,
+    }
+
+
 def load_init_checkpoint(
     init_spec: str,
     *,
@@ -3647,17 +3850,18 @@ def load_init_checkpoint(
     allow_download: bool,
     device: str,
     allow_v8in: bool = False,
+    trainable_v8in: bool = False,
 ) -> dict[str, Any]:
-    """Load holdout-clean ``argus_v3_ik_clean`` / ``reader_v3`` / ``reader_v4`` / custom ``.pth`` (or ``ink_8um_v8in`` for eval)."""
+    """Load holdout-clean ``argus_v3_ik_clean`` / ``reader_v3`` / ``reader_v4`` / ``ink_8um_v8in`` / custom ``.pth``."""
     import torch
 
     validate_checkpoint_firewall(init_spec)
 
-    # Orthogonal cross-family v8-in (ResNet3D-50 + InstanceNorm3d) for Pareto eval
+    # Orthogonal cross-family v8-in (ResNet3D-50 + InstanceNorm3d) for fine-tuning or Pareto eval
     if init_spec == "ink_8um_v8in" or str(init_spec).startswith("v8in:"):
         if not allow_v8in:
             raise TrainingGuardError(
-                f"checkpoint {init_spec!r} is a ResNet3D-50 v8-in model (use --pareto-eval-only, not Local3DStem2DUNet --init-checkpoint)"
+                f"checkpoint {init_spec!r} is a ResNet3D-50 v8-in model (pass --arch resnet3d50_v8in or --pareto-eval-only)"
             )
         if init_spec == "ink_8um_v8in":
             ckpt_path, expected_sha = _resolve_extra_checkpoint(
@@ -3670,20 +3874,36 @@ def load_init_checkpoint(
                 raise FileNotFoundError(f"v8in checkpoint not found: {ckpt_path}")
             expected_sha = _sha256_file(ckpt_path)
             validate_checkpoint_firewall(str(ckpt_path), expected_sha256=expected_sha)
-        model = dm.load_v8in(ckpt_path, device=device)
+        raw_cfg_v8: dict[str, Any] = {"model_type": MODEL_TYPE_V8IN}
+        container_v8 = "safetensors"
+        step_v8 = None
+        if ckpt_path.suffix.lower() != ".safetensors":
+            payload_v8 = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            if isinstance(payload_v8, dict):
+                if isinstance(payload_v8.get("config"), dict):
+                    raw_cfg_v8 = copy.deepcopy(payload_v8["config"])
+                    cfg_meta_texts = [
+                        str(raw_cfg_v8.get(k))
+                        for k in ("description", "init_checkpoint", "hf_repo", "source_repo", "out_dir")
+                        if raw_cfg_v8.get(k)
+                    ]
+                    validate_checkpoint_firewall(str(ckpt_path), extra_texts=cfg_meta_texts, expected_sha256=expected_sha)
+                container_v8 = "ema_model" if isinstance(payload_v8.get("ema_model"), dict) else "model"
+                step_v8 = payload_v8.get("step")
+        model = load_v8in_checkpoint(ckpt_path, device=device, trainable=trainable_v8in, expected_sha256=expected_sha)
         return {
             "model": model,
             "family": "v8in",
-            "container": "safetensors",
+            "container": container_v8,
             "patch": int(model.tile_size),
             "depth": int(model.in_depth),
             "stride": 21,
             "sha256": expected_sha,
             "aliases_ignored": 0,
-            "arch": {"family": "resnet3d50_v8in", "in_depth": int(model.in_depth), "tile_size": int(model.tile_size)},
+            "arch": {"family": MODEL_TYPE_V8IN, "in_depth": int(model.in_depth), "tile_size": int(model.tile_size)},
             "checkpoint_path": str(ckpt_path),
-            "raw_config": {"model_type": "resnet3d50_v8in"},
-            "step": None,
+            "raw_config": raw_cfg_v8,
+            "step": step_v8,
         }
 
     if init_spec in vr.CHECKPOINT_SPECS:
@@ -3711,6 +3931,32 @@ def load_init_checkpoint(
             if raw_cfg.get(k)
         ]
         validate_checkpoint_firewall(str(ckpt_path), extra_texts=cfg_meta_texts)
+
+    if isinstance(raw_cfg, dict) and raw_cfg.get("model_type") == MODEL_TYPE_V8IN:
+        if not allow_v8in:
+            raise TrainingGuardError(
+                f"checkpoint {ckpt_path} is {MODEL_TYPE_V8IN}; pass --arch {MODEL_TYPE_V8IN} or --pareto-eval-only"
+            )
+        digest = _sha256_file(ckpt_path)
+        if expected_sha is not None and digest != expected_sha.lower():
+            raise TrainingGuardError(f"SHA-256 mismatch for {ckpt_path}: got {digest}, expected {expected_sha}")
+        validate_checkpoint_firewall(str(ckpt_path), expected_sha256=digest)
+        model = load_v8in_checkpoint(ckpt_path, device=device, trainable=trainable_v8in, expected_sha256=digest)
+        container_v8 = "ema_model" if isinstance(payload.get("ema_model"), dict) else "model"
+        return {
+            "model": model,
+            "family": "v8in",
+            "container": container_v8,
+            "patch": int(model.tile_size),
+            "depth": int(model.in_depth),
+            "stride": 21,
+            "sha256": digest,
+            "aliases_ignored": 0,
+            "arch": {"family": MODEL_TYPE_V8IN, "in_depth": int(model.in_depth), "tile_size": int(model.tile_size)},
+            "checkpoint_path": str(ckpt_path),
+            "raw_config": raw_cfg,
+            "step": payload.get("step"),
+        }
 
     if isinstance(raw_cfg, dict) and raw_cfg.get("model_type") in m3.FULL3D_MODEL_TYPES:
         digest = _sha256_file(ckpt_path)
@@ -4188,14 +4434,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument(
         "--arch",
-        choices=("local3d_2d_unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET, m3.MODEL_TYPE_DINOVOL_FULL3D),
+        choices=("local3d_2d_unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET, m3.MODEL_TYPE_DINOVOL_FULL3D, MODEL_TYPE_V8IN),
         default="local3d_2d_unet",
-        help="detector architecture: 2.5D Local3DStem2DUNet, Full-3D GroupNorm ResUNet, or DinoVol-Full3D fusion",
+        help="detector architecture: 2.5D Local3DStem2DUNet, Full-3D GroupNorm ResUNet, DinoVol-Full3D, or pretrained ResNet3D-50 v8-in",
     )
     p.add_argument(
         "--init-checkpoint",
         default="argus_v3_ik_clean",
-        help="argus_v3_ik_clean | reader_v3 | reader_v4 | scratch (for full3d_gn_resunet / dinovol_full3d) | /path/to.pth",
+        help="argus_v3_ik_clean | reader_v3 | reader_v4 | ink_8um_v8in | scratch | v8in:/path | /path/to.pth",
+    )
+    p.add_argument(
+        "--freeze-bn-stats",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="freeze internal BatchNorm running stats in .eval() mode during fine-tuning (default: True for resnet3d50_v8in, False otherwise)",
     )
     p.add_argument("--full3d-widths", default="32,64,128,256,384", help="comma-separated channel widths for Full-3D architectures")
     p.add_argument("--full3d-blocks", default="2,2,3,4,3", help="comma-separated ResBlock3D counts per stage for Full-3D architectures")
@@ -4809,9 +5061,61 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 raise TrainingGuardError(
                     "Resumed dinovol_full3d checkpoint has aux_fiber_channels=0; cannot enable --aux-fiber-weight > 0"
                 )
+    elif arch == MODEL_TYPE_V8IN:
+        if effective_init_spec == "argus_v3_ik_clean":
+            effective_init_spec = "ink_8um_v8in"
+        if effective_init_spec == "scratch":
+            if not args.synthetic_smoke:
+                raise TrainingGuardError(
+                    "--arch resnet3d50_v8in requires pretrained --init-checkpoint ink_8um_v8in (or v8in:<path> / .pth); "
+                    "'scratch' is restricted to --synthetic-smoke offline unit tests."
+                )
+            is_scratch_init = True
+            model = dm._build_v8in_module().float().train().to(device)
+            if grad_checkpointing:
+                set_v8in_grad_checkpointing(model, True)
+            loaded_init = {
+                "model": model,
+                "family": "v8in",
+                "container": "scratch",
+                "patch": int(model.tile_size),
+                "depth": int(model.in_depth),
+                "stride": 21,
+                "sha256": None,
+                "aliases_ignored": 0,
+                "arch": {"family": MODEL_TYPE_V8IN, "in_depth": int(model.in_depth), "tile_size": int(model.tile_size)},
+                "checkpoint_path": None,
+                "raw_config": {"model_type": MODEL_TYPE_V8IN},
+                "step": 0,
+            }
+        else:
+            loaded_init = load_init_checkpoint(
+                effective_init_spec,
+                data_root=args.data_root,
+                download_dir=cache_dir / "checkpoints",
+                allow_download=bool(args.allow_download),
+                device=device_str,
+                allow_v8in=True,
+                trainable_v8in=True,
+            )
+            if loaded_init.get("family") != "v8in":
+                raise TrainingGuardError(
+                    f"--arch {MODEL_TYPE_V8IN} received checkpoint of incompatible family "
+                    f"{loaded_init.get('family')!r}: {effective_init_spec}"
+                )
+            model = loaded_init["model"]
+            set_v8in_grad_checkpointing(model, grad_checkpointing)
+        if int(patch_size) != int(model.tile_size):
+            raise TrainingGuardError(
+                f"--arch {MODEL_TYPE_V8IN} requires --patch-size {int(model.tile_size)} "
+                f"(matches pretrained 64x64->256x256 ResNet3D-50 interface), got --patch-size {patch_size}"
+            )
     else:
         if effective_init_spec == "scratch":
-            raise TrainingGuardError("--init-checkpoint scratch is only supported with --arch full3d_gn_resunet or dinovol_full3d")
+            raise TrainingGuardError(
+                "--init-checkpoint scratch is only supported with --arch full3d_gn_resunet, dinovol_full3d, "
+                "or resnet3d50_v8in --synthetic-smoke"
+            )
         loaded_init = load_init_checkpoint(
             effective_init_spec,
             data_root=args.data_root,
@@ -4824,6 +5128,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 f"Checkpoint {effective_init_spec!r} is {loaded_init.get('family')}; pass --arch {loaded_init.get('family')} to resume it."
             )
         model = loaded_init["model"]
+
+    raw_freeze_bn = getattr(args, "freeze_bn_stats", None)
+    freeze_bn_stats = (arch == MODEL_TYPE_V8IN) if raw_freeze_bn is None else bool(raw_freeze_bn)
+    bn_layers_frozen_count = 0
 
     freeze_prefixes = tuple(p.strip() for p in args.freeze_prefix if p.strip())
     if arch == m3.MODEL_TYPE_DINOVOL_FULL3D:
@@ -4865,6 +5173,15 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 ema_state=ema_dict,
                 verify_reload=verify_reload,
                 dinovol_backbone_path=dinovol_backbone_path,
+            )
+        if loaded_init.get("family") == "v8in":
+            return export_v8in_checkpoint(
+                model,
+                target_path,
+                step=step_num,
+                training_meta=training_meta,
+                ema_state=ema_dict,
+                verify_reload=verify_reload,
             )
         return export_villa_compatible_checkpoint(
             model,
@@ -5179,7 +5496,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     )
     ema_state: dict[str, Any] | None = (
         {
-            k: v.detach().float().clone()
+            k: (v.detach().float().clone() if v.is_floating_point() else v.detach().clone())
             for k, v in model.state_dict().items()
             if (not use_slim_dinovol_ema) or (not m3.is_dinovol_frozen_base_key(k))
         }
@@ -5198,6 +5515,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         or bool(getattr(args, "scan_transfer_apply_all", False))
     )
     native_psf_blur_prob = float(getattr(args, "native_psf_blur_prob", 0.0))
+    input_norm_mode = "v8in_clip200" if loaded_init.get("family") == "v8in" else "robust_mad"
     aug_cfg = AugConfig(
         patch_size=patch_size,
         input_depth=int(loaded_init["depth"]),
@@ -5220,6 +5538,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         native_psf_sigma_xy=float(getattr(args, "native_psf_sigma_xy", 0.6)),
         native_psf_noise_amp=float(getattr(args, "native_psf_noise_amp", 0.25)),
         z_resample_order=int(getattr(args, "z_resample_order", 1)),
+        norm_mode=input_norm_mode,
     )
     loss_cfg = LossConfig(
         loss_mode=str(getattr(args, "loss_mode", "bce_dice")),
@@ -5310,6 +5629,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     consecutive_overflows = 0
     max_consecutive_overflows_seen = 0
     model.train()
+    if freeze_bn_stats:
+        bn_layers_frozen_count = freeze_batchnorm_stats(model)
 
     with ExitStack() as pool_stack:
         sample_pool: ThreadPoolExecutor | None = None
@@ -5372,6 +5693,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 if native_psf_op is not None:
                     x_sup = native_psf_op(x_sup)
                     native_psf_blur_applied_samples += int(native_psf_op.last_applied_count)
+                if input_norm_mode == "v8in_clip200" and (scan_transfer_op is not None or native_psf_op is not None):
+                    x_sup = x_sup.clamp(0.0, 200.0 / 255.0)
                 y_ink = torch.from_numpy(sup_batch["ink"]).to(device, non_blocking=use_cuda)
                 y_sup = torch.from_numpy(sup_batch["supervision"]).to(device, non_blocking=use_cuda)
                 y_val = (
@@ -5471,7 +5794,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 with torch.no_grad():
                     cur_sd = model.state_dict()
                     for k, ema_val in ema_state.items():
-                        ema_val.mul_(ema_decay).add_(cur_sd[k].detach().float(), alpha=1.0 - ema_decay)
+                        if ema_val.is_floating_point():
+                            ema_val.mul_(ema_decay).add_(cur_sd[k].detach().float(), alpha=1.0 - ema_decay)
+                        else:
+                            ema_val.copy_(cur_sd[k].detach())
 
             if (step + 1) % log_every == 0 or (step + 1) == steps:
                 row = {
@@ -5523,6 +5849,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         "family": loaded_init.get("family", "unet"),
                         "patch": patch_size if args.synthetic_smoke else int(loaded_init["patch"]),
                         "depth": int(loaded_init["depth"]),
+                        "stride": int(loaded_init.get("stride", 21)),
                     }
                     pe = evaluate_reader_on_suite(
                         f"step_{step + 1}",
@@ -5533,8 +5860,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         pherc0846b_stack_path=None,
                         pherc0846b_claim_boxes_path=None,
                         batch_size=8 if use_cuda else 4,
+                        v8in_batch_size=getattr(args, "v8in_batch_size", None),
                     )
                     model.train()
+                    if freeze_bn_stats:
+                        bn_layers_frozen_count = freeze_batchnorm_stats(model)
                     periodic_evals.append(
                         {
                             "step": step + 1,
@@ -5590,6 +5920,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "ema_decay": ema_decay,
         "seed": int(args.seed),
         "freeze_prefixes": list(freeze_prefixes),
+        "freeze_bn_stats": bool(freeze_bn_stats),
+        "bn_layers_frozen_count": int(bn_layers_frozen_count),
+        "input_norm_mode": input_norm_mode,
         "pherc0009b_weight": getattr(args, "pherc0009b_weight", None),
         "scroll_sample_weights": scroll_sample_weights,
         "labeled_scroll_sampling_probs": {k: round(v, 6) for k, v in sorted(labeled_scroll_sampling_probs.items())},
@@ -5661,12 +5994,25 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 backbone_path=dinovol_backbone_path,
                 backbone_cache_dir=cache_dir / "checkpoints",
             )
+        elif loaded_init.get("family") == "v8in":
+            v8_reloaded = load_v8in_checkpoint(
+                export_path, device=device_str, trainable=False, expected_sha256=export_report["sha256"]
+            )
+            trained_reader = {
+                "model": v8_reloaded,
+                "family": "v8in",
+                "container": "ema_model" if ema_state is not None else "model",
+                "patch": int(v8_reloaded.tile_size),
+                "depth": int(v8_reloaded.in_depth),
+                "stride": 21,
+                "sha256": export_report["sha256"],
+            }
         else:
             trained_reader = vr.load_flat_model(
                 export_path, expected_sha256=export_report["sha256"], device=device_str
             )
             trained_reader["family"] = "unet"
-        if args.synthetic_smoke:
+        if args.synthetic_smoke and trained_reader.get("family") != "v8in":
             trained_reader["patch"] = patch_size
         eval_comparison["trained"] = evaluate_reader_on_suite(
             "trained",
@@ -5677,6 +6023,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             pherc0846b_stack_path=p0846_stack,
             pherc0846b_claim_boxes_path=p0846_cb,
             batch_size=eval_batch,
+            v8in_batch_size=getattr(args, "v8in_batch_size", None),
         )
         if args.compare_baselines:
             for base_name in ("reader_v3", "argus_v3_ik_clean"):

@@ -2251,5 +2251,396 @@ def test_dinovol_full3d_synthetic_smoke_lora_4class_firewall_and_pareto_eval(
     assert torch.isfinite(torch.tensor(prod_args.lr))
 
 
+def test_v8in_input_scaling_and_21_to_24_z_resampling(trainer) -> None:
+    """Verify v8in_clip200 normalization, 21->24 center-preserving Z resampling, and min_z=24 scaling."""
+    # 1. 25-slice native stack -> exact [0, 200] / 255.0 clipping without MAD z-scoring
+    rng = np.random.default_rng(7)
+    slab_25 = np.full((25, 96, 96), 240, dtype=np.uint8)
+    slab_25[:, 16:80, 16:80] = 100
+    ink = np.zeros((96, 96), dtype=bool)
+    ink[32:64, 32:64] = True
+    sup = np.ones((96, 96), dtype=bool)
+    valid = np.ones((96, 96), dtype=bool)
+
+    cfg = trainer.AugConfig(
+        patch_size=64,
+        input_depth=24,
+        scale_prob=0.0,
+        affine_prob=0.0,
+        d4_prob=0.0,
+        z_jitter=0,
+        z_jitter_prob=0.0,
+        z_snap_prob=0.0,
+        photometric_prob=0.0,
+        norm_mode="v8in_clip200",
+    )
+    x25, ink25, sup25, val25 = trainer.augment_training_sample(
+        slab_25, ink, sup, valid, src_pixel_um=9.362, cfg=cfg, rng=rng
+    )
+    assert x25.shape == (1, 24, 64, 64) and x25.dtype == np.float32
+    assert float(x25.min()) >= 0.0
+    assert float(x25.max()) <= (200.0 / 255.0) + 1e-6
+    # Center crop [16:80, 16:80] had intensity 100 -> exact 100/255.0
+    assert np.allclose(x25, 100.0 / 255.0, atol=1e-6)
+    assert ink25.shape == (64, 64) and sup25.shape == (64, 64) and val25.shape == (64, 64)
+
+    # Values > 200 clip strictly to 200/255.0 (matching diverse_models.predict_v8in)
+    slab_hi = np.full((25, 64, 64), 255, dtype=np.uint8)
+    x_hi, _, _, _ = trainer.augment_training_sample(
+        slab_hi,
+        np.zeros((64, 64), dtype=bool),
+        np.ones((64, 64), dtype=bool),
+        np.ones((64, 64), dtype=bool),
+        src_pixel_um=8.0,
+        cfg=cfg,
+        rng=rng,
+    )
+    assert np.allclose(x_hi, 200.0 / 255.0, atol=1e-6)
+
+    # 2. 21-slice pooled 9.6 um donor stack -> center-preserving 21->24 Z resampling (cubic & linear)
+    slab_21 = np.zeros((21, 96, 96), dtype=np.uint8)
+    slab_21[10, :, :] = 180  # exact center layer of 21-slice stack
+    for z_ord in (1, 3):
+        cfg_z = trainer.AugConfig(
+            patch_size=64,
+            input_depth=24,
+            scale_prob=0.0,
+            affine_prob=0.0,
+            d4_prob=0.0,
+            z_jitter=0,
+            z_jitter_prob=0.0,
+            z_snap_prob=0.0,
+            photometric_prob=0.0,
+            z_resample_order=z_ord,
+            norm_mode="v8in_clip200",
+        )
+        x21, _, _, _ = trainer.augment_training_sample(
+            slab_21, ink, sup, valid, src_pixel_um=9.6, cfg=cfg_z, rng=rng
+        )
+        assert x21.shape == (1, 24, 64, 64)
+        z_profile = x21[0, :, 32, 32]
+        # Peak energy stays strictly centered on layers 11 & 12 (symmetric center of 24)
+        assert int(np.argmax(z_profile)) in (11, 12)
+        assert np.allclose(z_profile, z_profile[::-1], atol=1e-5)
+        assert float(z_profile.min()) >= 0.0 and float(z_profile.max()) <= (200.0 / 255.0) + 1e-6
+
+    # 3. _resample_slab_scale respects min_z=24 even when scale_factor < 1.0
+    rs_slab, _ = trainer._resample_slab_scale(
+        slab_25, [ink, sup, valid], scale_factor=0.75, resample_z=True, order=3, min_z=24
+    )
+    assert rs_slab.shape[0] >= 24
+
+
+def test_v8in_freeze_bn_stats_export_reload_and_guards(trainer, tmp_path: Path) -> None:
+    """Verify ResNet3D-50 BN-stat freeze (56 layers), InstanceNorm3d preserved, checkpoint parity, & guards."""
+    torch = pytest.importorskip("torch")
+    dm = trainer.dm
+
+    model = dm._build_v8in_module()
+    trainer.set_v8in_grad_checkpointing(model, True)
+    assert (model.in_depth, model.tile_size, model.input_upsample_depth, model.input_upsample_hw, model.clip_max) == (
+        24,
+        64,
+        96,
+        256,
+        200,
+    )
+    # Shrink upsample depth only for fast CPU step verification (preserves exact (B, 1, 64, 64) output & all 56 BNs)
+    model.input_upsample_depth = 4
+    model.train()
+    n_bn = trainer.freeze_batchnorm_stats(model)
+    assert n_bn == 56
+    assert model.normalization.training is True  # InstanceNorm3d remains active
+
+    # Snapshot all BN running stats + all trainable parameters
+    bn_types = (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d, torch.nn.SyncBatchNorm)
+    bn_before: dict[str, tuple[Any, Any, Any]] = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, bn_types):
+            assert mod.training is False
+            bn_before[name] = (
+                mod.running_mean.detach().clone(),
+                mod.running_var.detach().clone(),
+                mod.num_batches_tracked.detach().clone(),
+            )
+    assert len(bn_before) == 56
+    init_params = {k: p.detach().float().cpu().clone() for k, p in model.named_parameters() if p.requires_grad}
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    torch.manual_seed(123)
+    for _ in range(2):
+        x = torch.rand(1, 1, 24, 64, 64) * (200.0 / 255.0)
+        y = torch.randint(0, 2, (1, 1, 64, 64), dtype=torch.float32)
+        opt.zero_grad(set_to_none=True)
+        logits = model(x)
+        assert tuple(logits.shape) == (1, 1, 64, 64)
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, y)
+        loss.backward()
+        opt.step()
+
+    # Running stats across all 56 BN layers MUST be bit-for-bit frozen
+    for name, mod in model.named_modules():
+        if isinstance(mod, bn_types):
+            rm0, rv0, nbt0 = bn_before[name]
+            assert torch.equal(mod.running_mean, rm0), f"running_mean drifted on {name}"
+            assert torch.equal(mod.running_var, rv0), f"running_var drifted on {name}"
+            assert torch.equal(mod.num_batches_tracked, nbt0), f"num_batches_tracked drifted on {name}"
+
+    # Every trainable tensor (conv, InstanceNorm3d affine, BN affine, decoder) MUST update
+    proof = trainer.compute_weight_update_proof(model, init_params)
+    assert proof["all_trainable_updated"] is True, f"unchanged: {proof['unchanged_trainable_tensors'][:5]}"
+
+    # Export with EMA (including int64 num_batches_tracked buffers) and verify reload parity + SHA tamper check
+    ema_state = {
+        k: (v.detach().float().clone() * 0.9 if v.is_floating_point() else v.detach().clone())
+        for k, v in model.state_dict().items()
+    }
+    ckpt_path = tmp_path / "v8in_test.pth"
+    exp = trainer.export_v8in_checkpoint(
+        model,
+        ckpt_path,
+        step=2,
+        training_meta={"run_id": "unit_v8in"},
+        ema_state=ema_state,
+        verify_reload=True,
+    )
+    assert exp["v8in_reload"]["verified"] is True
+    assert exp["v8in_reload"]["container"] == "ema_model"
+
+    reloaded = trainer.load_v8in_checkpoint(ckpt_path, device="cpu", trainable=False, expected_sha256=exp["sha256"])
+    reloaded.input_upsample_depth = 4
+    assert reloaded.backbone.bn1.num_batches_tracked.dtype == torch.int64
+    model_ema = dm._build_v8in_module()
+    model_ema.load_state_dict(ema_state, strict=True)
+    model_ema.eval()
+    model_ema.input_upsample_depth = 4
+    probe = torch.rand(1, 1, 24, 64, 64) * (200.0 / 255.0)
+    with torch.inference_mode():
+        assert torch.allclose(reloaded(probe), model_ema(probe), atol=1e-6)
+
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        trainer.load_v8in_checkpoint(ckpt_path, device="cpu", expected_sha256="0" * 64)
+
+    # Firewall and CLI guards for resnet3d50_v8in
+    with pytest.raises(trainer.TrainingGuardError, match="REFUSED"):
+        trainer.validate_checkpoint_firewall("ink-8um-v8in-pherc1447-loo-w062")
+
+    with pytest.raises(trainer.TrainingGuardError, match="requires --patch-size 64"):
+        trainer.run_training(
+            trainer.parse_args(
+                [
+                    "--arch", "resnet3d50_v8in",
+                    "--init-checkpoint", "scratch",
+                    "--patch-size", "128",
+                    "--out-dir", str(tmp_path / "bad_patch"),
+                    "--device", "cpu",
+                    "--synthetic-smoke",
+                    "--steps", "1",
+                ]
+            )
+        )
+
+    with pytest.raises(trainer.TrainingGuardError, match="restricted to --synthetic-smoke"):
+        trainer.run_training(
+            trainer.parse_args(
+                [
+                    "--arch", "resnet3d50_v8in",
+                    "--init-checkpoint", "scratch",
+                    "--patch-size", "64",
+                    "--out-dir", str(tmp_path / "bad_scratch"),
+                    "--device", "cpu",
+                    "--steps", "1",
+                ]
+            )
+        )
+
+    with pytest.raises(trainer.TrainingGuardError, match="pass --arch resnet3d50_v8in"):
+        trainer.load_init_checkpoint(
+            str(ckpt_path),
+            data_root=None,
+            download_dir=tmp_path,
+            allow_download=False,
+            device="cpu",
+            allow_v8in=False,
+        )
+
+    with pytest.raises(trainer.TrainingGuardError, match="--aux-fiber-weight > 0 requires"):
+        trainer.run_training(
+            trainer.parse_args(
+                [
+                    "--arch", "resnet3d50_v8in",
+                    "--init-checkpoint", "scratch",
+                    "--patch-size", "64",
+                    "--aux-fiber-weight", "0.1",
+                    "--out-dir", str(tmp_path / "bad_aux"),
+                    "--device", "cpu",
+                    "--synthetic-smoke",
+                    "--steps", "1",
+                ]
+            )
+        )
+    ckpt_path.unlink(missing_ok=True)
+
+
+def test_v8in_e2e_synthetic_training_periodic_bn_freeze_and_pareto_product(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify full E2E resnet3d50_v8in training (2 steps, periodic eval, EMA, ScanTransfer) + cross-family product."""
+    torch = pytest.importorskip("torch")
+    dm = trainer.dm
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+
+    # Keep exact 83.3M ResNet3D-50 & (64,64) output while reducing CPU trilinear Z upsample 96->4 for fast CI
+    orig_build = dm._build_v8in_module
+
+    def _fast_cpu_v8in():
+        m = orig_build()
+        m.input_upsample_depth = 4
+        return m
+
+    orig_v8_det = trainer.sb.v8in_detector
+
+    def _fast_cpu_v8_det(name, model, *, stride, batch_size, context_px, blend_norm="weight"):
+        return orig_v8_det(name, model, stride=64, batch_size=batch_size, context_px=context_px, blend_norm=blend_norm)
+
+    monkeypatch.setattr(dm, "_build_v8in_module", _fast_cpu_v8in)
+    monkeypatch.setattr(trainer.sb, "v8in_detector", _fast_cpu_v8_det)
+
+    # 1. Full 2-step E2E training with periodic eval at step 1, frozen BN stats, EMA, w_bg, ScanTransfer
+    out_dir = tmp_path / "v8in_e2e"
+    args = trainer.parse_args(
+        [
+            "--arch", "resnet3d50_v8in",
+            "--init-checkpoint", "scratch",
+            "--freeze-bn-stats",
+            "--grad-checkpointing",
+            "--out-dir", str(out_dir),
+            "--run-id", "v8in_hardneg_smoke",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "2",
+            "--eval-every", "1",
+            "--batch-size", "1",
+            "--hard-neg-batch-size", "1",
+            "--grad-accum", "1",
+            "--patch-size", "64",
+            "--lr", "2e-3",
+            "--warmup-steps", "0",
+            "--ema-decay", "0.9",
+            "--dynamic-bg-weight", "4.0",
+            "--scan-transfer-prob", "1.0",
+            "--scan-transfer-apply-all",
+            "--seed", "42",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    assert receipt["hyperparameters"]["arch"] == "resnet3d50_v8in"
+    assert receipt["hyperparameters"]["freeze_bn_stats"] is True
+    assert receipt["hyperparameters"]["bn_layers_frozen_count"] == 56
+    assert receipt["hyperparameters"]["input_norm_mode"] == "v8in_clip200"
+    assert receipt["hyperparameters"]["input_depth"] == 24
+    assert receipt["model_audit"]["weight_update_proof"]["all_trainable_updated"] is True
+    assert receipt["training_stats"]["scan_transfer_applied_samples"] > 0
+    assert len(receipt["periodic_evals"]) == 1
+    assert len(receipt["model_audit"]["periodic_checkpoints"]) == 2
+
+    v8_ckpt = Path(receipt["model_audit"]["exported_checkpoint"]["path"])
+    v8_sha = receipt["model_audit"]["exported_checkpoint"]["sha256"]
+    assert v8_ckpt.is_file()
+
+    # 2. Export a tiny Full-3D reference model and run --pareto-eval-only with cross-family --eval-product
+    f3d_cfg = trainer.m3.Full3DResUNetConfig.from_dict(
+        {"input_depth": 17, "widths": (8, 16), "blocks_per_stage": (1, 1), "aux_fiber_channels": 0}
+    )
+    f3d_model = trainer.m3.build_full3d_gn_resunet(f3d_cfg)
+    f3d_ckpt = tmp_path / "ref_full3d.pth"
+    f3d_exp = trainer.m3.export_full3d_checkpoint(
+        f3d_model, f3d_ckpt, step=1, patch_size=64, training_meta={"run_id": "ref"}, verify_reload=False
+    )
+
+    pareto_args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--out-dir", str(tmp_path / "v8in_pareto"),
+            "--run-id", "v8in_pareto_smoke",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--patch-size", "64",
+            "--eval-batch-size", "2",
+            "--v8in-batch-size", "2",
+            "--eval-checkpoint", f"ref_3d={f3d_ckpt}::{f3d_exp['sha256']}",
+            "--eval-checkpoint", f"v8in_smoke={v8_ckpt}::{v8_sha}",
+            "--eval-product", "ref_3d*v8in_smoke",
+        ]
+    )
+    pareto_rep = trainer.run_pareto_eval(pareto_args)
+    assert pareto_rep["models"]["v8in_smoke"]["family"] == "v8in"
+    assert pareto_rep["models"]["v8in_smoke"]["container"] == "ema_model"
+    assert "ref_3d*v8in_smoke" in pareto_rep["products"]
+    prod = pareto_rep["products"]["ref_3d*v8in_smoke"]
+    assert prod["fusion"] == "geometric_mean_sqrt_pA_pB"
+    assert prod["pherc0846b_anchor"]["scored_px"] > 0
+    assert prod["hard_neg_val"]["count"] > 0
+    for pth in out_dir.rglob("*.pth"):
+        pth.unlink(missing_ok=True)
+    f3d_ckpt.unlink(missing_ok=True)
+
+    # 3. Verify Blackwell 95 GB v8in_hardneg_v1 production launch command parses cleanly
+    prod_args = trainer.parse_args(
+        [
+            "--arch", "resnet3d50_v8in",
+            "--init-checkpoint", "ink_8um_v8in",
+            "--freeze-bn-stats",
+            "--grad-checkpointing",
+            "--train-manifest", "/content/multiscroll_native_shiftfixed_v2.json",
+            "--pooled-donor-manifest", "/content/multiscroll_clean_donors_v2.json",
+            "--scroll-sample-weights", "PHerc0139=1.0,PHerc1667=0.85,PHercParis4=0.70,PHerc0009B=0.35",
+            "--out-dir", "/content/detector_runs",
+            "--cache-dir", "/content/detector_runs/train_cache_v2",
+            "--run-id", "v8in_hardneg_v1_multiscroll",
+            "--device", "cuda",
+            "--amp", "bf16",
+            "--batch-size", "4",
+            "--hard-neg-batch-size", "2",
+            "--grad-accum", "4",
+            "--patch-size", "64",
+            "--steps", "1000",
+            "--warmup-steps", "80",
+            "--eval-every", "250",
+            "--optimizer", "adamw",
+            "--lr", "2e-5",
+            "--min-lr-ratio", "0.10",
+            "--weight-decay", "1e-5",
+            "--ema-decay", "0.995",
+            "--loss-mode", "bce_dice",
+            "--bce-label-smoothing", "0.15",
+            "--dice-weight", "0.5",
+            "--dynamic-bg-weight", "4.0",
+            "--ring-neg-weight", "1.5",
+            "--hard-neg-weight", "0.8",
+            "--hard-neg-ohem-frac", "0.15",
+            "--hard-neg-target", "0.05",
+            "--rev-suppression-weight", "0.4",
+            "--rev-target", "0.05",
+            "--polarity-margin-weight", "0.3",
+            "--polarity-margin", "1.5",
+            "--l2sp-weight", "1e-4",
+            "--scan-transfer-prob", "0.50",
+            "--native-psf-blur-prob", "0.25",
+            "--z-resample-order", "3",
+            "--z-jitter-max", "1",
+            "--z-jitter-prob", "0.5",
+            "--z-snap-prob", "0.20",
+            "--allow-download",
+        ]
+    )
+    assert prod_args.arch == "resnet3d50_v8in"
+    assert prod_args.init_checkpoint == "ink_8um_v8in"
+    assert prod_args.freeze_bn_stats is True
+    assert prod_args.patch_size == 64
+    assert torch.isfinite(torch.tensor(prod_args.lr))
+
+
+
 
 
