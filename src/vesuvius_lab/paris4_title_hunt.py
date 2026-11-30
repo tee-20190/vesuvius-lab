@@ -52,7 +52,7 @@ from PIL import Image
 from scipy import ndimage
 
 from . import ct_sampling as cs
-from . import tifxyz
+from . import models_3d, stress_bench, tifxyz
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -71,7 +71,8 @@ PARIS4_UMBILICUS_KEY: str = (
 )
 PARIS4_UMBILICUS_HTTPS: str = S3_HTTPS_ROOT + PARIS4_UMBILICUS_KEY
 
-_OTHER_SCROLL_RE = re.compile(r"(?i)\bpherc[a-z0-9._-]+\b")
+# Matches scroll IDs even when bounded by underscores/slashes (e.g. /tmp/my_PHerc1447_mesh)
+_OTHER_SCROLL_RE = re.compile(r"(?i)(?<![a-z0-9])pherc[a-z0-9]+")
 
 
 @dataclass(frozen=True)
@@ -294,11 +295,16 @@ def validate_paris4_only(
             )
     if uri is not None:
         uri_s = str(uri).strip()
+        norm_parts = uri_s.replace("\\", "/").split("/")
+        if ".." in norm_parts:
+            raise ValueError(
+                f"Refusing path/URI {uri_s!r}: parent directory traversal ('..') is forbidden."
+            )
         for match in _OTHER_SCROLL_RE.finditer(uri_s):
             tok = match.group(0)
             if tok.upper() != ALLOWED_SAMPLE_ID.upper():
                 raise ValueError(
-                    f"Refusing URI {uri_s!r}: references non-PHercParis4 scroll {tok!r}."
+                    f"Refusing URI/path {uri_s!r}: references non-PHercParis4 scroll {tok!r}."
                 )
         if uri_s.startswith(("s3://", "http://", "https://")) and (
             "PHercParis4/" not in uri_s and "phercparis4/" not in uri_s.lower()
@@ -307,6 +313,55 @@ def validate_paris4_only(
                 f"Refusing remote URI {uri_s!r}: must reside under PHercParis4/."
             )
     return ALLOWED_SAMPLE_ID
+
+
+def validate_thin_ink_checkpoint_firewall(
+    checkpoint_path: Path | str,
+    *,
+    expected_sha256: str | None = None,
+    extra_texts: Sequence[str] = (),
+) -> str | None:
+    """Enforce the holdout checkpoint firewall (PHerc1447 / PHerc0841 / DinoVol v3) before loading."""
+    path_str = str(checkpoint_path).strip()
+    norm_parts = path_str.replace("\\", "/").split("/")
+    if ".." in norm_parts:
+        raise ValueError(
+            f"Refusing checkpoint path {path_str!r}: parent directory traversal ('..') is forbidden."
+        )
+    lower = path_str.lower()
+    for bad_tok in ("pherc1447", "pherc_1447", "pherc0841", "pherc_0841", "paranke", "prodigle"):
+        if bad_tok in lower:
+            raise ValueError(
+                f"Refusing holdout-contaminated checkpoint path {path_str!r} (matched {bad_tok!r})."
+            )
+
+    exp_sha = str(expected_sha256).strip().lower() if expected_sha256 else None
+    actual_sha: str | None = None
+    p = Path(checkpoint_path)
+    if p.is_file():
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        actual_sha = h.hexdigest()
+        if exp_sha is not None and actual_sha != exp_sha:
+            raise RuntimeError(
+                f"Checkpoint SHA-256 mismatch for {p}: actual={actual_sha} expected={exp_sha}"
+            )
+
+    shas_to_check = [s for s in (actual_sha, exp_sha) if s]
+    if not shas_to_check:
+        stress_bench.validate_checkpoint_firewall(path_str, extra_texts=extra_texts)
+        models_3d.validate_dinovol_backbone_firewall(path_str, extra_texts=extra_texts)
+    else:
+        for sha_val in dict.fromkeys(shas_to_check):
+            stress_bench.validate_checkpoint_firewall(
+                path_str, expected_sha256=sha_val, extra_texts=extra_texts
+            )
+            models_3d.validate_dinovol_backbone_firewall(
+                path_str, expected_sha256=sha_val, extra_texts=extra_texts
+            )
+    return actual_sha or exp_sha
 
 
 # ------------------------------------------------------------------------------------------
@@ -1789,7 +1844,7 @@ def compute_microtopography_maps(
             "roughness_blind_u8": zu,
             "raw_surface_linear_u8": zu,
             "raw_surface_diagnostic_stretched_u8": zu,
-            "metrics": {"valid_px": 0},
+            "metrics": {"valid_px": 0, "edge_clip_share": 0.0, "edge_clip_warning": False},
         }
 
     # 1. Smooth slightly along Z and extract sub-voxel front-face or peak heightmap z*(y, x)
@@ -1902,10 +1957,13 @@ def compute_microtopography_maps(
         valid, np.rint(np.clip((surf_band - p2) / span, 0.0, 1.0) * 255.0), 0
     ).astype(np.uint8)
 
+    edge_clip_share = float(((k_idx == 0) | (k_idx == n_layers - 1))[valid].mean())
     metrics = {
         "valid_px": int(valid.sum()),
         "surface_edge_mode": surface_edge_mode,
         "height_median_vox": round(float(np.median(height_vox[valid])), 4),
+        "edge_clip_share": round(edge_clip_share, 6),
+        "edge_clip_warning": bool(edge_clip_share > 0.05),
         "relief_std_vox": round(float(micro_relief[valid].std()), 4),
         "roughness_median_vox": round(float(np.median(roughness[valid])), 4),
         "roughness_p95_vox": round(float(np.percentile(roughness[valid], 95)), 4),
@@ -1999,6 +2057,8 @@ def calibrate_against_controls(
 
     pos_p95 = float(np.percentile(pos, 95)) if pos.size else 0.0
     neg_p95 = float(np.percentile(neg, 95)) if neg.size else 0.0
+    p95_ratio = pos_p95 / max(neg_p95, 1e-6) if (pos.size and neg.size) else 0.0
+    share_above_blank_p95 = float((pos > neg_p95).mean()) if (pos.size and neg.size) else 0.0
 
     out: dict[str, Any] = {
         "n_positive": int(pos.size),
@@ -2007,6 +2067,8 @@ def calibrate_against_controls(
         "blank_mean": round(neg_mean, 6),
         "positive_p95": round(pos_p95, 6),
         "blank_p95": round(neg_p95, 6),
+        "p95_ratio": round(float(p95_ratio), 4),
+        "share_above_blank_p95": round(share_above_blank_p95, 6),
         "cohens_d": round(float(cohens_d), 4),
         "roc_auc": round(float(auc), 6) if auc is not None else None,
         "calibrated_pass": bool(cohens_d >= float(min_cohens_d) and (auc is not None and auc >= 0.65)),

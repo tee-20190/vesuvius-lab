@@ -528,6 +528,8 @@ def test_job_paris4_title_hunt_end_to_end_all_modes_and_optional_detector(
             "48",
             "--z-half-layers",
             "8",
+            "--layer-step",
+            "1.0",
             "--slab-thickness",
             "24",
             "--xy-step",
@@ -580,3 +582,214 @@ def test_job_paris4_title_hunt_end_to_end_all_modes_and_optional_detector(
     assert "torch" not in p4.__dict__
     assert "torch" not in job_p4.__dict__
     _ = sys.modules  # touch sys cleanly
+
+
+# ------------------------------------------------------------------------------------------
+# 6. Adversarial regressions (#109): noise non-tautology, local/ckpt firewall, Z-scale, edge-clip
+# ------------------------------------------------------------------------------------------
+
+
+def test_calibration_does_not_pass_on_gaussian_white_noise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """White-noise volumes must yield ROC-AUC ~0.5 and calibrated_pass=False (never tautological)."""
+    mesh_root = tmp_path / "meshes_noise"
+    seg_ctrl = "20260603005223-5753_-1"
+    seg_tgt = "20260603024952-5753_-2"
+    # Two spatially distinct chunks in the same white-noise volume
+    tifxyz.write_tifxyz(
+        mesh_root / seg_ctrl, _planar_mesh((10, 10), x0=8.0, y0=8.0, z_const=24.0, stride=4.0)
+    )
+    tifxyz.write_tifxyz(
+        mesh_root / seg_tgt, _planar_mesh((10, 10), x0=52.0, y0=8.0, z_const=24.0, stride=4.0)
+    )
+
+    rng = np.random.default_rng(777)
+    # Identical papyrus sheet + i.i.d. Gaussian white noise across BOTH segments (zero real ink!)
+    z_g = np.arange(48, dtype=np.float32)[:, None, None]
+    sheet = 30.0 + 140.0 * np.exp(-0.5 * ((z_g - 24.0) / 4.0) ** 2)
+    vol_a = np.rint(np.clip(sheet + rng.normal(0.0, 5.0, (48, 60, 104)), 0, 255)).astype(np.uint8)
+    vol_b = np.rint(np.clip(0.8 * sheet + 10.0 + rng.normal(0.0, 5.0, (48, 60, 104)), 0, 255)).astype(
+        np.uint8
+    )
+
+    def fake_open(volume_id: str, _cfg: dict[str, Any]) -> cs.ChunkedVolume:
+        return _memory_volume(vol_b if volume_id == "20260323153942" else vol_a)
+
+    monkeypatch.setattr(
+        p4,
+        "get_paris4_transform",
+        lambda src, tgt, **_kw: p4.VolumeTransform3D(src, tgt, p4.Affine3D.identity()),
+    )
+
+    out_dir = tmp_path / "out_noise"
+    for mode in ("micro_dual_energy", "native_1p1um_topo"):
+        args = job_p4._parse_args(
+            [
+                "--scroll",
+                "PHercParis4",
+                "--mode",
+                mode,
+                "--out-dir",
+                str(out_dir),
+                "--mesh-dir",
+                str(mesh_root),
+                "--segments",
+                seg_ctrl,
+                seg_tgt,
+                "--z-min",
+                "0",
+                "--z-max",
+                "48",
+                "--z-half-layers",
+                "8",
+                "--layer-step",
+                "1.0",
+                "--no-2d-flow",
+                "--no-tiff",
+            ]
+        )
+        cfg = job_p4._merge_config(args)
+        receipt = job_p4.run_job(cfg, volume_opener=fake_open)
+        cal = receipt["calibration"][mode]
+        if mode == "micro_dual_energy":
+            assert cal["calibrated_pass"] is False
+            assert 0.35 <= float(cal["roc_auc"]) <= 0.65
+            assert "p95_ratio" in cal and "share_above_blank_p95" in cal
+        else:
+            assert set(cal.keys()) == {"recto", "verso"}
+            for side in ("recto", "verso"):
+                assert cal[side]["calibrated_pass"] is False
+                assert 0.35 <= float(cal[side]["roc_auc"]) <= 0.65
+
+
+def test_local_path_traversal_and_checkpoint_firewall_blocked(tmp_path: Path) -> None:
+    """Local path bypasses, '..' traversals, and holdout/DinoVol-v3 checkpoints must be refused."""
+    # Path traversal in URI or local path
+    with pytest.raises(ValueError, match="traversal"):
+        p4.validate_paris4_only(
+            "PHercParis4", uri="s3://vesuvius-challenge-open-data/PHercParis4/../PHerc1447/0"
+        )
+    with pytest.raises(ValueError, match="traversal"):
+        p4.validate_paris4_only("PHercParis4", uri="../PHerc1447/mesh")
+
+    # Local path bypass via --segments, --mesh-dir, or --transform-json
+    for bad_cli in (
+        ["--scroll", "PHercParis4", "--out-dir", str(tmp_path), "--segments", "/tmp/my_PHerc1447_mesh"],
+        ["--scroll", "PHercParis4", "--out-dir", str(tmp_path), "--mesh-dir", "/tmp/PHerc0257"],
+        ["--scroll", "PHercParis4", "--out-dir", str(tmp_path), "--transform-json", "/tmp/PHerc0841_tf.json"],
+    ):
+        with pytest.raises(ValueError, match="Refusing"):
+            job_p4._merge_config(job_p4._parse_args(bad_cli))
+
+    # Holdout & DinoVol v3 checkpoint firewall by filename AND by forbidden SHA-256
+    for bad_name in (
+        "paranke_vesuvius-studio-multiscroll-cpt-20261023.pth",
+        "prodigle_pherc0306b-ink-ahn.pth",
+        "ink-8um-v8in-pherc1447-loo-w062.pth",
+        "dinovol_ps8_9.6um_101626_teacher_305k.pth",
+    ):
+        with pytest.raises(ValueError):
+            p4.validate_thin_ink_checkpoint_firewall(tmp_path / bad_name)
+
+    # Renamed clean-looking checkpoint with forbidden DinoVol v3 SHA-256
+    with pytest.raises(ValueError):
+        p4.validate_thin_ink_checkpoint_firewall(
+            tmp_path / "renamed_model.pth",
+            expected_sha256="875306424046f69ac2767b1447ea99f9dbc6a9c7d28147d8a03ce0346e00dd77",
+        )
+
+
+def test_score_optional_thin_ink_isotropic_z_resampling_and_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_score_optional_thin_ink must resample Z isotropically and flag narrow Z-span warnings."""
+    # Construct a 49-layer stack at layer_step=2.0 (1.129 um voxels -> 2.258 um/layer, +-54.2 um)
+    # Intensity equals linear function of physical Z: I(z_um) = 128 + 2.0 * z_um
+    offsets_vox = [k * 2.0 for k in range(-24, 25)]
+    offs_um = np.array(offsets_vox, dtype=np.float64) * 1.129
+    z_profile = np.rint(np.clip(128.0 + 2.0 * offs_um, 0.0, 255.0)).astype(np.uint8)
+    stack = np.broadcast_to(z_profile[:, None, None], (len(offsets_vox), 32, 32)).copy()
+    valid = np.ones((32, 32), dtype=bool)
+
+    captured: list[np.ndarray] = []
+
+    def _fake_flat(res_stack, res_mask, _reader, _dir, **_kw):
+        captured.append(res_stack.copy())
+        return {"probability": np.full(res_mask.shape, 0.5, dtype=np.float32)}
+
+    monkeypatch.setattr(vr, "flat_read", _fake_flat)
+    reader = {"model": object(), "depth": 17, "patch": 32}
+
+    # Case A: 2.400 um detector (span +-19.2 um fits inside +-54.2 um) -> in-bounds, isotropic Z!
+    cfg_2p4 = {
+        "detector_target_um": 2.400,
+        "thin_slab_no_z_resample": False,
+        "device": "cpu",
+        "batch": 2,
+    }
+    _prob_u8, z_meta_2p4 = job_p4._score_optional_thin_ink(
+        stack,
+        valid,
+        offsets_vox=offsets_vox,
+        pixel_um=1.129,
+        layer_voxel_um=1.129,
+        reader=reader,
+        cfg=cfg_2p4,
+    )
+    assert z_meta_2p4["depth_resampled"] is True
+    assert z_meta_2p4["depth_in_bounds"] is True
+    assert z_meta_2p4["depth_span_warning"] is None
+    # Verify layer k=-8 (-19.2 um) and k=+8 (+19.2 um) match 128 + 2*(+-19.2) = 89.6 / 166.4!
+    z_seen = captured[-1][:, 4, 4].astype(np.float64)
+    assert abs(z_seen[0] - (128.0 + 2.0 * (-8 * 2.400))) < 2.0
+    assert abs(z_seen[-1] - (128.0 + 2.0 * (8 * 2.400))) < 2.0
+
+    # Case B: 9.362 um detector (span +-74.9 um exceeds +-54.2 um) -> flags depth_span_warning!
+    cfg_9p36 = {
+        "detector_target_um": 9.362,
+        "thin_slab_no_z_resample": False,
+        "device": "cpu",
+        "batch": 2,
+    }
+    _prob_u8_b, z_meta_9 = job_p4._score_optional_thin_ink(
+        stack,
+        valid,
+        offsets_vox=offsets_vox,
+        pixel_um=1.129,
+        layer_voxel_um=1.129,
+        reader=reader,
+        cfg=cfg_9p36,
+    )
+    assert z_meta_9["depth_resampled"] is True
+    assert z_meta_9["depth_in_bounds"] is False
+    assert z_meta_9["depth_span_warning"] is not None
+
+
+def test_microtopography_edge_clip_telemetry_and_default_z_span() -> None:
+    """compute_microtopography_maps reports edge_clip_share & CLI defaults cover +-54.2 um."""
+    args = job_p4._parse_args(["--out-dir", "dummy"])
+    assert args.z_half_layers == 24
+    assert args.layer_step == pytest.approx(2.0)
+    # 24 * 2.0 * 1.129 um = 54.192 um half-span (108.4 um total papyrus thickness coverage)
+    assert args.z_half_layers * args.layer_step * 1.129 > 50.0
+
+    valid = np.ones((32, 32), dtype=bool)
+    # Interior falling edge -> edge_clip_share == 0.0
+    z_idx = np.arange(21, dtype=np.float32)[:, None, None]
+    interior_stack = np.broadcast_to(
+        np.rint(20.0 + 160.0 * np.exp(-0.5 * ((z_idx - 10.0) / 2.5) ** 2)).astype(np.uint8),
+        (21, 32, 32),
+    )
+    m_ok = p4.compute_microtopography_maps(interior_stack, valid)["metrics"]
+    assert m_ok["edge_clip_share"] == 0.0
+    assert m_ok["edge_clip_warning"] is False
+
+    # Steeply falling intensity right at the final layer -> hits k_idx == n_layers - 1!
+    clipped_prof = np.full(21, 180, dtype=np.uint8)
+    clipped_prof[-1] = 20
+    clipped_stack = np.broadcast_to(clipped_prof[:, None, None], (21, 32, 32))
+    m_clip = p4.compute_microtopography_maps(clipped_stack, valid)["metrics"]
+    assert m_clip["edge_clip_share"] > 0.5
+    assert m_clip["edge_clip_warning"] is True
+

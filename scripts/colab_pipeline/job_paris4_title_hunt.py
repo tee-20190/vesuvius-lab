@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import hashlib
 import json
 import time
 from collections.abc import Callable
@@ -50,14 +49,6 @@ DEFAULT_SEGMENTS: tuple[str, ...] = (
 )
 
 VolumeOpener = Callable[[str, dict[str, Any]], cs.ChunkedVolume]
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with Path(path).open("rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def _default_open_paris4_volume(volume_id: str, cfg: dict[str, Any]) -> cs.ChunkedVolume:
@@ -135,8 +126,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--z-half-layers",
         type=int,
-        default=20,
-        help="Half-thickness of native 1.129 um stack (+-N layers, default: 20).",
+        default=24,
+        help="Half-thickness of native 1.129 um stack (+-N layers, default: 24; with layer_step=2.0 -> +-54.2 um).",
+    )
+    parser.add_argument(
+        "--layer-step",
+        type=float,
+        default=2.0,
+        help="Normal spacing in native 1.129 um voxels per layer (default: 2.0 -> +-54.2 um full papyrus coverage).",
     )
     parser.add_argument(
         "--step",
@@ -213,6 +210,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint-sha256", type=str, default=None, help="Optional SHA-256 of --thin-ink-checkpoint.")
     parser.add_argument("--weight-key", type=str, default=None, help="Optional weight container key.")
     parser.add_argument("--detector-target-um", type=float, default=9.362, help="Detector target um/px (default: 9.362).")
+    parser.add_argument(
+        "--thin-slab-no-z-resample",
+        action="store_true",
+        default=False,
+        help="Skip isotropic depth resampling in optional thin-ink detector (only for thin-slab detectors trained at native Z).",
+    )
     parser.add_argument("--device", type=str, default="cpu", help="Sampling/inference device ('cuda' or 'cpu').")
     parser.add_argument("--batch", type=int, default=8, help="Optional detector GPU tile batch size.")
     parser.add_argument("--prefetch-workers", type=int, default=32, help="S3 chunk prefetch worker threads.")
@@ -246,6 +249,22 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
     raw_mesh_dir = args.mesh_dir or cfg.get("mesh_dir")
     raw_cache = cfg.get("ct_cache_dir", args.ct_cache_dir)
 
+    # Enforce PHercParis4-only isolation on ALL local paths & segment tokens up front
+    if raw_mesh_dir:
+        p4.validate_paris4_only(scroll, uri=str(raw_mesh_dir))
+    if raw_tf:
+        p4.validate_paris4_only(scroll, uri=str(raw_tf))
+    for seg_tok in segments:
+        p4.validate_paris4_only(scroll, uri=seg_tok)
+    if raw_ckpt:
+        p4.validate_thin_ink_checkpoint_firewall(
+            raw_ckpt, expected_sha256=args.checkpoint_sha256 or cfg.get("checkpoint_sha256")
+        )
+
+    layer_step = float(cfg.get("layer_step", args.layer_step))
+    if layer_step <= 0.0:
+        raise ValueError(f"--layer-step must be > 0, got {layer_step}")
+
     return {
         "scroll": scroll,
         "mode": str(cfg.get("mode", args.mode)).strip(),
@@ -261,6 +280,7 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
         "z_max": args.z_max if args.z_max is not None else cfg.get("z_max"),
         "sides": sides,
         "z_half_layers": int(cfg.get("z_half_layers", args.z_half_layers)),
+        "layer_step": layer_step,
         "step": max(1, int(cfg.get("step", args.step))),
         "max_chunk_px": max(64, int(cfg.get("max_chunk_px", args.max_chunk_px))),
         "max_chunks_per_segment": cfg.get("max_chunks_per_segment", args.max_chunks_per_segment),
@@ -277,6 +297,9 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
         "checkpoint_sha256": args.checkpoint_sha256 or cfg.get("checkpoint_sha256"),
         "weight_key": args.weight_key or cfg.get("weight_key"),
         "detector_target_um": float(cfg.get("detector_target_um", args.detector_target_um)),
+        "thin_slab_no_z_resample": bool(
+            args.thin_slab_no_z_resample or cfg.get("thin_slab_no_z_resample", False)
+        ),
         "device": str(cfg.get("device", args.device)),
         "batch": int(cfg.get("batch", args.batch)),
         "prefetch_workers": int(cfg.get("prefetch_workers", args.prefetch_workers)),
@@ -291,21 +314,25 @@ def _resolve_segment_mesh_path(
     *,
     download_root: Path,
 ) -> tuple[str, Path, p4.Paris4SegmentSpec | None]:
-    """Resolve a segment ID or direct local tifxyz path, downloading from S3 only when needed."""
+    """Resolve a segment ID or direct local tifxyz path, validating PHercParis4-only isolation."""
+    scroll = p4.validate_paris4_only(str(cfg["scroll"]), uri=seg_token)
     cand_direct = Path(seg_token)
     if cand_direct.is_dir() and (cand_direct / "meta.json").is_file():
+        p4.validate_paris4_only(scroll, uri=str(cand_direct.resolve()))
         spec = p4.PARIS4_TARGET_SEGMENTS.get(cand_direct.name)
         return cand_direct.name, cand_direct, spec
 
     mesh_dir = cfg.get("mesh_dir")
     mesh_space = str(cfg["mesh_space"])
     if mesh_dir is not None:
+        p4.validate_paris4_only(scroll, uri=str(mesh_dir))
         for candidate in (
             Path(mesh_dir) / seg_token,
             Path(mesh_dir) / f"{seg_token}__{mesh_space}",
             Path(mesh_dir) / f"{seg_token}.tifxyz",
         ):
             if candidate.is_dir() and (candidate / "meta.json").is_file():
+                p4.validate_paris4_only(scroll, uri=str(candidate.resolve()))
                 spec = p4.PARIS4_TARGET_SEGMENTS.get(seg_token)
                 return seg_token, candidate, spec
 
@@ -333,22 +360,47 @@ def _score_optional_thin_ink(
     stack_u8: np.ndarray,
     valid_mask: np.ndarray,
     *,
+    offsets_vox: list[float],
     pixel_um: float,
+    layer_voxel_um: float,
     reader: dict[str, Any],
     cfg: dict[str, Any],
-) -> np.ndarray:
-    """Optionally score a native 1.129 um recto/verso stack with a cross-scroll thin-ink detector."""
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Score a native 1.129 um recto/verso stack with isotropic Z+XY physical resampling."""
     target_um = float(cfg["detector_target_um"])
-    # Take the central depth layers matching the loaded flat detector's expected Z depth
-    n_layers = stack_u8.shape[0]
+    n_layers = int(stack_u8.shape[0])
     in_ch = int(reader.get("depth", 30))
-    if n_layers >= in_ch:
-        start = (n_layers - in_ch) // 2
-        slab = stack_u8[start : start + in_ch]
+    offs_um = np.asarray(offsets_vox, dtype=np.float64) * float(layer_voxel_um)
+    src_z_step_um = float(np.median(np.diff(offs_um))) if n_layers > 1 else float(layer_voxel_um)
+    src_z_min_um = float(offs_um[0]) if n_layers > 0 else 0.0
+    src_z_max_um = float(offs_um[-1]) if n_layers > 0 else 0.0
+
+    half = in_ch // 2
+    out_z_steps = np.arange(-half, -half + in_ch, dtype=np.float64)
+    target_z_um = out_z_steps * target_um
+    depth_in_bounds = bool(
+        target_z_um[0] >= src_z_min_um - 1e-4 and target_z_um[-1] <= src_z_max_um + 1e-4
+    )
+    no_z_resample = bool(cfg.get("thin_slab_no_z_resample", False))
+    need_z_resample = (not no_z_resample) and (abs(src_z_step_um - target_um) / max(target_um, 1e-6) >= 0.05)
+
+    if need_z_resample and n_layers > 1:
+        # Map physical target Z coordinates (um) onto continuous stack layer indices
+        out_idx = ((target_z_um - src_z_min_um) / max(src_z_step_um, 1e-9)).tolist()
+        slab, _z_in = vr._resample_stack_along_z_offsets(
+            stack_u8,
+            list(range(n_layers)),
+            out_idx,
+            z_interp="cubic",
+        )
     else:
-        pad_before = (in_ch - n_layers) // 2
-        pad_after = in_ch - n_layers - pad_before
-        slab = np.pad(stack_u8, ((pad_before, pad_after), (0, 0), (0, 0)), mode="edge")
+        if n_layers >= in_ch:
+            start = (n_layers - in_ch) // 2
+            slab = stack_u8[start : start + in_ch]
+        else:
+            pad_before = (in_ch - n_layers) // 2
+            pad_after = in_ch - n_layers - pad_before
+            slab = np.pad(stack_u8, ((pad_before, pad_after), (0, 0), (0, 0)), mode="edge")
 
     resampled = vr.resample_surface_stack(
         slab,
@@ -375,7 +427,21 @@ def _score_optional_thin_ink(
         dst_um=target_um,
         src_mask=valid_mask,
     )
-    return np.rint(np.clip(prob_native, 0.0, 1.0) * 255.0).astype(np.uint8)
+    z_meta = {
+        "src_z_step_um": round(src_z_step_um, 4),
+        "src_z_span_um": [round(src_z_min_um, 3), round(src_z_max_um, 3)],
+        "detector_target_um": round(target_um, 4),
+        "required_z_span_um": [round(float(target_z_um[0]), 3), round(float(target_z_um[-1]), 3)],
+        "depth_resampled": bool(need_z_resample),
+        "depth_in_bounds": bool(depth_in_bounds),
+        "depth_span_warning": (
+            f"sampled Z span [{src_z_min_um:.1f}, {src_z_max_um:.1f}] um is narrower than "
+            f"detector span [{target_z_um[0]:.1f}, {target_z_um[-1]:.1f}] um"
+            if (need_z_resample and not depth_in_bounds)
+            else None
+        ),
+    }
+    return np.rint(np.clip(prob_native, 0.0, 1.0) * 255.0).astype(np.uint8), z_meta
 
 
 def _run_macro_dual_energy(
@@ -485,15 +551,13 @@ def _run_micro_dual_energy(
                 chunk_name = f"{seg_id}_chunk{idx:03d}"
 
                 if valid.any():
+                    # Compare UNTRUNCATED valid pixels of positive-control wraps vs non-control wraps
                     abs_z_vals = np.abs(sub["z_map"][valid])
                     if spec is not None and spec.role == "positive_control":
-                        # High-tail vs median-band proxy on known col. -1 / -2 control
-                        q85 = float(np.percentile(abs_z_vals, 85))
-                        pos_scores.append(abs_z_vals[abs_z_vals >= q85])
-                        blank_scores.append(abs_z_vals[abs_z_vals < float(np.percentile(abs_z_vals, 50))])
+                        pos_scores.append(abs_z_vals)
                     else:
                         target_scores.append(abs_z_vals)
-                        blank_scores.append(abs_z_vals[abs_z_vals < float(np.percentile(abs_z_vals, 50))])
+                        blank_scores.append(abs_z_vals)
 
                 for chan_key, map_key in (
                     ("de_fe_cu_78gt137", "fe_cu_blind_u8"),
@@ -611,24 +675,22 @@ def _run_native_1p1um_topo(
         ckpt_path = Path(cfg["thin_ink_checkpoint"])
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"Thin-ink checkpoint not found: {ckpt_path}")
-        actual_sha = _sha256_file(ckpt_path)
         expected_sha = cfg.get("checkpoint_sha256")
-        if expected_sha is not None and actual_sha != str(expected_sha).strip().lower():
-            raise RuntimeError(
-                f"Checkpoint SHA-256 mismatch: actual={actual_sha} expected={expected_sha}"
-            )
+        verified_sha = p4.validate_thin_ink_checkpoint_firewall(
+            ckpt_path, expected_sha256=expected_sha
+        )
         load_kw: dict[str, Any] = {"device": str(cfg["device"])}
         if cfg.get("weight_key"):
             load_kw["prefer_container"] = str(cfg["weight_key"])
-        reader = vr.load_flat_model(ckpt_path, expected_sha or actual_sha, **load_kw)
+        reader = vr.load_flat_model(ckpt_path, verified_sha, **load_kw)
 
     vol_1p1 = open_volume("20260608103018", cfg)
     seg_reports: list[dict[str, Any]] = []
     exported_outputs: list[dict[str, Any]] = []
-    pos_scores: list[np.ndarray] = []
-    blank_scores: list[np.ndarray] = []
-    target_scores: list[np.ndarray] = []
+    pos_scores_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
+    blank_scores_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
     sample_device = cfg["device"] if str(cfg["device"]).startswith("cuda") else None
+    native_um = p4.PARIS4_VOLUMES["20260608103018"].pixel_um
 
     try:
         for seg_token in cfg["segments"]:
@@ -666,6 +728,7 @@ def _run_native_1p1um_topo(
                         node_bounds=nb,
                         side=side,
                         z_half_layers=int(cfg["z_half_layers"]),
+                        layer_step=float(cfg["layer_step"]),
                         step=int(cfg["step"]),
                         device=sample_device,
                     )
@@ -676,14 +739,13 @@ def _run_native_1p1um_topo(
                     chunk_name = f"{seg_id}_chunk{idx:03d}"
 
                     if valid.any():
+                        # Compare UNTRUNCATED valid pixels per side separately (no percentile slicing,
+                        # and no hard-coded assumption about which normal sign carries recto ink)
                         tz = topo["topo_anomaly_z"][valid]
-                        if spec is not None and spec.role == "positive_control" and side == "recto":
-                            q85 = float(np.percentile(tz, 85))
-                            pos_scores.append(tz[tz >= q85])
-                            blank_scores.append(tz[tz < float(np.percentile(tz, 50))])
+                        if spec is not None and spec.role == "positive_control":
+                            pos_scores_by_side[side].append(tz)
                         else:
-                            target_scores.append(tz)
-                            blank_scores.append(tz[tz < float(np.percentile(tz, 50))])
+                            blank_scores_by_side[side].append(tz)
 
                     for chan_key, map_key in (
                         ("topo_anomaly", "topo_blind_u8"),
@@ -709,11 +771,14 @@ def _run_native_1p1um_topo(
                             diag_path, format="PNG"
                         )
 
+                    thin_ink_z_meta: dict[str, Any] | None = None
                     if reader is not None and valid.any():
-                        prob_u8 = _score_optional_thin_ink(
+                        prob_u8, thin_ink_z_meta = _score_optional_thin_ink(
                             samp["stack"],
                             valid,
+                            offsets_vox=samp["offsets"],
                             pixel_um=samp["pixel_um"],
+                            layer_voxel_um=native_um,
                             reader=reader,
                             cfg=cfg,
                         )
@@ -735,6 +800,7 @@ def _run_native_1p1um_topo(
                         "pixel_um": samp["pixel_um"],
                         "one_cm_px": samp["one_cm_px"],
                         "metrics": topo["metrics"],
+                        "thin_ink_z_meta": thin_ink_z_meta,
                     }
                     del samp, topo
                     gc.collect()
@@ -756,14 +822,16 @@ def _run_native_1p1um_topo(
     finally:
         vol_1p1.close()
 
-    calibration = None
-    if pos_scores and blank_scores:
-        calibration = p4.calibrate_against_controls(
-            np.concatenate(pos_scores),
-            np.concatenate(blank_scores),
-            target_scores=np.concatenate(target_scores) if target_scores else None,
-        )
+    calibration_by_side: dict[str, Any] = {}
+    for side in cfg["sides"]:
+        if pos_scores_by_side[side] and blank_scores_by_side[side]:
+            calibration_by_side[side] = p4.calibrate_against_controls(
+                np.concatenate(pos_scores_by_side[side]),
+                np.concatenate(blank_scores_by_side[side]),
+            )
+    calibration = calibration_by_side if calibration_by_side else None
 
+    z_half_um = round(float(cfg["z_half_layers"]) * float(cfg["layer_step"]) * native_um, 3)
     report = {
         "sample_id": p4.ALLOWED_SAMPLE_ID,
         "mode": "native_1p1um_topo",
@@ -771,6 +839,8 @@ def _run_native_1p1um_topo(
         "mesh_space": mesh_space,
         "sides": list(cfg["sides"]),
         "z_half_layers": int(cfg["z_half_layers"]),
+        "layer_step": float(cfg["layer_step"]),
+        "z_span_um": [-z_half_um, z_half_um],
         "step": int(cfg["step"]),
         "transform": tf.metadata() if tf is not None else None,
         "calibration": calibration,
