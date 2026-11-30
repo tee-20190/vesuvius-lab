@@ -7,11 +7,16 @@ Streams published ``PHercParis4`` BM18 volumes directly from anonymous public AW
   (``20260310173927``) 3D phase-aligned K-edge metallic/*rubrica* scan.
 - ``--mode micro_dual_energy``: Core *subscriptio* ``78 keV`` (``20260411134726``) vs ``137 keV``
   (``20260323153942``) on ``Z[42128:48770]`` via official S3 transforms + local 2D flow alignment.
-- ``--mode native_1p1um_topo``: Native Level-0 ``1.129 um`` (``20260608103018``) surface
-  micro-topography / roughness + recto & flipped-normal verso sweep (plus optional cross-scroll
+- ``--mode native_1p1um_topo``: Native ``1.129 um`` (``20260608103018``, pyramid level 0..5)
+  surface micro-topography / roughness + recto & flipped-normal verso sweep (plus optional
   thin-ink detector inference) across ``5753_0``, ``5753_-1..-7`` & ``20260701183124-w010-027``
   (``u in [0.50, 1.00]``).
-- ``--mode all``: Runs all three physical batteries sequentially.
+- ``--mode native_2p4um_argus``: Native ``2.400 um`` (``20260411134726``, zero TPS warp, pyramid
+  level ``0`` = ``2.400 um``, ``1`` = ``4.800 um`` 8x fewer S3 bytes, ``2`` = ``9.600 um`` 64x
+  fewer S3 bytes) ``argus_v2`` thin-ink + recto/verso micro-topography sweep across ALL 9 wraps
+  covering both the 98/106 upper-recto title zone (``Z[56000:75784]``) and centered bullseye
+  (``Z[42128:56000]``).
+- ``--mode all``: Runs the three core physical batteries sequentially.
 
 Hard compliance guard: strictly refuses ANY sample except ``PHercParis4`` so ``2.400 um`` and
 ``1.129 um`` rescans can never touch First Letters, Grand Prize, or sealed holdout scrolls.
@@ -54,12 +59,15 @@ VolumeOpener = Callable[[str, dict[str, Any]], cs.ChunkedVolume]
 def _default_open_paris4_volume(volume_id: str, cfg: dict[str, Any]) -> cs.ChunkedVolume:
     p4.validate_paris4_only(cfg["scroll"], volume_id=volume_id)
     spec = p4.PARIS4_VOLUMES[volume_id]
-    p4.validate_paris4_only(cfg["scroll"], volume_id=volume_id, uri=spec.s3_uri)
-    cache_dir = Path(cfg["ct_cache_dir"]) / volume_id if cfg.get("ct_cache_dir") else None
+    zarr_level = spec.validate_level(int(cfg.get("_active_zarr_level", 0)))
+    uri = spec.s3_uri_at_level(zarr_level)
+    p4.validate_paris4_only(cfg["scroll"], volume_id=volume_id, uri=uri)
+    cache_subdir = volume_id if zarr_level == 0 else f"{volume_id}_L{zarr_level}"
+    cache_dir = Path(cfg["ct_cache_dir"]) / cache_subdir if cfg.get("ct_cache_dir") else None
     return cs.open_s3_volume(
-        spec.s3_uri,
+        uri,
         vr.S3_ANON,
-        expected=spec.array_spec,
+        expected=spec.array_spec_at_level(zarr_level),
         cache_dir=cache_dir,
         prefetch_workers=int(cfg["prefetch_workers"]),
         max_cached_chunks=int(cfg["max_cached_chunks"]),
@@ -77,7 +85,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("macro_dual_energy", "micro_dual_energy", "native_1p1um_topo", "all"),
+        choices=("macro_dual_energy", "micro_dual_energy", "native_1p1um_topo", "native_2p4um_argus", "all"),
         default="native_1p1um_topo",
         help="Physical battery mode to execute.",
     )
@@ -139,7 +147,25 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--step",
         type=int,
         default=1,
-        help="Render pixel stride step (1 = native Level-0 1.129/2.400 um, 2 = 2x faster triage).",
+        help="Render pixel stride step (1 = native voxel spacing at selected --zarr-level).",
+    )
+    parser.add_argument(
+        "--zarr-level",
+        type=int,
+        default=0,
+        help=(
+            "OME-Zarr pyramid level for native surface sweeps (0=full res, "
+            "1=2x box-mean 8x fewer S3 bytes, 2=4x box-mean 64x fewer S3 bytes; default: 0)."
+        ),
+    )
+    parser.add_argument(
+        "--skip-topo-maps",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip computing/exporting micro-topography PNGs in native surface sweeps "
+            "(still exports raw_surface_linear and thin_ink_detector)."
+        ),
     )
     parser.add_argument(
         "--max-chunk-px",
@@ -236,7 +262,9 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
 
     raw_segs = args.segments if args.segments is not None else cfg.get("segments", list(DEFAULT_SEGMENTS))
     segments = [str(s) for s in ([raw_segs] if isinstance(raw_segs, (str, Path)) else raw_segs)]
-    sides = [str(s).strip().lower() for s in (cfg.get("sides", args.sides))]
+    sides = list(dict.fromkeys(str(s).strip().lower() for s in (cfg.get("sides", args.sides))))
+    if not sides:
+        raise ValueError("At least one side ('recto' or 'verso') is required")
     for s in sides:
         if s not in ("recto", "verso"):
             raise ValueError(f"Invalid side {s!r}; expected 'recto' or 'verso'")
@@ -265,9 +293,21 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
     if layer_step <= 0.0:
         raise ValueError(f"--layer-step must be > 0, got {layer_step}")
 
+    mode = str(cfg.get("mode", args.mode)).strip()
+    raw_zarr_level = cfg.get("zarr_level", args.zarr_level)
+    if isinstance(raw_zarr_level, bool) or not isinstance(raw_zarr_level, (int, np.integer)):
+        raise TypeError(f"--zarr-level must be an integer, got {type(raw_zarr_level).__name__}")
+    zarr_level = int(raw_zarr_level)
+    if zarr_level < 0:
+        raise ValueError(f"--zarr-level must be >= 0, got {zarr_level}")
+    if mode == "native_2p4um_argus":
+        p4.PARIS4_VOLUMES["20260411134726"].validate_level(zarr_level)
+    elif mode in ("native_1p1um_topo", "all"):
+        p4.PARIS4_VOLUMES["20260608103018"].validate_level(zarr_level)
+
     return {
         "scroll": scroll,
-        "mode": str(cfg.get("mode", args.mode)).strip(),
+        "mode": mode,
         "out_dir": Path(raw_out),
         "mesh_dir": Path(raw_mesh_dir) if raw_mesh_dir else None,
         "segments": segments,
@@ -282,6 +322,8 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
         "z_half_layers": int(cfg.get("z_half_layers", args.z_half_layers)),
         "layer_step": layer_step,
         "step": max(1, int(cfg.get("step", args.step))),
+        "zarr_level": zarr_level,
+        "skip_topo_maps": bool(args.skip_topo_maps or cfg.get("skip_topo_maps", False)),
         "max_chunk_px": max(64, int(cfg.get("max_chunk_px", args.max_chunk_px))),
         "max_chunks_per_segment": cfg.get("max_chunks_per_segment", args.max_chunks_per_segment),
         "slab_thickness": max(16, int(cfg.get("slab_thickness", args.slab_thickness))),
@@ -635,36 +677,75 @@ def _run_micro_dual_energy(
     }
 
 
-def _run_native_1p1um_topo(
+def _summarize_thin_ink_prob(prob_u8: np.ndarray, valid_mask: np.ndarray) -> dict[str, Any]:
+    """Summarize calibrated thin-ink probability map on valid pixels without thresholding away data."""
+    valid = np.asarray(valid_mask, dtype=bool)
+    n_valid = int(valid.sum())
+    if n_valid == 0:
+        return {
+            "valid_px": 0,
+            "prob_mean": 0.0,
+            "prob_p95": 0.0,
+            "prob_p99": 0.0,
+            "prob_max": 0.0,
+            "share_p_ge_05": 0.0,
+            "share_p_ge_07": 0.0,
+            "argmax_yx": None,
+        }
+    prob_f = prob_u8.astype(np.float32) / 255.0
+    vals = prob_f[valid]
+    masked_prob = np.where(valid, prob_f, -1.0)
+    peak_y, peak_x = np.unravel_index(int(np.argmax(masked_prob)), masked_prob.shape)
+    return {
+        "valid_px": n_valid,
+        "prob_mean": round(float(vals.mean()), 6),
+        "prob_p95": round(float(np.percentile(vals, 95)), 6),
+        "prob_p99": round(float(np.percentile(vals, 99)), 6),
+        "prob_max": round(float(vals.max()), 6),
+        "share_p_ge_05": round(float((vals >= 0.5).mean()), 6),
+        "share_p_ge_07": round(float((vals >= 0.7).mean()), 6),
+        "argmax_yx": [int(peak_y), int(peak_x)],
+    }
+
+
+def _run_native_surface_sweep(
     cfg: dict[str, Any],
     *,
     open_volume: VolumeOpener,
+    mode_name: str,
+    target_volume_id: str,
+    default_z_range_2p4um: tuple[int, int],
 ) -> dict[str, Any]:
-    out_dir = Path(cfg["out_dir"]) / "native_1p1um_topo"
+    p4.validate_paris4_only(cfg["scroll"], volume_id=target_volume_id)
+    spec_vol = p4.PARIS4_VOLUMES[target_volume_id]
+    zarr_level = spec_vol.validate_level(int(cfg.get("zarr_level", 0)))
+
+    out_dir = Path(cfg["out_dir"]) / mode_name
     blind_dir = out_dir / "blind_maps"
     diag_dir = out_dir / "diagnostics_NOT_FOR_BLIND"
     dl_dir = Path(cfg["out_dir"]) / "_mesh_cache"
     blind_dir.mkdir(parents=True, exist_ok=True)
-    if cfg["save_diagnostic_stretched"]:
+    if cfg["save_diagnostic_stretched"] and not cfg.get("skip_topo_maps", False):
         diag_dir.mkdir(parents=True, exist_ok=True)
 
     mesh_space = str(cfg["mesh_space"])
+    p4.validate_paris4_only(cfg["scroll"], volume_id=mesh_space)
     tf: p4.VolumeTransform3D | None = None
-    if mesh_space != "20260608103018":
+    if mesh_space != target_volume_id:
         tf = p4.get_paris4_transform(
             mesh_space,
-            "20260608103018",
+            target_volume_id,
             transform_json_path=cfg.get("transform_json"),
             fetch_tps=bool(cfg.get("fetch_tps")),
         )
 
     z_filter: tuple[int, int] | None = None
     if mesh_space == "20260411134726":
-        z_lo = int(cfg["z_min"]) if cfg["z_min"] is not None else p4.PARIS4_HIGHRES_Z_RANGE_2P4UM[0]
-        z_hi = int(cfg["z_max"]) if cfg["z_max"] is not None else p4.PARIS4_HIGHRES_Z_RANGE_2P4UM[1]
+        z_lo = int(cfg["z_min"]) if cfg["z_min"] is not None else default_z_range_2p4um[0]
+        z_hi = int(cfg["z_max"]) if cfg["z_max"] is not None else default_z_range_2p4um[1]
         z_filter = (z_lo, z_hi)
     elif cfg["z_min"] is not None or cfg["z_max"] is not None:
-        shape_z = p4.PARIS4_VOLUMES["20260608103018"].shape_zyx[0]
+        shape_z = p4.PARIS4_VOLUMES[mesh_space].shape_zyx[0]
         z_filter = (
             int(cfg["z_min"]) if cfg["z_min"] is not None else 0,
             int(cfg["z_max"]) if cfg["z_max"] is not None else shape_z,
@@ -684,13 +765,19 @@ def _run_native_1p1um_topo(
             load_kw["prefer_container"] = str(cfg["weight_key"])
         reader = vr.load_flat_model(ckpt_path, verified_sha, **load_kw)
 
-    vol_1p1 = open_volume("20260608103018", cfg)
+    open_cfg = {**cfg, "_active_zarr_level": zarr_level}
+    vol = open_volume(target_volume_id, open_cfg)
     seg_reports: list[dict[str, Any]] = []
     exported_outputs: list[dict[str, Any]] = []
     pos_scores_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
     blank_scores_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
+    ink_pos_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
+    ink_blank_by_side: dict[str, list[np.ndarray]] = {"recto": [], "verso": []}
+    thin_ink_chunk_rank: list[dict[str, Any]] = []
     sample_device = cfg["device"] if str(cfg["device"]).startswith("cuda") else None
-    native_um = p4.PARIS4_VOLUMES["20260608103018"].pixel_um
+    layer_voxel_um = spec_vol.pixel_um_at_level(zarr_level)
+    skip_topo = bool(cfg.get("skip_topo_maps", False))
+    t_start = time.perf_counter()
 
     try:
         for seg_token in cfg["segments"]:
@@ -702,10 +789,15 @@ def _run_native_1p1um_topo(
                 mesh, u_range=u_range, v_range=v_range, z_range=z_filter
             )
             if bounds is None:
-                seg_reports.append({"segment_id": seg_id, "skipped": True, "reason": "outside_1p1um_z_slab"})
+                seg_reports.append(
+                    {"segment_id": seg_id, "skipped": True, "reason": f"outside_{mode_name}_z_slab"}
+                )
                 continue
 
-            eff_stride = mesh.stride * (tf.affine.isotropic_scale if tf is not None else 1.0)
+            pyramid_scale = float(1 << zarr_level)
+            eff_stride = (
+                mesh.stride * (tf.affine.isotropic_scale if tf is not None else 1.0)
+            ) / pyramid_scale
             chunks = p4.iter_node_chunks(
                 bounds,
                 effective_stride=eff_stride,
@@ -719,68 +811,126 @@ def _run_native_1p1um_topo(
             chunk_entries: list[dict[str, Any]] = []
             for idx, nb in enumerate(chunks):
                 side_metrics: dict[str, Any] = {}
+                first_side = cfg["sides"][0]
+                first_samp = p4.sample_native_surface_chunk(
+                    mesh,
+                    vol,
+                    target_volume_id=target_volume_id,
+                    mesh_volume_id=mesh_space,
+                    zarr_level=zarr_level,
+                    transform_to_target=tf,
+                    node_bounds=nb,
+                    side=first_side,
+                    z_half_layers=int(cfg["z_half_layers"]),
+                    layer_step=float(cfg["layer_step"]),
+                    step=int(cfg["step"]),
+                    device=sample_device,
+                )
+
                 for side in cfg["sides"]:
-                    samp = p4.sample_native_1p1um_surface_chunk(
-                        mesh,
-                        vol_1p1,
-                        mesh_volume_id=mesh_space,
-                        transform_to_1p1um=tf,
-                        node_bounds=nb,
-                        side=side,
-                        z_half_layers=int(cfg["z_half_layers"]),
-                        layer_step=float(cfg["layer_step"]),
-                        step=int(cfg["step"]),
-                        device=sample_device,
-                    )
-                    topo = p4.compute_microtopography_maps(
-                        samp["stack"], samp["valid"], offsets=samp["offsets"]
-                    )
+                    if side == first_side:
+                        samp = first_samp
+                    else:
+                        # Symmetric offsets [-H..+H] along -normal are bit-exact Z-reversal of +normal;
+                        # materialize contiguous copy so downstream torch.from_numpy never sees negative strides.
+                        samp = {
+                            **first_samp,
+                            "stack": np.ascontiguousarray(first_samp["stack"][::-1]),
+                            "side": side,
+                            "normal_sign": -int(first_samp["normal_sign"]),
+                            "normals": -first_samp["normals"],
+                        }
+
                     valid = samp["valid"]
                     chunk_name = f"{seg_id}_chunk{idx:03d}"
+                    topo_metrics: dict[str, Any] | None = None
 
-                    if valid.any():
-                        # Compare UNTRUNCATED valid pixels per side separately (no percentile slicing,
-                        # and no hard-coded assumption about which normal sign carries recto ink)
-                        tz = topo["topo_anomaly_z"][valid]
-                        if spec is not None and spec.role == "positive_control":
-                            pos_scores_by_side[side].append(tz)
-                        else:
-                            blank_scores_by_side[side].append(tz)
+                    if not skip_topo:
+                        topo = p4.compute_microtopography_maps(
+                            samp["stack"], valid, offsets=samp["offsets"]
+                        )
+                        topo_metrics = topo["metrics"]
+                        if valid.any():
+                            # Compare UNTRUNCATED valid pixels per side separately (no percentile
+                            # slicing and no assumption about which normal sign carries recto ink)
+                            tz = topo["topo_anomaly_z"][valid]
+                            if spec is not None and spec.role == "positive_control":
+                                pos_scores_by_side[side].append(tz)
+                            else:
+                                blank_scores_by_side[side].append(tz)
 
-                    for chan_key, map_key in (
-                        ("topo_anomaly", "topo_blind_u8"),
-                        ("micro_relief", "relief_blind_u8"),
-                        ("surface_roughness", "roughness_blind_u8"),
-                        ("raw_surface_linear", "raw_surface_linear_u8"),
-                    ):
+                        for chan_key, map_key in (
+                            ("topo_anomaly", "topo_blind_u8"),
+                            ("micro_relief", "relief_blind_u8"),
+                            ("surface_roughness", "roughness_blind_u8"),
+                            ("raw_surface_linear", "raw_surface_linear_u8"),
+                        ):
+                            meta = p4.export_blind_linear_map(
+                                topo[map_key],
+                                blind_dir,
+                                mesh_name=chunk_name,
+                                channel=chan_key,
+                                pixel_um=samp["pixel_um"],
+                                volume_ids=(target_volume_id,),
+                                side=side,
+                                write_tiff=bool(cfg["write_tiff"]),
+                            )
+                            exported_outputs.append(meta)
+
+                        if cfg["save_diagnostic_stretched"]:
+                            diag_path = diag_dir / f"{chunk_name}__{side}__DIAGNOSTIC_STRETCHED.png"
+                            Image.fromarray(
+                                topo["raw_surface_diagnostic_stretched_u8"], mode="L"
+                            ).save(diag_path, format="PNG")
+                        del topo
+                    else:
+                        mid = int(samp["stack"].shape[0]) // 2
+                        sl = samp["stack"][max(0, mid - 1) : min(samp["stack"].shape[0], mid + 2)]
+                        raw_lin = np.where(
+                            valid, np.rint(np.clip(sl.astype(np.float32).mean(axis=0), 0.0, 255.0)), 0
+                        ).astype(np.uint8)
                         meta = p4.export_blind_linear_map(
-                            topo[map_key],
+                            raw_lin,
                             blind_dir,
                             mesh_name=chunk_name,
-                            channel=chan_key,
+                            channel="raw_surface_linear",
                             pixel_um=samp["pixel_um"],
-                            volume_ids=("20260608103018",),
+                            volume_ids=(target_volume_id,),
                             side=side,
                             write_tiff=bool(cfg["write_tiff"]),
                         )
                         exported_outputs.append(meta)
 
-                    if cfg["save_diagnostic_stretched"]:
-                        diag_path = diag_dir / f"{chunk_name}__{side}__DIAGNOSTIC_STRETCHED.png"
-                        Image.fromarray(topo["raw_surface_diagnostic_stretched_u8"], mode="L").save(
-                            diag_path, format="PNG"
-                        )
-
                     thin_ink_z_meta: dict[str, Any] | None = None
+                    thin_ink_metrics: dict[str, Any] | None = None
                     if reader is not None and valid.any():
                         prob_u8, thin_ink_z_meta = _score_optional_thin_ink(
                             samp["stack"],
                             valid,
                             offsets_vox=samp["offsets"],
                             pixel_um=samp["pixel_um"],
-                            layer_voxel_um=native_um,
+                            layer_voxel_um=layer_voxel_um,
                             reader=reader,
                             cfg=cfg,
+                        )
+                        thin_ink_metrics = _summarize_thin_ink_prob(prob_u8, valid)
+                        prob_vals = prob_u8[valid].astype(np.float32) / 255.0
+                        if spec is not None and spec.role == "positive_control":
+                            ink_pos_by_side[side].append(prob_vals)
+                        else:
+                            ink_blank_by_side[side].append(prob_vals)
+                        thin_ink_chunk_rank.append(
+                            {
+                                "segment_id": seg_id,
+                                "role": spec.role if spec is not None else "custom",
+                                "chunk_index": idx,
+                                "side": side,
+                                "node_bounds": list(nb),
+                                "shape_hw": samp["shape_hw"],
+                                "pixel_um": samp["pixel_um"],
+                                **thin_ink_metrics,
+                                "depth_in_bounds": thin_ink_z_meta["depth_in_bounds"],
+                            }
                         )
                         meta = p4.export_blind_linear_map(
                             prob_u8,
@@ -788,7 +938,7 @@ def _run_native_1p1um_topo(
                             mesh_name=chunk_name,
                             channel="thin_ink_detector",
                             pixel_um=samp["pixel_um"],
-                            volume_ids=("20260608103018",),
+                            volume_ids=(target_volume_id,),
                             side=side,
                             write_tiff=bool(cfg["write_tiff"]),
                         )
@@ -799,12 +949,32 @@ def _run_native_1p1um_topo(
                         "shape_hw": samp["shape_hw"],
                         "pixel_um": samp["pixel_um"],
                         "one_cm_px": samp["one_cm_px"],
-                        "metrics": topo["metrics"],
+                        "metrics": topo_metrics,
+                        "thin_ink_metrics": thin_ink_metrics,
                         "thin_ink_z_meta": thin_ink_z_meta,
                     }
-                    del samp, topo
-                    gc.collect()
 
+                    ink_str = (
+                        f" ink_p99={thin_ink_metrics['prob_p99']:.3f} "
+                        f"ink_max={thin_ink_metrics['prob_max']:.3f} "
+                        f"p>=0.5={thin_ink_metrics['share_p_ge_05']:.4f}"
+                        if thin_ink_metrics is not None
+                        else ""
+                    )
+                    topo_str = (
+                        f" topo_p99={topo_metrics['topo_z_p99']:.2f}"
+                        if topo_metrics is not None
+                        else ""
+                    )
+                    print(
+                        f"[paris4-title-hunt] {mode_name} L={zarr_level} {seg_id} "
+                        f"chunk={idx + 1}/{len(chunks)} side={side} hw={samp['shape_hw']}"
+                        f"{topo_str}{ink_str} elapsed={time.perf_counter() - t_start:.1f}s",
+                        flush=True,
+                    )
+
+                del first_samp
+                gc.collect()
                 chunk_entries.append(
                     {"chunk_index": idx, "node_bounds": list(nb), "sides": side_metrics}
                 )
@@ -820,7 +990,7 @@ def _run_native_1p1um_topo(
                 }
             )
     finally:
-        vol_1p1.close()
+        vol.close()
 
     calibration_by_side: dict[str, Any] = {}
     for side in cfg["sides"]:
@@ -831,32 +1001,79 @@ def _run_native_1p1um_topo(
             )
     calibration = calibration_by_side if calibration_by_side else None
 
-    z_half_um = round(float(cfg["z_half_layers"]) * float(cfg["layer_step"]) * native_um, 3)
+    thin_ink_cal_by_side: dict[str, Any] = {}
+    for side in cfg["sides"]:
+        if ink_pos_by_side[side] and ink_blank_by_side[side]:
+            thin_ink_cal_by_side[side] = p4.calibrate_against_controls(
+                np.concatenate(ink_pos_by_side[side]),
+                np.concatenate(ink_blank_by_side[side]),
+            )
+    thin_ink_calibration = thin_ink_cal_by_side if thin_ink_cal_by_side else None
+
+    thin_ink_chunk_rank.sort(
+        key=lambda r: (r["share_p_ge_05"], r["prob_p99"], r["prob_max"]), reverse=True
+    )
+
+    z_half_um = round(float(cfg["z_half_layers"]) * float(cfg["layer_step"]) * layer_voxel_um, 3)
     report = {
         "sample_id": p4.ALLOWED_SAMPLE_ID,
-        "mode": "native_1p1um_topo",
-        "volume": "20260608103018",
+        "mode": mode_name,
+        "volume": target_volume_id,
+        "zarr_level": zarr_level,
+        "layer_voxel_um": round(layer_voxel_um, 6),
         "mesh_space": mesh_space,
         "sides": list(cfg["sides"]),
         "z_half_layers": int(cfg["z_half_layers"]),
         "layer_step": float(cfg["layer_step"]),
         "z_span_um": [-z_half_um, z_half_um],
         "step": int(cfg["step"]),
+        "skip_topo_maps": skip_topo,
         "transform": tf.metadata() if tf is not None else None,
         "calibration": calibration,
+        "thin_ink_calibration": thin_ink_calibration,
+        "top_thin_ink_chunks": thin_ink_chunk_rank[:50],
         "segments": seg_reports,
         "num_exported_maps": len(exported_outputs),
     }
-    report_path = out_dir / "native_1p1um_topo_report.json"
+    report_path = out_dir / f"{mode_name}_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return {
-        "mode": "native_1p1um_topo",
+        "mode": mode_name,
         "report_path": str(report_path),
-        "volumes": ["20260608103018"],
+        "volumes": [target_volume_id],
         "transforms": [tf.metadata()] if tf is not None else [],
         "outputs": exported_outputs,
         "calibration": calibration,
+        "thin_ink_calibration": thin_ink_calibration,
     }
+
+
+def _run_native_1p1um_topo(
+    cfg: dict[str, Any],
+    *,
+    open_volume: VolumeOpener,
+) -> dict[str, Any]:
+    return _run_native_surface_sweep(
+        cfg,
+        open_volume=open_volume,
+        mode_name="native_1p1um_topo",
+        target_volume_id="20260608103018",
+        default_z_range_2p4um=p4.PARIS4_HIGHRES_Z_RANGE_2P4UM,
+    )
+
+
+def _run_native_2p4um_argus(
+    cfg: dict[str, Any],
+    *,
+    open_volume: VolumeOpener,
+) -> dict[str, Any]:
+    return _run_native_surface_sweep(
+        cfg,
+        open_volume=open_volume,
+        mode_name="native_2p4um_argus",
+        target_volume_id="20260411134726",
+        default_z_range_2p4um=p4.PARIS4_FULL_TITLE_Z_RANGE_2P4UM,
+    )
 
 
 def run_job(
@@ -883,6 +1100,7 @@ def run_job(
     all_tfs: list[dict[str, Any]] = []
     all_outputs: list[dict[str, Any]] = []
     calibrations: dict[str, Any] = {}
+    thin_ink_calibrations: dict[str, Any] = {}
 
     for sub_mode in modes:
         if sub_mode == "macro_dual_energy":
@@ -891,6 +1109,8 @@ def run_job(
             res = _run_micro_dual_energy(cfg, open_volume=opener)
         elif sub_mode == "native_1p1um_topo":
             res = _run_native_1p1um_topo(cfg, open_volume=opener)
+        elif sub_mode == "native_2p4um_argus":
+            res = _run_native_2p4um_argus(cfg, open_volume=opener)
         else:
             raise ValueError(f"Unknown mode {sub_mode!r}")
         stage_results[sub_mode] = res
@@ -901,6 +1121,16 @@ def run_job(
         all_outputs.extend(res.get("outputs", []))
         if res.get("calibration") is not None:
             calibrations[sub_mode] = res["calibration"]
+        if res.get("thin_ink_calibration") is not None:
+            thin_ink_calibrations[sub_mode] = res["thin_ink_calibration"]
+
+    extra_meta: dict[str, Any] = {
+        "wall_seconds": round(time.perf_counter() - t0, 2),
+        "zarr_level": int(cfg.get("zarr_level", 0)),
+        "stage_reports": {k: v["report_path"] for k, v in stage_results.items()},
+    }
+    if thin_ink_calibrations:
+        extra_meta["thin_ink_calibrations"] = thin_ink_calibrations
 
     receipt = p4.build_paris4_provenance_receipt(
         mode=mode,
@@ -909,10 +1139,7 @@ def run_job(
         transforms=all_tfs,
         outputs=all_outputs,
         calibration=calibrations if calibrations else None,
-        extra={
-            "wall_seconds": round(time.perf_counter() - t0, 2),
-            "stage_reports": {k: v["report_path"] for k, v in stage_results.items()},
-        },
+        extra=extra_meta,
     )
     receipt_path = out_dir / "paris4_provenance_receipt.json"
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")

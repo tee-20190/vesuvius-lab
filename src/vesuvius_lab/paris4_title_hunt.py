@@ -66,6 +66,8 @@ S3_HTTPS_ROOT: str = "https://vesuvius-challenge-open-data.s3.amazonaws.com/"
 # High Z = TOP on PHercParis4 (z_direction_is_top_to_bottom = False).
 PARIS4_CORE_SUBSCRIPTIO_Z_RANGE_2P4UM: tuple[int, int] = (42128, 48770)
 PARIS4_HIGHRES_Z_RANGE_2P4UM: tuple[int, int] = (28080, 56356)
+PARIS4_UPPER_RECTO_Z_RANGE_2P4UM: tuple[int, int] = (56000, 75784)
+PARIS4_FULL_TITLE_Z_RANGE_2P4UM: tuple[int, int] = (42128, 75784)
 PARIS4_UMBILICUS_KEY: str = (
     "PHercParis4/representations/umbilicus/20260411134726-umbilicus-20260524235033.json"
 )
@@ -87,10 +89,41 @@ class Paris4VolumeSpec:
     zarr_name: str
     role: str
     z_direction_is_top_to_bottom: bool = False
+    max_pyramid_level: int = 0
+
+    def validate_level(self, level: int) -> int:
+        if isinstance(level, bool) or not isinstance(level, (int, np.integer)):
+            raise TypeError(f"OME-Zarr pyramid level must be an integer, got {type(level).__name__}")
+        lvl = int(level)
+        if lvl < 0 or lvl > int(self.max_pyramid_level):
+            raise ValueError(
+                f"Unsupported OME-Zarr pyramid level {lvl} for {self.volume_id} "
+                f"(supported: 0..{self.max_pyramid_level})."
+            )
+        return lvl
+
+    def shape_zyx_at_level(self, level: int = 0) -> tuple[int, int, int]:
+        lvl = self.validate_level(level)
+        if lvl == 0:
+            return self.shape_zyx
+        scale = 1 << lvl
+        sz, sy, sx = self.shape_zyx
+        return (math.ceil(sz / scale), math.ceil(sy / scale), math.ceil(sx / scale))
+
+    def pixel_um_at_level(self, level: int = 0) -> float:
+        lvl = self.validate_level(level)
+        return float(self.pixel_um) * float(1 << lvl)
+
+    def s3_uri_at_level(self, level: int = 0) -> str:
+        lvl = self.validate_level(level)
+        return f"{S3_BUCKET_ROOT}PHercParis4/volumes/{self.zarr_name}/{lvl}"
+
+    def array_spec_at_level(self, level: int = 0) -> cs.ArraySpec:
+        return cs.ArraySpec(shape=self.shape_zyx_at_level(level), chunks=self.chunks_zyx)
 
     @property
     def s3_uri(self) -> str:
-        return f"{S3_BUCKET_ROOT}PHercParis4/volumes/{self.zarr_name}/0"
+        return self.s3_uri_at_level(0)
 
     @property
     def https_base(self) -> str:
@@ -98,7 +131,7 @@ class Paris4VolumeSpec:
 
     @property
     def array_spec(self) -> cs.ArraySpec:
-        return cs.ArraySpec(shape=self.shape_zyx, chunks=self.chunks_zyx)
+        return self.array_spec_at_level(0)
 
     @property
     def px_per_cm(self) -> float:
@@ -132,6 +165,7 @@ PARIS4_VOLUMES: dict[str, Paris4VolumeSpec] = {
         chunks_zyx=(128, 128, 128),
         zarr_name="20260411134726-2.400um-0.2m-78keV-masked.zarr",
         role="primary_full_scroll_2p4um_78keV",
+        max_pyramid_level=5,
     ),
     "20260323153942": Paris4VolumeSpec(
         volume_id="20260323153942",
@@ -150,6 +184,7 @@ PARIS4_VOLUMES: dict[str, Paris4VolumeSpec] = {
         chunks_zyx=(128, 128, 128),
         zarr_name="20260608103018-1.129um-0.2m-78keV-masked.zarr",
         role="native_level0_1p129um_highres_core",
+        max_pyramid_level=5,
     ),
     "20230205180739": Paris4VolumeSpec(
         volume_id="20230205180739",
@@ -1701,12 +1736,47 @@ def _normalized_gaussian(field: np.ndarray, mask: np.ndarray, sigma: float) -> n
     return np.divide(num, den, out=np.zeros_like(num), where=den > 1e-6)
 
 
-def sample_native_1p1um_surface_chunk(
+def pyramid_level_transform(volume_id: str, zarr_level: int) -> VolumeTransform3D:
+    """Exact OME-Zarr ``2^L x 2^L x 2^L`` box-mean voxel-center mapping from Level-0 to Level-L.
+
+    For a recursive ``2x2x2`` box-mean pyramid, Level-``L`` voxel ``k_L`` averages Level-0 voxels
+    ``[s*k_L .. s*k_L + s - 1]`` (``s = 2**L``), centered at ``p_0 = s*k_L + 0.5*(s - 1)``.
+    Inverting gives ``p_L = (p_0 + 0.5) / s - 0.5 = (1/s) * p_0 + 0.5 * (1/s - 1)``.
+    Verified live against S3 ``20260411134726`` (L=1,2) and ``20260608103018`` (L=1) to ``r >= 0.99995``.
+    """
+    validate_paris4_only(ALLOWED_SAMPLE_ID, volume_id=volume_id)
+    lvl = PARIS4_VOLUMES[volume_id].validate_level(zarr_level)
+    if lvl == 0:
+        return VolumeTransform3D(
+            source_volume=volume_id,
+            target_volume=volume_id,
+            affine=Affine3D.identity(),
+        )
+    inv_s = 1.0 / float(1 << lvl)
+    shift = 0.5 * (inv_s - 1.0)
+    mat = np.array(
+        [
+            [inv_s, 0.0, 0.0, shift],
+            [0.0, inv_s, 0.0, shift],
+            [0.0, 0.0, inv_s, shift],
+        ],
+        dtype=np.float64,
+    )
+    return VolumeTransform3D(
+        source_volume=volume_id,
+        target_volume=volume_id,
+        affine=Affine3D(mat),
+    )
+
+
+def sample_native_surface_chunk(
     mesh: tifxyz.Tifxyz,
-    vol_1p1um: cs.ChunkedVolume,
+    volume: cs.ChunkedVolume,
     *,
+    target_volume_id: str = "20260608103018",
     mesh_volume_id: str = "20260411134726",
-    transform_to_1p1um: VolumeTransform3D | None = None,
+    zarr_level: int = 0,
+    transform_to_target: VolumeTransform3D | None = None,
     node_bounds: tuple[int, int, int, int] | None = None,
     side: str = "recto",
     z_half_layers: int = 20,
@@ -1717,37 +1787,56 @@ def sample_native_1p1um_surface_chunk(
     base_normal_sign: int = 1,
     device: Any = None,
 ) -> dict[str, Any]:
-    """Sample a native Level-0 ``1.129 um`` (``20260608103018``) stack on recto or flipped verso.
+    """Sample a native ``PHercParis4`` surface stack (``2.400 um`` or ``1.129 um``) on recto or verso.
 
-    - ``side="recto"`` samples along ``+base_normal_sign * normal`` with offsets ``[-H..+H]``.
-    - ``side="verso"`` flips the surface normal (``-base_normal_sign * normal``) so layer order
-      views the **back (verso)** surface of the papyrus sheet identically to recto!
-    - When ``mesh_volume_id="20260411134726"`` (2.400 um), automatically transforms nodes via
-      ``inv(T_1p1_to_2p4)`` (+ optional TPS inverse) and scales render stride by ``|det(A)|^(1/3)``
-      so ``step=1`` renders at exact native Level-0 ``1.129 um/px``!
+    - Strictly enforces ``PHercParis4``-only volume isolation on both ``mesh_volume_id`` and
+      ``target_volume_id``.
+    - When ``mesh_volume_id == target_volume_id`` (e.g., ``20260411134726`` native ``2.400 um``
+      meshes on ``20260411134726``), performs ZERO cross-volume affine/TPS warping.
+    - When ``zarr_level > 0``, maps Level-0 target coordinates into the OME-Zarr ``2^L`` box-mean
+      pyramid level via ``pyramid_level_transform`` (preserving exact voxel-center alignment and
+      applying any TPS deformation strictly in Level-0 space BEFORE scaling).
+    - ``side="recto"`` samples along ``+base_normal_sign * normal``; ``side="verso"`` flips the
+      normal (``-base_normal_sign * normal``) so layer ordering views the back face symmetrically.
     """
     validate_paris4_only(ALLOWED_SAMPLE_ID, volume_id=mesh_volume_id)
+    validate_paris4_only(ALLOWED_SAMPLE_ID, volume_id=target_volume_id)
+    spec = PARIS4_VOLUMES[target_volume_id]
+    lvl = spec.validate_level(zarr_level)
+
     side_clean = str(side).strip().lower()
     if side_clean not in ("recto", "verso"):
         raise ValueError(f"side must be 'recto' or 'verso', got {side!r}")
     if base_normal_sign not in (1, -1):
         raise ValueError(f"base_normal_sign must be +1 or -1, got {base_normal_sign!r}")
+    if float(layer_step) <= 0.0:
+        raise ValueError(f"layer_step must be positive, got {layer_step!r}")
+    if int(step) < 1:
+        raise ValueError(f"step must be >= 1, got {step!r}")
 
     tf: VolumeTransform3D | None = None
-    if mesh_volume_id != "20260608103018":
+    if mesh_volume_id != target_volume_id:
         tf = (
-            transform_to_1p1um
-            if transform_to_1p1um is not None
-            else get_paris4_transform(mesh_volume_id, "20260608103018")
+            transform_to_target
+            if transform_to_target is not None
+            else get_paris4_transform(mesh_volume_id, target_volume_id)
         )
-    sub_1p1 = transform_tifxyz_submesh(mesh, tf, node_bounds=node_bounds)
-    ph, pw = _max_render_shape(sub_1p1, pixel_convention)
+    sub_l0 = transform_tifxyz_submesh(mesh, tf, node_bounds=node_bounds)
+    if lvl > 0:
+        lvl_tf = pyramid_level_transform(target_volume_id, lvl)
+        sub_tgt = transform_tifxyz_submesh(sub_l0, lvl_tf, node_bounds=None)
+    else:
+        sub_tgt = sub_l0
+
+    ph, pw = _max_render_shape(sub_tgt, pixel_convention)
     if ph < 2 or pw < 2:
-        raise ValueError(f"Sub-mesh render shape too small in 1.129 um space: {(ph, pw)}")
+        raise ValueError(
+            f"Sub-mesh render shape too small in {target_volume_id} L={lvl} space: {(ph, pw)}"
+        )
 
     eff_sign = int(base_normal_sign) if side_clean == "recto" else -int(base_normal_sign)
     patch = tifxyz.pixel_surface(
-        sub_1p1,
+        sub_tgt,
         (0, ph),
         (0, pw),
         normal_convention=normal_convention,
@@ -1760,26 +1849,70 @@ def sample_native_1p1um_surface_chunk(
     l_step = float(layer_step)
     offsets = [round(k * l_step, 6) for k in range(-h_layers, h_layers + 1)]
     margin = float(max(abs(o) for o in offsets)) + 2.0
-    valid = patch.valid & _in_volume_bounds_mask(patch.points, vol_1p1um.spec.shape, margin=margin)
+    valid = patch.valid & _in_volume_bounds_mask(patch.points, volume.spec.shape, margin=margin)
 
     stack = cs.sample_layers(
-        vol_1p1um, patch.points, patch.normals, valid, offsets, device=device
+        volume, patch.points, patch.normals, valid, offsets, device=device
     )
 
-    eff_pixel_um = PARIS4_VOLUMES["20260608103018"].pixel_um * float(step)
+    layer_voxel_um = spec.pixel_um_at_level(lvl)
+    eff_pixel_um = layer_voxel_um * float(step)
     return {
         "stack": stack,
         "valid": valid,
         "offsets": offsets,
         "side": side_clean,
         "normal_sign": eff_sign,
+        "volume_id": target_volume_id,
+        "zarr_level": lvl,
+        "layer_voxel_um": round(layer_voxel_um, 6),
         "pixel_um": round(eff_pixel_um, 6),
         "one_cm_px": round(10_000.0 / eff_pixel_um, 2),
         "shape_hw": [int(valid.shape[0]), int(valid.shape[1])],
-        "points_1p1um": patch.points,
-        "normals_1p1um": patch.normals,
+        "points": patch.points,
+        "normals": patch.normals,
         "transform": tf.metadata() if tf is not None else None,
     }
+
+
+def sample_native_1p1um_surface_chunk(
+    mesh: tifxyz.Tifxyz,
+    vol_1p1um: cs.ChunkedVolume,
+    *,
+    mesh_volume_id: str = "20260411134726",
+    transform_to_1p1um: VolumeTransform3D | None = None,
+    zarr_level: int = 0,
+    node_bounds: tuple[int, int, int, int] | None = None,
+    side: str = "recto",
+    z_half_layers: int = 20,
+    layer_step: float = 1.0,
+    step: int = 1,
+    normal_convention: str = "row_cross_col",
+    pixel_convention: str = "center",
+    base_normal_sign: int = 1,
+    device: Any = None,
+) -> dict[str, Any]:
+    """Sample a native ``1.129 um`` (``20260608103018``) stack on recto or flipped verso."""
+    out = sample_native_surface_chunk(
+        mesh,
+        vol_1p1um,
+        target_volume_id="20260608103018",
+        mesh_volume_id=mesh_volume_id,
+        zarr_level=zarr_level,
+        transform_to_target=transform_to_1p1um,
+        node_bounds=node_bounds,
+        side=side,
+        z_half_layers=z_half_layers,
+        layer_step=layer_step,
+        step=step,
+        normal_convention=normal_convention,
+        pixel_convention=pixel_convention,
+        base_normal_sign=base_normal_sign,
+        device=device,
+    )
+    out["points_1p1um"] = out["points"]
+    out["normals_1p1um"] = out["normals"]
+    return out
 
 
 def compute_microtopography_maps(

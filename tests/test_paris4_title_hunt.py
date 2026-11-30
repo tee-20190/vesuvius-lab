@@ -793,3 +793,348 @@ def test_microtopography_edge_clip_telemetry_and_default_z_span() -> None:
     assert m_clip["edge_clip_share"] > 0.5
     assert m_clip["edge_clip_warning"] is True
 
+
+# ------------------------------------------------------------------------------------------
+# 7. OME-Zarr Pyramid Levels & Native 2.400 um (20260411134726) Argus Mode
+# ------------------------------------------------------------------------------------------
+
+
+def test_pyramid_spec_and_box_mean_alignment_parity() -> None:
+    """Verify pinned S3 pyramid shapes, box-mean voxel-center mapping, and recto/verso Z-reversal."""
+    spec_2p4 = p4.PARIS4_VOLUMES["20260411134726"]
+    spec_1p1 = p4.PARIS4_VOLUMES["20260608103018"]
+
+    # Exact live-verified S3 OME-Zarr pyramid dimensions
+    assert spec_2p4.shape_zyx_at_level(0) == (75784, 32693, 32693)
+    assert spec_2p4.shape_zyx_at_level(1) == (37892, 16347, 16347)
+    assert spec_2p4.shape_zyx_at_level(2) == (18946, 8174, 8174)
+    assert spec_2p4.pixel_um_at_level(1) == pytest.approx(4.800)
+    assert spec_2p4.pixel_um_at_level(2) == pytest.approx(9.600)
+    assert spec_2p4.s3_uri_at_level(1).endswith("/20260411134726-2.400um-0.2m-78keV-masked.zarr/1")
+    assert spec_1p1.shape_zyx_at_level(1) == (29985, 18003, 16177)
+    assert spec_1p1.shape_zyx_at_level(2) == (14993, 9002, 8089)
+    assert spec_1p1.pixel_um_at_level(1) == pytest.approx(2.258)
+
+    with pytest.raises(ValueError, match="Unsupported OME-Zarr pyramid level"):
+        spec_2p4.validate_level(-1)
+    with pytest.raises(ValueError, match="Unsupported OME-Zarr pyramid level"):
+        spec_2p4.validate_level(6)
+    with pytest.raises(TypeError, match="must be an integer"):
+        spec_2p4.validate_level(True)
+    with pytest.raises(ValueError, match="Unsupported OME-Zarr pyramid level"):
+        p4.PARIS4_VOLUMES["20260323153942"].validate_level(1)
+
+    # Verify exact (p_0 + 0.5) / 2^L - 0.5 box-mean voxel-center mapping
+    tf_l1 = p4.pyramid_level_transform("20260411134726", 1)
+    tf_l2 = p4.pyramid_level_transform("20260411134726", 2)
+    # Level-1 voxel k=10 averages Level-0 {20, 21} -> center p_0 = 20.5 -> p_1 = 10.0
+    np.testing.assert_allclose(tf_l1.apply_points(np.array([[20.5, 40.5, 60.5]])), [[10.0, 20.0, 30.0]])
+    # Level-2 voxel k=5 averages Level-0 {20,21,22,23} -> center p_0 = 21.5 -> p_2 = 5.0
+    np.testing.assert_allclose(tf_l2.apply_points(np.array([[21.5, 41.5, 61.5]])), [[5.0, 10.0, 15.0]])
+
+    # Build synthetic 64x128x128 volume + exact 2x2x2 and 4x4x4 box-mean pyramids
+    zz, yy, xx = np.meshgrid(
+        np.arange(64, dtype=np.float32),
+        np.arange(128, dtype=np.float32),
+        np.arange(128, dtype=np.float32),
+        indexing="ij",
+    )
+    sheet = 30.0 + 160.0 * np.exp(-0.5 * ((zz - 32.5) / 6.0) ** 2)
+    pattern = 1.0 + 0.25 * np.sin(2.0 * np.pi * xx / 32.0) * np.cos(2.0 * np.pi * yy / 28.0)
+    vol0_arr = np.rint(np.clip(sheet * pattern, 0.0, 255.0)).astype(np.uint8)
+    vol1_arr = np.rint(vol0_arr.reshape(32, 2, 64, 2, 64, 2).mean(axis=(1, 3, 5))).astype(np.uint8)
+    vol2_arr = np.rint(vol0_arr.reshape(16, 4, 32, 4, 32, 4).mean(axis=(1, 3, 5))).astype(np.uint8)
+
+    mesh = _planar_mesh((11, 11), x0=24.0, y0=24.0, z_const=32.5, stride=8.0)
+
+    s0_recto = p4.sample_native_surface_chunk(
+        mesh,
+        _memory_volume(vol0_arr),
+        target_volume_id="20260411134726",
+        mesh_volume_id="20260411134726",
+        zarr_level=0,
+        side="recto",
+        z_half_layers=4,
+        layer_step=2.0,
+        step=1,
+    )
+    s0_verso = p4.sample_native_surface_chunk(
+        mesh,
+        _memory_volume(vol0_arr),
+        target_volume_id="20260411134726",
+        mesh_volume_id="20260411134726",
+        zarr_level=0,
+        side="verso",
+        z_half_layers=4,
+        layer_step=2.0,
+        step=1,
+    )
+    # Exact recto/verso Z-reversal parity
+    assert np.array_equal(s0_verso["stack"], s0_recto["stack"][::-1])
+    assert s0_recto["transform"] is None
+    assert s0_recto["pixel_um"] == pytest.approx(2.400)
+
+    s1_recto = p4.sample_native_surface_chunk(
+        mesh,
+        _memory_volume(vol1_arr, chunks=(16, 16, 16)),
+        target_volume_id="20260411134726",
+        mesh_volume_id="20260411134726",
+        zarr_level=1,
+        side="recto",
+        z_half_layers=4,
+        layer_step=1.0,
+        step=1,
+    )
+    assert s1_recto["zarr_level"] == 1
+    assert s1_recto["layer_voxel_um"] == pytest.approx(4.800)
+    assert s1_recto["pixel_um"] == pytest.approx(4.800)
+    assert s1_recto["one_cm_px"] == pytest.approx(10_000.0 / 4.800, rel=1e-3)
+    assert s1_recto["transform"] is None
+
+    # Compare center layer of L=1 against exact 2x2 block-mean of full-res L=0: must align to r > 0.999!
+    h1, w1 = s1_recto["stack"].shape[1], s1_recto["stack"].shape[2]
+    a0_pool2 = s0_recto["stack"][4, : 2 * h1, : 2 * w1].reshape(h1, 2, w1, 2).mean(axis=(1, 3))
+    a1 = s1_recto["stack"][4, :h1, :w1].astype(np.float64)
+    assert float(np.corrcoef(a0_pool2.ravel(), a1.ravel())[0, 1]) > 0.999
+    assert float(np.abs(a0_pool2 - a1).mean()) < 1.0
+
+    # Also verify L=2 (9.600 um) aligns to 4x4 block-mean of full-res L=0!
+    s2_recto = p4.sample_native_surface_chunk(
+        mesh,
+        _memory_volume(vol2_arr, chunks=(16, 16, 16)),
+        target_volume_id="20260411134726",
+        mesh_volume_id="20260411134726",
+        zarr_level=2,
+        side="recto",
+        z_half_layers=2,
+        layer_step=1.0,
+        step=1,
+    )
+    assert s2_recto["zarr_level"] == 2
+    assert s2_recto["layer_voxel_um"] == pytest.approx(9.600)
+    assert s2_recto["pixel_um"] == pytest.approx(9.600)
+    assert s2_recto["valid"].any()
+    h2, w2 = s2_recto["stack"].shape[1], s2_recto["stack"].shape[2]
+    a0_pool4 = s0_recto["stack"][4, : 4 * h2, : 4 * w2].reshape(h2, 4, w2, 4).mean(axis=(1, 3))
+    a2 = s2_recto["stack"][2, :h2, :w2].astype(np.float64)
+    assert float(np.corrcoef(a0_pool4.ravel(), a2.ravel())[0, 1]) > 0.995
+
+
+def test_native_2p4um_argus_end_to_end_pyramid_telemetry_and_firewalls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test --mode native_2p4um_argus at L=1, cache-dir isolation, argus telemetry, and firewalls."""
+    # 1. Verify _default_open_paris4_volume isolates cache subdirs per pyramid level & uses exact S3 URI
+    opened_calls: list[dict[str, Any]] = []
+
+    def _fake_open_s3(uri: str, _s3: Any, **kw: Any) -> cs.ChunkedVolume:
+        opened_calls.append({"uri": uri, **kw})
+        return _memory_volume(np.zeros((8, 8, 8), dtype=np.uint8), chunks=(8, 8, 8))
+
+    monkeypatch.setattr(cs, "open_s3_volume", _fake_open_s3)
+    base_cfg = {
+        "scroll": "PHercParis4",
+        "ct_cache_dir": tmp_path / "ct_cache",
+        "prefetch_workers": 4,
+        "max_cached_chunks": 64,
+    }
+    job_p4._default_open_paris4_volume("20260411134726", {**base_cfg, "_active_zarr_level": 0})
+    job_p4._default_open_paris4_volume("20260411134726", {**base_cfg, "_active_zarr_level": 1})
+    assert opened_calls[0]["uri"].endswith("/0")
+    assert opened_calls[0]["cache_dir"] == tmp_path / "ct_cache" / "20260411134726"
+    assert opened_calls[1]["uri"].endswith("/1")
+    assert opened_calls[1]["cache_dir"] == tmp_path / "ct_cache" / "20260411134726_L1"
+    assert opened_calls[1]["expected"].shape == (37892, 16347, 16347)
+
+    # 2. Verify PHercParis4-only & holdout firewalls refuse foreign scrolls/checkpoints in native_2p4um_argus
+    for bad_scroll in ("PHerc1447", "PHerc0841", "PHerc0257"):
+        with pytest.raises(ValueError, match="Refusing"):
+            job_p4._merge_config(
+                job_p4._parse_args(
+                    [
+                        "--scroll",
+                        bad_scroll,
+                        "--mode",
+                        "native_2p4um_argus",
+                        "--zarr-level",
+                        "1",
+                        "--out-dir",
+                        str(tmp_path),
+                    ]
+                )
+            )
+    with pytest.raises(ValueError, match="Unsupported OME-Zarr pyramid level"):
+        job_p4._merge_config(
+            job_p4._parse_args(
+                ["--mode", "native_2p4um_argus", "--zarr-level", "9", "--out-dir", str(tmp_path)]
+            )
+        )
+
+    # 3. End-to-end native_2p4um_argus run at L=1 (4.800 um/vx) with recto+verso & mocked argus_v2
+    mesh_root = tmp_path / "meshes_2p4"
+    seg_ctrl = "20260603005223-5753_-1"
+    seg_tgt = "20260603024952-5753_-2"
+    # Level-0 mesh coords centered at z=64.5 (maps to Level-1 z=32.0 inside a 64x80x80 Level-1 vol!)
+    tifxyz.write_tifxyz(
+        mesh_root / seg_ctrl, _planar_mesh((10, 10), x0=24.0, y0=24.0, z_const=64.5, stride=8.0)
+    )
+    tifxyz.write_tifxyz(
+        mesh_root / seg_tgt, _planar_mesh((10, 10), x0=24.0, y0=24.0, z_const=64.5, stride=8.0)
+    )
+
+    z_g = np.arange(64, dtype=np.float32)[:, None, None]
+    sheet = 25.0 + 150.0 * np.exp(-0.5 * ((z_g - 32.0) / 4.0) ** 2)
+    vol_l1_arr = np.broadcast_to(np.rint(sheet).astype(np.uint8), (64, 80, 80)).copy()
+
+    seen_levels: list[int] = []
+
+    def fake_open(volume_id: str, cfg_open: dict[str, Any]) -> cs.ChunkedVolume:
+        assert volume_id == "20260411134726"
+        seen_levels.append(int(cfg_open.get("_active_zarr_level", -1)))
+        return _memory_volume(vol_l1_arr, chunks=(16, 16, 16))
+
+    ckpt_file = tmp_path / "argus_v2_mock.pth"
+    ckpt_file.write_bytes(b"mock-argus-v2-weights")
+    monkeypatch.setattr(
+        vr,
+        "load_flat_model",
+        lambda _p, _sha=None, **_kw: {"model": object(), "depth": 17, "patch": 64},
+    )
+
+    call_idx = {"n": 0}
+
+    def fake_flat_read(res_stack: np.ndarray, res_mask: np.ndarray, _reader: Any, _dir: str, **_kw: Any):
+        # Guarantee C-contiguous positive strides (critical for verso Z-reversed stack + torch.from_numpy!)
+        assert all(st >= 0 for st in res_stack.strides), f"Negative stride leaked: {res_stack.strides}"
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        # Give positive control (first 2 calls: recto, verso) higher probability than target wrap
+        val = 0.78 if idx < 2 else 0.12
+        return {"probability": np.where(res_mask, val, 0.0).astype(np.float32)}
+
+    monkeypatch.setattr(vr, "flat_read", fake_flat_read)
+
+    out_dir = tmp_path / "out_2p4_l1"
+    args = job_p4._parse_args(
+        [
+            "--scroll",
+            "PHercParis4",
+            "--mode",
+            "native_2p4um_argus",
+            "--zarr-level",
+            "1",
+            "--out-dir",
+            str(out_dir),
+            "--mesh-dir",
+            str(mesh_root),
+            "--segments",
+            seg_ctrl,
+            seg_tgt,
+            "--z-min",
+            "0",
+            "--z-max",
+            "128",
+            "--z-half-layers",
+            "16",
+            "--layer-step",
+            "1.0",
+            "--step",
+            "1",
+            "--max-chunk-px",
+            "256",
+            "--no-tiff",
+            "--thin-ink-checkpoint",
+            str(ckpt_file),
+            "--detector-target-um",
+            "9.362",
+        ]
+    )
+    cfg = job_p4._merge_config(args)
+    receipt = job_p4.run_job(cfg, volume_opener=fake_open)
+
+    assert seen_levels == [1]
+    assert receipt["mode"] == "native_2p4um_argus"
+    assert receipt["extra"]["zarr_level"] == 1
+    assert [v["volume_id"] for v in receipt["volumes"]] == ["20260411134726"]
+    assert receipt["transforms"] == []  # ZERO TPS / cross-volume warp!
+
+    rep = json.loads(
+        (out_dir / "native_2p4um_argus" / "native_2p4um_argus_report.json").read_text(encoding="utf-8")
+    )
+    assert rep["volume"] == "20260411134726"
+    assert rep["zarr_level"] == 1
+    assert rep["layer_voxel_um"] == pytest.approx(4.800)
+    # +-16 layers * 4.800 um = +-76.8 um -> covers argus_v2 +-74.9 um completely IN BOUNDS!
+    assert rep["z_span_um"] == [-76.8, 76.8]
+    assert rep["transform"] is None
+    first_side_meta = rep["segments"][0]["chunks"][0]["sides"]["recto"]
+    assert first_side_meta["thin_ink_z_meta"]["depth_in_bounds"] is True
+    assert first_side_meta["thin_ink_z_meta"]["depth_span_warning"] is None
+    assert first_side_meta["thin_ink_metrics"]["prob_max"] == pytest.approx(0.78, abs=0.01)
+    assert rep["thin_ink_calibration"]["recto"]["calibrated_pass"] is True
+    assert rep["top_thin_ink_chunks"][0]["segment_id"] == seg_ctrl
+
+    # 4. Also verify --skip-topo-maps mode writes ONLY raw_surface_linear + thin_ink_detector
+    out_fast = tmp_path / "out_2p4_fast"
+    args_fast = job_p4._parse_args(
+        [
+            "--mode",
+            "native_2p4um_argus",
+            "--zarr-level",
+            "1",
+            "--skip-topo-maps",
+            "--out-dir",
+            str(out_fast),
+            "--mesh-dir",
+            str(mesh_root),
+            "--segments",
+            seg_ctrl,
+            "--z-min",
+            "0",
+            "--z-max",
+            "128",
+            "--z-half-layers",
+            "16",
+            "--layer-step",
+            "1.0",
+            "--no-tiff",
+            "--thin-ink-checkpoint",
+            str(ckpt_file),
+            "--detector-target-um",
+            "9.362",
+        ]
+    )
+    job_p4.run_job(job_p4._merge_config(args_fast), volume_opener=fake_open)
+    fast_pngs = sorted(p.name for p in (out_fast / "native_2p4um_argus" / "blind_maps").glob("*.png"))
+    assert len(fast_pngs) == 4  # 2 sides x (raw_surface_linear + thin_ink_detector)
+    assert all(("raw_surface_linear" in n or "thin_ink_detector" in n) for n in fast_pngs)
+
+    # 5. Verify default Z range covers BOTH upper-recto (56000..75784) & bullseye (42128..56000)
+    assert p4.PARIS4_UPPER_RECTO_Z_RANGE_2P4UM == (56000, 75784)
+    assert p4.PARIS4_FULL_TITLE_Z_RANGE_2P4UM == (42128, 75784)
+    out_def_z = tmp_path / "out_2p4_defz"
+    args_def_z = job_p4._parse_args(
+        [
+            "--mode",
+            "native_2p4um_argus",
+            "--out-dir",
+            str(out_def_z),
+            "--mesh-dir",
+            str(mesh_root),
+            "--segments",
+            seg_ctrl,
+            "--no-tiff",
+        ]
+    )
+    job_p4.run_job(job_p4._merge_config(args_def_z), volume_opener=fake_open)
+    rep_defz = json.loads(
+        (out_def_z / "native_2p4um_argus" / "native_2p4um_argus_report.json").read_text(encoding="utf-8")
+    )
+    # Synthetic mesh sits at z=64.5 (outside default [42128, 75784]), confirming default full-title Z filter!
+    assert rep_defz["segments"][0]["skipped"] is True
+
+    # Confirm zero top-level torch import
+    assert "torch" not in p4.__dict__
+    assert "torch" not in job_p4.__dict__
+
+
