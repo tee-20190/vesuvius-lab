@@ -42,12 +42,13 @@ RUBRIC_SCALE = {
 }
 
 NEGATIVE_CONTROL_CATEGORIES = frozenset({"control_reversed", "control_blank", "control_shuffled"})
+ADHESION_HN_CONTROL_CATEGORY = "control_adhesion_hn"
 
 
 @dataclass(frozen=True)
 class PanelSpec:
     source_id: str
-    category: str  # "candidate_forward" | "control_reversed" | "control_blank" | "control_shuffled" | "positive_anchor"
+    category: str  # "candidate_forward" | "control_reversed" | "control_blank" | "control_shuffled" | "control_adhesion_hn" | "positive_anchor"
     map_path: Path
     row: int
     col: int
@@ -97,7 +98,7 @@ def audit_pack_symmetry(
     strict_symmetry: bool = False,
     max_corner_wedge_frac: float = 0.15,
 ) -> dict[str, Any]:
-    """Audit blind-pack anti-giveaway symmetries across all 4 groups (dimensions, wedges, models, orientations)."""
+    """Audit blind-pack anti-giveaway symmetries across all panel groups (dimensions, wedges, models, orientations)."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -296,12 +297,22 @@ def _reader_readme(
     panel_ids: list[str],
     *,
     has_shuffled_controls: bool = False,
+    has_adhesion_hn_controls: bool = False,
 ) -> str:
-    ctrl_desc = (
-        "(depth-reversed, disjoint non-candidate papyrus, and tile-shuffled)"
-        if has_shuffled_controls
-        else "(depth-reversed and disjoint non-candidate papyrus patches)"
-    )
+    if has_shuffled_controls and has_adhesion_hn_controls:
+        ctrl_desc = (
+            "(depth-reversed, disjoint non-candidate papyrus, tile-shuffled, "
+            "and verified false-positive artifact controls)"
+        )
+    elif has_adhesion_hn_controls:
+        ctrl_desc = (
+            "(depth-reversed, disjoint non-candidate papyrus patches, "
+            "and verified false-positive artifact controls)"
+        )
+    elif has_shuffled_controls:
+        ctrl_desc = "(depth-reversed, disjoint non-candidate papyrus, and tile-shuffled)"
+    else:
+        ctrl_desc = "(depth-reversed and disjoint non-candidate papyrus patches)"
     return f"""FAST BLIND TRIAGE PACK: {pack_id} ({reader_slot})
 ============================================================
 All {len(panel_ids)} PNGs in panels/ are uniform 0..255 linear grayscale ink-probability maps
@@ -354,6 +365,7 @@ def build_fast_blind_pack(
     pack_root = Path(readers_root) / pack_id
     key_dir = Path(key_dir)
     has_shuffled = any(spec.category == "control_shuffled" for spec in panels)
+    has_adhesion_hn = any(spec.category == ADHESION_HN_CONTROL_CATEGORY for spec in panels)
 
     # Render canonical panel PNG bytes once so every reader sees bit-identical images.
     rendered: list[dict[str, Any]] = []
@@ -449,7 +461,13 @@ def build_fast_blind_pack(
         }
         (rdir / "verdict_template.json").write_text(json.dumps(template, indent=2), encoding="utf-8")
         (rdir / "README.txt").write_text(
-            _reader_readme(pack_id, slot, panel_ids, has_shuffled_controls=has_shuffled),
+            _reader_readme(
+                pack_id,
+                slot,
+                panel_ids,
+                has_shuffled_controls=has_shuffled,
+                has_adhesion_hn_controls=has_adhesion_hn,
+            ),
             encoding="utf-8",
         )
         (rdir / "PROMPT.txt").write_text(_reader_prompt(rdir, len(panel_ids)), encoding="utf-8")
@@ -491,6 +509,7 @@ def score_fast_blind_pack(
     *,
     min_positive_hit_rate: float = 0.5,
     max_negative_ge2: int = 1,
+    max_adhesion_hn_ge2: int | None = None,
     min_calibrated_families: int = 2,
 ) -> dict[str, Any]:
     """Unseal and score one or more blind reader verdicts against the private key."""
@@ -512,6 +531,7 @@ def score_fast_blind_pack(
 
         pos_scores: list[int] = []
         neg_scores: list[int] = []
+        adhesion_hn_scores: list[int] = []
         cand_scores: dict[str, int] = {}
         for pid, meta in mapping.items():
             raw_score = given[pid].get("score")
@@ -523,6 +543,8 @@ def score_fast_blind_pack(
                 pos_scores.append(score)
             elif cat in NEGATIVE_CONTROL_CATEGORIES:
                 neg_scores.append(score)
+            elif cat == ADHESION_HN_CONTROL_CATEGORY:
+                adhesion_hn_scores.append(score)
             elif cat == "candidate_forward":
                 cand_scores[meta["source_id"]] = score
 
@@ -530,6 +552,9 @@ def score_fast_blind_pack(
         pos_rate = (pos_hits / len(pos_scores)) if pos_scores else 1.0
         neg_ge2 = sum(1 for s in neg_scores if s >= 2)
         neg_eq3 = sum(1 for s in neg_scores if s == 3)
+        adhesion_hn_ge2 = sum(1 for s in adhesion_hn_scores if s >= 2)
+        adhesion_hn_eq3 = sum(1 for s in adhesion_hn_scores if s == 3)
+        adhesion_hn_max: int | None = max(adhesion_hn_scores) if adhesion_hn_scores else None
         pos_mean = float(np.mean(pos_scores)) if pos_scores else 0.0
         neg_mean = float(np.mean(neg_scores)) if neg_scores else 0.0
 
@@ -542,6 +567,12 @@ def score_fast_blind_pack(
             reasons.append(f"negative false calls >=2: {neg_ge2} > {max_negative_ge2}")
         if neg_eq3 > 0:
             reasons.append(f"negative false calls ==3: {neg_eq3} > 0")
+        if adhesion_hn_eq3 > 0:
+            reasons.append(f"adhesion HN control false calls ==3: {adhesion_hn_eq3} > 0")
+        if max_adhesion_hn_ge2 is not None and adhesion_hn_ge2 > int(max_adhesion_hn_ge2):
+            reasons.append(
+                f"adhesion HN control false calls >=2: {adhesion_hn_ge2} > {int(max_adhesion_hn_ge2)}"
+            )
         calibrated = not reasons
 
         family = str(verdict.get("model_family") or "unknown").strip().lower()
@@ -558,6 +589,9 @@ def score_fast_blind_pack(
                 "negative_scores": neg_scores,
                 "negative_false_calls_ge2": neg_ge2,
                 "negative_false_calls_eq3": neg_eq3,
+                "adhesion_hn_scores": adhesion_hn_scores,
+                "adhesion_hn_false_calls_ge2": adhesion_hn_ge2,
+                "adhesion_hn_false_calls_eq3": adhesion_hn_eq3,
             }
         )
         if calibrated:
@@ -568,6 +602,7 @@ def score_fast_blind_pack(
                         "reader_id": verdict.get("reader_id"),
                         "model_family": family,
                         "score": sc,
+                        "reader_adhesion_hn_max": adhesion_hn_max,
                     }
                 )
 
@@ -577,6 +612,19 @@ def score_fast_blind_pack(
     for sid, votes in sorted(candidate_votes.items()):
         ge2_families = {v["model_family"] for v in votes if v["score"] >= 2}
         eq3_families = {v["model_family"] for v in votes if v["score"] == 3}
+        beat_hn_families = {
+            v["model_family"]
+            for v in votes
+            if v["score"] >= 2
+            and (v["reader_adhesion_hn_max"] is None or v["score"] > int(v["reader_adhesion_hn_max"]))
+        }
+        tied_hn_readers = [
+            v["reader_slot"]
+            for v in votes
+            if v["score"] >= 2
+            and v["reader_adhesion_hn_max"] is not None
+            and v["score"] <= int(v["reader_adhesion_hn_max"])
+        ]
         mean_score = round(float(np.mean([v["score"] for v in votes])), 3)
         promote = len(ge2_families) >= min_calibrated_families
         if promote:
@@ -586,6 +634,9 @@ def score_fast_blind_pack(
             "mean_score": mean_score,
             "families_ge2": sorted(ge2_families),
             "families_eq3": sorted(eq3_families),
+            "families_beating_adhesion_hn": sorted(beat_hn_families),
+            "tied_adhesion_hn_readers": tied_hn_readers,
+            "tied_adhesion_hn_warning": bool(tied_hn_readers),
             "decision": "PROMOTE_TO_FORMAL_CANDIDATE" if promote else "REJECT_EXPLORATORY",
         }
 

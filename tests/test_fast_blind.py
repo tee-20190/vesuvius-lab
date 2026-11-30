@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import tifffile
 from PIL import Image
 
@@ -464,3 +465,305 @@ def test_wave_panels_prefer_autofocus_routes_autofocus_maps_and_preserves_coords
     )
     cand_opt = next(p for p in panels_opt if p.category == "candidate_forward")
     assert cand_opt.map_path == opt_prim
+
+
+def test_adhesion_hn_controls_scoring_calibration_and_readme_neutrality(tmp_path: Path) -> None:
+    maps_dir = tmp_path / "maps"
+    maps_dir.mkdir()
+    for name, val in (
+        ("cand.tif", 190),
+        ("rev.tif", 30),
+        ("blank.tif", 35),
+        ("hn1.tif", 160),
+        ("hn2.tif", 150),
+        ("pos.tif", 220),
+    ):
+        tifffile.imwrite(maps_dir / name, np.full((128, 128), val, dtype=np.uint8))
+
+    common = {
+        "window_px": 128,
+        "map_is_window_crop": True,
+        "model_name": "argus_v2_step800+r3_v2_step600",
+        "is_upright": True,
+        "orientation_tag": "upright:neg_z_down",
+        "fusion_method": "fused-mean",
+    }
+    panels = [
+        fb.PanelSpec("cand_w1", "candidate_forward", maps_dir / "cand.tif", 0, 0, scroll="PHerc0257", mesh="m_cand", polarity="fwd", **common),
+        fb.PanelSpec("cand_w1__reversed", "control_reversed", maps_dir / "rev.tif", 0, 0, scroll="PHerc0257", mesh="m_cand", polarity="rev", **common),
+        fb.PanelSpec("bg_blank", "control_blank", maps_dir / "blank.tif", 0, 0, scroll="PHerc0191", mesh="m_bg", polarity="fwd", **common),
+        fb.PanelSpec("hn_decoy_1", fb.ADHESION_HN_CONTROL_CATEGORY, maps_dir / "hn1.tif", 0, 0, scroll="PHerc0826", mesh="m_hn1", polarity="fwd", **common),
+        fb.PanelSpec("hn_decoy_2", fb.ADHESION_HN_CONTROL_CATEGORY, maps_dir / "hn2.tif", 2048, 0, scroll="PHerc1203", mesh="m_hn2", polarity="fwd", **common),
+        fb.PanelSpec("pos_1", "positive_anchor", maps_dir / "pos.tif", 512, 2048, scroll="PHerc0846B", mesh="awarded", polarity="fwd", **common),
+        fb.PanelSpec("pos_2", "positive_anchor", maps_dir / "pos.tif", 2560, 2048, scroll="PHerc0846B", mesh="awarded", polarity="fwd", **common),
+    ]
+    rep = fb.build_fast_blind_pack(
+        "neutral_wave_test",
+        panels,
+        readers_root=tmp_path / "readers",
+        key_dir=tmp_path / "keys",
+        scale=1.0,
+        seed=7,
+        strict_symmetry=True,
+    )
+    assert rep["symmetry_audit"]["passed"] is True
+    assert rep["counts_by_category"][fb.ADHESION_HN_CONTROL_CATEGORY] == 2
+    assert fb.ADHESION_HN_CONTROL_CATEGORY not in fb.NEGATIVE_CONTROL_CATEGORIES
+
+    key_path = Path(rep["key_path"])
+    key = json.loads(key_path.read_text(encoding="utf-8"))
+
+    # Reader A scores hn_decoy_1 == 2 (remains calibrated under track-only default, flags tied candidate!),
+    # Reader B scores both adhesion HNs == 0 and candidate == 3 (strictly beats adhesion HN).
+    vpaths: list[Path] = []
+    for slot, family, cand_sc, hn1_sc in (("reader_a", "claude", 2, 2), ("reader_b", "codex", 3, 0)):
+        rdir = Path(rep["reader_dirs"][slot])
+        readme = (rdir / "README.txt").read_text(encoding="utf-8")
+        assert "and verified false-positive artifact controls" in readme
+        assert "PHerc0826" not in readme and "PHerc1203" not in readme and "PHerc0257" not in readme
+        tpl = json.loads((rdir / "verdict_template.json").read_text(encoding="utf-8"))
+        tpl["reader_id"] = f"{family}-1"
+        tpl["model_family"] = family
+        for pid, meta in key["readers"][slot]["panels"].items():
+            if meta["category"] == "positive_anchor":
+                tpl["panels"][pid]["score"] = 3
+            elif meta["source_id"] == "cand_w1":
+                tpl["panels"][pid]["score"] = cand_sc
+            elif meta["source_id"] == "hn_decoy_1":
+                tpl["panels"][pid]["score"] = hn1_sc
+            else:
+                tpl["panels"][pid]["score"] = 0
+        vp = rdir / "verdict.json"
+        vp.write_text(json.dumps(tpl), encoding="utf-8")
+        vpaths.append(vp)
+
+    scored = fb.score_fast_blind_pack(key_path, vpaths)
+    assert scored["calibrated_reader_count"] == 2
+    ra, rb = scored["readers"]
+    # Adhesion HN stays strictly separate from negative_scores (reversed + blank = 2)
+    assert len(ra["negative_scores"]) == 2
+    assert ra["negative_false_calls_ge2"] == 0
+    assert sorted(ra["adhesion_hn_scores"]) == [0, 2]
+    assert ra["adhesion_hn_false_calls_ge2"] == 1
+    assert ra["adhesion_hn_false_calls_eq3"] == 0
+    assert rb["adhesion_hn_false_calls_ge2"] == 0
+    # Candidate cand_w1 tied reader_a's adhesion HN score (2 <= 2), so warning must trigger!
+    cinfo = scored["candidates"]["cand_w1"]
+    assert cinfo["tied_adhesion_hn_warning"] is True
+    assert cinfo["tied_adhesion_hn_readers"] == ["reader_a"]
+    assert cinfo["families_beating_adhesion_hn"] == ["codex"]
+
+    # Explicit max_adhesion_hn_ge2=0 fails reader_a calibration
+    strict_ge2 = fb.score_fast_blind_pack(key_path, vpaths, max_adhesion_hn_ge2=0)
+    assert strict_ge2["readers"][0]["calibrated"] is False
+    assert any("adhesion HN control false calls >=2" in r for r in strict_ge2["readers"][0]["calibration_failures"])
+
+    # Hard fail on adhesion HN == 3 (even with default max_adhesion_hn_ge2=None!)
+    bad_v = json.loads(vpaths[0].read_text(encoding="utf-8"))
+    hn_pid = next(pid for pid, m in key["readers"]["reader_a"]["panels"].items() if m["source_id"] == "hn_decoy_1")
+    bad_v["panels"][hn_pid]["score"] = 3
+    bad_vp = tmp_path / "bad_hn3.json"
+    bad_vp.write_text(json.dumps(bad_v), encoding="utf-8")
+    scored_bad = fb.score_fast_blind_pack(key_path, [bad_vp])
+    assert scored_bad["readers"][0]["calibrated"] is False
+    assert scored_bad["readers"][0]["adhesion_hn_false_calls_eq3"] == 1
+    assert any("adhesion HN control false calls ==3" in r for r in scored_bad["readers"][0]["calibration_failures"])
+
+    # Breaking strict symmetry on control_adhesion_hn must raise ValueError
+    asym_panels = list(panels[:-1]) + [
+        fb.PanelSpec("hn_asym", fb.ADHESION_HN_CONTROL_CATEGORY, maps_dir / "hn1.tif", 0, 0, window_px=128, scroll="PHerc0826", mesh="m_hn3", is_upright=False, model_name="reader_v3"),
+    ]
+    with pytest.raises(ValueError, match="symmetry check failed"):
+        fb.build_fast_blind_pack(
+            "asym_test",
+            asym_panels,
+            readers_root=tmp_path / "readers2",
+            key_dir=tmp_path / "keys2",
+            scale=1.0,
+            seed=7,
+            strict_symmetry=True,
+        )
+
+
+def test_adhesion_hn_manifest_guardrails_and_mesh_disjointness(tmp_path: Path) -> None:
+    mod = _load_fast_blind_script()
+    pipe_out = tmp_path / "pipe_hn"
+    maps = pipe_out / "maps"
+    af_dir = maps / "autofocus"
+    af_dir.mkdir(parents=True)
+
+    # Create symmetric 128x128 upright fused-mean maps for cand, two blanks, pos anchor, and adhesion HN
+    for fname, val in (
+        ("cand_af_prim.tif", 200),
+        ("cand_af_ctrl.tif", 30),
+        ("bg_shared_af.tif", 40),
+        ("bg_clean_af.tif", 35),
+        ("pos_af_fwd.tif", 220),
+        ("pos_af_rev.tif", 25),
+        ("hn_valid.tif", 165),
+    ):
+        tifffile.imwrite(af_dir / fname, np.full((128, 128), val, dtype=np.uint8))
+
+    def _af_entry(prim: str, ctrl: str | None = None, row: int = 0, col: int = 0) -> dict:
+        fused = {
+            "method": "fused-mean",
+            "model": "argus_v2+r3_v2",
+            "upright_primary_map_path": f"maps/autofocus/{prim}",
+            "upright_window_px": 128,
+            "upright_convention": "neg_z_down",
+        }
+        if ctrl is not None:
+            fused["upright_control_map_path"] = f"maps/autofocus/{ctrl}"
+        return {
+            "anchor_shift": 0,
+            "polarity": "fwd",
+            "model": "argus_v2",
+            "crop_origin": [row, col],
+            "window_px": 128,
+            "is_window_crop": True,
+            "fused": fused,
+        }
+
+    (pipe_out / "results.json").write_text(
+        json.dumps(
+            {
+                "m_cand": {"scroll": "PHerc0257", "primary_model": "argus_v2", "statistics": {"window_px": 128}},
+                "m_hn_overlap_bg": {
+                    "scroll": "PHerc0826",
+                    "primary_model": "argus_v2",
+                    "statistics": {"window_px": 128},
+                    "autofocus_windows": {"m_hn_overlap_bg_r0_c0": _af_entry("bg_shared_af.tif")},
+                },
+                "m_bg_clean": {
+                    "scroll": "PHerc0191",
+                    "primary_model": "argus_v2",
+                    "statistics": {"window_px": 128},
+                    "autofocus_windows": {"m_bg_clean_r0_c0": _af_entry("bg_clean_af.tif")},
+                },
+                "PHerc0846B_awarded": {
+                    "scroll": "PHerc0846B",
+                    "primary_model": "argus_v2",
+                    "statistics": {"window_px": 128},
+                    "autofocus_windows": {
+                        "PHerc0846B_awarded_r2560_c2048": _af_entry("pos_af_fwd.tif", "pos_af_rev.tif", 2560, 2048),
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pipe_out / "gates_summary.json").write_text(
+        json.dumps(
+            {
+                "rows": [
+                    {
+                        "label": "m_cand_r0_c0",
+                        "polarity": "fwd",
+                        "best_shift": 0,
+                        "primary_model": "argus_v2",
+                        "autofocus": _af_entry("cand_af_prim.tif", "cand_af_ctrl.tif"),
+                        "gate1": {"pass": True, "polarity": "fwd", "forward_peak_shift": 0, "forward_peak_share": 0.08, "reversed_max_share": 0.01},
+                        "gate2": {"mesh": "m_cand", "scroll": "PHerc0257", "row": 0, "col": 0, "polarity": "fwd", "ratio": 4.2, "pass": True},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Valid manifest uses m_hn_overlap_bg -> must automatically rotate m_hn_overlap_bg OUT of control_blank!
+    valid_manifest = tmp_path / "adhesion_hn_valid.json"
+    valid_manifest.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "source_id": "PHerc0826_hn_r0_c0",
+                        "scroll": "PHerc0826",
+                        "mesh": "m_hn_overlap_bg",
+                        "row": 0,
+                        "col": 0,
+                        "window_px": 128,
+                        "polarity": "fwd",
+                        "map_path": str(af_dir / "hn_valid.tif"),
+                        "map_is_window_crop": True,
+                        "verified_blind_max_vote": 1,
+                        "verified_blind_wave": "wave6",
+                        "clean_distance_mm": 6.26,
+                        "model_name": "argus_v2+r3_v2",
+                        "is_upright": True,
+                        "orientation_tag": "upright:neg_z_down",
+                        "fusion_method": "fused-mean",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    panels = mod._wave_panels_from_pipelines(
+        [pipe_out],
+        tmp_path,
+        prefer_autofocus=True,
+        prefer_upright=True,
+        prefer_fused=True,
+        adhesion_hn_manifest=valid_manifest,
+    )
+    blanks = [p for p in panels if p.category == "control_blank"]
+    hns = [p for p in panels if p.category == fb.ADHESION_HN_CONTROL_CATEGORY]
+    assert len(hns) == 1 and hns[0].mesh == "m_hn_overlap_bg"
+    assert [b.mesh for b in blanks] == ["m_bg_clean"]  # m_hn_overlap_bg cleanly excluded from control_blank!
+
+    # End-to-end strict_symmetry build must PASS across all 5 groups!
+    rep = fb.build_fast_blind_pack(
+        "wave12_sym_test",
+        panels,
+        readers_root=tmp_path / "readers",
+        key_dir=tmp_path / "keys",
+        scale=1.0,
+        seed=13,
+        strict_symmetry=True,
+    )
+    assert rep["symmetry_audit"]["passed"] is True
+    assert set(rep["counts_by_category"]) == {
+        "candidate_forward",
+        "control_reversed",
+        "control_blank",
+        fb.ADHESION_HN_CONTROL_CATEGORY,
+        "positive_anchor",
+    }
+
+    # Guardrail 1: reject verified_blind_max_vote == 2 (blocks protected 2+2 leads like ct17 / sc26!)
+    bad_vote = tmp_path / "bad_vote.json"
+    bad_vote.write_text(
+        json.dumps([{"source_id": "ct17", "scroll": "PHerc0826", "mesh": "ct17", "map_path": str(af_dir / "hn_valid.tif"), "verified_blind_max_vote": 2, "clean_distance_mm": 8.0}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="verified_blind_max_vote=2"):
+        mod._load_adhesion_hn_manifest(bad_vote)
+
+    # Guardrail 2: reject clean_distance_mm < 3.0 mm
+    bad_dist = tmp_path / "bad_dist.json"
+    bad_dist.write_text(
+        json.dumps([{"source_id": "near_ink", "scroll": "PHerc0826", "mesh": "m1", "map_path": str(af_dir / "hn_valid.tif"), "verified_blind_max_vote": 0, "clean_distance_mm": 2.5}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="clean_distance_mm"):
+        mod._load_adhesion_hn_manifest(bad_dist)
+
+    # Guardrail 3: reject protected=True
+    bad_prot = tmp_path / "bad_prot.json"
+    bad_prot.write_text(
+        json.dumps([{"source_id": "prot_lead", "scroll": "PHerc0191", "mesh": "hero02", "map_path": str(af_dir / "hn_valid.tif"), "verified_blind_max_vote": 1, "clean_distance_mm": 6.5, "protected": True}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="protected"):
+        mod._load_adhesion_hn_manifest(bad_prot)
+
+    # Guardrail 4: reject adhesion HN sharing mesh with a candidate panel
+    bad_mesh = tmp_path / "bad_mesh.json"
+    bad_mesh.write_text(
+        json.dumps([{"source_id": "dup_cand_mesh", "scroll": "PHerc0257", "mesh": "m_cand", "map_path": str(af_dir / "hn_valid.tif"), "verified_blind_max_vote": 0, "clean_distance_mm": 7.0}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="share mesh"):
+        mod._wave_panels_from_pipelines([pipe_out], tmp_path, adhesion_hn_manifest=bad_mesh)

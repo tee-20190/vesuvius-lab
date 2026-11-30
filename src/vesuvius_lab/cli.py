@@ -570,7 +570,11 @@ def _cmd_fast_blind_score(args: argparse.Namespace) -> int:
     from . import fast_blind as fb
 
     try:
-        report = fb.score_fast_blind_pack(args.key, args.verdicts)
+        report = fb.score_fast_blind_pack(
+            args.key,
+            args.verdicts,
+            max_adhesion_hn_ge2=args.max_adhesion_hn_ge2,
+        )
     except (OSError, ValueError, KeyError) as exc:
         print(f"FAST BLIND SCORE FAILED: {exc}", file=sys.stderr)
         return 2
@@ -807,6 +811,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_fbs.add_argument("--key", type=Path, required=True, help="Path to private key.json on D:")
     p_fbs.add_argument("verdicts", type=Path, nargs="+", help="One or more reader verdict JSON files")
+    p_fbs.add_argument(
+        "--max-adhesion-hn-ge2",
+        type=int,
+        default=None,
+        help="Optional max score>=2 calls allowed on control_adhesion_hn before failing calibration (default: track-only).",
+    )
     p_fbs.add_argument("--out", type=Path, default=None, help="Optional output JSON path")
     p_fbs.set_defaults(func=_cmd_fast_blind_score)
 

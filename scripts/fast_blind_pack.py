@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -385,6 +386,109 @@ def _extract_positive_anchor_panels_from_pipeline(
     return pos_panels, rev_panel
 
 
+def _load_adhesion_hn_manifest(
+    manifest_path: Path,
+    *,
+    min_clean_mm: float = 3.0,
+    max_blind_vote: int = 1,
+) -> list[fb.PanelSpec]:
+    """Load verified model-firing adhesion/hard-negative controls from a JSON manifest.
+
+    Strictly enforces:
+    - ``verified_blind_max_vote <= 1`` (blocks protected ``2``+``2`` leads such as ``ct17``/``sc26``).
+    - ``protected`` is not True.
+    - ``clean_distance_mm >= 3.0`` (blocks proximity to known writing).
+    - Full symmetry metadata (``model_name``, ``is_upright``, ``orientation_tag``, ``fusion_method``)
+      carried through so ``--strict-symmetry`` audits all 5 groups uniformly.
+    """
+    mpath = Path(manifest_path)
+    raw = json.loads(mpath.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        entries = raw
+    elif isinstance(raw, dict):
+        entries = raw.get("entries") if "entries" in raw else raw.get("panels")
+    else:
+        entries = None
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Adhesion HN manifest {mpath} must contain a non-empty list of entries")
+
+    specs: list[fb.PanelSpec] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise TypeError(f"Adhesion HN entry #{idx} in {mpath} must be a JSON object")
+        sid = str(entry.get("source_id") or "").strip()
+        scroll = str(entry.get("scroll") or "").strip()
+        mesh = str(entry.get("mesh") or "").strip()
+        raw_map = entry.get("map_path")
+        if not (sid and scroll and mesh and raw_map):
+            raise ValueError(
+                f"Adhesion HN entry #{idx} in {mpath} requires source_id, scroll, mesh, and map_path"
+            )
+        if sid in seen_ids:
+            raise ValueError(f"Duplicate source_id {sid!r} in adhesion HN manifest {mpath}")
+        if bool(entry.get("protected", False)):
+            raise ValueError(f"Adhesion HN entry {sid!r} is marked protected and cannot be used as a control")
+
+        raw_vote = entry.get("verified_blind_max_vote")
+        if isinstance(raw_vote, bool) or not isinstance(raw_vote, int):
+            raise TypeError(
+                f"Adhesion HN entry {sid!r} must provide integer verified_blind_max_vote (<= {max_blind_vote})"
+            )
+        if raw_vote < 0 or raw_vote > int(max_blind_vote):
+            raise ValueError(
+                f"Adhesion HN entry {sid!r} has verified_blind_max_vote={raw_vote} > {max_blind_vote} "
+                "(only verified 0/1 blind-rejected HNs are allowed)"
+            )
+
+        raw_dist = entry.get("clean_distance_mm")
+        if isinstance(raw_dist, bool) or not isinstance(raw_dist, (int, float)):
+            raise TypeError(
+                f"Adhesion HN entry {sid!r} must provide numeric clean_distance_mm (>= {min_clean_mm})"
+            )
+        dist_mm = float(raw_dist)
+        if not math.isfinite(dist_mm) or dist_mm < float(min_clean_mm):
+            raise ValueError(
+                f"Adhesion HN entry {sid!r} has clean_distance_mm={dist_mm!r} < {min_clean_mm:.2f} mm"
+            )
+
+        polarity = str(entry.get("polarity") or "fwd").strip().lower()
+        if polarity not in ("fwd", "rev"):
+            raise ValueError(f"Adhesion HN entry {sid!r}: unsupported polarity {polarity!r}")
+
+        map_p = _resolve_out_relpath(mpath.parent, str(raw_map))
+        wave_tag = str(entry.get("verified_blind_wave") or "").strip()
+        extra_note = str(entry.get("note") or "").strip()
+        prov = f"verified adhesion HN (max_vote={raw_vote}, clean_mm={dist_mm:.2f}"
+        if wave_tag:
+            prov += f", wave={wave_tag}"
+        prov += ")"
+        note = f"{prov}; {extra_note}" if extra_note else prov
+
+        seen_ids.add(sid)
+        specs.append(
+            fb.PanelSpec(
+                source_id=sid,
+                category=fb.ADHESION_HN_CONTROL_CATEGORY,
+                map_path=map_p,
+                row=int(entry.get("row", 0)),
+                col=int(entry.get("col", 0)),
+                window_px=int(entry.get("window_px", 2136)),
+                scroll=scroll,
+                mesh=mesh,
+                note=note,
+                shift=entry.get("shift", 0),
+                polarity=polarity,
+                map_is_window_crop=bool(entry.get("map_is_window_crop", True)),
+                model_name=str(entry.get("model_name") or ""),
+                is_upright=bool(entry.get("is_upright", False)),
+                orientation_tag=str(entry.get("orientation_tag") or ""),
+                fusion_method=str(entry.get("fusion_method") or ""),
+            )
+        )
+    return specs
+
+
 def _wave_panels_from_pipelines(
     pipeline_out_dirs: list[Path],
     data_root: Path,
@@ -400,6 +504,7 @@ def _wave_panels_from_pipelines(
     positive_anchor_fwd: Path | None = None,
     positive_anchor_rev: Path | None = None,
     positive_anchor_pipeline_dir: Path | None = None,
+    adhesion_hn_manifest: Path | None = None,
 ) -> list[fb.PanelSpec]:
     """Assemble candidate windows from one or more completed pipeline ``out/`` directories.
 
@@ -710,8 +815,29 @@ def _wave_panels_from_pipelines(
     if not candidates:
         raise ValueError("No Gate-2 or high-excess Gate-1 candidates found in provided pipeline dirs.")
 
-    # Filter out any non-candidate entry whose mesh was a candidate in another pipeline dir
-    disjoint_non_cands = [item for item in non_candidate_pool if item["mesh"] not in all_cand_meshes]
+    adhesion_hn_panels: list[fb.PanelSpec] = (
+        _load_adhesion_hn_manifest(Path(adhesion_hn_manifest))
+        if adhesion_hn_manifest is not None
+        else []
+    )
+    adhesion_hn_meshes = {p.mesh for p in adhesion_hn_panels if p.mesh}
+    colliding_meshes = sorted(adhesion_hn_meshes & all_cand_meshes)
+    if colliding_meshes:
+        raise ValueError(
+            f"Adhesion HN controls share mesh(es) with candidate panels: {colliding_meshes}"
+        )
+    colliding_ids = sorted({p.source_id for p in adhesion_hn_panels} & seen_sids)
+    if colliding_ids:
+        raise ValueError(
+            f"Adhesion HN controls share source_id(s) with candidate panels: {colliding_ids}"
+        )
+
+    # Filter out any non-candidate entry whose mesh is a candidate or an adhesion HN control
+    disjoint_non_cands = [
+        item
+        for item in non_candidate_pool
+        if item["mesh"] not in all_cand_meshes and item["mesh"] not in adhesion_hn_meshes
+    ]
     disjoint_non_cands.sort(key=lambda d: (d["blank_score"], d["mesh"]))
 
     panels: list[fb.PanelSpec] = []
@@ -827,6 +953,9 @@ def _wave_panels_from_pipelines(
                 )
             )
 
+    if adhesion_hn_panels:
+        panels.extend(adhesion_hn_panels)
+
     # Calibrated PHerc0846B positive anchors (pipeline-matched when available, else legacy fallback)
     if pipe_pos_panels:
         panels.extend(pipe_pos_panels)
@@ -909,6 +1038,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_bw.add_argument("--positive-anchor-fwd", type=Path, default=None, help="Optional PHerc0846B positive anchor forward .tif.")
     p_bw.add_argument("--positive-anchor-rev", type=Path, default=None, help="Optional PHerc0846B positive anchor reversed .tif.")
+    p_bw.add_argument(
+        "--adhesion-hn-manifest",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSON manifest of verified >=3.0mm blind-rejected (max_vote<=1) model-firing "
+            "adhesion/HN controls (category control_adhesion_hn, kept mesh-disjoint from control_blank)."
+        ),
+    )
     p_bw.add_argument("--readers-root", type=Path, default=Path("C:/vesuvius_readers"))
     p_bw.add_argument("--data-root", type=Path, default=None)
     p_bw.add_argument("--scale", type=float, default=0.5)
@@ -917,6 +1055,12 @@ def main(argv: list[str] | None = None) -> int:
     p_sc = sub.add_parser("score", help="Score completed reader verdict JSON files against key.json.")
     p_sc.add_argument("--key", type=Path, required=True)
     p_sc.add_argument("verdicts", type=Path, nargs="+")
+    p_sc.add_argument(
+        "--max-adhesion-hn-ge2",
+        type=int,
+        default=None,
+        help="Optional max score>=2 calls allowed on control_adhesion_hn before failing calibration (default: track-only; ==3 always fails).",
+    )
     p_sc.add_argument("--out", type=Path, default=None)
 
     args = parser.parse_args(argv)
@@ -943,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                 positive_anchor_fwd=args.positive_anchor_fwd,
                 positive_anchor_rev=args.positive_anchor_rev,
                 positive_anchor_pipeline_dir=args.positive_anchor_pipeline_dir,
+                adhesion_hn_manifest=args.adhesion_hn_manifest,
             )
         missing = [str(p.map_path) for p in panels if not p.map_path.is_file()]
         if missing:
@@ -960,7 +1105,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "score":
-        report = fb.score_fast_blind_pack(args.key, args.verdicts)
+        report = fb.score_fast_blind_pack(
+            args.key,
+            args.verdicts,
+            max_adhesion_hn_ge2=args.max_adhesion_hn_ge2,
+        )
         text = json.dumps(report, indent=2)
         print(text)
         if args.out is not None:
