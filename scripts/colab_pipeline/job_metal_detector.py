@@ -23,7 +23,6 @@ import hashlib
 import json
 import os
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -95,7 +94,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", type=str, default="cuda", help="Inference device ('cuda' or 'cpu').")
     parser.add_argument("--batch", type=int, default=24, help="GPU tile batch size (default: 24; 16-32 recommended).")
     parser.add_argument("--workers", type=int, default=max(2, os.cpu_count() or 4), help="CPU worker threads.")
-    parser.add_argument("--prefetch-workers", type=int, default=32, help="S3 chunk prefetch worker threads.")
+    parser.add_argument(
+        "--prefetch-workers",
+        type=int,
+        default=md.DEFAULT_S3_PREFETCH_WORKERS,
+        help="S3 chunk prefetch worker threads (1..64; default: 32).",
+    )
+    parser.add_argument(
+        "--s3-lookahead-chunks",
+        type=int,
+        default=md.DEFAULT_S3_LOOKAHEAD_CHUNKS,
+        help="Upcoming spatial chunks whose S3 Zarr blocks are pre-warmed concurrently (0..8; default: 2).",
+    )
+    parser.add_argument(
+        "--s3-max-retries",
+        type=int,
+        default=md.DEFAULT_S3_MAX_RETRIES,
+        help="Retry cap per transient S3 chunk fetch failure (0..10; default: 4).",
+    )
+    parser.add_argument(
+        "--s3-backoff-base",
+        type=float,
+        default=md.DEFAULT_S3_BACKOFF_BASE,
+        help="Exponential backoff base seconds for transient S3 chunk retries (default: 0.25).",
+    )
     parser.add_argument("--ct-cache-dir", type=Path, default=Path("/content/ct_cache"), help="Local S3 CT chunk cache dir.")
     parser.add_argument("--max-cached-chunks", type=int, default=2048, help="In-memory S3 chunk cache cap.")
     parser.add_argument(
@@ -234,6 +256,33 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
     if not args.prefetch:
         prefetch = False
 
+    prefetch_workers = int(cfg.get("prefetch_workers", args.prefetch_workers))
+    if args.prefetch_workers != md.DEFAULT_S3_PREFETCH_WORKERS:
+        prefetch_workers = int(args.prefetch_workers)
+    s3_lookahead_chunks = int(cfg.get("s3_lookahead_chunks", args.s3_lookahead_chunks))
+    if args.s3_lookahead_chunks != md.DEFAULT_S3_LOOKAHEAD_CHUNKS:
+        s3_lookahead_chunks = int(args.s3_lookahead_chunks)
+    s3_max_retries = int(cfg.get("s3_max_retries", args.s3_max_retries))
+    if args.s3_max_retries != md.DEFAULT_S3_MAX_RETRIES:
+        s3_max_retries = int(args.s3_max_retries)
+    s3_backoff_base = float(cfg.get("s3_backoff_base", args.s3_backoff_base))
+    if args.s3_backoff_base != md.DEFAULT_S3_BACKOFF_BASE:
+        s3_backoff_base = float(args.s3_backoff_base)
+    if not (1 <= prefetch_workers <= md.MAX_S3_PREFETCH_WORKERS):
+        raise ValueError(
+            f"--prefetch-workers must be in [1, {md.MAX_S3_PREFETCH_WORKERS}], got {prefetch_workers}"
+        )
+    if not (0 <= s3_lookahead_chunks <= md.MAX_S3_LOOKAHEAD_CHUNKS):
+        raise ValueError(
+            f"--s3-lookahead-chunks must be in [0, {md.MAX_S3_LOOKAHEAD_CHUNKS}], got {s3_lookahead_chunks}"
+        )
+    if not (0 <= s3_max_retries <= md.MAX_S3_RETRIES):
+        raise ValueError(
+            f"--s3-max-retries must be in [0, {md.MAX_S3_RETRIES}], got {s3_max_retries}"
+        )
+    if s3_backoff_base < 0.0:
+        raise ValueError(f"--s3-backoff-base must be >= 0.0, got {s3_backoff_base}")
+
     return {
         "scroll": scroll,
         "pieces_dirs": pieces_dirs,
@@ -251,7 +300,10 @@ def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
         "device": str(cfg.get("device", args.device)),
         "batch": int(cfg.get("batch", args.batch)),
         "workers": int(cfg.get("workers", args.workers)),
-        "prefetch_workers": int(cfg.get("prefetch_workers", args.prefetch_workers)),
+        "prefetch_workers": prefetch_workers,
+        "s3_lookahead_chunks": s3_lookahead_chunks,
+        "s3_max_retries": s3_max_retries,
+        "s3_backoff_base": s3_backoff_base,
         "ct_cache_dir": Path(cfg.get("ct_cache_dir", args.ct_cache_dir)),
         "max_cached_chunks": int(cfg.get("max_cached_chunks", args.max_cached_chunks)),
         "upright_align": upright_align,
@@ -324,7 +376,19 @@ def _screen_single_chunk(
 
     if rendered is None:
         rendered = md.render_chunk_shift0(
-            mesh, volume, r0, r1, c0, c1, axis=axis, offsets=render_offsets
+            mesh,
+            volume,
+            r0,
+            r1,
+            c0,
+            c1,
+            axis=axis,
+            offsets=render_offsets,
+            prefetch_workers=cfg["prefetch_workers"],
+            compute_workers=cfg["workers"],
+            prefetch_s3=True,
+            max_retries=cfg["s3_max_retries"],
+            backoff_base=cfg["s3_backoff_base"],
         )
     stack_nat = rendered["stack"]
     villa_nat = rendered["villa"]
@@ -371,7 +435,11 @@ def _screen_single_chunk(
 
     if abs(upright_angle_deg) > 1e-6:
         rot = vr.rotate_stack_upright(
-            stack_dst, upright_angle_deg, masks={"villa": villa_dst}, order=cfg["upright_order"]
+            stack_dst,
+            upright_angle_deg,
+            masks={"villa": villa_dst},
+            order=cfg["upright_order"],
+            workers=cfg["workers"],
         )
         run_stack = rot["stack"]
         run_mask = rot["masks"]["villa"]
@@ -518,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
         chunk_overlap_px=eff_chunk_overlap,
         tile_overlap=cfg["tile_overlap"],
         prefetch=cfg["prefetch"],
+        prefetch_workers=cfg["prefetch_workers"],
+        s3_lookahead_chunks=cfg["s3_lookahead_chunks"],
         render_offsets=len(render_offsets),
     )
 
@@ -617,44 +687,21 @@ def main(argv: list[str] | None = None) -> int:
                 torch.cuda.empty_cache()
 
         if cfg["prefetch"] and len(pending_chunks) > 1:
-            prefetch_pool = ThreadPoolExecutor(max_workers=1)
-            next_fut: Future[dict[str, Any]] | None = None
-            try:
-                r0, r1, c0, c1 = pending_chunks[0]
-                next_fut = prefetch_pool.submit(
-                    md.render_chunk_shift0,
-                    mesh,
-                    volume,
-                    r0,
-                    r1,
-                    c0,
-                    c1,
-                    axis=axis,
-                    offsets=render_offsets,
-                )
-                for idx, (r0, r1, c0, c1) in enumerate(pending_chunks):
-                    assert next_fut is not None
-                    cur_rendered = next_fut.result()
-                    next_fut = None
-                    if idx + 1 < len(pending_chunks):
-                        nr0, nr1, nc0, nc1 = pending_chunks[idx + 1]
-                        next_fut = prefetch_pool.submit(
-                            md.render_chunk_shift0,
-                            mesh,
-                            volume,
-                            nr0,
-                            nr1,
-                            nc0,
-                            nc1,
-                            axis=axis,
-                            offsets=render_offsets,
-                        )
-                    _commit_chunk(r0, r1, c0, c1, cur_rendered)
-                    del cur_rendered
-            finally:
-                if next_fut is not None:
-                    next_fut.cancel()
-                prefetch_pool.shutdown(wait=True)
+            prefetcher = md.ParallelChunkPrefetcher(
+                mesh,
+                volume,
+                pending_chunks,
+                axis=axis,
+                offsets=render_offsets,
+                prefetch_workers=cfg["prefetch_workers"],
+                compute_workers=cfg["workers"],
+                s3_lookahead_chunks=cfg["s3_lookahead_chunks"],
+                max_retries=cfg["s3_max_retries"],
+                backoff_base=cfg["s3_backoff_base"],
+            )
+            for r0, r1, c0, c1, cur_rendered in prefetcher:
+                _commit_chunk(r0, r1, c0, c1, cur_rendered)
+                del cur_rendered
         else:
             for r0, r1, c0, c1 in pending_chunks:
                 _commit_chunk(r0, r1, c0, c1, None)
@@ -749,6 +796,8 @@ def main(argv: list[str] | None = None) -> int:
             "chunk_overlap_px": eff_chunk_overlap,
             "tile_overlap": cfg["tile_overlap"],
             "prefetch": cfg["prefetch"],
+            "prefetch_workers": cfg["prefetch_workers"],
+            "s3_lookahead_chunks": cfg["s3_lookahead_chunks"],
             "total_area_cm2": round(total_area_cm2, 2),
             "total_windows_evaluated": total_windows_eval,
             "cm2_per_min": round(total_area_cm2 / max(elapsed / 60.0, 1e-6), 2),

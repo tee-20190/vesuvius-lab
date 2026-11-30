@@ -719,3 +719,257 @@ def test_job_metal_detector_turbo_chunk_overlap_tile_overlap_and_prefetch_parity
     assert topk_pref["selection"] == topk_sync["selection"]
 
 
+def _make_multichunk_volume(
+    data: np.ndarray,
+    *,
+    chunks: tuple[int, int, int] = (32, 32, 32),
+    max_cached_chunks: int = 64,
+    workers: int = 4,
+    fetch_hook=None,
+) -> cs.ChunkedVolume:
+    arr = np.ascontiguousarray(data, dtype=np.uint8)
+    spec = cs.ArraySpec(shape=tuple(int(v) for v in arr.shape), chunks=chunks)
+    cz, cy, cx = chunks
+
+    def _fetch(idx: cs.ChunkIndex) -> bytes | None:
+        if fetch_hook is not None:
+            fetch_hook(idx)
+        z0, y0, x0 = idx[0] * cz, idx[1] * cy, idx[2] * cx
+        sub = arr[z0 : z0 + cz, y0 : y0 + cy, x0 : x0 + cx]
+        if sub.shape == chunks:
+            return np.ascontiguousarray(sub).tobytes()
+        padded = np.zeros(chunks, dtype=np.uint8)
+        padded[: sub.shape[0], : sub.shape[1], : sub.shape[2]] = sub
+        return padded.tobytes()
+
+    return cs.ChunkedVolume(spec, _fetch, max_cached_chunks=max_cached_chunks, workers=workers)
+
+
+def test_prefetch_s3_zarr_chunks_concurrency_retries_and_bounds() -> None:
+    """Verify bounded concurrency, transient retry isolation, fail-fast on permanent errors, and bounds checks."""
+    import threading
+
+    rng = np.random.default_rng(7)
+    data = rng.integers(20, 220, size=(64, 64, 64), dtype=np.uint8)
+    all_8_chunks = [(z, y, x) for z in range(2) for y in range(2) for x in range(2)]
+
+    # 1. Concurrency bounds validation
+    vol_bounds = _make_multichunk_volume(data, chunks=(32, 32, 32))
+    with pytest.raises(ValueError, match="max_workers"):
+        md.prefetch_s3_zarr_chunks(vol_bounds, all_8_chunks, max_workers=0)
+    with pytest.raises(ValueError, match="max_workers"):
+        md.prefetch_s3_zarr_chunks(vol_bounds, all_8_chunks, max_workers=md.MAX_S3_PREFETCH_WORKERS + 1)
+    with pytest.raises(ValueError, match="max_retries"):
+        md.prefetch_s3_zarr_chunks(vol_bounds, all_8_chunks, max_retries=-1)
+    with pytest.raises(ValueError, match="backoff_base"):
+        md.prefetch_s3_zarr_chunks(vol_bounds, all_8_chunks, backoff_base=-0.5)
+
+    # 2. Genuine parallel execution (max_in_flight >= 2 with max_workers=4)
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    gate = threading.Event()
+
+    def _parallel_hook(_idx: cs.ChunkIndex) -> None:
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            if in_flight >= 2:
+                gate.set()
+        gate.wait(timeout=1.0)
+        with lock:
+            in_flight -= 1
+
+    vol_par = _make_multichunk_volume(data, chunks=(32, 32, 32), workers=4, fetch_hook=_parallel_hook)
+    # Include duplicates and out-of-bounds indices to verify deduplication & filtering
+    st_par = md.prefetch_s3_zarr_chunks(
+        vol_par,
+        [*all_8_chunks, all_8_chunks[0], (99, 0, 0), (-1, 0, 0)],
+        max_workers=4,
+    )
+    assert max_in_flight >= 2
+    assert st_par["unique_in_bounds"] == 8
+    assert st_par["loaded"] == 8
+    assert st_par["retries"] == 0
+
+    # 3. Transient failure on 1 chunk isolated & retried with exponential backoff
+    flaky_attempts: dict[cs.ChunkIndex, int] = {}
+    flaky_lock = threading.Lock()
+    sleep_calls: list[float] = []
+
+    def _flaky_hook(idx: cs.ChunkIndex) -> None:
+        with flaky_lock:
+            flaky_attempts[idx] = flaky_attempts.get(idx, 0) + 1
+            n = flaky_attempts[idx]
+        if idx == (1, 0, 1) and n <= 2:
+            if n == 1:
+                raise cs.VolumeError("S3 HTTP 503 fetching chunk")
+            raise TimeoutError("transient read timeout")
+
+    vol_flaky = _make_multichunk_volume(data, chunks=(32, 32, 32), workers=4, fetch_hook=_flaky_hook)
+    st_retry = md.prefetch_s3_zarr_chunks(
+        vol_flaky,
+        all_8_chunks,
+        max_workers=4,
+        max_retries=3,
+        backoff_base=0.1,
+        sleep=sleep_calls.append,
+    )
+    assert st_retry["unique_in_bounds"] == 8
+    assert st_retry["retries"] >= 2
+    assert flaky_attempts[(1, 0, 1)] == 3
+    # Exponential backoff delays recorded (0.1, 0.2, ...)
+    assert any(abs(d - 0.1) < 1e-6 for d in sleep_calls)
+    assert any(abs(d - 0.2) < 1e-6 for d in sleep_calls)
+    # Verify all 8 chunks are readable and bit-exact after retry recovery
+    np.testing.assert_array_equal(vol_flaky.read_box([0, 0, 0], [64, 64, 64]), data)
+
+    # 4. Permanent error (checksum/content mismatch or HTTP 403) fails fast with 0 retries!
+    perm_sleeps: list[float] = []
+
+    def _perm_hook(idx: cs.ChunkIndex) -> None:
+        if idx == (0, 1, 0):
+            raise cs.VolumeError("S3 HTTP 403 fetching chunk")
+
+    vol_perm = _make_multichunk_volume(data, chunks=(32, 32, 32), workers=4, fetch_hook=_perm_hook)
+    with pytest.raises(cs.VolumeError, match="403"):
+        md.prefetch_s3_zarr_chunks(
+            vol_perm, all_8_chunks, max_workers=4, max_retries=3, backoff_base=0.1, sleep=perm_sleeps.append
+        )
+    assert perm_sleeps == []
+
+    # 5. Exhausted retries propagate cleanly (never silently zero-fill)
+    exhaust_sleeps: list[float] = []
+
+    def _always_fail(idx: cs.ChunkIndex) -> None:
+        if idx == (1, 1, 1):
+            raise OSError("persistent network outage")
+
+    vol_ex = _make_multichunk_volume(data, chunks=(32, 32, 32), workers=2, fetch_hook=_always_fail)
+    with pytest.raises(OSError, match="persistent network outage"):
+        md.prefetch_s3_zarr_chunks(
+            vol_ex, all_8_chunks, max_workers=2, max_retries=2, backoff_base=0.05, sleep=exhaust_sleeps.append
+        )
+    assert len(exhaust_sleeps) >= 2
+
+
+def test_render_chunk_shift0_parallel_s3_and_lookahead_bit_exact_determinism(tmp_path: Path) -> None:
+    """Parallel S3 prefetch (RAM-burst + tight-cache band-overlap + disk_only + lookahead) is bit-exact."""
+    # Multi-chunk 3D volume: (160, 224, 96) with (32, 32, 32) chunks -> 5 x 7 x 3 = 105 distinct chunks
+    rng = np.random.default_rng(42)
+    vol_arr = rng.integers(30, 210, size=(160, 224, 96), dtype=np.uint8)
+
+    # Mesh spanning 320 x 192 px (41 x 25 nodes at stride=8) -> triggers multi-band rendering at band_px=256!
+    yy = 16.0 + np.arange(41, dtype=np.float32) * 4.0  # y_vol in [16..176]
+    xx = 20.0 + np.arange(25, dtype=np.float32) * 2.0  # x_vol in [20..68]
+    xg, yg = np.meshgrid(xx, yy)
+    zg = (32.0 + np.linspace(0.0, 96.0, 41, dtype=np.float32)[:, None]) * np.ones((1, 25), dtype=np.float32)
+    mesh = tifxyz.Tifxyz(
+        xyz=np.stack([xg, yg, zg], axis=0),
+        valid=np.ones((41, 25), dtype=bool),
+        stride=8.0,
+        meta={"format": "tifxyz", "scale": [0.125, 0.125], "uuid": "parallel_s3_test"},
+    )
+
+    # 1. Required chunk planner covers every chunk sampled by sample_layers
+    vol_ref = _make_multichunk_volume(vol_arr, chunks=(32, 32, 32), max_cached_chunks=256, workers=1)
+    planned = md.required_chunks_for_mesh_box(mesh, vol_ref.spec, 0, 320, 0, 192, offsets=list(range(-8, 9)))
+    assert len(planned) >= 8
+    assert planned == list(dict.fromkeys(planned))  # deterministic deduplicated
+
+    sync = md.render_chunk_shift0(
+        mesh, vol_ref, 0, 320, 0, 192, band_px=1024, prefetch_s3=False, prefetch_workers=1, compute_workers=1
+    )
+    # Every chunk actually loaded by sync must be covered by required_chunks_for_mesh_box
+    assert set(vol_ref._seen.keys()).issubset(set(planned))
+
+    # 2. Full-chunk parallel burst (vol_cap >= len(planned)) matches sync bit-for-bit
+    vol_burst = _make_multichunk_volume(vol_arr, chunks=(32, 32, 32), max_cached_chunks=256, workers=4)
+    par_burst = md.render_chunk_shift0(
+        mesh, vol_burst, 0, 320, 0, 192, band_px=256, prefetch_s3=True, prefetch_workers=4, compute_workers=2
+    )
+    np.testing.assert_array_equal(par_burst["stack"], sync["stack"])
+    np.testing.assert_array_equal(par_burst["geometric"], sync["geometric"])
+    np.testing.assert_array_equal(par_burst["good"], sync["good"])
+    np.testing.assert_array_equal(par_burst["villa"], sync["villa"])
+    assert par_burst["s3_prefetch"]["enabled"] is True
+    assert par_burst["s3_prefetch"]["loaded"] >= len(vol_ref._seen)
+
+    # 3. Tight RAM cache with disk-backed cache -> exercises overlapped next-band + disk_only warming!
+    raw_base = _make_multichunk_volume(vol_arr, chunks=(32, 32, 32), max_cached_chunks=256, workers=4)
+    disk_fetch = cs.disk_cached(
+        raw_base._fetch,
+        tmp_path / "disk_cache",
+        array_uri="s3://vesuvius-challenge-open-data/test/0",
+        zarray_sha256="a" * 64,
+        expected_chunk_bytes=32 * 32 * 32,
+    )
+    # Set max_cached_chunks smaller than total chunk union (but >= max single tile) to force Case 2 (overlapped banded prefetch)
+    b0_chunks = md.required_chunks_for_mesh_box(
+        mesh, raw_base.spec, 0, 256, 0, 192, offsets=list(range(-8, 9)), tile=64
+    )
+    all_chunks_64 = md.required_chunks_for_mesh_box(
+        mesh, raw_base.spec, 0, 320, 0, 192, offsets=list(range(-8, 9)), tile=64
+    )
+    tight_cap = max(len(b0_chunks), len(all_chunks_64) - 4)
+    assert tight_cap < len(all_chunks_64)
+    vol_tight = cs.ChunkedVolume(raw_base.spec, disk_fetch, max_cached_chunks=tight_cap, workers=4)
+    par_tight = md.render_chunk_shift0(
+        mesh, vol_tight, 0, 320, 0, 192, tile=64, band_px=256, prefetch_s3=True, prefetch_workers=4, compute_workers=2
+    )
+    np.testing.assert_array_equal(par_tight["stack"], sync["stack"])
+    np.testing.assert_array_equal(par_tight["good"], sync["good"])
+
+    # 4. ParallelChunkPrefetcher preserves exact deterministic chunk order and bit-exact outputs across 3 chunks
+    chunks_3 = [(0, 128, 0, 192), (96, 224, 0, 192), (192, 320, 0, 192)]
+    vol_look = cs.ChunkedVolume(raw_base.spec, disk_fetch, max_cached_chunks=256, workers=4)
+    prefetcher = md.ParallelChunkPrefetcher(
+        mesh,
+        vol_look,
+        chunks_3,
+        offsets=list(range(-8, 9)),
+        prefetch_workers=4,
+        compute_workers=2,
+        s3_lookahead_chunks=2,
+        band_px=256,
+    )
+    yielded = list(prefetcher)
+    assert [(r0, r1, c0, c1) for r0, r1, c0, c1, _ in yielded] == chunks_3
+    for r0, r1, c0, c1, rec in yielded:
+        ref_rec = md.render_chunk_shift0(
+            mesh, vol_ref, r0, r1, c0, c1, prefetch_s3=False, prefetch_workers=1, compute_workers=1
+        )
+        np.testing.assert_array_equal(rec["stack"], ref_rec["stack"])
+        np.testing.assert_array_equal(rec["villa"], ref_rec["villa"])
+
+    # 5. Parallel rotate_stack_upright (workers=4) is bit-exact to sequential (workers=1)
+    rot_seq = vr.rotate_stack_upright(sync["stack"], 1.0, masks={"villa": sync["villa"]}, order=1, workers=1)
+    rot_par = vr.rotate_stack_upright(sync["stack"], 1.0, masks={"villa": sync["villa"]}, order=1, workers=4)
+    np.testing.assert_array_equal(rot_par["stack"], rot_seq["stack"])
+    np.testing.assert_array_equal(rot_par["masks"]["villa"], rot_seq["masks"]["villa"])
+
+    # 6. ParallelChunkPrefetcher bounds checks and deterministic error propagation
+    with pytest.raises(ValueError, match="s3_lookahead_chunks"):
+        md.ParallelChunkPrefetcher(mesh, vol_look, chunks_3, s3_lookahead_chunks=-1)
+    with pytest.raises(ValueError, match="s3_lookahead_chunks"):
+        md.ParallelChunkPrefetcher(
+            mesh, vol_look, chunks_3, s3_lookahead_chunks=md.MAX_S3_LOOKAHEAD_CHUNKS + 1
+        )
+    with pytest.raises(ValueError, match="max_workers"):
+        md.ParallelChunkPrefetcher(mesh, vol_look, chunks_3, prefetch_workers=0)
+
+    def _boom_hook(_idx: cs.ChunkIndex) -> None:
+        raise cs.VolumeError("S3 HTTP 403 forbidden")
+
+    vol_boom = _make_multichunk_volume(vol_arr, chunks=(32, 32, 32), max_cached_chunks=256, fetch_hook=_boom_hook)
+    with pytest.raises(cs.VolumeError, match="403"):
+        list(
+            md.ParallelChunkPrefetcher(
+                mesh, vol_boom, chunks_3, prefetch_workers=2, s3_lookahead_chunks=1, max_retries=1
+            )
+        )
+
+
+
+

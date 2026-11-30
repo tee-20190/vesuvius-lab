@@ -14,7 +14,9 @@ Pure NumPy/SciPy (zero top-level PyTorch import so lazy-torch contracts remain i
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,6 +44,26 @@ DEFAULT_CHUNK_OVERLAP_PX: int = 2136
 DEFAULT_RENDER_BAND_PX: int = 2048
 DEFAULT_STROKE_THRESHOLD: float = 0.60
 DEFAULT_STROKE_MIN_PX: int = 25
+DEFAULT_S3_PREFETCH_WORKERS: int = 32
+MAX_S3_PREFETCH_WORKERS: int = 64
+DEFAULT_S3_MAX_RETRIES: int = 4
+MAX_S3_RETRIES: int = 10
+DEFAULT_S3_BACKOFF_BASE: float = 0.25
+DEFAULT_S3_LOOKAHEAD_CHUNKS: int = 2
+MAX_S3_LOOKAHEAD_CHUNKS: int = 8
+_RETRYABLE_VOLUME_ERROR_MARKERS: tuple[str, ...] = (
+    "transport error",
+    "http 408",
+    "http 429",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "temporarily unavailable",
+)
 
 
 @dataclass(frozen=True)
@@ -295,6 +317,331 @@ def compute_shift0_render_offsets(
     return list(range(-need_half, need_half + 1))
 
 
+def _box_chunks_from_spec(
+    spec: cs.ArraySpec, low: Sequence[int], high: Sequence[int]
+) -> list[cs.ChunkIndex]:
+    """Compute in-bounds ``(cz, cy, cx)`` chunk indices intersecting half-open box ``[low, high)``."""
+    grid = tuple(-(-s // c) for s, c in zip(spec.shape, spec.chunks, strict=True))
+    spans = [
+        range(max(a, 0) // c, min(-(-min(b, s) // c), g)) if min(b, s) > max(a, 0) else range(0)
+        for a, b, s, c, g in zip(low, high, spec.shape, spec.chunks, grid, strict=True)
+    ]
+    return [(cz, cy, cx) for cz in spans[0] for cy in spans[1] for cx in spans[2]]
+
+
+def _required_chunks_for_submesh(
+    sub_mesh: tifxyz.Tifxyz,
+    volume_spec: cs.ArraySpec,
+    loc_r0: int,
+    loc_r1: int,
+    loc_c0: int,
+    loc_c1: int,
+    offsets: Sequence[int],
+    *,
+    tile: int = 256,
+) -> list[cs.ChunkIndex]:
+    """Fast O(grid_nodes) exact conservative planner of unique S3 Zarr chunks for a sub-mesh box.
+
+    Mirrors ``ct_sampling.sample_layers(..., tile=tile)`` tile partitioning so every chunk
+    touched by any tile's axis-aligned 3D ``read_box`` is guaranteed to be included (0 unprefetched
+    misses inside ``sample_layers``).
+    """
+    gh, gw = sub_mesh.grid_shape
+    if gh < 2 or gw < 2 or loc_r1 <= loc_r0 or loc_c1 <= loc_c0:
+        return []
+    stride = float(sub_mesh.stride)
+    if stride <= 0.0:
+        return []
+
+    pad = math.ceil(max((abs(float(o)) for o in offsets), default=0.0)) + 2
+    tile_px = max(1, int(tile))
+    unique: dict[cs.ChunkIndex, None] = {}
+    xyz = sub_mesh.xyz
+    valid = sub_mesh.valid
+
+    for y0 in range(int(loc_r0), int(loc_r1), tile_px):
+        y1 = min(int(loc_r1), y0 + tile_px)
+        i0 = max(0, math.floor(y0 / stride))
+        i1 = min(gh - 1, math.ceil(y1 / stride))
+        if i1 < i0:
+            continue
+        for x0 in range(int(loc_c0), int(loc_c1), tile_px):
+            x1 = min(int(loc_c1), x0 + tile_px)
+            j0 = max(0, math.floor(x0 / stride))
+            j1 = min(gw - 1, math.ceil(x1 / stride))
+            if j1 < j0:
+                continue
+            v = valid[i0 : i1 + 1, j0 : j1 + 1]
+            if not v.any():
+                continue
+            pts = xyz[:, i0 : i1 + 1, j0 : j1 + 1][:, v].astype(np.float64)
+            finite = np.isfinite(pts).all(axis=0)
+            if not finite.any():
+                continue
+            pts = pts[:, finite]
+            # points are (x, y, z); Zarr chunks are indexed (z, y, x).
+            low_zyx = [
+                math.floor(float(pts[2].min())) - pad,
+                math.floor(float(pts[1].min())) - pad,
+                math.floor(float(pts[0].min())) - pad,
+            ]
+            high_zyx = [
+                math.floor(float(pts[2].max())) + pad + 2,
+                math.floor(float(pts[1].max())) + pad + 2,
+                math.floor(float(pts[0].max())) + pad + 2,
+            ]
+            for idx in _box_chunks_from_spec(volume_spec, low_zyx, high_zyx):
+                unique[idx] = None
+    return list(unique)
+
+
+def required_chunks_for_mesh_box(
+    mesh: tifxyz.Tifxyz,
+    volume_spec: cs.ArraySpec,
+    r0: int,
+    r1: int,
+    c0: int,
+    c1: int,
+    *,
+    offsets: Sequence[int] | None = None,
+    tile: int = 256,
+) -> list[cs.ChunkIndex]:
+    """Return unique in-bounds ``(cz, cy, cx)`` S3 Zarr chunks needed to render ``[r0, r1) x [c0, c1)``."""
+    sub_mesh, loc_rows, loc_cols = slice_submesh_for_pixel_box(mesh, r0, r1, c0, c1)
+    off = list(range(-8, 9)) if offsets is None else [int(v) for v in offsets]
+    return _required_chunks_for_submesh(
+        sub_mesh,
+        volume_spec,
+        loc_rows[0],
+        loc_rows[1],
+        loc_cols[0],
+        loc_cols[1],
+        off,
+        tile=tile,
+    )
+
+
+def _is_retryable_s3_error(exc: BaseException) -> bool:
+    """Distinguish transient S3/network errors from permanent corruption/auth/schema errors."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    if isinstance(exc, cs.VolumeError):
+        msg = str(exc).lower()
+        return any(marker in msg for marker in _RETRYABLE_VOLUME_ERROR_MARKERS)
+    return False
+
+
+def _validate_s3_prefetch_params(
+    *,
+    max_workers: int,
+    max_retries: int,
+    backoff_base: float,
+) -> tuple[int, int, float]:
+    workers = int(max_workers)
+    retries = int(max_retries)
+    backoff = float(backoff_base)
+    if workers < 1 or workers > MAX_S3_PREFETCH_WORKERS:
+        raise ValueError(
+            f"max_workers must be in [1, {MAX_S3_PREFETCH_WORKERS}], got {max_workers!r}"
+        )
+    if retries < 0 or retries > MAX_S3_RETRIES:
+        raise ValueError(f"max_retries must be in [0, {MAX_S3_RETRIES}], got {max_retries!r}")
+    if not math.isfinite(backoff) or backoff < 0.0:
+        raise ValueError(f"backoff_base must be finite and >= 0.0, got {backoff_base!r}")
+    return workers, retries, backoff
+
+
+def prefetch_s3_zarr_chunks(
+    volume: Any,
+    chunk_indices: Sequence[cs.ChunkIndex],
+    *,
+    max_workers: int = DEFAULT_S3_PREFETCH_WORKERS,
+    max_retries: int = DEFAULT_S3_MAX_RETRIES,
+    backoff_base: float = DEFAULT_S3_BACKOFF_BASE,
+    batch_size: int | None = None,
+    disk_only: bool = False,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Concurrently prefetch unique S3 Zarr chunks with bounded concurrency and retry isolation.
+
+    Preserves deterministic deduplicated chunk ordering, validates concurrency bounds
+    (``1 <= max_workers <= MAX_S3_PREFETCH_WORKERS``), retries transient S3/network errors with
+    exponential backoff (isolating retries per chunk when a batch fails), and fails fast on
+    permanent errors (e.g. chunk-size/SHA mismatch or HTTP 403). When ``disk_only=True`` and the
+    volume fetcher supports ``warm_to_disk``, warms directly to local disk cache without evicting
+    hot chunks from the volume's in-memory LRU cache.
+    """
+    eff_workers, eff_retries, eff_backoff = _validate_s3_prefetch_params(
+        max_workers=max_workers,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+    )
+    if batch_size is not None and int(batch_size) < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
+
+    t0 = time.perf_counter()
+    spec = getattr(volume, "spec", None)
+    grid = (
+        tuple(-(-s // c) for s, c in zip(spec.shape, spec.chunks, strict=True))
+        if isinstance(spec, cs.ArraySpec)
+        else None
+    )
+
+    unique: list[cs.ChunkIndex] = []
+    seen: set[cs.ChunkIndex] = set()
+    for raw_idx in chunk_indices:
+        idx = (int(raw_idx[0]), int(raw_idx[1]), int(raw_idx[2]))
+        if idx in seen:
+            continue
+        if grid is not None and not (0 <= idx[0] < grid[0] and 0 <= idx[1] < grid[1] and 0 <= idx[2] < grid[2]):
+            continue
+        seen.add(idx)
+        unique.append(idx)
+
+    if not unique:
+        return {
+            "requested": len(chunk_indices),
+            "unique_in_bounds": 0,
+            "ram_hits": 0,
+            "loaded": 0,
+            "disk_warmed": 0,
+            "batches": 0,
+            "retries": 0,
+            "workers": eff_workers,
+            "disk_only": bool(disk_only),
+            "seconds": round(time.perf_counter() - t0, 4),
+        }
+
+    # Disk-only lookahead warming (zero RAM LRU eviction while GPU/sampler uses active chunks)
+    fetch_obj = getattr(volume, "_fetch", None)
+    warm_disk = getattr(fetch_obj, "warm_to_disk", None)
+    if disk_only and callable(warm_disk):
+        cache_lock = getattr(volume, "_cache_lock", None)
+        cache_map = getattr(volume, "_cache", None)
+        if cache_lock is not None and cache_map is not None:
+            with cache_lock:
+                to_warm = [idx for idx in unique if idx not in cache_map]
+                ram_hits = len(unique) - len(to_warm)
+        else:
+            to_warm = unique
+            ram_hits = 0
+
+        def _warm_one(idx: cs.ChunkIndex) -> tuple[int, int]:
+            retries_used = 0
+            for attempt in range(eff_retries + 1):
+                try:
+                    warm_disk(idx)
+                    return 1, retries_used
+                except Exception as exc:
+                    if attempt < eff_retries and _is_retryable_s3_error(exc):
+                        retries_used += 1
+                        delay = min(30.0, eff_backoff * (2**attempt))
+                        if delay > 0.0:
+                            sleep(delay)
+                        continue
+                    raise
+            return 0, retries_used  # pragma: no cover
+
+        disk_warmed = 0
+        total_retries = 0
+        if to_warm:
+            if eff_workers == 1 or len(to_warm) == 1:
+                results = [_warm_one(idx) for idx in to_warm]
+            else:
+                with ThreadPoolExecutor(max_workers=min(eff_workers, len(to_warm))) as pool:
+                    results = list(pool.map(_warm_one, to_warm))
+            for w_cnt, r_cnt in results:
+                disk_warmed += w_cnt
+                total_retries += r_cnt
+        return {
+            "requested": len(chunk_indices),
+            "unique_in_bounds": len(unique),
+            "ram_hits": ram_hits,
+            "loaded": 0,
+            "disk_warmed": disk_warmed,
+            "batches": 1 if to_warm else 0,
+            "retries": total_retries,
+            "workers": eff_workers,
+            "disk_only": True,
+            "seconds": round(time.perf_counter() - t0, 4),
+        }
+
+    prefetch_fn = getattr(volume, "prefetch_chunks", None)
+    if not callable(prefetch_fn):
+        return {
+            "requested": len(chunk_indices),
+            "unique_in_bounds": len(unique),
+            "ram_hits": 0,
+            "loaded": 0,
+            "disk_warmed": 0,
+            "batches": 0,
+            "retries": 0,
+            "workers": eff_workers,
+            "disk_only": bool(disk_only),
+            "seconds": round(time.perf_counter() - t0, 4),
+        }
+
+    if batch_size is None:
+        batches = [unique]
+    else:
+        bs = int(batch_size)
+        batches = [unique[i : i + bs] for i in range(0, len(unique), bs)]
+
+    def _retry_single_chunk(idx: cs.ChunkIndex) -> tuple[dict[str, int], int]:
+        retries_used = 0
+        for attempt in range(eff_retries):
+            delay = min(30.0, eff_backoff * (2**attempt))
+            if delay > 0.0:
+                sleep(delay)
+            retries_used += 1
+            try:
+                res = prefetch_fn([idx], workers=1) or {}
+                return res, retries_used
+            except Exception as exc:
+                if attempt + 1 < eff_retries and _is_retryable_s3_error(exc):
+                    continue
+                raise
+        raise RuntimeError(f"Exhausted retries for chunk {idx}")  # pragma: no cover
+
+    ram_hits = 0
+    loaded = 0
+    disk_warmed = 0
+    total_retries = 0
+    for batch in batches:
+        try:
+            res = prefetch_fn(batch, workers=min(eff_workers, len(batch))) or {}
+            ram_hits += int(res.get("ram_hits", 0))
+            loaded += int(res.get("loaded", 0))
+            disk_warmed += int(res.get("disk_warmed", 0))
+        except Exception as exc:
+            if eff_retries <= 0 or not _is_retryable_s3_error(exc):
+                raise
+            # Isolate transient failure per chunk concurrently so 1 flaky chunk never stalls healthy siblings
+            if eff_workers == 1 or len(batch) == 1:
+                per_chunk = [_retry_single_chunk(idx) for idx in batch]
+            else:
+                with ThreadPoolExecutor(max_workers=min(eff_workers, len(batch))) as pool:
+                    per_chunk = list(pool.map(_retry_single_chunk, batch))
+            for sub_res, sub_retries in per_chunk:
+                ram_hits += int(sub_res.get("ram_hits", 0))
+                loaded += int(sub_res.get("loaded", 0))
+                disk_warmed += int(sub_res.get("disk_warmed", 0))
+                total_retries += sub_retries
+
+    return {
+        "requested": len(chunk_indices),
+        "unique_in_bounds": len(unique),
+        "ram_hits": ram_hits,
+        "loaded": loaded,
+        "disk_warmed": disk_warmed,
+        "batches": len(batches),
+        "retries": total_retries,
+        "workers": eff_workers,
+        "disk_only": False,
+        "seconds": round(time.perf_counter() - t0, 4),
+    }
+
+
 def render_chunk_shift0(
     mesh: tifxyz.Tifxyz,
     volume: Any,
@@ -309,12 +656,23 @@ def render_chunk_shift0(
     offsets: Sequence[int] | None = None,
     tile: int = 256,
     band_px: int = DEFAULT_RENDER_BAND_PX,
+    prefetch_workers: int | None = None,
+    compute_workers: int | None = None,
+    sampling_device: Any = None,
+    prefetch_s3: bool = True,
+    max_retries: int = DEFAULT_S3_MAX_RETRIES,
+    backoff_base: float = DEFAULT_S3_BACKOFF_BASE,
 ) -> dict[str, Any]:
     """Render a bounded ``shift=0`` ``[L, h, w]`` CT stack on one mesh chunk (zero sweep halo).
 
     Chunks taller than ``band_px`` (e.g. ``12288x12288`` on High-RAM Blackwell) are evaluated in
     horizontal bands so transient ``pixel_surface`` float64 geometry and ``measured`` support masks
     stay bounded (~3.8 GB peak vs ~24 GB monolithic) with bit-identical results.
+
+    When ``prefetch_s3=True`` (default), pre-computes required ``(cz, cy, cx)`` S3 Zarr chunks in
+    O(grid_nodes) time and prefetches them in parallel (single full-chunk burst when fitting inside
+    the volume's RAM cache, or overlapped next-band prefetching otherwise) with bounded concurrency
+    and retry isolation.
     """
     sub_mesh, loc_rows, loc_cols = slice_submesh_for_pixel_box(mesh, r0, r1, c0, c1)
     if loc_rows[1] <= loc_rows[0] or loc_cols[1] <= loc_cols[0]:
@@ -322,10 +680,58 @@ def render_chunk_shift0(
     sign = int(vr.normal_sign(sub_mesh, axis)) if axis is not None else 1
     off = list(range(-8, 9)) if offsets is None else [int(v) for v in offsets]
 
+    vol_workers = getattr(volume, "_workers", DEFAULT_S3_PREFETCH_WORKERS)
+    eff_pw = (
+        int(prefetch_workers)
+        if prefetch_workers is not None
+        else min(MAX_S3_PREFETCH_WORKERS, max(1, int(vol_workers)))
+    )
+    if prefetch_s3:
+        _validate_s3_prefetch_params(
+            max_workers=eff_pw, max_retries=max_retries, backoff_base=backoff_base
+        )
+
     out_h = loc_rows[1] - loc_rows[0]
     out_w = loc_cols[1] - loc_cols[0]
     band = max(256, int(band_px))
+    vol_spec = getattr(volume, "spec", None)
+    can_prefetch = (
+        bool(prefetch_s3)
+        and isinstance(vol_spec, cs.ArraySpec)
+        and callable(getattr(volume, "prefetch_chunks", None))
+    )
+    prefetch_stats: dict[str, Any] = {
+        "enabled": can_prefetch,
+        "unique_chunks": 0,
+        "ram_hits": 0,
+        "loaded": 0,
+        "disk_warmed": 0,
+        "retries": 0,
+        "seconds": 0.0,
+    }
+
+    def _accum_stats(st: dict[str, Any]) -> None:
+        prefetch_stats["unique_chunks"] += int(st.get("unique_in_bounds", 0))
+        prefetch_stats["ram_hits"] += int(st.get("ram_hits", 0))
+        prefetch_stats["loaded"] += int(st.get("loaded", 0))
+        prefetch_stats["disk_warmed"] += int(st.get("disk_warmed", 0))
+        prefetch_stats["retries"] += int(st.get("retries", 0))
+        prefetch_stats["seconds"] = round(prefetch_stats["seconds"] + float(st.get("seconds", 0.0)), 4)
+
     if out_h <= band:
+        if can_prefetch and isinstance(vol_spec, cs.ArraySpec):
+            c_idx = _required_chunks_for_submesh(
+                sub_mesh, vol_spec, loc_rows[0], loc_rows[1], loc_cols[0], loc_cols[1], off, tile=int(tile)
+            )
+            _accum_stats(
+                prefetch_s3_zarr_chunks(
+                    volume,
+                    c_idx,
+                    max_workers=eff_pw,
+                    max_retries=max_retries,
+                    backoff_base=backoff_base,
+                )
+            )
         ps = tifxyz.pixel_surface(
             sub_mesh,
             loc_rows,
@@ -335,7 +741,16 @@ def render_chunk_shift0(
             normal_sign=sign,
         )
         layers, measured = cs.sample_layers(
-            volume, ps.points, ps.normals, ps.valid, off, tile=int(tile), with_support=True
+            volume,
+            ps.points,
+            ps.normals,
+            ps.valid,
+            off,
+            tile=int(tile),
+            with_support=True,
+            prefetch_workers=eff_pw,
+            device=sampling_device,
+            compute_workers=compute_workers,
         )
         geometric = ps.valid
         good = geometric & measured.all(axis=0)
@@ -343,22 +758,136 @@ def render_chunk_shift0(
         layers = np.empty((len(off), out_h, out_w), dtype=np.uint8)
         geometric = np.empty((out_h, out_w), dtype=bool)
         good = np.empty((out_h, out_w), dtype=bool)
-        for rel_r0 in range(0, out_h, band):
-            rel_r1 = min(out_h, rel_r0 + band)
-            ps = tifxyz.pixel_surface(
-                sub_mesh,
-                (loc_rows[0] + rel_r0, loc_rows[0] + rel_r1),
-                loc_cols,
-                normal_convention=normal_convention,
-                pixel_convention=pixel_convention,
-                normal_sign=sign,
-            )
-            b_layers, b_measured = cs.sample_layers(
-                volume, ps.points, ps.normals, ps.valid, off, tile=int(tile), with_support=True
-            )
-            layers[:, rel_r0:rel_r1, :] = b_layers
-            geometric[rel_r0:rel_r1, :] = ps.valid
-            good[rel_r0:rel_r1, :] = ps.valid & b_measured.all(axis=0)
+        band_spans = [(rel_r0, min(out_h, rel_r0 + band)) for rel_r0 in range(0, out_h, band)]
+        band_chunks: list[list[cs.ChunkIndex]] = []
+        whole_chunk_prefetched = False
+        vol_cap = int(getattr(volume, "_max", 0))
+
+        if can_prefetch and isinstance(vol_spec, cs.ArraySpec):
+            all_unique: dict[cs.ChunkIndex, None] = {}
+            for rel_r0, rel_r1 in band_spans:
+                bc = _required_chunks_for_submesh(
+                    sub_mesh,
+                    vol_spec,
+                    loc_rows[0] + rel_r0,
+                    loc_rows[0] + rel_r1,
+                    loc_cols[0],
+                    loc_cols[1],
+                    off,
+                    tile=int(tile),
+                )
+                band_chunks.append(bc)
+                for idx in bc:
+                    all_unique[idx] = None
+            if all_unique and (vol_cap <= 0 or len(all_unique) <= vol_cap):
+                # Whole chunk fits inside RAM cache: download every missing S3 chunk in 1 parallel burst!
+                _accum_stats(
+                    prefetch_s3_zarr_chunks(
+                        volume,
+                        list(all_unique),
+                        max_workers=eff_pw,
+                        max_retries=max_retries,
+                        backoff_base=backoff_base,
+                    )
+                )
+                whole_chunk_prefetched = True
+
+        if can_prefetch and not whole_chunk_prefetched and band_chunks:
+            # Overlap band b+1's S3 chunk prefetching with band b's CPU sampling without evicting band b!
+            has_disk_warm = callable(getattr(getattr(volume, "_fetch", None), "warm_to_disk", None))
+            band_pool = ThreadPoolExecutor(max_workers=1)
+            next_pf_fut: Future[dict[str, Any]] | None = None
+            try:
+                _accum_stats(
+                    prefetch_s3_zarr_chunks(
+                        volume,
+                        band_chunks[0],
+                        max_workers=eff_pw,
+                        max_retries=max_retries,
+                        backoff_base=backoff_base,
+                    )
+                )
+                for b_idx, (rel_r0, rel_r1) in enumerate(band_spans):
+                    if b_idx > 0:
+                        if next_pf_fut is not None:
+                            _accum_stats(next_pf_fut.result())
+                            next_pf_fut = None
+                        # Ensure band b's chunks are hot in RAM (instant if already warmed into RAM/SSD)
+                        _accum_stats(
+                            prefetch_s3_zarr_chunks(
+                                volume,
+                                band_chunks[b_idx],
+                                max_workers=eff_pw,
+                                max_retries=max_retries,
+                                backoff_base=backoff_base,
+                            )
+                        )
+                    if b_idx + 1 < len(band_spans):
+                        cur_set = set(band_chunks[b_idx])
+                        nxt_chunks = band_chunks[b_idx + 1]
+                        fits_together = vol_cap <= 0 or len(cur_set.union(nxt_chunks)) <= vol_cap
+                        if fits_together or has_disk_warm:
+                            next_pf_fut = band_pool.submit(
+                                prefetch_s3_zarr_chunks,
+                                volume,
+                                nxt_chunks,
+                                max_workers=eff_pw,
+                                max_retries=max_retries,
+                                backoff_base=backoff_base,
+                                disk_only=not fits_together,
+                            )
+                    ps = tifxyz.pixel_surface(
+                        sub_mesh,
+                        (loc_rows[0] + rel_r0, loc_rows[0] + rel_r1),
+                        loc_cols,
+                        normal_convention=normal_convention,
+                        pixel_convention=pixel_convention,
+                        normal_sign=sign,
+                    )
+                    b_layers, b_measured = cs.sample_layers(
+                        volume,
+                        ps.points,
+                        ps.normals,
+                        ps.valid,
+                        off,
+                        tile=int(tile),
+                        with_support=True,
+                        prefetch_workers=eff_pw,
+                        device=sampling_device,
+                        compute_workers=compute_workers,
+                    )
+                    layers[:, rel_r0:rel_r1, :] = b_layers
+                    geometric[rel_r0:rel_r1, :] = ps.valid
+                    good[rel_r0:rel_r1, :] = ps.valid & b_measured.all(axis=0)
+            finally:
+                if next_pf_fut is not None:
+                    next_pf_fut.cancel()
+                band_pool.shutdown(wait=True)
+        else:
+            for rel_r0, rel_r1 in band_spans:
+                ps = tifxyz.pixel_surface(
+                    sub_mesh,
+                    (loc_rows[0] + rel_r0, loc_rows[0] + rel_r1),
+                    loc_cols,
+                    normal_convention=normal_convention,
+                    pixel_convention=pixel_convention,
+                    normal_sign=sign,
+                )
+                b_layers, b_measured = cs.sample_layers(
+                    volume,
+                    ps.points,
+                    ps.normals,
+                    ps.valid,
+                    off,
+                    tile=int(tile),
+                    with_support=True,
+                    prefetch_workers=eff_pw,
+                    device=sampling_device,
+                    compute_workers=compute_workers,
+                )
+                layers[:, rel_r0:rel_r1, :] = b_layers
+                geometric[rel_r0:rel_r1, :] = ps.valid
+                good[rel_r0:rel_r1, :] = ps.valid & b_measured.all(axis=0)
 
     villa_sub = vr.villa_valid_mask(sub_mesh)
     villa = villa_sub[loc_rows[0] : loc_rows[1], loc_cols[0] : loc_cols[1]] & good
@@ -370,7 +899,160 @@ def render_chunk_shift0(
         "sign": sign,
         "sub_mesh": sub_mesh,
         "offsets": off,
+        "s3_prefetch": prefetch_stats,
     }
+
+
+class ParallelChunkPrefetcher:
+    """Deterministic multi-chunk S3 lookahead warmer + 1-slot render-ahead pipeline.
+
+    Overlaps S3 Zarr chunk downloads for upcoming chunks ``[idx + 2 .. idx + 1 + lookahead]``
+    and CPU ``render_chunk_shift0`` for chunk ``idx + 1`` while the caller runs GPU inference on
+    chunk ``idx``. Always yields ``(r0, r1, c0, c1, rendered_dict)`` in exact input chunk order so
+    scoring, NMS, and ``screened_chunks*.jsonl`` resume files stay bit-identical to synchronous runs.
+    """
+
+    def __init__(
+        self,
+        mesh: tifxyz.Tifxyz,
+        volume: Any,
+        pending_chunks: Sequence[tuple[int, int, int, int]],
+        *,
+        axis: dict[str, Any] | None = None,
+        offsets: Sequence[int] | None = None,
+        prefetch_workers: int = DEFAULT_S3_PREFETCH_WORKERS,
+        compute_workers: int | None = None,
+        s3_lookahead_chunks: int = DEFAULT_S3_LOOKAHEAD_CHUNKS,
+        max_retries: int = DEFAULT_S3_MAX_RETRIES,
+        backoff_base: float = DEFAULT_S3_BACKOFF_BASE,
+        band_px: int = DEFAULT_RENDER_BAND_PX,
+        tile: int = 256,
+    ) -> None:
+        eff_pw, eff_retries, eff_backoff = _validate_s3_prefetch_params(
+            max_workers=prefetch_workers,
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+        )
+        lookahead = int(s3_lookahead_chunks)
+        if lookahead < 0 or lookahead > MAX_S3_LOOKAHEAD_CHUNKS:
+            raise ValueError(
+                f"s3_lookahead_chunks must be in [0, {MAX_S3_LOOKAHEAD_CHUNKS}], got {s3_lookahead_chunks!r}"
+            )
+        self._mesh = mesh
+        self._volume = volume
+        self._chunks = [tuple(int(v) for v in c) for c in pending_chunks]
+        self._axis = axis
+        self._offsets = list(range(-8, 9)) if offsets is None else [int(v) for v in offsets]
+        self._prefetch_workers = eff_pw
+        self._compute_workers = compute_workers
+        self._lookahead = lookahead
+        self._max_retries = eff_retries
+        self._backoff_base = eff_backoff
+        self._band_px = int(band_px)
+        self._tile = int(tile)
+
+    def _warm_lookahead_chunk(self, bounds: tuple[int, int, int, int]) -> dict[str, Any]:
+        vol_spec = getattr(self._volume, "spec", None)
+        if not isinstance(vol_spec, cs.ArraySpec):
+            return {"unique_in_bounds": 0}
+        r0, r1, c0, c1 = bounds
+        indices = required_chunks_for_mesh_box(
+            self._mesh, vol_spec, r0, r1, c0, c1, offsets=self._offsets, tile=self._tile
+        )
+        if not indices:
+            return {"unique_in_bounds": 0}
+        has_disk_warm = callable(getattr(getattr(self._volume, "_fetch", None), "warm_to_disk", None))
+        if has_disk_warm:
+            return prefetch_s3_zarr_chunks(
+                self._volume,
+                indices,
+                max_workers=self._prefetch_workers,
+                max_retries=self._max_retries,
+                backoff_base=self._backoff_base,
+                disk_only=True,
+            )
+        # Without a disk cache, avoid evicting the active render chunk from RAM LRU
+        vol_cap = int(getattr(self._volume, "_max", 0))
+        if vol_cap > 0 and len(indices) * 2 > vol_cap:
+            return {"unique_in_bounds": 0}
+        return prefetch_s3_zarr_chunks(
+            self._volume,
+            indices,
+            max_workers=self._prefetch_workers,
+            max_retries=self._max_retries,
+            backoff_base=self._backoff_base,
+            disk_only=False,
+        )
+
+    def _render_one(self, bounds: tuple[int, int, int, int]) -> dict[str, Any]:
+        r0, r1, c0, c1 = bounds
+        return render_chunk_shift0(
+            self._mesh,
+            self._volume,
+            r0,
+            r1,
+            c0,
+            c1,
+            axis=self._axis,
+            offsets=self._offsets,
+            tile=self._tile,
+            band_px=self._band_px,
+            prefetch_workers=self._prefetch_workers,
+            compute_workers=self._compute_workers,
+            prefetch_s3=True,
+            max_retries=self._max_retries,
+            backoff_base=self._backoff_base,
+        )
+
+    def __iter__(self) -> Iterator[tuple[int, int, int, int, dict[str, Any]]]:
+        if not self._chunks:
+            return
+        if len(self._chunks) == 1:
+            r0, r1, c0, c1 = self._chunks[0]
+            yield r0, r1, c0, c1, self._render_one(self._chunks[0])
+            return
+
+        render_pool = ThreadPoolExecutor(max_workers=1)
+        warm_pool = ThreadPoolExecutor(max_workers=1) if self._lookahead > 0 else None
+        next_render: Future[dict[str, Any]] | None = None
+        warm_futs: dict[int, Future[dict[str, Any]]] = {}
+        next_warm_idx = 1
+
+        def _schedule_lookahead(up_to_exclusive: int) -> None:
+            nonlocal next_warm_idx
+            if warm_pool is None:
+                return
+            limit = min(len(self._chunks), up_to_exclusive)
+            while next_warm_idx < limit:
+                warm_futs[next_warm_idx] = warm_pool.submit(
+                    self._warm_lookahead_chunk, self._chunks[next_warm_idx]
+                )
+                next_warm_idx += 1
+
+        try:
+            next_render = render_pool.submit(self._render_one, self._chunks[0])
+            _schedule_lookahead(1 + self._lookahead)
+            for idx, bounds in enumerate(self._chunks):
+                assert next_render is not None
+                cur_rendered = next_render.result()
+                next_render = None
+                if idx + 1 < len(self._chunks):
+                    # Drop finished lookahead handle for idx+1 (its errors surface cleanly if render retries fail)
+                    wf = warm_futs.pop(idx + 1, None)
+                    if wf is not None and wf.done():
+                        wf.exception()
+                    next_render = render_pool.submit(self._render_one, self._chunks[idx + 1])
+                    _schedule_lookahead(idx + 2 + self._lookahead)
+                r0, r1, c0, c1 = bounds
+                yield r0, r1, c0, c1, cur_rendered
+        finally:
+            if next_render is not None:
+                next_render.cancel()
+            for wf in warm_futs.values():
+                wf.cancel()
+            render_pool.shutdown(wait=True)
+            if warm_pool is not None:
+                warm_pool.shutdown(wait=True)
 
 
 def count_stroke_clusters(
