@@ -1,0 +1,865 @@
+"""Colab GPU / CPU runner for the PHerc. Paris. 4 ($50k Title Prize) Physics Engine.
+
+Streams published ``PHercParis4`` BM18 volumes directly from anonymous public AWS S3 OME-Zarr
+(``s3://vesuvius-challenge-open-data/PHercParis4/``) and runs the Phase-1 physical Title Hunt:
+
+- ``--mode macro_dual_energy``: Full-scroll ``74 keV`` (``20260310170716``) vs ``110 keV``
+  (``20260310173927``) 3D phase-aligned K-edge metallic/*rubrica* scan.
+- ``--mode micro_dual_energy``: Core *subscriptio* ``78 keV`` (``20260411134726``) vs ``137 keV``
+  (``20260323153942``) on ``Z[42128:48770]`` via official S3 transforms + local 2D flow alignment.
+- ``--mode native_1p1um_topo``: Native Level-0 ``1.129 um`` (``20260608103018``) surface
+  micro-topography / roughness + recto & flipped-normal verso sweep (plus optional cross-scroll
+  thin-ink detector inference) across ``5753_0``, ``5753_-1..-7`` & ``20260701183124-w010-027``
+  (``u in [0.50, 1.00]``).
+- ``--mode all``: Runs all three physical batteries sequentially.
+
+Hard compliance guard: strictly refuses ANY sample except ``PHercParis4`` so ``2.400 um`` and
+``1.129 um`` rescans can never touch First Letters, Grand Prize, or sealed holdout scrolls.
+Zero top-level PyTorch import (lazy-loaded only if ``--thin-ink-checkpoint`` is passed).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from vesuvius_lab import ct_sampling as cs
+from vesuvius_lab import paris4_title_hunt as p4
+from vesuvius_lab import tifxyz
+from vesuvius_lab import villa_reader as vr
+
+DEFAULT_SEGMENTS: tuple[str, ...] = (
+    "20260602225659-5753_0",
+    "20260603005223-5753_-1",
+    "20260603024952-5753_-2",
+    "20260603042357-5753_-3",
+    "20260603145540-5753_-4",
+    "20260603190005-5753_-5",
+    "20260603185441-5753_-6",
+    "20260602204401-5753_-7",
+    "20260701183124-w010-027",
+)
+
+VolumeOpener = Callable[[str, dict[str, Any]], cs.ChunkedVolume]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _default_open_paris4_volume(volume_id: str, cfg: dict[str, Any]) -> cs.ChunkedVolume:
+    p4.validate_paris4_only(cfg["scroll"], volume_id=volume_id)
+    spec = p4.PARIS4_VOLUMES[volume_id]
+    p4.validate_paris4_only(cfg["scroll"], volume_id=volume_id, uri=spec.s3_uri)
+    cache_dir = Path(cfg["ct_cache_dir"]) / volume_id if cfg.get("ct_cache_dir") else None
+    return cs.open_s3_volume(
+        spec.s3_uri,
+        vr.S3_ANON,
+        expected=spec.array_spec,
+        cache_dir=cache_dir,
+        prefetch_workers=int(cfg["prefetch_workers"]),
+        max_cached_chunks=int(cfg["max_cached_chunks"]),
+    )
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=None, help="Optional JSON config overriding defaults.")
+    parser.add_argument(
+        "--scroll",
+        type=str,
+        default=p4.ALLOWED_SAMPLE_ID,
+        help="Target scroll ID — strictly PHercParis4 ONLY (any other scroll is refused).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("macro_dual_energy", "micro_dual_energy", "native_1p1um_topo", "all"),
+        default="native_1p1um_topo",
+        help="Physical battery mode to execute.",
+    )
+    parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for maps & receipts.")
+    parser.add_argument(
+        "--mesh-dir",
+        type=Path,
+        default=None,
+        help="Optional directory holding local PHercParis4 tifxyz folders (auto-downloads from S3 if absent).",
+    )
+    parser.add_argument(
+        "--segments",
+        nargs="+",
+        default=None,
+        help="Segment IDs or local tifxyz folder paths to process (default: 5753_0..-7 + w010-027).",
+    )
+    parser.add_argument(
+        "--mesh-space",
+        choices=("20260411134726", "20260608103018"),
+        default="20260411134726",
+        help="Coordinate volume of input tifxyz meshes (default: 20260411134726 2.400 um).",
+    )
+    parser.add_argument(
+        "--u-min",
+        type=float,
+        default=None,
+        help="Optional normalized u_min override (default: 0.50 for w010-027, 0.0 otherwise).",
+    )
+    parser.add_argument(
+        "--u-max",
+        type=float,
+        default=None,
+        help="Optional normalized u_max override (default: 1.0).",
+    )
+    parser.add_argument("--v-min", type=float, default=0.0, help="Normalized v_min (default: 0.0).")
+    parser.add_argument("--v-max", type=float, default=1.0, help="Normalized v_max (default: 1.0).")
+    parser.add_argument("--z-min", type=int, default=None, help="Optional explicit Z min filter.")
+    parser.add_argument("--z-max", type=int, default=None, help="Optional explicit Z max filter.")
+    parser.add_argument(
+        "--sides",
+        nargs="+",
+        choices=("recto", "verso"),
+        default=["recto", "verso"],
+        help="Papyrus sides to sweep in native_1p1um_topo (default: recto verso).",
+    )
+    parser.add_argument(
+        "--z-half-layers",
+        type=int,
+        default=20,
+        help="Half-thickness of native 1.129 um stack (+-N layers, default: 20).",
+    )
+    parser.add_argument(
+        "--step",
+        type=int,
+        default=1,
+        help="Render pixel stride step (1 = native Level-0 1.129/2.400 um, 2 = 2x faster triage).",
+    )
+    parser.add_argument(
+        "--max-chunk-px",
+        type=int,
+        default=2048,
+        help="Max spatial render chunk size in pixels (default: 2048).",
+    )
+    parser.add_argument(
+        "--max-chunks-per-segment",
+        type=int,
+        default=None,
+        help="Optional cap on chunks processed per segment (smoke runs).",
+    )
+    parser.add_argument(
+        "--slab-thickness",
+        type=int,
+        default=128,
+        help="Z-slab thickness for macro 74 vs 110 keV scan (default: 128).",
+    )
+    parser.add_argument(
+        "--xy-step",
+        type=int,
+        default=2,
+        help="XY subsampling factor for macro 74 vs 110 keV scan (default: 2).",
+    )
+    parser.add_argument(
+        "--fetch-tps",
+        action="store_true",
+        default=False,
+        help="Fetch official S3 r2 Thin-Plate Spline inverse JSON for 2.4 -> 1.129 um mapping.",
+    )
+    parser.add_argument(
+        "--transform-json",
+        type=Path,
+        default=None,
+        help="Optional local path to official 20260608103018-to-20260411134726-r2 transform.json.",
+    )
+    parser.add_argument(
+        "--no-2d-flow",
+        action="store_true",
+        default=False,
+        help="Disable blockwise 2D phase-flow alignment in micro_dual_energy mode.",
+    )
+    parser.add_argument(
+        "--write-tiff",
+        action="store_true",
+        default=True,
+        help="Emit uncompressed TIFF alongside PNG for every blind linear map (default: True).",
+    )
+    parser.add_argument(
+        "--no-tiff",
+        action="store_true",
+        default=False,
+        help="Disable TIFF output (write linear PNG only).",
+    )
+    parser.add_argument(
+        "--save-diagnostic-stretched",
+        action="store_true",
+        default=False,
+        help="Save Roth & Nowak stretched raw layers into a separate diagnostics_NOT_FOR_BLIND/ dir.",
+    )
+    parser.add_argument(
+        "--thin-ink-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional thin-ink detector checkpoint (scored on both recto & verso stacks via lazy torch).",
+    )
+    parser.add_argument("--checkpoint-sha256", type=str, default=None, help="Optional SHA-256 of --thin-ink-checkpoint.")
+    parser.add_argument("--weight-key", type=str, default=None, help="Optional weight container key.")
+    parser.add_argument("--detector-target-um", type=float, default=9.362, help="Detector target um/px (default: 9.362).")
+    parser.add_argument("--device", type=str, default="cpu", help="Sampling/inference device ('cuda' or 'cpu').")
+    parser.add_argument("--batch", type=int, default=8, help="Optional detector GPU tile batch size.")
+    parser.add_argument("--prefetch-workers", type=int, default=32, help="S3 chunk prefetch worker threads.")
+    parser.add_argument("--ct-cache-dir", type=Path, default=Path("/content/paris4_ct_cache"), help="Local S3 CT cache.")
+    parser.add_argument("--max-cached-chunks", type=int, default=2048, help="In-memory S3 chunk cache cap.")
+    return parser.parse_args(argv)
+
+
+def _merge_config(args: argparse.Namespace) -> dict[str, Any]:
+    cfg: dict[str, Any] = {}
+    if args.config is not None:
+        cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+
+    scroll = p4.validate_paris4_only(str(cfg.get("scroll", args.scroll)))
+    raw_out = args.out_dir or cfg.get("out_dir")
+    if not raw_out:
+        raise ValueError("--out-dir is required (via CLI or --config)")
+
+    raw_segs = args.segments if args.segments is not None else cfg.get("segments", list(DEFAULT_SEGMENTS))
+    segments = [str(s) for s in ([raw_segs] if isinstance(raw_segs, (str, Path)) else raw_segs)]
+    sides = [str(s).strip().lower() for s in (cfg.get("sides", args.sides))]
+    for s in sides:
+        if s not in ("recto", "verso"):
+            raise ValueError(f"Invalid side {s!r}; expected 'recto' or 'verso'")
+
+    mesh_space = str(cfg.get("mesh_space", args.mesh_space)).strip()
+    p4.validate_paris4_only(scroll, volume_id=mesh_space)
+
+    raw_ckpt = args.thin_ink_checkpoint or cfg.get("thin_ink_checkpoint")
+    raw_tf = args.transform_json or cfg.get("transform_json")
+    raw_mesh_dir = args.mesh_dir or cfg.get("mesh_dir")
+    raw_cache = cfg.get("ct_cache_dir", args.ct_cache_dir)
+
+    return {
+        "scroll": scroll,
+        "mode": str(cfg.get("mode", args.mode)).strip(),
+        "out_dir": Path(raw_out),
+        "mesh_dir": Path(raw_mesh_dir) if raw_mesh_dir else None,
+        "segments": segments,
+        "mesh_space": mesh_space,
+        "u_min": args.u_min if args.u_min is not None else cfg.get("u_min"),
+        "u_max": args.u_max if args.u_max is not None else cfg.get("u_max"),
+        "v_min": float(cfg.get("v_min", args.v_min)),
+        "v_max": float(cfg.get("v_max", args.v_max)),
+        "z_min": args.z_min if args.z_min is not None else cfg.get("z_min"),
+        "z_max": args.z_max if args.z_max is not None else cfg.get("z_max"),
+        "sides": sides,
+        "z_half_layers": int(cfg.get("z_half_layers", args.z_half_layers)),
+        "step": max(1, int(cfg.get("step", args.step))),
+        "max_chunk_px": max(64, int(cfg.get("max_chunk_px", args.max_chunk_px))),
+        "max_chunks_per_segment": cfg.get("max_chunks_per_segment", args.max_chunks_per_segment),
+        "slab_thickness": max(16, int(cfg.get("slab_thickness", args.slab_thickness))),
+        "xy_step": max(1, int(cfg.get("xy_step", args.xy_step))),
+        "fetch_tps": bool(args.fetch_tps or cfg.get("fetch_tps", False)),
+        "transform_json": Path(raw_tf) if raw_tf else None,
+        "refine_2d_flow": bool(cfg.get("refine_2d_flow", not args.no_2d_flow)) and not args.no_2d_flow,
+        "write_tiff": bool(cfg.get("write_tiff", args.write_tiff)) and not args.no_tiff,
+        "save_diagnostic_stretched": bool(
+            args.save_diagnostic_stretched or cfg.get("save_diagnostic_stretched", False)
+        ),
+        "thin_ink_checkpoint": Path(raw_ckpt) if raw_ckpt else None,
+        "checkpoint_sha256": args.checkpoint_sha256 or cfg.get("checkpoint_sha256"),
+        "weight_key": args.weight_key or cfg.get("weight_key"),
+        "detector_target_um": float(cfg.get("detector_target_um", args.detector_target_um)),
+        "device": str(cfg.get("device", args.device)),
+        "batch": int(cfg.get("batch", args.batch)),
+        "prefetch_workers": int(cfg.get("prefetch_workers", args.prefetch_workers)),
+        "ct_cache_dir": Path(raw_cache) if raw_cache else None,
+        "max_cached_chunks": int(cfg.get("max_cached_chunks", args.max_cached_chunks)),
+    }
+
+
+def _resolve_segment_mesh_path(
+    seg_token: str,
+    cfg: dict[str, Any],
+    *,
+    download_root: Path,
+) -> tuple[str, Path, p4.Paris4SegmentSpec | None]:
+    """Resolve a segment ID or direct local tifxyz path, downloading from S3 only when needed."""
+    cand_direct = Path(seg_token)
+    if cand_direct.is_dir() and (cand_direct / "meta.json").is_file():
+        spec = p4.PARIS4_TARGET_SEGMENTS.get(cand_direct.name)
+        return cand_direct.name, cand_direct, spec
+
+    mesh_dir = cfg.get("mesh_dir")
+    mesh_space = str(cfg["mesh_space"])
+    if mesh_dir is not None:
+        for candidate in (
+            Path(mesh_dir) / seg_token,
+            Path(mesh_dir) / f"{seg_token}__{mesh_space}",
+            Path(mesh_dir) / f"{seg_token}.tifxyz",
+        ):
+            if candidate.is_dir() and (candidate / "meta.json").is_file():
+                spec = p4.PARIS4_TARGET_SEGMENTS.get(seg_token)
+                return seg_token, candidate, spec
+
+    spec = p4.PARIS4_TARGET_SEGMENTS.get(seg_token)
+    if spec is None:
+        raise FileNotFoundError(
+            f"Segment {seg_token!r} not found locally and not in PARIS4_TARGET_SEGMENTS."
+        )
+    downloaded = p4.download_paris4_segment_mesh(
+        seg_token, download_root, mesh_space=mesh_space
+    )
+    return seg_token, downloaded, spec
+
+
+def _resolve_u_range(seg_id: str, spec: p4.Paris4SegmentSpec | None, cfg: dict[str, Any]) -> tuple[float, float]:
+    default_u0, default_u1 = spec.default_u_range if spec is not None else (0.0, 1.0)
+    if spec is None and "w010-027" in seg_id:
+        default_u0, default_u1 = 0.50, 1.00
+    u0 = float(cfg["u_min"]) if cfg["u_min"] is not None else default_u0
+    u1 = float(cfg["u_max"]) if cfg["u_max"] is not None else default_u1
+    return (u0, u1)
+
+
+def _score_optional_thin_ink(
+    stack_u8: np.ndarray,
+    valid_mask: np.ndarray,
+    *,
+    pixel_um: float,
+    reader: dict[str, Any],
+    cfg: dict[str, Any],
+) -> np.ndarray:
+    """Optionally score a native 1.129 um recto/verso stack with a cross-scroll thin-ink detector."""
+    target_um = float(cfg["detector_target_um"])
+    # Take the central depth layers matching the loaded flat detector's expected Z depth
+    n_layers = stack_u8.shape[0]
+    in_ch = int(reader.get("depth", 30))
+    if n_layers >= in_ch:
+        start = (n_layers - in_ch) // 2
+        slab = stack_u8[start : start + in_ch]
+    else:
+        pad_before = (in_ch - n_layers) // 2
+        pad_after = in_ch - n_layers - pad_before
+        slab = np.pad(stack_u8, ((pad_before, pad_after), (0, 0), (0, 0)), mode="edge")
+
+    resampled = vr.resample_surface_stack(
+        slab,
+        src_um=pixel_um,
+        dst_um=target_um,
+        masks={"valid": valid_mask},
+        resample_depth=False,
+        z_interp="cubic",
+    )
+    res_stack = resampled["stack"]
+    res_mask = resampled["masks"]["valid"]
+    out = vr.flat_read(
+        res_stack,
+        res_mask,
+        reader,
+        "forward",
+        device=str(cfg["device"]),
+        batch=int(cfg["batch"]),
+    )
+    prob_native = vr.resample_map_to_source(
+        out["probability"],
+        valid_mask.shape,
+        src_um=pixel_um,
+        dst_um=target_um,
+        src_mask=valid_mask,
+    )
+    return np.rint(np.clip(prob_native, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _run_macro_dual_energy(
+    cfg: dict[str, Any],
+    *,
+    open_volume: VolumeOpener,
+) -> dict[str, Any]:
+    out_dir = Path(cfg["out_dir"]) / "macro_dual_energy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vol_74 = open_volume("20260310170716", cfg)
+    vol_110 = open_volume("20260310173927", cfg)
+    try:
+        z_max = min(vol_74.spec.shape[0], vol_110.spec.shape[0])
+        z_lo = max(0, int(cfg["z_min"])) if cfg["z_min"] is not None else 0
+        z_hi = min(z_max, int(cfg["z_max"])) if cfg["z_max"] is not None else z_max
+        slab_t = int(cfg["slab_thickness"])
+        z_ranges = [
+            (z0, min(z0 + slab_t, z_hi))
+            for z0 in range(z_lo, z_hi, slab_t)
+            if min(z0 + slab_t, z_hi) - z0 >= 8
+        ]
+        report = p4.scan_macro_dual_energy_slabs(
+            vol_74,
+            vol_110,
+            z_ranges=z_ranges,
+            slab_thickness=slab_t,
+            xy_step=int(cfg["xy_step"]),
+        )
+    finally:
+        vol_74.close()
+        vol_110.close()
+
+    report_path = out_dir / "macro_dual_energy_report.json"
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return {
+        "mode": "macro_dual_energy",
+        "report_path": str(report_path),
+        "volumes": ["20260310170716", "20260310173927"],
+        "transforms": [p4.get_paris4_transform("20260310170716", "20260310173927").metadata()],
+        "outputs": [],
+        "num_slabs": report["num_slabs"],
+        "top_hotspots": report["top_hotspots"][:10],
+    }
+
+
+def _run_micro_dual_energy(
+    cfg: dict[str, Any],
+    *,
+    open_volume: VolumeOpener,
+) -> dict[str, Any]:
+    out_dir = Path(cfg["out_dir"]) / "micro_dual_energy"
+    blind_dir = out_dir / "blind_maps"
+    dl_dir = Path(cfg["out_dir"]) / "_mesh_cache"
+    blind_dir.mkdir(parents=True, exist_ok=True)
+
+    tf = p4.get_paris4_transform("20260411134726", "20260323153942")
+    z_lo = int(cfg["z_min"]) if cfg["z_min"] is not None else p4.PARIS4_CORE_SUBSCRIPTIO_Z_RANGE_2P4UM[0]
+    z_hi = int(cfg["z_max"]) if cfg["z_max"] is not None else p4.PARIS4_CORE_SUBSCRIPTIO_Z_RANGE_2P4UM[1]
+
+    vol_78 = open_volume("20260411134726", cfg)
+    vol_137 = open_volume("20260323153942", cfg)
+
+    seg_reports: list[dict[str, Any]] = []
+    exported_outputs: list[dict[str, Any]] = []
+    pos_scores: list[np.ndarray] = []
+    blank_scores: list[np.ndarray] = []
+    target_scores: list[np.ndarray] = []
+    sample_device = cfg["device"] if str(cfg["device"]).startswith("cuda") else None
+
+    try:
+        for seg_token in cfg["segments"]:
+            seg_id, mesh_path, spec = _resolve_segment_mesh_path(seg_token, cfg, download_root=dl_dir)
+            mesh = tifxyz.read_tifxyz(mesh_path)
+            u_range = _resolve_u_range(seg_id, spec, cfg)
+            v_range = (float(cfg["v_min"]), float(cfg["v_max"]))
+            bounds = p4.slice_mesh_uv_bounds(
+                mesh, u_range=u_range, v_range=v_range, z_range=(z_lo, z_hi)
+            )
+            if bounds is None:
+                seg_reports.append({"segment_id": seg_id, "skipped": True, "reason": "outside_137keV_z_slab"})
+                continue
+
+            chunks = p4.iter_node_chunks(
+                bounds,
+                effective_stride=mesh.stride,
+                max_chunk_px=int(cfg["max_chunk_px"]),
+                step=int(cfg["step"]),
+            )
+            cap = cfg.get("max_chunks_per_segment")
+            if cap is not None and int(cap) > 0:
+                chunks = chunks[: int(cap)]
+
+            chunk_entries: list[dict[str, Any]] = []
+            for idx, nb in enumerate(chunks):
+                res = p4.render_dual_energy_surface_chunk(
+                    mesh,
+                    vol_78,
+                    vol_137,
+                    transform_78_to_137=tf,
+                    node_bounds=nb,
+                    step=int(cfg["step"]),
+                    refine_2d_flow=bool(cfg["refine_2d_flow"]),
+                    device=sample_device,
+                )
+                sub = res["subtraction"]
+                valid = res["valid_mask"]
+                chunk_name = f"{seg_id}_chunk{idx:03d}"
+
+                if valid.any():
+                    abs_z_vals = np.abs(sub["z_map"][valid])
+                    if spec is not None and spec.role == "positive_control":
+                        # High-tail vs median-band proxy on known col. -1 / -2 control
+                        q85 = float(np.percentile(abs_z_vals, 85))
+                        pos_scores.append(abs_z_vals[abs_z_vals >= q85])
+                        blank_scores.append(abs_z_vals[abs_z_vals < float(np.percentile(abs_z_vals, 50))])
+                    else:
+                        target_scores.append(abs_z_vals)
+                        blank_scores.append(abs_z_vals[abs_z_vals < float(np.percentile(abs_z_vals, 50))])
+
+                for chan_key, map_key in (
+                    ("de_fe_cu_78gt137", "fe_cu_blind_u8"),
+                    ("de_hg_pb_kedge_137gt78", "hg_pb_kedge_blind_u8"),
+                    ("de_abs_z", "abs_z_blind_u8"),
+                ):
+                    meta = p4.export_blind_linear_map(
+                        sub[map_key],
+                        blind_dir,
+                        mesh_name=chunk_name,
+                        channel=chan_key,
+                        pixel_um=res["pixel_um"],
+                        volume_ids=("20260411134726", "20260323153942"),
+                        side="recto",
+                        write_tiff=bool(cfg["write_tiff"]),
+                    )
+                    exported_outputs.append(meta)
+
+                chunk_entries.append(
+                    {
+                        "chunk_index": idx,
+                        "node_bounds": list(nb),
+                        "shape_hw": res["shape_hw"],
+                        "pixel_um": res["pixel_um"],
+                        "one_cm_px": res["one_cm_px"],
+                        "flow_alignment": res["flow_alignment"],
+                        "metrics": sub["metrics"],
+                        "top_clusters": sub["clusters"][:5],
+                    }
+                )
+                del res, sub
+                gc.collect()
+
+            seg_reports.append(
+                {
+                    "segment_id": seg_id,
+                    "role": spec.role if spec is not None else "custom",
+                    "u_range": list(u_range),
+                    "z_range_2p4um": [z_lo, z_hi],
+                    "num_chunks": len(chunk_entries),
+                    "chunks": chunk_entries,
+                }
+            )
+    finally:
+        vol_78.close()
+        vol_137.close()
+
+    calibration = None
+    if pos_scores and blank_scores:
+        calibration = p4.calibrate_against_controls(
+            np.concatenate(pos_scores),
+            np.concatenate(blank_scores),
+            target_scores=np.concatenate(target_scores) if target_scores else None,
+        )
+
+    report = {
+        "sample_id": p4.ALLOWED_SAMPLE_ID,
+        "mode": "micro_dual_energy",
+        "volumes": ["20260411134726", "20260323153942"],
+        "z_range_2p4um": [z_lo, z_hi],
+        "transform": tf.metadata(),
+        "calibration": calibration,
+        "segments": seg_reports,
+        "num_exported_maps": len(exported_outputs),
+    }
+    report_path = out_dir / "micro_dual_energy_report.json"
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return {
+        "mode": "micro_dual_energy",
+        "report_path": str(report_path),
+        "volumes": ["20260411134726", "20260323153942"],
+        "transforms": [tf.metadata()],
+        "outputs": exported_outputs,
+        "calibration": calibration,
+    }
+
+
+def _run_native_1p1um_topo(
+    cfg: dict[str, Any],
+    *,
+    open_volume: VolumeOpener,
+) -> dict[str, Any]:
+    out_dir = Path(cfg["out_dir"]) / "native_1p1um_topo"
+    blind_dir = out_dir / "blind_maps"
+    diag_dir = out_dir / "diagnostics_NOT_FOR_BLIND"
+    dl_dir = Path(cfg["out_dir"]) / "_mesh_cache"
+    blind_dir.mkdir(parents=True, exist_ok=True)
+    if cfg["save_diagnostic_stretched"]:
+        diag_dir.mkdir(parents=True, exist_ok=True)
+
+    mesh_space = str(cfg["mesh_space"])
+    tf: p4.VolumeTransform3D | None = None
+    if mesh_space != "20260608103018":
+        tf = p4.get_paris4_transform(
+            mesh_space,
+            "20260608103018",
+            transform_json_path=cfg.get("transform_json"),
+            fetch_tps=bool(cfg.get("fetch_tps")),
+        )
+
+    z_filter: tuple[int, int] | None = None
+    if mesh_space == "20260411134726":
+        z_lo = int(cfg["z_min"]) if cfg["z_min"] is not None else p4.PARIS4_HIGHRES_Z_RANGE_2P4UM[0]
+        z_hi = int(cfg["z_max"]) if cfg["z_max"] is not None else p4.PARIS4_HIGHRES_Z_RANGE_2P4UM[1]
+        z_filter = (z_lo, z_hi)
+    elif cfg["z_min"] is not None or cfg["z_max"] is not None:
+        shape_z = p4.PARIS4_VOLUMES["20260608103018"].shape_zyx[0]
+        z_filter = (
+            int(cfg["z_min"]) if cfg["z_min"] is not None else 0,
+            int(cfg["z_max"]) if cfg["z_max"] is not None else shape_z,
+        )
+
+    reader: dict[str, Any] | None = None
+    if cfg.get("thin_ink_checkpoint") is not None:
+        ckpt_path = Path(cfg["thin_ink_checkpoint"])
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"Thin-ink checkpoint not found: {ckpt_path}")
+        actual_sha = _sha256_file(ckpt_path)
+        expected_sha = cfg.get("checkpoint_sha256")
+        if expected_sha is not None and actual_sha != str(expected_sha).strip().lower():
+            raise RuntimeError(
+                f"Checkpoint SHA-256 mismatch: actual={actual_sha} expected={expected_sha}"
+            )
+        load_kw: dict[str, Any] = {"device": str(cfg["device"])}
+        if cfg.get("weight_key"):
+            load_kw["prefer_container"] = str(cfg["weight_key"])
+        reader = vr.load_flat_model(ckpt_path, expected_sha or actual_sha, **load_kw)
+
+    vol_1p1 = open_volume("20260608103018", cfg)
+    seg_reports: list[dict[str, Any]] = []
+    exported_outputs: list[dict[str, Any]] = []
+    pos_scores: list[np.ndarray] = []
+    blank_scores: list[np.ndarray] = []
+    target_scores: list[np.ndarray] = []
+    sample_device = cfg["device"] if str(cfg["device"]).startswith("cuda") else None
+
+    try:
+        for seg_token in cfg["segments"]:
+            seg_id, mesh_path, spec = _resolve_segment_mesh_path(seg_token, cfg, download_root=dl_dir)
+            mesh = tifxyz.read_tifxyz(mesh_path)
+            u_range = _resolve_u_range(seg_id, spec, cfg)
+            v_range = (float(cfg["v_min"]), float(cfg["v_max"]))
+            bounds = p4.slice_mesh_uv_bounds(
+                mesh, u_range=u_range, v_range=v_range, z_range=z_filter
+            )
+            if bounds is None:
+                seg_reports.append({"segment_id": seg_id, "skipped": True, "reason": "outside_1p1um_z_slab"})
+                continue
+
+            eff_stride = mesh.stride * (tf.affine.isotropic_scale if tf is not None else 1.0)
+            chunks = p4.iter_node_chunks(
+                bounds,
+                effective_stride=eff_stride,
+                max_chunk_px=int(cfg["max_chunk_px"]),
+                step=int(cfg["step"]),
+            )
+            cap = cfg.get("max_chunks_per_segment")
+            if cap is not None and int(cap) > 0:
+                chunks = chunks[: int(cap)]
+
+            chunk_entries: list[dict[str, Any]] = []
+            for idx, nb in enumerate(chunks):
+                side_metrics: dict[str, Any] = {}
+                for side in cfg["sides"]:
+                    samp = p4.sample_native_1p1um_surface_chunk(
+                        mesh,
+                        vol_1p1,
+                        mesh_volume_id=mesh_space,
+                        transform_to_1p1um=tf,
+                        node_bounds=nb,
+                        side=side,
+                        z_half_layers=int(cfg["z_half_layers"]),
+                        step=int(cfg["step"]),
+                        device=sample_device,
+                    )
+                    topo = p4.compute_microtopography_maps(
+                        samp["stack"], samp["valid"], offsets=samp["offsets"]
+                    )
+                    valid = samp["valid"]
+                    chunk_name = f"{seg_id}_chunk{idx:03d}"
+
+                    if valid.any():
+                        tz = topo["topo_anomaly_z"][valid]
+                        if spec is not None and spec.role == "positive_control" and side == "recto":
+                            q85 = float(np.percentile(tz, 85))
+                            pos_scores.append(tz[tz >= q85])
+                            blank_scores.append(tz[tz < float(np.percentile(tz, 50))])
+                        else:
+                            target_scores.append(tz)
+                            blank_scores.append(tz[tz < float(np.percentile(tz, 50))])
+
+                    for chan_key, map_key in (
+                        ("topo_anomaly", "topo_blind_u8"),
+                        ("micro_relief", "relief_blind_u8"),
+                        ("surface_roughness", "roughness_blind_u8"),
+                        ("raw_surface_linear", "raw_surface_linear_u8"),
+                    ):
+                        meta = p4.export_blind_linear_map(
+                            topo[map_key],
+                            blind_dir,
+                            mesh_name=chunk_name,
+                            channel=chan_key,
+                            pixel_um=samp["pixel_um"],
+                            volume_ids=("20260608103018",),
+                            side=side,
+                            write_tiff=bool(cfg["write_tiff"]),
+                        )
+                        exported_outputs.append(meta)
+
+                    if cfg["save_diagnostic_stretched"]:
+                        diag_path = diag_dir / f"{chunk_name}__{side}__DIAGNOSTIC_STRETCHED.png"
+                        Image.fromarray(topo["raw_surface_diagnostic_stretched_u8"], mode="L").save(
+                            diag_path, format="PNG"
+                        )
+
+                    if reader is not None and valid.any():
+                        prob_u8 = _score_optional_thin_ink(
+                            samp["stack"],
+                            valid,
+                            pixel_um=samp["pixel_um"],
+                            reader=reader,
+                            cfg=cfg,
+                        )
+                        meta = p4.export_blind_linear_map(
+                            prob_u8,
+                            blind_dir,
+                            mesh_name=chunk_name,
+                            channel="thin_ink_detector",
+                            pixel_um=samp["pixel_um"],
+                            volume_ids=("20260608103018",),
+                            side=side,
+                            write_tiff=bool(cfg["write_tiff"]),
+                        )
+                        exported_outputs.append(meta)
+
+                    side_metrics[side] = {
+                        "normal_sign": samp["normal_sign"],
+                        "shape_hw": samp["shape_hw"],
+                        "pixel_um": samp["pixel_um"],
+                        "one_cm_px": samp["one_cm_px"],
+                        "metrics": topo["metrics"],
+                    }
+                    del samp, topo
+                    gc.collect()
+
+                chunk_entries.append(
+                    {"chunk_index": idx, "node_bounds": list(nb), "sides": side_metrics}
+                )
+
+            seg_reports.append(
+                {
+                    "segment_id": seg_id,
+                    "role": spec.role if spec is not None else "custom",
+                    "u_range": list(u_range),
+                    "z_filter": list(z_filter) if z_filter is not None else None,
+                    "num_chunks": len(chunk_entries),
+                    "chunks": chunk_entries,
+                }
+            )
+    finally:
+        vol_1p1.close()
+
+    calibration = None
+    if pos_scores and blank_scores:
+        calibration = p4.calibrate_against_controls(
+            np.concatenate(pos_scores),
+            np.concatenate(blank_scores),
+            target_scores=np.concatenate(target_scores) if target_scores else None,
+        )
+
+    report = {
+        "sample_id": p4.ALLOWED_SAMPLE_ID,
+        "mode": "native_1p1um_topo",
+        "volume": "20260608103018",
+        "mesh_space": mesh_space,
+        "sides": list(cfg["sides"]),
+        "z_half_layers": int(cfg["z_half_layers"]),
+        "step": int(cfg["step"]),
+        "transform": tf.metadata() if tf is not None else None,
+        "calibration": calibration,
+        "segments": seg_reports,
+        "num_exported_maps": len(exported_outputs),
+    }
+    report_path = out_dir / "native_1p1um_topo_report.json"
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return {
+        "mode": "native_1p1um_topo",
+        "report_path": str(report_path),
+        "volumes": ["20260608103018"],
+        "transforms": [tf.metadata()] if tf is not None else [],
+        "outputs": exported_outputs,
+        "calibration": calibration,
+    }
+
+
+def run_job(
+    cfg: dict[str, Any],
+    *,
+    volume_opener: VolumeOpener | None = None,
+) -> dict[str, Any]:
+    """Execute one or all PHercParis4 physics batteries and emit a prize-compliant receipt."""
+    t0 = time.perf_counter()
+    p4.validate_paris4_only(cfg["scroll"])
+    out_dir = Path(cfg["out_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    opener = volume_opener if volume_opener is not None else _default_open_paris4_volume
+
+    mode = str(cfg["mode"])
+    modes = (
+        ["macro_dual_energy", "micro_dual_energy", "native_1p1um_topo"]
+        if mode == "all"
+        else [mode]
+    )
+
+    stage_results: dict[str, Any] = {}
+    all_vols: list[str] = []
+    all_tfs: list[dict[str, Any]] = []
+    all_outputs: list[dict[str, Any]] = []
+    calibrations: dict[str, Any] = {}
+
+    for sub_mode in modes:
+        if sub_mode == "macro_dual_energy":
+            res = _run_macro_dual_energy(cfg, open_volume=opener)
+        elif sub_mode == "micro_dual_energy":
+            res = _run_micro_dual_energy(cfg, open_volume=opener)
+        elif sub_mode == "native_1p1um_topo":
+            res = _run_native_1p1um_topo(cfg, open_volume=opener)
+        else:
+            raise ValueError(f"Unknown mode {sub_mode!r}")
+        stage_results[sub_mode] = res
+        for vid in res.get("volumes", []):
+            if vid not in all_vols:
+                all_vols.append(vid)
+        all_tfs.extend(res.get("transforms", []))
+        all_outputs.extend(res.get("outputs", []))
+        if res.get("calibration") is not None:
+            calibrations[sub_mode] = res["calibration"]
+
+    receipt = p4.build_paris4_provenance_receipt(
+        mode=mode,
+        volume_ids=all_vols,
+        segments=cfg["segments"],
+        transforms=all_tfs,
+        outputs=all_outputs,
+        calibration=calibrations if calibrations else None,
+        extra={
+            "wall_seconds": round(time.perf_counter() - t0, 2),
+            "stage_reports": {k: v["report_path"] for k, v in stage_results.items()},
+        },
+    )
+    receipt_path = out_dir / "paris4_provenance_receipt.json"
+    receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    (out_dir / "DONE").write_text(f"OK {receipt_path.name}\n", encoding="utf-8")
+    return receipt
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    cfg = _merge_config(args)
+    receipt = run_job(cfg)
+    print(
+        f"[paris4-title-hunt] mode={receipt['mode']} volumes={len(receipt['volumes'])} "
+        f"outputs={len(receipt['outputs'])} wall={receipt['extra']['wall_seconds']}s"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

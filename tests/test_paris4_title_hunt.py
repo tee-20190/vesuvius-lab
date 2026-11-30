@@ -1,0 +1,582 @@
+"""Tests for PHerc. Paris. 4 ($50k Title Prize) dual-energy & native 1.129 um physics engine."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+from scipy import ndimage
+
+from vesuvius_lab import ct_sampling as cs
+from vesuvius_lab import paris4_title_hunt as p4
+from vesuvius_lab import tifxyz
+from vesuvius_lab import villa_reader as vr
+
+
+def _load_job_paris4():
+    script_path = (
+        Path(__file__).resolve().parents[1] / "scripts" / "colab_pipeline" / "job_paris4_title_hunt.py"
+    )
+    spec = importlib.util.spec_from_file_location("job_paris4_title_hunt_script", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+job_p4 = _load_job_paris4()
+
+
+def _memory_volume(data_u8: np.ndarray, chunks: tuple[int, int, int] = (32, 32, 32)) -> cs.ChunkedVolume:
+    arr = np.ascontiguousarray(data_u8, dtype=np.uint8)
+    spec = cs.ArraySpec(shape=arr.shape, chunks=chunks)
+    cz, cy, cx = chunks
+
+    def fetch(idx: tuple[int, int, int]) -> bytes | None:
+        z0, y0, x0 = idx[0] * cz, idx[1] * cy, idx[2] * cx
+        block = np.zeros(chunks, dtype=np.uint8)
+        sub = arr[z0 : z0 + cz, y0 : y0 + cy, x0 : x0 + cx]
+        if sub.size == 0 or not sub.any():
+            return None
+        block[: sub.shape[0], : sub.shape[1], : sub.shape[2]] = sub
+        return block.tobytes()
+
+    return cs.ChunkedVolume(spec, fetch, max_cached_chunks=512, workers=1)
+
+
+def _planar_mesh(
+    grid_hw: tuple[int, int],
+    *,
+    x0: float = 20.0,
+    y0: float = 20.0,
+    z_const: float = 32.0,
+    stride: float = 4.0,
+) -> tifxyz.Tifxyz:
+    gh, gw = grid_hw
+    yy = y0 + np.arange(gh, dtype=np.float32) * stride
+    xx = x0 + np.arange(gw, dtype=np.float32) * stride
+    xg, yg = np.meshgrid(xx, yy)
+    zg = np.full((gh, gw), z_const, dtype=np.float32)
+    xyz = np.stack([xg, yg, zg], axis=0)
+    valid = tifxyz.validity_of(xyz)
+    meta = {
+        "format": "tifxyz",
+        "scale": [1.0 / stride, 1.0 / stride],
+        "type": "seg",
+        "uuid": "synthetic_paris4",
+    }
+    return tifxyz.Tifxyz(xyz=xyz, valid=valid, stride=stride, meta=meta)
+
+
+# ------------------------------------------------------------------------------------------
+# 1. Hard PHercParis4-only isolation & lazy-torch contracts
+# ------------------------------------------------------------------------------------------
+
+
+def test_no_top_level_torch_import() -> None:
+    """Neither paris4_title_hunt nor job_paris4_title_hunt may pull torch on import."""
+    assert p4.ALLOWED_SAMPLE_ID == "PHercParis4"
+    assert hasattr(job_p4, "run_job")
+    # If pytest didn't already import torch earlier, verify our module has no torch reference
+    assert "torch" not in p4.__dict__
+    assert "torch" not in job_p4.__dict__
+
+
+@pytest.mark.parametrize(
+    "bad_scroll",
+    [
+        "PHerc1447",
+        "pherc1447",
+        "PHerc0841",
+        "pherc0841",
+        "PHerc0257",
+        "PHerc1545",
+        "PHerc0846B",
+        "PHerc0191",
+        "PHerc0483B",
+        "PHerc172",
+        "PHerc0332",
+        "Scroll1",
+    ],
+)
+def test_validate_paris4_only_refuses_all_other_scrolls(bad_scroll: str) -> None:
+    with pytest.raises(ValueError, match="Refusing"):
+        p4.validate_paris4_only(bad_scroll)
+
+
+def test_validate_paris4_only_accepts_paris4_and_rejects_foreign_volumes_or_uris() -> None:
+    assert p4.validate_paris4_only("PHercParis4") == "PHercParis4"
+    assert p4.validate_paris4_only("phercparis4", volume_id="20260608103018") == "PHercParis4"
+    for vid, spec in p4.PARIS4_VOLUMES.items():
+        assert p4.validate_paris4_only("PHercParis4", volume_id=vid, uri=spec.s3_uri) == "PHercParis4"
+
+    # Reject non-PHercParis4 volume IDs (e.g. PHerc0257 / PHerc0846B First Letters volumes)
+    with pytest.raises(ValueError, match="pinned PHercParis4 volume registry"):
+        p4.validate_paris4_only("PHercParis4", volume_id="20250821151750")
+
+    # Reject foreign scroll URIs even when scroll="PHercParis4"
+    with pytest.raises(ValueError, match="non-PHercParis4 scroll"):
+        p4.validate_paris4_only(
+            "PHercParis4",
+            uri="s3://vesuvius-challenge-open-data/PHerc0257/volumes/20250821151750/0",
+        )
+    with pytest.raises(ValueError, match="must reside under PHercParis4/"):
+        p4.validate_paris4_only("PHercParis4", uri="s3://some-bucket/other_scroll/0")
+
+
+def test_cli_refuses_non_paris4_scroll(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Refusing"):
+        job_p4.main(["--scroll", "PHerc1447", "--out-dir", str(tmp_path)])
+    with pytest.raises(ValueError, match="Refusing"):
+        job_p4.main(["--scroll", "PHerc0257", "--out-dir", str(tmp_path)])
+
+
+# ------------------------------------------------------------------------------------------
+# 2. Official S3 3D Affine + Thin-Plate Spline (TPS) coordinate transforms
+# ------------------------------------------------------------------------------------------
+
+
+def test_official_transforms_round_trip_and_scale() -> None:
+    # 1.129 um <-> 2.400 um direct & inverse
+    t_fwd = p4.get_paris4_transform("20260608103018", "20260411134726")
+    t_inv = p4.get_paris4_transform("20260411134726", "20260608103018")
+    assert t_fwd.affine.isotropic_scale == pytest.approx(1.129 / 2.400, rel=1e-2)
+    assert t_inv.affine.isotropic_scale == pytest.approx(2.400 / 1.129, rel=1e-2)
+    assert t_fwd.affine.determinant > 0.0
+
+    pts = np.array([[15000.0, 14000.0, 44000.0], [18000.0, 16000.0, 48000.0]])
+    rt = t_fwd.apply_points(t_inv.apply_points(pts))
+    np.testing.assert_allclose(rt, pts, atol=1e-6)
+
+    # 2.400 um 78 keV <-> 2.400 um 137 keV composed via DLS 20230205180739
+    t_78_137 = p4.get_paris4_transform("20260411134726", "20260323153942")
+    t_137_78 = p4.get_paris4_transform("20260323153942", "20260411134726")
+    assert t_78_137.affine.isotropic_scale == pytest.approx(1.0, rel=0.02)
+    assert t_78_137.affine.determinant > 0.0
+    rt2 = t_137_78.apply_points(t_78_137.apply_points(pts))
+    np.testing.assert_allclose(rt2, pts, atol=1e-6)
+
+    # Verify normal inverse-transpose under non-isotropic stretch & reflection
+    stretch = p4.Affine3D(np.diag([2.0, 1.0, 0.5, 1.0])[:3, :])
+    n_in = np.array([[1.0, 1.0, 0.0]]) / np.sqrt(2.0)
+    n_out = stretch.apply_normals(n_in)
+    # Tangent vector orthogonal to n_in is (1, -1, 0); transformed tangent is (2, -1, 0)
+    t_out = np.array([2.0, -1.0, 0.0])
+    assert abs(float(np.dot(n_out[0], t_out))) < 1e-12
+    assert float(np.linalg.norm(n_out[0])) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_parse_transform_json_with_tps_and_sha_check() -> None:
+    payload = {
+        "schema_version": "1.0.0",
+        "transformation_matrix": [
+            [0.5, 0.0, 0.0, 100.0],
+            [0.0, 0.5, 0.0, 200.0],
+            [0.0, 0.0, 0.5, 300.0],
+        ],
+        "deformation": {
+            "model": "thin-plate-spline",
+            "kernel": "-r",
+            "centre": [10.0, 20.0, 30.0],
+            "scale": 100.0,
+            "control_points": [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+            "weights": [[0.5, -0.2, 0.1], [-0.5, 0.2, -0.1]],
+            "affine": [[1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            "inverse": {
+                "centre": [100.0, 200.0, 300.0],
+                "scale": 50.0,
+                "control_points": [[100.0, 200.0, 300.0], [150.0, 200.0, 300.0]],
+                "weights": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                "affine": [[-2.0, -4.0, -6.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            },
+        },
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    good_sha = hashlib.sha256(raw).hexdigest()
+
+    tf_inv = p4.parse_transform_json(
+        raw,
+        source_volume="20260608103018",
+        target_volume="20260411134726",
+        invert=True,
+        expected_sha256=good_sha,
+    )
+    assert tf_inv.source_volume == "20260411134726"
+    assert tf_inv.target_volume == "20260608103018"
+    assert tf_inv.tps is not None
+    # Affine inverse of (100, 200, 300) is (0, 0, 0); inverse TPS adds constant (-2, -4, -6)
+    pt = tf_inv.apply_points(np.array([[100.0, 200.0, 300.0]]))
+    np.testing.assert_allclose(pt, [[-2.0, -4.0, -6.0]], atol=1e-9)
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        p4.parse_transform_json(
+            raw,
+            source_volume="20260608103018",
+            target_volume="20260411134726",
+            expected_sha256="0" * 64,
+        )
+
+
+def test_slice_mesh_uv_bounds_and_chunking() -> None:
+    mesh = _planar_mesh((20, 40), x0=100.0, y0=100.0, z_const=45000.0, stride=20.0)
+    # Create a Z gradient along rows from 40000 to 50000
+    z_grad = np.linspace(40000.0, 50000.0, 20, dtype=np.float32)[:, None]
+    xyz = mesh.xyz.copy()
+    xyz[2] = np.broadcast_to(z_grad, (20, 40))
+    mesh_z = tifxyz.Tifxyz(xyz=xyz, valid=mesh.valid, stride=mesh.stride, meta=mesh.meta)
+
+    bounds = p4.slice_mesh_uv_bounds(
+        mesh_z,
+        u_range=(0.50, 1.00),
+        v_range=(0.0, 1.0),
+        z_range=p4.PARIS4_CORE_SUBSCRIPTIO_Z_RANGE_2P4UM,
+        halo_nodes=1,
+    )
+    assert bounds is not None
+    r0, r1, c0, c1 = bounds
+    assert c0 >= 19 and c1 == 40
+    assert r0 > 0 and r1 < 20
+
+    chunks = p4.iter_node_chunks(bounds, effective_stride=20.0, max_chunk_px=200, step=1)
+    assert len(chunks) >= 2
+    assert all((b[1] - b[0]) >= 2 and (b[3] - b[2]) >= 2 for b in chunks)
+
+
+# ------------------------------------------------------------------------------------------
+# 3. Part (a): Dual-Energy 3D Phase Shift, 2D Local Flow & Both-Regime K-Edge Subtraction
+# ------------------------------------------------------------------------------------------
+
+
+def test_estimate_3d_phase_shift_subvoxel_accuracy() -> None:
+    rng = np.random.default_rng(42)
+    base = ndimage.gaussian_filter(rng.normal(0.0, 1.0, (48, 48, 48)), sigma=1.6)
+    true_shift = (2.4, -1.6, 3.2)
+    # vol_ref[z,y,x] = vol_mov[z - dz, y - dy, x - dx] -> vol_mov is shifted by -true_shift
+    vol_mov = ndimage.shift(base, shift=(-true_shift[0], -true_shift[1], -true_shift[2]), order=3, mode="wrap")
+    res = p4.estimate_3d_phase_shift(base, vol_mov, max_shift_vox=8)
+    est = res["shift_zyx"]
+    for a, b in zip(est, true_shift):
+        assert abs(a - b) < 0.25, f"estimated {est} vs true {true_shift}"
+    assert res["snr"] > 10.0
+
+
+def test_estimate_2d_local_flow_alignment_recovers_drift() -> None:
+    rng = np.random.default_rng(7)
+    ref = ndimage.gaussian_filter(rng.normal(120.0, 35.0, (256, 256)), sigma=2.0)
+    yy, xx = np.meshgrid(np.arange(256, dtype=np.float64), np.arange(256, dtype=np.float64), indexing="ij")
+    # Smooth drift around (+2.2, -1.7)
+    dy_true = 2.2 + 0.4 * np.sin(2.0 * np.pi * yy / 256.0)
+    dx_true = -1.7 + 0.3 * np.cos(2.0 * np.pi * xx / 256.0)
+    # Build mov so that mov[y - dy, x - dx] == ref[y, x] -> mov[y, x] = ref[y + dy, x + dx]
+    mov = ndimage.map_coordinates(ref, [yy + dy_true, xx + dx_true], order=3, mode="nearest")
+    valid = np.ones((256, 256), dtype=bool)
+
+    out = p4.estimate_2d_local_flow_alignment(ref, mov, valid, block_px=64, max_shift_px=8)
+    assert out["corr_after"] > 0.985
+    assert out["corr_after"] > out["corr_before"] + 0.15
+    assert abs(out["median_shift_yx"][0] - 2.2) < 0.35
+    assert abs(out["median_shift_yx"][1] - (-1.7)) < 0.35
+
+
+def test_dual_energy_subtraction_isolates_both_fe_cu_and_hg_pb_kedge() -> None:
+    rng = np.random.default_rng(123)
+    h, w = 160, 160
+    yy, xx = np.meshgrid(np.linspace(0, 1, h), np.linspace(0, 1, w), indexing="ij")
+    # Strong non-uniform papyrus density gradient (swamps raw single-energy 78 keV!)
+    papyrus = 90.0 + 70.0 * np.sin(np.pi * xx) * np.cos(0.5 * np.pi * yy) + rng.normal(0.0, 1.2, (h, w))
+    # High-energy 137 keV follows papyrus via power/linear scaling
+    high_e = np.clip(0.72 * papyrus + 12.0 + rng.normal(0.0, 0.9, (h, w)), 5.0, 250.0)
+    low_e = np.clip(papyrus.copy(), 5.0, 250.0)
+
+    # Stroke A: Fe/Cu iron-gall (stronger at 78 keV than 137 keV)
+    fe_mask = np.zeros((h, w), dtype=bool)
+    fe_mask[30:42, 30:75] = True
+    fe_mask[42:80, 48:58] = True
+    low_e[fe_mask] += 28.0
+    high_e[fe_mask] += 4.0
+
+    # Stroke B: Hg/Pb rubrica K-edge jump (83.1 / 88.0 keV -> STRONGER at 137 keV than 78 keV!)
+    pb_mask = np.zeros((h, w), dtype=bool)
+    pb_mask[95:107, 90:135] = True
+    pb_mask[107:145, 90:100] = True
+    pb_mask[107:145, 125:135] = True
+    low_e[pb_mask] += 5.0
+    high_e[pb_mask] += 32.0
+
+    blank_mask = ~(fe_mask | pb_mask)
+    valid = np.ones((h, w), dtype=bool)
+    res = p4.compute_dual_energy_subtraction(
+        low_e, high_e, valid, use_log_attenuation=False, anomaly_z_thresh=3.5, min_cluster_px=20
+    )
+
+    # Fe/Cu channel cleanly isolates Stroke A and ignores Stroke B & blank papyrus
+    assert float(res["fe_cu_z"][fe_mask].mean()) > 6.0
+    assert float(res["fe_cu_z"][blank_mask].mean()) < 0.6
+    assert float(res["fe_cu_z"][pb_mask].mean()) < 0.5
+
+    # Hg/Pb K-edge channel cleanly isolates Stroke B and ignores Stroke A & blank papyrus
+    assert float(res["hg_pb_kedge_z"][pb_mask].mean()) > 6.0
+    assert float(res["hg_pb_kedge_z"][blank_mask].mean()) < 0.6
+    assert float(res["hg_pb_kedge_z"][fe_mask].mean()) < 0.5
+
+    polarities = {c["polarity"] for c in res["clusters"]}
+    assert "fe_cu_low_excess" in polarities
+    assert "hg_pb_kedge_high_excess" in polarities
+    assert res["fe_cu_blind_u8"].dtype == np.uint8
+    assert res["hg_pb_kedge_blind_u8"].dtype == np.uint8
+
+
+def test_macro_and_micro_dual_energy_volume_pipelines() -> None:
+    rng = np.random.default_rng(19)
+    # 1. Macro 74 vs 110 keV slab scan with 2-voxel shift + inner-core metallic deposit
+    raw_tex = ndimage.gaussian_filter(rng.normal(0.0, 1.0, (32, 64, 64)), sigma=1.4)
+    base_3d = 120.0 + 26.0 * (raw_tex / max(float(raw_tex.std()), 1e-6))
+    yy, xx = np.meshgrid(np.arange(64) - 32.0, np.arange(64) - 32.0, indexing="ij")
+    cyl = (yy * yy + xx * xx) <= (24.0 * 24.0)
+    vol74_arr = np.where(cyl[None, :, :], np.clip(base_3d, 30.0, 210.0), 0.0)
+    vol110_clean = np.where(cyl[None, :, :], np.clip(0.80 * base_3d + 10.0, 30.0, 210.0), 0.0)
+    # Embed inner-core metallic stroke near center (z=12..20, y=28..36, x=28..36)
+    vol74_arr[12:20, 28:36, 28:36] = np.clip(vol74_arr[12:20, 28:36, 28:36] + 45.0, 0.0, 255.0)
+    # Misalign 110 keV by (dz=-1, dy=+2, dx=-1)
+    vol110_shifted = ndimage.shift(vol110_clean, shift=(-1.0, 2.0, -1.0), order=1, mode="constant", cval=0.0)
+
+    v74 = _memory_volume(np.rint(vol74_arr).astype(np.uint8))
+    v110 = _memory_volume(np.rint(np.clip(vol110_shifted, 0, 255)).astype(np.uint8))
+    macro = p4.scan_macro_dual_energy_slabs(
+        v74, v110, z_ranges=[(0, 32)], xy_step=1, max_shift_vox=6, anomaly_z_thresh=3.5, min_cluster_vox=12
+    )
+    assert len(macro["top_hotspots"]) >= 1
+    assert macro["top_hotspots"][0]["zone"] == "inner_core"
+    assert macro["top_hotspots"][0]["polarity"] == "fe_cu_low_excess"
+
+    # 2. Micro 78 vs 137 keV surface chunk with identity transform + 2 px drift + Pb K-edge stroke
+    v78_arr = np.clip(base_3d.copy(), 40.0, 200.0)
+    v137_arr = np.clip(0.75 * base_3d + 15.0, 40.0, 200.0)
+    # Put a strong Pb K-edge stroke right on the z=16 plane at y=22..32, x=24..40
+    v137_arr[14:19, 22:32, 24:40] = np.clip(v137_arr[14:19, 22:32, 24:40] + 45.0, 0.0, 255.0)
+    # Shift 137 keV in-plane by +2 px so local 2D flow must align it
+    v137_arr = ndimage.shift(v137_arr, shift=(0.0, 2.0, -2.0), order=1, mode="nearest")
+
+    mesh = _planar_mesh((10, 10), x0=12.0, y0=12.0, z_const=16.0, stride=4.0)
+    id_tf = p4.VolumeTransform3D("20260411134726", "20260323153942", p4.Affine3D.identity())
+    micro = p4.render_dual_energy_surface_chunk(
+        mesh,
+        _memory_volume(np.rint(v78_arr).astype(np.uint8)),
+        _memory_volume(np.rint(v137_arr).astype(np.uint8)),
+        transform_78_to_137=id_tf,
+        offsets=(-1.0, 0.0, 1.0),
+        refine_2d_flow=True,
+        flow_block_px=24,
+        flow_max_shift_px=6,
+        use_log_attenuation=False,
+        anomaly_z_thresh=3.5,
+        min_cluster_px=12,
+    )
+    assert micro["subtraction"]["metrics"]["hg_pb_kedge_max_z"] > 4.5
+    assert micro["one_cm_px"] == pytest.approx(10_000.0 / 2.400, rel=1e-3)
+
+
+# ------------------------------------------------------------------------------------------
+# 4. Part (b): Native Level-0 1.129 um Surface Micro-Topography + Recto / Flipped Verso
+# ------------------------------------------------------------------------------------------
+
+
+def test_native_1p1um_microtopography_decouples_recto_and_flipped_verso() -> None:
+    """Zero-attenuation micro-relief strokes on VERSO ONLY must be recovered on verso, not recto."""
+    rng = np.random.default_rng(99)
+    dz, dy, dx = 64, 140, 140
+    z_grid = np.arange(dz, dtype=np.float32)[:, None, None]
+
+    # Papyrus sheet centered near z=32:
+    # - Recto (+z) face is perfectly smooth at z_top = 38.0
+    # - Verso (-z) face is at z_bot = 26.0, EXCEPT a Greek-like stroke band has +/-1.8 vx
+    #   high-frequency micro-relief & roughness modulation (ZERO bulk attenuation change!)
+    stroke_mask = np.zeros((dy, dx), dtype=bool)
+    stroke_mask[44:62, 36:104] = True
+    stroke_mask[62:96, 62:78] = True
+
+    yy, xx = np.meshgrid(np.arange(dy, dtype=np.float32), np.arange(dx, dtype=np.float32), indexing="ij")
+    verso_ripple = 1.6 * np.sin(0.9 * xx) * np.cos(0.9 * yy) + rng.normal(0.0, 0.45, (dy, dx))
+    z_top = np.full((dy, dx), 38.0, dtype=np.float32) + rng.normal(0.0, 0.08, (dy, dx))
+    z_bot = np.full((dy, dx), 26.0, dtype=np.float32) + rng.normal(0.0, 0.08, (dy, dx))
+    z_bot = np.where(stroke_mask, z_bot + verso_ripple, z_bot)
+
+    # Smooth sigmoidal sheet edges with identical interior CT intensity (170) everywhere
+    inside = 1.0 / (1.0 + np.exp((z_grid - z_top[None, :, :]) / 0.7))
+    above_bot = 1.0 / (1.0 + np.exp((z_bot[None, :, :] - z_grid) / 0.7))
+    vol_f = 20.0 + 150.0 * inside * above_bot + rng.normal(0.0, 1.0, (dz, dy, dx))
+    vol = _memory_volume(np.rint(np.clip(vol_f, 0.0, 255.0)).astype(np.uint8))
+
+    # Mesh sits on z=32 with stride=4, covering x,y in [20, 120] -> render shape 101x101
+    # Note: dP/drow = (0, 4, 0), dP/dcol = (4, 0, 0) -> row_cross_col = (0, 0, -16) -> base_normal_sign=-1 gives +z recto!
+    mesh = _planar_mesh((26, 26), x0=20.0, y0=20.0, z_const=32.0, stride=4.0)
+
+    recto = p4.sample_native_1p1um_surface_chunk(
+        mesh, vol, mesh_volume_id="20260608103018", side="recto", z_half_layers=16, base_normal_sign=-1
+    )
+    verso = p4.sample_native_1p1um_surface_chunk(
+        mesh, vol, mesh_volume_id="20260608103018", side="verso", z_half_layers=16, base_normal_sign=-1
+    )
+    assert recto["normal_sign"] == -1
+    assert verso["normal_sign"] == 1
+    assert recto["pixel_um"] == pytest.approx(1.129, abs=1e-6)
+    assert recto["one_cm_px"] == pytest.approx(10_000.0 / 1.129, rel=1e-3)
+
+    # Map stroke_mask into render patch coords matching exact rendered shape
+    rh, rw = recto["valid"].shape
+    patch_stroke = stroke_mask[20 : 20 + rh, 20 : 20 + rw] & recto["valid"]
+    patch_blank = (~stroke_mask[20 : 20 + rh, 20 : 20 + rw]) & recto["valid"]
+
+    topo_recto = p4.compute_microtopography_maps(
+        recto["stack"], recto["valid"], offsets=recto["offsets"], calibrate_mask=patch_blank
+    )
+    topo_verso = p4.compute_microtopography_maps(
+        verso["stack"], verso["valid"], offsets=verso["offsets"], calibrate_mask=patch_blank
+    )
+
+    cal_verso = p4.calibrate_against_controls(
+        topo_verso["topo_anomaly_z"][patch_stroke], topo_verso["topo_anomaly_z"][patch_blank]
+    )
+    cal_recto = p4.calibrate_against_controls(
+        topo_recto["topo_anomaly_z"][patch_stroke], topo_recto["topo_anomaly_z"][patch_blank]
+    )
+    assert cal_verso["calibrated_pass"] is True
+    assert cal_verso["roc_auc"] is not None and cal_verso["roc_auc"] > 0.90
+    assert cal_verso["cohens_d"] > 1.5
+    # Recto face has no writing, so stroke region stays near blank baseline
+    assert cal_recto["roc_auc"] is not None and cal_recto["roc_auc"] < 0.65
+
+
+# ------------------------------------------------------------------------------------------
+# 5. Blind linear export & end-to-end job_paris4_title_hunt runner test
+# ------------------------------------------------------------------------------------------
+
+
+def test_job_paris4_title_hunt_end_to_end_all_modes_and_optional_detector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Prepare synthetic local PHercParis4 meshes for col. -1 control and w010-027 past-fold flap
+    mesh_root = tmp_path / "meshes"
+    seg_ctrl = "20260603005223-5753_-1"
+    seg_flap = "20260701183124-w010-027"
+    mesh_ctrl = _planar_mesh((10, 10), x0=10.0, y0=10.0, z_const=24.0, stride=4.0)
+    mesh_flap = _planar_mesh((10, 16), x0=10.0, y0=10.0, z_const=24.0, stride=4.0)
+    tifxyz.write_tifxyz(mesh_root / seg_ctrl, mesh_ctrl)
+    tifxyz.write_tifxyz(mesh_root / seg_flap, mesh_flap)
+
+    # Synthetic small volumes in memory
+    rng = np.random.default_rng(2026)
+    z_g = np.arange(48, dtype=np.float32)[:, None, None]
+    sheet = 25.0 + 145.0 * np.exp(-0.5 * ((z_g - 24.0) / 4.5) ** 2)
+    base = np.broadcast_to(sheet, (48, 80, 96)) + rng.normal(0.0, 2.0, (48, 80, 96))
+    base_u8 = np.rint(np.clip(base, 0.0, 255.0)).astype(np.uint8)
+    high_u8 = np.rint(np.clip(0.78 * base + 12.0, 0.0, 255.0)).astype(np.uint8)
+
+    def fake_open(volume_id: str, _cfg: dict[str, Any]) -> cs.ChunkedVolume:
+        p4.validate_paris4_only("PHercParis4", volume_id=volume_id)
+        if volume_id in ("20260310173927", "20260323153942"):
+            return _memory_volume(high_u8)
+        return _memory_volume(base_u8)
+
+    # Use identity transforms so our tiny 48x80x96 test volumes overlap in-bounds
+    monkeypatch.setattr(
+        p4,
+        "get_paris4_transform",
+        lambda src, tgt, **_kw: p4.VolumeTransform3D(src, tgt, p4.Affine3D.identity()),
+    )
+
+    # Mock thin-ink checkpoint without importing torch!
+    ckpt_file = tmp_path / "dummy_thin_ink.pth"
+    ckpt_file.write_bytes(b"synthetic-thin-ink-weights")
+    monkeypatch.setattr(
+        vr,
+        "load_flat_model",
+        lambda _p, _sha=None, **_kw: {"model": object(), "depth": 12, "patch": 64},
+    )
+    monkeypatch.setattr(
+        vr,
+        "flat_read",
+        lambda stack, mask, _reader, _dir, **_kw: {
+            "probability": np.where(mask, 0.42, 0.0).astype(np.float32)
+        },
+    )
+
+    out_dir = tmp_path / "out_paris4"
+    args = job_p4._parse_args(
+        [
+            "--scroll",
+            "PHercParis4",
+            "--mode",
+            "all",
+            "--out-dir",
+            str(out_dir),
+            "--mesh-dir",
+            str(mesh_root),
+            "--segments",
+            seg_ctrl,
+            seg_flap,
+            "--z-min",
+            "0",
+            "--z-max",
+            "48",
+            "--z-half-layers",
+            "8",
+            "--slab-thickness",
+            "24",
+            "--xy-step",
+            "2",
+            "--max-chunk-px",
+            "256",
+            "--save-diagnostic-stretched",
+            "--thin-ink-checkpoint",
+            str(ckpt_file),
+            "--detector-target-um",
+            "1.129",
+        ]
+    )
+    cfg = job_p4._merge_config(args)
+    receipt = job_p4.run_job(cfg, volume_opener=fake_open)
+
+    assert receipt["sample_id"] == "PHercParis4"
+    assert receipt["isolated_to_paris4_only"] is True
+    assert receipt["manual_annotations"] is False
+    assert (out_dir / "DONE").is_file()
+    assert (out_dir / "paris4_provenance_receipt.json").is_file()
+    assert (out_dir / "macro_dual_energy" / "macro_dual_energy_report.json").is_file()
+    assert (out_dir / "micro_dual_energy" / "micro_dual_energy_report.json").is_file()
+    assert (out_dir / "native_1p1um_topo" / "native_1p1um_topo_report.json").is_file()
+
+    # Verify w010-027 defaulted to u_range=[0.5, 1.0]
+    topo_report = json.loads(
+        (out_dir / "native_1p1um_topo" / "native_1p1um_topo_report.json").read_text(encoding="utf-8")
+    )
+    flap_entry = next(s for s in topo_report["segments"] if s["segment_id"] == seg_flap)
+    assert flap_entry["u_range"] == [0.5, 1.0]
+    assert set(flap_entry["chunks"][0]["sides"].keys()) == {"recto", "verso"}
+
+    # Verify blind maps contain linear grayscale PNG + TIFF & thin_ink_detector outputs, while
+    # diagnostic stretched layers are segregated in diagnostics_NOT_FOR_BLIND/
+    blind_pngs = list((out_dir / "native_1p1um_topo" / "blind_maps").glob("*.png"))
+    blind_tifs = list((out_dir / "native_1p1um_topo" / "blind_maps").glob("*.tif"))
+    diag_pngs = list((out_dir / "native_1p1um_topo" / "diagnostics_NOT_FOR_BLIND").glob("*.png"))
+    assert len(blind_pngs) >= 20
+    assert len(blind_tifs) == len(blind_pngs)
+    assert len(diag_pngs) >= 4
+    assert all("DIAGNOSTIC_STRETCHED" not in p.name for p in blind_pngs)
+    assert any("thin_ink_detector" in p.name for p in blind_pngs)
+
+    # Check one exported blind PNG is valid 8-bit grayscale
+    with Image.open(blind_pngs[0]) as im:
+        assert im.mode == "L"
+
+    # Confirm our test run never leaked torch into sys.modules if it wasn't loaded beforehand
+    assert "torch" not in p4.__dict__
+    assert "torch" not in job_p4.__dict__
+    _ = sys.modules  # touch sys cleanly
