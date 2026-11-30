@@ -231,6 +231,86 @@ def test_load_blind_rejected_hard_negatives_filters_strictly(trainer, tmp_path: 
         trainer.load_blind_rejected_hard_negatives(kp, vp_bad)
 
 
+def test_load_blind_rejected_hard_negatives_parses_explicit_polarity_and_protects_wave11_12_leads(
+    trainer, tmp_path: Path
+) -> None:
+    """Wave-12+ key.json writes explicit meta['polarity'] ('rev'/'fwd') and protects Wave-11/12 promoted leads."""
+    key = {
+        "pack_id": "wave12_polarity_test",
+        "readers": {
+            "reader_a": {
+                "panels": {
+                    "p01": {
+                        "source_id": "PHerc0257_rev_meta_only_r0_c0",
+                        "category": "candidate_forward",
+                        "scroll": "PHerc0257",
+                        "mesh": "PHerc0257_rev_meta_only",
+                        "row": 0,
+                        "col": 0,
+                        "window_px": 2136,
+                        "polarity": "rev",
+                        "note": "Cluster C sheet without bracket tag",
+                    },
+                    "p02": {
+                        "source_id": "PHerc0257_fwd_meta_r0_c512",
+                        "category": "candidate_forward",
+                        "scroll": "PHerc0257",
+                        "mesh": "PHerc0257_fwd_meta",
+                        "row": 0,
+                        "col": 512,
+                        "window_px": 2136,
+                        "polarity": "fwd",
+                        "note": "Cluster B clean HN",
+                    },
+                    "p03": {
+                        "source_id": "PHerc0257_legacy_note_r0_c0",
+                        "category": "candidate_forward",
+                        "scroll": "PHerc0257",
+                        "mesh": "PHerc0257_legacy_note",
+                        "row": 0,
+                        "col": 0,
+                        "window_px": 2136,
+                        "note": "legacy [polarity=rev] note",
+                    },
+                }
+            }
+        },
+    }
+    verdict = {
+        "pack_id": "wave12_polarity_test",
+        "calibrated_reader_count": 2,
+        "calibrated_families": ["claude", "codex"],
+        "candidates": {
+            "PHerc0257_rev_meta_only_r0_c0": {"decision": "REJECT_EXPLORATORY", "mean_score": 1.0, "votes": [{"score": 1}, {"score": 1}]},
+            "PHerc0257_fwd_meta_r0_c512": {"decision": "REJECT_EXPLORATORY", "mean_score": 1.0, "votes": [{"score": 1}, {"score": 1}]},
+            "PHerc0257_legacy_note_r0_c0": {"decision": "REJECT_EXPLORATORY", "mean_score": 1.0, "votes": [{"score": 1}, {"score": 1}]},
+        },
+    }
+    kp = tmp_path / "key_pol.json"
+    vp = tmp_path / "verdict_pol.json"
+    kp.write_text(json.dumps(key), encoding="utf-8")
+    vp.write_text(json.dumps(verdict), encoding="utf-8")
+
+    mined = trainer.load_blind_rejected_hard_negatives(kp, vp, max_allowed_vote=1)
+    by_sid = {m["source_id"]: m for m in mined}
+    assert by_sid["PHerc0257_rev_meta_only_r0_c0"]["polarity"] == "rev"
+    assert by_sid["PHerc0257_fwd_meta_r0_c512"]["polarity"] == "fwd"
+    assert by_sid["PHerc0257_legacy_note_r0_c0"]["polarity"] == "rev"
+
+    # Hardcoded protection for Wave-11 (PHerc0191_hero02) & Wave-12 Cluster A (PHerc0257_hero01, PHerc0257_sc09)
+    for scroll, protected_mesh in (
+        ("PHerc0191", "PHerc0191_hero02_z3904_f82_b341"),
+        ("PHerc0257", "PHerc0257_hero01_z13760_f42_b268"),
+        ("PHerc0257", "PHerc0257_sc09_z13760_f42_b268"),
+    ):
+        with pytest.raises(trainer.TrainingGuardError, match="protected lead patch"):
+            trainer.validate_source_guards(
+                scroll=scroll,
+                role="hard_neg_train",
+                extra_texts=[f"{protected_mesh}_r0_c0", protected_mesh],
+            )
+
+
 # ------------------------------------------------------------------------------------------
 # Augmentation & z-peak snapping
 # ------------------------------------------------------------------------------------------

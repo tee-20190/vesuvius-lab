@@ -166,6 +166,9 @@ PROTECTED_LEAD_PATCH_PATTERNS: dict[str, str] = {
     "PHerc0813_ct17": "Wave-6 2-family PROMOTE_TO_FORMAL_CANDIDATE (2+2) — NEVER admit as hard negative",
     "PHerc0826_ct17": "Wave-6/8/9 promoted spotlight (2+2) — NEVER admit as hard negative",
     "PHerc0826_sc26": "Wave-9/10 spotlight lead (1+2, 14/15 Gate-2) — NEVER admit as hard negative",
+    "PHerc0191_hero02": "Wave-11 2-family PROMOTE_TO_FORMAL_CANDIDATE (2+2) — NEVER admit as hard negative",
+    "PHerc0257_hero01": "Wave-12 Cluster A 2-family PROMOTE_TO_FORMAL_CANDIDATE (2+2) — NEVER admit as hard negative",
+    "PHerc0257_sc09": "Wave-12 Cluster A 2-family PROMOTE_TO_FORMAL_CANDIDATE (2+2) — NEVER admit as hard negative",
 }
 
 DEFAULT_MIN_HARDNEG_DISTANCE_MM = 3.0
@@ -943,8 +946,14 @@ def load_blind_rejected_hard_negatives(
             extra_texts=[sid, mesh],
             excluded_patches=norm_excluded_patches,
         )
+        raw_polarity = str(meta.get("polarity") or "").strip().lower()
         note_text = str(meta.get("note") or "")
-        polarity = "rev" if "[polarity=rev]" in note_text.lower() else "fwd"
+        if raw_polarity in {"fwd", "rev"}:
+            polarity = raw_polarity
+        elif "[polarity=rev]" in note_text.lower() or "pol=rev" in note_text.lower():
+            polarity = "rev"
+        else:
+            polarity = "fwd"
         margin_px = 96 if mesh == "auto_grown_20250925165041633" else 384
         entries.append(
             {
