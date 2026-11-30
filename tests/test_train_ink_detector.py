@@ -2670,20 +2670,40 @@ def test_pos_boundary_ignore_mask_wide_and_thin_strokes(trainer) -> None:
 
 
 def test_canonical_z_peak_offset_and_shift_alignment(trainer) -> None:
-    """Verify label-free papyrus peak registration recovers exact offsets {-2,-1,+1,+2} and aligns to k=0."""
+    """Verify label-free VC3D canonical Z alignment (target_offset=-2, applied shift clamped to [-2,+2])."""
     rng = np.random.default_rng(123)
     valid = np.ones((64, 64), dtype=bool)
-    for true_off in (-2, -1, 0, 1, 2):
+    # Default target_offset=-2 preserves pretrained v8in (pk_off=-2 -> shift=0), gently centers -3/-4 (-1/-2),
+    # pulls misaligned 0/+2 back toward -2 (+2 clamped), and never truncates >2 slices on Z=21!
+    expected_map = {
+        -4: -2,  # Paris4-like (clamped to -2; never clips 4 recto slices on Z=21)
+        -3: -1,  # 0009B-like
+        -2: 0,   # 0139/0814/1667 canonical VC3D recto convention (exact 0 shift!)
+        -1: 1,
+        0: 2,    # misaligned center peak -> shifted +2 to target -2
+        2: 2,    # extreme +2 peak -> clamped at +2
+    }
+    for true_pk_off, exp_shift in expected_map.items():
         st = rng.normal(70.0, 2.0, size=(25, 64, 64)).astype(np.float32)
-        pk = 12 + true_off
+        pk = 12 + true_pk_off
         st[pk - 1] += 25.0
         st[pk] += 55.0
         st[pk + 1] += 25.0
         st_u8 = np.clip(np.rint(st), 0, 255).astype(np.uint8)
-        est = trainer.compute_canonical_z_peak_offset(st_u8, valid, max_shift=4)
-        assert est == true_off
-        aligned = trainer.shift_stack_z_canonical(st_u8, est)
-        assert trainer.compute_canonical_z_peak_offset(aligned, valid, max_shift=4) == 0
+        est = trainer.compute_canonical_z_peak_offset(st_u8, valid, target_offset=-2, max_applied_shift=2)
+        assert est == exp_shift
+        if abs(true_pk_off - (-2)) <= 2:
+            aligned = trainer.shift_stack_z_canonical(st_u8, est)
+            assert trainer.compute_canonical_z_peak_offset(aligned, valid, target_offset=-2, max_applied_shift=2) == 0
+
+    # Also verify Z=21 pooled donor with pk_off=-4 only shifts -2 (preserves top 19 slices intact)
+    st21 = rng.normal(70.0, 2.0, size=(21, 64, 64)).astype(np.float32)
+    pk21 = (21 // 2) - 4  # idx 6
+    st21[pk21 - 1] += 25.0
+    st21[pk21] += 55.0
+    st21[pk21 + 1] += 25.0
+    st21_u8 = np.clip(np.rint(st21), 0, 255).astype(np.uint8)
+    assert trainer.compute_canonical_z_peak_offset(st21_u8, valid) == -2
 
 
 def test_pcgrad_projection_math_and_v8in_scroll_norm_sd_floor(trainer) -> None:
@@ -2824,6 +2844,7 @@ def test_v8in_q4_canon_v2_e2e_smoke_reload_and_cli_parse(trainer, tmp_path: Path
     assert reloaded["v8in_scroll_norm"] is True
     assert reloaded["v8in_scroll_norm_sd_floor"] == 0.12
     assert reloaded["canonical_z_center"] is True
+    assert reloaded["canonical_z_target_offset"] == -2
     assert reloaded["stride"] == 21  # exact stride=21 preserved by default for Pareto eval!
     assert getattr(reloaded["model"], "_v8in_scroll_norm_enabled", False) is True
 

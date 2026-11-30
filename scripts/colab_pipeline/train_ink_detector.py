@@ -2001,10 +2001,19 @@ def compute_canonical_z_peak_offset(
     stack_zyx: np.ndarray,
     valid_hw: np.ndarray | None = None,
     *,
-    max_shift: int = 4,
+    target_offset: int = -2,
+    max_applied_shift: int = 2,
+    search_radius: int = 5,
     max_pixels: int = 16384,
 ) -> int:
-    """Label-free blank-surface papyrus peak offset ``pk_idx - (Z // 2)`` (zero-copy on uint8 mmap)."""
+    """Label-free canonical VC3D papyrus-peak registration shift clamped to ``[-max_applied_shift, +max_applied_shift]``.
+
+    Locates the bright papyrus core peak ``pk_idx`` within ``center +/- search_radius`` (zero-copy on
+    uint8 mmap) and returns ``clamp((pk_idx - center) - target_offset, -max_applied_shift, +max_applied_shift)``.
+    Default ``target_offset = -2`` matches the VC3D recto-surface convention (papyrus core sits ~2 slices
+    below the ink mesh, preserving pretrained ``ink_8um_v8in``'s Z operating point and preventing >2-slice
+    edge truncation on 21-slice pooled donors).
+    """
     st = np.asarray(stack_zyx)
     z_depth = int(st.shape[0])
     if z_depth < 5:
@@ -2025,10 +2034,13 @@ def compute_canonical_z_peak_offset(
     prof = st[:, ys, xs].astype(np.float32).mean(axis=1)
     sm = ndimage.uniform_filter1d(prof, size=min(3, z_depth))
     center = z_depth // 2
-    lo = max(0, center - int(max_shift))
-    hi = min(z_depth - 1, center + int(max_shift))
+    rad = max(1, int(search_radius))
+    lo = max(0, center - rad)
+    hi = min(z_depth - 1, center + rad)
     pk_idx = int(np.argmax(sm[lo : hi + 1]) + lo)
-    return int(pk_idx - center)
+    raw_shift = int(pk_idx - center) - int(target_offset)
+    lim = max(0, int(max_applied_shift))
+    return max(-lim, min(lim, raw_shift))
 
 
 def shift_stack_z_canonical(stack_zyx: np.ndarray, offset: int) -> np.ndarray:
@@ -4205,6 +4217,7 @@ def export_v8in_checkpoint(
     v8in_scroll_norm: bool = False,
     v8in_scroll_norm_sd_floor: float = 0.12,
     canonical_z_center: bool = False,
+    canonical_z_target_offset: int = -2,
 ) -> dict[str, Any]:
     """Export a ``weights_only=True``-safe ``resnet3d50_v8in`` ``.pth`` checkpoint and self-verify reload."""
     import torch
@@ -4230,6 +4243,7 @@ def export_v8in_checkpoint(
             "v8in_scroll_norm": bool(v8in_scroll_norm),
             "v8in_scroll_norm_sd_floor": float(v8in_scroll_norm_sd_floor),
             "canonical_z_center": bool(canonical_z_center),
+            "canonical_z_target_offset": int(canonical_z_target_offset),
         },
     }
     if training_meta is not None:
@@ -4342,6 +4356,7 @@ def load_init_checkpoint(
             "v8in_scroll_norm": bool(img_norm_v8.get("v8in_scroll_norm", False)) if isinstance(img_norm_v8, dict) else False,
             "v8in_scroll_norm_sd_floor": float(img_norm_v8.get("v8in_scroll_norm_sd_floor", 0.12)) if isinstance(img_norm_v8, dict) else 0.12,
             "canonical_z_center": bool(img_norm_v8.get("canonical_z_center", False)) if isinstance(img_norm_v8, dict) else False,
+            "canonical_z_target_offset": int(img_norm_v8.get("canonical_z_target_offset", -2)) if isinstance(img_norm_v8, dict) else -2,
         }
 
     if init_spec in vr.CHECKPOINT_SPECS:
@@ -4398,6 +4413,7 @@ def load_init_checkpoint(
             "v8in_scroll_norm": bool(img_norm_v8.get("v8in_scroll_norm", False)) if isinstance(img_norm_v8, dict) else False,
             "v8in_scroll_norm_sd_floor": float(img_norm_v8.get("v8in_scroll_norm_sd_floor", 0.12)) if isinstance(img_norm_v8, dict) else 0.12,
             "canonical_z_center": bool(img_norm_v8.get("canonical_z_center", False)) if isinstance(img_norm_v8, dict) else False,
+            "canonical_z_target_offset": int(img_norm_v8.get("canonical_z_target_offset", -2)) if isinstance(img_norm_v8, dict) else -2,
         }
 
     if isinstance(raw_cfg, dict) and raw_cfg.get("model_type") in m3.FULL3D_MODEL_TYPES:
@@ -4417,6 +4433,7 @@ def load_init_checkpoint(
         loaded["step"] = payload.get("step")
         img_norm_f3d = raw_cfg.get("image_normalization") if isinstance(raw_cfg, dict) else None
         loaded["canonical_z_center"] = bool(img_norm_f3d.get("canonical_z_center", False)) if isinstance(img_norm_f3d, dict) else False
+        loaded["canonical_z_target_offset"] = int(img_norm_f3d.get("canonical_z_target_offset", -2)) if isinstance(img_norm_f3d, dict) else -2
         return loaded
 
     loaded = vr.load_flat_model(ckpt_path, expected_sha, device=device)
@@ -4427,6 +4444,7 @@ def load_init_checkpoint(
     loaded["step"] = payload.get("step")
     img_norm_u = raw_cfg.get("image_normalization") if isinstance(raw_cfg, dict) else None
     loaded["canonical_z_center"] = bool(img_norm_u.get("canonical_z_center", False)) if isinstance(img_norm_u, dict) else False
+    loaded["canonical_z_target_offset"] = int(img_norm_u.get("canonical_z_target_offset", -2)) if isinstance(img_norm_u, dict) else -2
     return loaded
 
 
@@ -4500,6 +4518,7 @@ def export_villa_compatible_checkpoint(
     ema_state: dict[str, Any] | None = None,
     verify_reload: bool = True,
     canonical_z_center: bool = False,
+    canonical_z_target_offset: int = -2,
 ) -> dict[str, Any]:
     """Export a ``villa_reader.load_flat_model`` drop-in checkpoint and self-verify reload."""
     import torch
@@ -4519,6 +4538,7 @@ def export_villa_compatible_checkpoint(
             "percentile_lower": 1.0,
             "percentile_upper": 99.0,
             "canonical_z_center": bool(canonical_z_center),
+            "canonical_z_target_offset": int(canonical_z_target_offset),
         },
         "mixed_precision": str((base_config or {}).get("mixed_precision", "fp16")),
     }
@@ -4613,6 +4633,7 @@ def _wrap_detector_with_preprocessing(
     model: Any,
     v8in_scroll_norm: bool = False,
     canonical_z_center: bool = False,
+    canonical_z_target_offset: int = -2,
 ) -> sb.Detector:
     """Wrap a ``stress_bench.Detector`` with label-free canonical Z centering and/or ``v8in`` scroll-norm."""
     if not v8in_scroll_norm and not canonical_z_center:
@@ -4625,7 +4646,13 @@ def _wrap_detector_with_preprocessing(
         ev_in = eval_hw
         crop_box: tuple[int, int, int, int] | None = None
 
-        z_off = compute_canonical_z_peak_offset(st_in, val_in, max_shift=4) if canonical_z_center else 0
+        z_off = (
+            compute_canonical_z_peak_offset(
+                st_in, val_in, target_offset=int(canonical_z_target_offset), max_applied_shift=2
+            )
+            if canonical_z_center
+            else 0
+        )
         if z_off != 0:
             h, w = int(st_in.shape[1]), int(st_in.shape[2])
             if ev_in is not None:
@@ -4693,6 +4720,7 @@ def _make_detector_from_reader(
     import torch
 
     canon_z = bool(reader.get("canonical_z_center", False))
+    canon_z_target = int(reader.get("canonical_z_target_offset", -2))
 
     if reader.get("family") == "v8in":
         use_cuda = str(device).startswith("cuda")
@@ -4709,7 +4737,11 @@ def _make_detector_from_reader(
             )
         base_det = sb.v8in_detector(name, model, stride=stride, batch_size=v8_bs, context_px=tile)
         return _wrap_detector_with_preprocessing(
-            base_det, model=model, v8in_scroll_norm=use_sn, canonical_z_center=canon_z
+            base_det,
+            model=model,
+            v8in_scroll_norm=use_sn,
+            canonical_z_center=canon_z,
+            canonical_z_target_offset=canon_z_target,
         )
 
     model = reader["model"]
@@ -4742,7 +4774,11 @@ def _make_detector_from_reader(
         workers=2,
     )
     return _wrap_detector_with_preprocessing(
-        base_det, model=model, v8in_scroll_norm=False, canonical_z_center=canon_z
+        base_det,
+        model=model,
+        v8in_scroll_norm=False,
+        canonical_z_center=canon_z,
+        canonical_z_target_offset=canon_z_target,
     )
 
 
@@ -5239,7 +5275,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--canonical-z-center",
         action="store_true",
-        help="label-free blank-surface papyrus peak registration per scroll/segment aligning inter-scroll Z-spread to k=0 in both train and eval",
+        help="label-free blank-surface papyrus peak registration aligning inter-scroll Z-spread to --canonical-z-target-offset (default -2) in both train and eval",
+    )
+    p.add_argument(
+        "--canonical-z-target-offset",
+        type=int,
+        default=-2,
+        help="target canonical papyrus-core Z offset relative to stack center (default: -2 matching VC3D recto convention; applied shift clamped to [-2, +2])",
     )
     p.add_argument("--z-resample-order", type=int, choices=(1, 3), default=1, help="spline order for 3D scale resampling (1=linear, 3=cubic)")
     p.add_argument("--scan-transfer-prob", type=float, default=0.0, help="PR #2512 ScanTransfer probability (0=off, 0.5=PR #2512)")
@@ -5724,6 +5766,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     if v8in_scroll_norm and loaded_init.get("family") != "v8in":
         raise TrainingGuardError("--v8in-scroll-norm is only supported with --arch resnet3d50_v8in")
     canonical_z_center = bool(getattr(args, "canonical_z_center", False))
+    canonical_z_target_offset = int(getattr(args, "canonical_z_target_offset", -2))
     raw_v8_stride = getattr(args, "v8in_eval_stride", None)
     v8in_eval_stride = int(raw_v8_stride) if raw_v8_stride is not None else int(loaded_init.get("stride", 21))
     if v8in_eval_stride < 1:
@@ -5783,6 +5826,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 v8in_scroll_norm=v8in_scroll_norm,
                 v8in_scroll_norm_sd_floor=v8in_scroll_norm_sd_floor,
                 canonical_z_center=canonical_z_center,
+                canonical_z_target_offset=canonical_z_target_offset,
             )
         return export_villa_compatible_checkpoint(
             model,
@@ -5793,6 +5837,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             ema_state=ema_dict,
             verify_reload=verify_reload,
             canonical_z_center=canonical_z_center,
+            canonical_z_target_offset=canonical_z_target_offset,
         )
 
     # 2. Assemble and guard datasets
@@ -6077,7 +6122,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         v8_depth = int(getattr(model, "in_depth", 24))
         for vol in (*tr_labeled, *va_labeled):
             if canonical_z_center:
-                vol.canonical_z_offset = compute_canonical_z_peak_offset(vol.stack, vol.valid, max_shift=4)
+                vol.canonical_z_offset = compute_canonical_z_peak_offset(
+                    vol.stack, vol.valid, target_offset=canonical_z_target_offset, max_applied_shift=2
+                )
                 canonical_z_offsets_audit[f"labeled:{vol.seg_id}"] = int(vol.canonical_z_offset)
             if v8in_scroll_norm:
                 mu_v, sd_v = compute_v8in_scroll_norm_stats(
@@ -6093,7 +6140,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         for win in (*tr_hardneg, *va_hardneg):
             w_st = win.stack[::-1] if win.polarity == "rev" else win.stack
             if canonical_z_center:
-                win.canonical_z_offset = compute_canonical_z_peak_offset(w_st, win.valid, max_shift=4)
+                win.canonical_z_offset = compute_canonical_z_peak_offset(
+                    w_st, win.valid, target_offset=canonical_z_target_offset, max_applied_shift=2
+                )
                 canonical_z_offsets_audit[f"hn:{win.source_id}"] = int(win.canonical_z_offset)
             if v8in_scroll_norm:
                 mu_w, sd_w = compute_v8in_scroll_norm_stats(
@@ -6642,6 +6691,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         "v8in_scroll_norm": v8in_scroll_norm,
                         "v8in_scroll_norm_sd_floor": v8in_scroll_norm_sd_floor,
                         "canonical_z_center": canonical_z_center,
+                        "canonical_z_target_offset": canonical_z_target_offset,
                     }
                     pe = evaluate_reader_on_suite(
                         f"step_{step + 1}",
@@ -6721,6 +6771,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "v8in_scroll_norm": bool(v8in_scroll_norm),
         "v8in_scroll_norm_sd_floor": float(v8in_scroll_norm_sd_floor),
         "canonical_z_center": bool(canonical_z_center),
+        "canonical_z_target_offset": int(canonical_z_target_offset),
         "v8in_eval_stride": int(v8in_eval_stride),
         "pherc0009b_weight": getattr(args, "pherc0009b_weight", None),
         "scroll_sample_weights": scroll_sample_weights,
@@ -6808,6 +6859,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "v8in_scroll_norm": v8in_scroll_norm,
                 "v8in_scroll_norm_sd_floor": v8in_scroll_norm_sd_floor,
                 "canonical_z_center": canonical_z_center,
+                "canonical_z_target_offset": canonical_z_target_offset,
             }
         else:
             trained_reader = vr.load_flat_model(
@@ -6815,6 +6867,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             )
             trained_reader["family"] = "unet"
             trained_reader["canonical_z_center"] = canonical_z_center
+            trained_reader["canonical_z_target_offset"] = canonical_z_target_offset
         if args.synthetic_smoke and trained_reader.get("family") != "v8in":
             trained_reader["patch"] = patch_size
         eval_comparison["trained"] = evaluate_reader_on_suite(
@@ -7819,6 +7872,7 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             "stride": loaded.get("stride"),
             "v8in_scroll_norm": bool(loaded.get("v8in_scroll_norm", False)),
             "canonical_z_center": bool(loaded.get("canonical_z_center", False)),
+            "canonical_z_target_offset": int(loaded.get("canonical_z_target_offset", -2)),
             "aliases_ignored": loaded["aliases_ignored"],
             "wall_seconds": round(time.perf_counter() - t_m, 2),
             "labeled_val": suite["labeled_val"],
