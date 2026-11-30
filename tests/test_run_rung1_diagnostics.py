@@ -218,6 +218,23 @@ def test_physics_features_angular_harmonics_polarity_and_monotone_veto_math(rung
         np.concatenate([np.ones(pm.size, dtype=bool), np.zeros(nm.size, dtype=bool)]),
     )
     assert 0.42 <= matched_auc <= 0.58
+    # Verify _mutual_z0_match_with_status flags zero-overlap pairs explicitly (#190 guardrail)
+    z_disjoint = np.concatenate([rng_m.normal(3.0, 0.2, 60), rng_m.normal(-3.0, 0.2, 60)])
+    _p_d, _n_d, has_ov = rung1._mutual_z0_match_with_status(np.arange(60), np.arange(60, 120), z_disjoint, rng=rng_m)
+    assert has_ov is False
+
+    # Verify local-crop extract_physics_features_at_coords handles uint8 corner & interior coordinates cleanly
+    st_edge = np.full((21, 80, 80), 90, dtype=np.uint8)
+    st_edge[10] = 140
+    edge_feats = rung1.extract_physics_features_at_coords(
+        st_edge,
+        np.full((80, 80), -2.0, dtype=np.float32),
+        np.full((80, 80), -2.5, dtype=np.float32),
+        np.ones((80, 80), dtype=bool),
+        np.array([[0, 0], [40, 40], [79, 79]]),
+    )
+    assert edge_feats["d_prof"].shape == (3, 9) and np.isfinite(edge_feats["roughness_z"]).all()
+
     # Real physics delivers huge positive Delta-AUC on BOTH labeled LOSO & HN LOSO;
     # within-scroll/scorebin shuffled control collapses to ~0 on labeled LOSO and stays far below real on HN LOSO!
     assert loso["summary"]["monotone_labeled_mean_delta_auc"] > 0.25
@@ -390,3 +407,159 @@ def _impl_rung1_full_e2e_synthetic_smoke(tmp_path: Path) -> None:
 def test_rung1_full_e2e_synthetic_smoke_all_three_experiments_and_cli_parse(tmp_path: Path) -> None:
     """Verify full E2E synthetic smoke across Exp 1A, 1B, 1C, 21z v8in crop scoring, receipts, & Blackwell CLI."""
     _run_torch_isolated("_impl_rung1_full_e2e_synthetic_smoke", tmp_path=tmp_path)
+
+
+def _impl_rung1_real_dinovol_resolver_skip_exp1a_and_no_overlap_guard(tmp_path: Path) -> None:
+    import torch
+
+    rung1 = _load_rung1_module()
+    m3 = rung1.m3
+    orig_guard = rung1.storage.check_disk_guards
+    rung1.storage.check_disk_guards = lambda cfg: {"ok": True}
+
+    spec_name = "test_dinovol_v2_real_resolver"
+    cache_dir = tmp_path / "train_cache_v2"
+    dino_dir = cache_dir / "checkpoints" / "dinovol"
+    dino_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = dino_dir / "test_dinovol_v2_clean_teacher.pt"
+
+    # Build a real tiny DinoVol3DViT and serialize an official-format teacher checkpoint to disk
+    arch_dict = {
+        "model_type": "v2",
+        "input_channels": 1,
+        "embed_dim": 24,
+        "depth": 2,
+        "num_heads": 2,
+        "patch_size": (8, 8, 8),
+        "mlp_ratio": 2.0,
+        "qkv_bias": True,
+        "qkv_fused": True,
+        "swiglu_mlp": True,
+        "scale_mlp": True,
+        "num_reg_tokens": 2,
+        "rope_type": "mixed",
+        "rope_base": 100.0,
+        "rope_normalize_coords": "separate",
+    }
+    tiny_cfg = m3.DinoVolBackboneConfig.from_dict(arch_dict)
+    tiny_vit = m3.build_dinovol_3d_vit(tiny_cfg).eval()
+    payload = {
+        "step": 352500,
+        "config": {"dataset": {"datasets": ["PHercParis4", "PHerc0139"]}, "object_losses": {"enabled": False}},
+        "teacher": {f"backbone.{k}": v.detach().cpu() for k, v in tiny_vit.state_dict().items()},
+    }
+    torch.save(payload, ckpt_path)
+    ckpt_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+
+    m3.APPROVED_DINOVOL_BACKBONES[spec_name] = {
+        "repo_id": "scrollprize/test_clean_dinovol",
+        "filename": ckpt_path.name,
+        "sha256": ckpt_sha,
+        "license": "MIT",
+        "step": 352500,
+        "arch": arch_dict,
+    }
+    try:
+        # 1. Exercise REAL resolve_dinovol_backbone_path + load_dinovol_pretrained_weights under --skip-exp1a!
+        out_dir = tmp_path / "rung1_skip1a"
+        args = rung1.parse_args(
+            [
+                "--out-dir", str(out_dir),
+                "--run-id", "rung1_exp1bc_resolver_smoke",
+                "--cache-dir", str(cache_dir),
+                "--incumbent-checkpoint", "mock_unet",
+                "--v8in-checkpoint", "mock_v8in",
+                "--dinovol-backbone", spec_name,
+                "--max-labeled-segments-per-scroll", "1",
+                "--skip-exp1a",
+                "--device", "cpu",
+                "--synthetic-smoke",
+                "--eval-batch-size", "2",
+                "--v8in-batch-size", "2",
+                "--points-per-segment", "40",
+                "--fusion-points-per-segment", "8",
+                "--dinovol-cubes-per-scroll", "16",
+                "--grad-batches", "2",
+                "--seed", "42",
+            ]
+        )
+        receipt = rung1.run_diagnostics(args)
+        run_dir = out_dir / "rung1_exp1bc_resolver_smoke"
+
+        assert receipt["exp1a_physics_loso"] is None
+        assert not (run_dir / "exp1a_physics_loso.json").exists()
+        assert (run_dir / "exp1b_dinovol_loso.json").is_file()
+        assert (run_dir / "exp1c_grad_and_fusion.json").is_file()
+
+        exp1b = receipt["exp1b_dinovol_loso"]
+        audit = exp1b["backbone_audit"]
+        assert Path(audit["path"]).resolve() == ckpt_path.resolve()
+        assert audit["sha256"] == ckpt_sha
+        assert int(audit["loaded_tensors"]) == len(tiny_vit.state_dict())
+        u_t1 = exp1b["univariate_physics_aucs"]["task1_ink_vs_same_scroll_blank"]
+        for k in ("roughness_z", "c2", "c4", "c_gap_mean"):
+            assert k in u_t1
+
+        # 2. Verify Exp 1B Task 2 skips zero-overlap HN scrolls instead of reporting baseline_z0_auc=1.0 (#190)
+        rng = np.random.default_rng(17)
+        n_per = 12
+        cubes = rng.normal(0.0, 1.0, size=(n_per * 4, 17, 64, 64)).astype(np.float32)
+        inks = np.zeros((n_per * 4, 64, 64), dtype=bool)
+        d_prof = rng.normal(0.0, 1.0, size=(n_per * 4, 9)).astype(np.float32)
+        feats = {
+            k: rng.normal(0.0, 1.0, size=n_per * 4).astype(np.float32)
+            for k in ("delta_z_vx", "c_gap_mean", "c_gap_min", "c_gap_tail_8_10", "roughness_z", "verso_bleed", "c2", "c4", "pol_margin")
+        }
+        # Two labeled scrolls (z0 ~ +1.0), one overlapping HN scroll (z0 ~ +1.0), one DISJOINT HN scroll (z0 ~ -6.0)
+        z0 = np.concatenate(
+            [
+                rng.normal(1.0, 0.3, n_per),
+                rng.normal(1.0, 0.3, n_per),
+                rng.normal(1.0, 0.3, n_per),
+                rng.normal(-6.0, 0.1, n_per),
+            ]
+        ).astype(np.float32)
+        y_pt = np.concatenate([np.ones(n_per * 2, dtype=bool), np.zeros(n_per * 2, dtype=bool)])
+        scrolls = np.concatenate(
+            [
+                np.full(n_per, "LblA", dtype=object),
+                np.full(n_per, "LblB", dtype=object),
+                np.full(n_per, "HN_Overlap", dtype=object),
+                np.full(n_per, "HN_Disjoint", dtype=object),
+            ]
+        )
+        src = np.concatenate(
+            [
+                np.full(n_per * 2, "labeled_ink", dtype=object),
+                np.full(n_per * 2, "train_hn", dtype=object),
+            ]
+        )
+        t2_rep = rung1.run_exp1b_dinovol_loso(
+            vit_model=tiny_vit,
+            cubes_zyx=cubes,
+            ink_masks_hw=inks,
+            d_prof=d_prof,
+            feats=feats,
+            z0=z0,
+            y_point=y_pt,
+            scrolls=scrolls,
+            source_kind=src,
+            device="cpu",
+            batch_size=8,
+            pca_dim=8,
+            rng=rng,
+        )
+        t2 = t2_rep["task2_z0_matched_ink_vs_hn"]
+        assert t2["per_hn_scroll_pair_counts"]["HN_Disjoint"]["n_matched_pairs"] == 0
+        assert t2["per_hn_scroll_pair_counts"]["HN_Disjoint"]["n_skipped_pairs"] == 2
+        assert "HN_Disjoint" not in t2["baseline_z0"]["per_hn_scroll_auc"]
+        assert t2["per_hn_scroll_pair_counts"]["HN_Overlap"]["n_matched_pairs"] == 2
+        assert t2["baseline_z0"]["macro_auc"] is not None and t2["baseline_z0"]["macro_auc"] <= 0.65
+    finally:
+        m3.APPROVED_DINOVOL_BACKBONES.pop(spec_name, None)
+        rung1.storage.check_disk_guards = orig_guard
+
+
+def test_rung1_real_dinovol_resolver_skip_exp1a_and_no_overlap_guard(tmp_path: Path) -> None:
+    """Non-mock test of resolve_dinovol_backbone_path + load_dinovol_pretrained_weights, --skip-exp1a, & #190 guard."""
+    _run_torch_isolated("_impl_rung1_real_dinovol_resolver_skip_exp1a_and_no_overlap_guard", tmp_path=tmp_path)

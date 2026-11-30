@@ -532,7 +532,7 @@ def audit_segment_polarity(
     source_polarity: str = "fwd",
 ) -> dict[str, Any]:
     """Verify exact Z-depth, blank papyrus peak, air-gap coverage (+3..+8 / +8..+10), and polarity."""
-    st = np.asarray(stack_zyx, dtype=np.float32)
+    st = np.asarray(stack_zyx)
     z_depth = int(st.shape[0])
     val = np.asarray(valid_hw, dtype=bool)
     z0 = np.asarray(z0_hw, dtype=np.float32)
@@ -546,12 +546,16 @@ def audit_segment_polarity(
         blk_mask = val & (z0 < -1.0)
         if int(blk_mask.sum()) < 64:
             blk_mask = val
-    # Subsample blank mask cleanly for fast Z profile estimation
+    # Subsample blank mask cleanly for fast zero-copy Z profile estimation (no full-canvas float32 copy!)
     bys, bxs = np.nonzero(blk_mask)
     if bys.size > 4096:
         step = max(1, bys.size // 4096)
         bys, bxs = bys[::step], bxs[::step]
-    prof_blk = st[:, bys, bxs].mean(axis=1) if bys.size > 0 else np.zeros(z_depth, dtype=np.float32)
+    prof_blk = (
+        st[:, bys, bxs].astype(np.float32).mean(axis=1)
+        if bys.size > 0
+        else np.zeros(z_depth, dtype=np.float32)
+    )
 
     center = z_depth // 2
     sm = ndimage.uniform_filter1d(prof_blk, size=min(3, z_depth))
@@ -626,7 +630,8 @@ def extract_physics_features_at_coords(
       * ``c2``, ``c4``: ``[N]`` 2nd & 4th FFT angular harmonics in ``lambda in [6, 24] px``
       * ``z0``, ``zrev``, ``pol_margin``: ``[N]`` incumbent logits & polarity margin
     """
-    st = np.asarray(stack_zyx, dtype=np.float32)
+    # Keep full stack as zero-copy uint8 mmap; compute float32 math strictly inside local crops (<1 MB RAM!)
+    st = np.asarray(stack_zyx)
     z_depth, h, w = st.shape
     z0 = np.asarray(z0_hw, dtype=np.float32)
     zr = np.asarray(zrev_hw, dtype=np.float32)
@@ -644,25 +649,33 @@ def extract_physics_features_at_coords(
     if gys.size > 4096:
         step = max(1, gys.size // 4096)
         gys, gxs = gys[::step], gxs[::step]
-    g_prof = st[:, gys, gxs].mean(axis=1) if gys.size > 0 else np.zeros(z_depth, dtype=np.float32)
-    g_std = st[:, gys, gxs].std(axis=1) + 1e-6 if gys.size > 0 else np.ones(z_depth, dtype=np.float32)
-
-    # Precompute pixel-wise 3-slice smoothed CT peak index across stack
-    if z_depth >= 5:
-        sm3 = (st[:-2] + st[1:-1] + st[2:]) / 3.0
-        px_peak_idx = np.argmax(sm3, axis=0).astype(np.float32) + 1.0
+    if gys.size > 0:
+        g_vals = st[:, gys, gxs].astype(np.float32)
+        g_prof = g_vals.mean(axis=1)
+        g_std = g_vals.std(axis=1) + 1e-6
     else:
-        px_peak_idx = np.argmax(st, axis=0).astype(np.float32)
+        g_prof = np.zeros(z_depth, dtype=np.float32)
+        g_std = np.ones(z_depth, dtype=np.float32)
 
-    # Precompute 7x7 spatial std lazily per unique blank peak layer
-    lstd_cache: dict[int, np.ndarray] = {}
+    # Lazy local-patch global 7x7 std fallback stats (only used if a ring has <24 blank pixels)
+    global_lstd_stats: dict[int, tuple[float, float]] = {}
 
-    def _get_lstd(layer_idx: int) -> np.ndarray:
-        if layer_idx not in lstd_cache:
-            s0 = st[layer_idx]
-            lm = ndimage.uniform_filter(s0, size=7)
-            lstd_cache[layer_idx] = np.sqrt(np.maximum(ndimage.uniform_filter(s0 * s0, size=7) - lm * lm, 0.0))
-        return lstd_cache[layer_idx]
+    def _get_global_lstd_stats(layer_idx: int) -> tuple[float, float]:
+        if layer_idx not in global_lstd_stats:
+            if gys.size == 0:
+                global_lstd_stats[layer_idx] = (0.0, 1.0)
+            else:
+                g_step = max(1, gys.size // 256)
+                s_ys = gys[::g_step]
+                s_xs = gxs[::g_step]
+                vals = np.empty(s_ys.size, dtype=np.float32)
+                for k_i in range(s_ys.size):
+                    ry, rx = int(s_ys[k_i]), int(s_xs[k_i])
+                    a0, a1 = max(0, ry - 3), min(h, ry + 4)
+                    b0, b1 = max(0, rx - 3), min(w, rx + 4)
+                    vals[k_i] = float(st[layer_idx, a0:a1, b0:b1].astype(np.float32).std())
+                global_lstd_stats[layer_idx] = (float(vals.mean()), float(vals.std()) + 1e-6)
+        return global_lstd_stats[layer_idx]
 
     # Precompute ring mask offset template
     ro = int(ring_outer_px)
@@ -691,15 +704,18 @@ def extract_physics_features_at_coords(
         z0_out[i] = z0[r, c]
         zr_out[i] = zr[r, c]
 
-        # Extract local blank ring around (r, c)
+        # Extract local [Z, <=97, <=97] crop around (r, c) in float32 (zero full-canvas RAM bloat!)
         r0, r1 = max(0, r - ro), min(h, r + ro + 1)
         c0, c1 = max(0, c - ro), min(w, c + ro + 1)
+        lr, lc = r - r0, c - c0
+        sub_vol = st[:, r0:r1, c0:c1].astype(np.float32)
+
         tpl = ring_tpl[r0 - (r - ro) : r1 - (r - ro), c0 - (c - ro) : c1 - (c - ro)]
         ring_blk = tpl & val[r0:r1, c0:c1] & (z0[r0:r1, c0:c1] < -1.5)
         if int(ring_blk.sum()) < 32:
             ring_blk = tpl & val[r0:r1, c0:c1] & (z0[r0:r1, c0:c1] < 0.0)
         if int(ring_blk.sum()) >= 24:
-            sub_st = st[:, r0:r1, c0:c1][:, ring_blk]
+            sub_st = sub_vol[:, ring_blk]
             prof_blk = sub_st.mean(axis=1)
             std_blk = sub_st.std(axis=1) + 1e-6
             has_ring = True
@@ -715,9 +731,9 @@ def extract_physics_features_at_coords(
         pk_idx = int(np.argmax(sm_b[lo_s : hi_s + 1]) + lo_s)
 
         # Normalized 3x3 local CT Z-profile around (r, c) to reduce single-voxel shot noise
-        pr0, pr1 = max(0, r - 1), min(h, r + 2)
-        pc0, pc1 = max(0, c - 1), min(w, c + 2)
-        loc_prof = st[:, pr0:pr1, pc0:pc1].mean(axis=(1, 2))
+        pr0, pr1 = max(0, lr - 1), min(r1 - r0, lr + 2)
+        pc0, pc1 = max(0, lc - 1), min(c1 - c0, lc + 2)
+        loc_prof = sub_vol[:, pr0:pr1, pc0:pc1].mean(axis=(1, 2))
         d_full = (loc_prof - prof_blk) / std_blk
 
         # 9-bin residual over Delta_z in [-4..+4]
@@ -726,9 +742,14 @@ def extract_physics_features_at_coords(
             if 0 <= zi < z_depth:
                 d_prof_out[i, j] = float(d_full[zi])
 
-        # Peak shift relative to blank peak
-        blk_pks = px_peak_idx[r0:r1, c0:c1][ring_blk] if has_ring else np.array([float(pk_idx)], dtype=np.float32)
-        delta_z_out[i] = float(px_peak_idx[r, c] - float(blk_pks.mean()))
+        # Peak shift relative to blank peak (computed strictly on local crop!)
+        if z_depth >= 5:
+            sm3_loc = (sub_vol[:-2] + sub_vol[1:-1] + sub_vol[2:]) / 3.0
+            pk_map = np.argmax(sm3_loc, axis=0).astype(np.float32) + 1.0
+        else:
+            pk_map = np.argmax(sub_vol, axis=0).astype(np.float32)
+        blk_pks = pk_map[ring_blk] if has_ring else np.array([float(pk_idx)], dtype=np.float32)
+        delta_z_out[i] = float(pk_map[lr, lc] - float(blk_pks.mean()))
 
         # Universal air-gap closure (+3..+8) & trough (+2..+6)
         gap_u = [pk_idx + dz for dz in range(3, 9) if 0 <= pk_idx + dz < z_depth]
@@ -746,23 +767,28 @@ def extract_physics_features_at_coords(
         verso_idx = [pk_idx + dz for dz in range(-6, -2) if 0 <= pk_idx + dz < z_depth]
         verso_out[i] = float(d_full[verso_idx].mean()) if verso_idx else 0.0
 
-        # Micro-roughness contrast at pk_idx
-        lstd = _get_lstd(pk_idx)
+        # Micro-roughness contrast at pk_idx (computed locally on +3-padded crop for exact 7x7 parity!)
+        pad_r0, pad_r1 = max(0, r0 - 3), min(h, r1 + 3)
+        pad_c0, pad_c1 = max(0, c0 - 3), min(w, c1 + 3)
+        s0_loc = st[pk_idx, pad_r0:pad_r1, pad_c0:pad_c1].astype(np.float32)
+        lm_loc = ndimage.uniform_filter(s0_loc, size=7)
+        lstd_pad = np.sqrt(np.maximum(ndimage.uniform_filter(s0_loc * s0_loc, size=7) - lm_loc * lm_loc, 0.0))
+        lstd_loc = lstd_pad[r0 - pad_r0 : r1 - pad_r0, c0 - pad_c0 : c1 - pad_c0]
         if has_ring:
-            rl = lstd[r0:r1, c0:c1][ring_blk]
-            rough_out[i] = float((lstd[r, c] - float(rl.mean())) / (float(rl.std()) + 1e-6))
+            rl = lstd_loc[ring_blk]
+            rough_out[i] = float((lstd_loc[lr, lc] - float(rl.mean())) / (float(rl.std()) + 1e-6))
         else:
-            gl = lstd[gys, gxs] if gys.size > 0 else np.array([0.0], dtype=np.float32)
-            rough_out[i] = float((lstd[r, c] - float(gl.mean())) / (float(gl.std()) + 1e-6))
+            g_mu, g_sd = _get_global_lstd_stats(pk_idx)
+            rough_out[i] = float((lstd_loc[lr, lc] - g_mu) / g_sd)
 
         # c2 & c4 angular harmonics on 32x32 patch at pk_idx
         fr0, fr1 = r - half_fft, r + half_fft
         fc0, fc1 = c - half_fft, c + half_fft
         if fr0 >= 0 and fr1 <= h and fc0 >= 0 and fc1 <= w:
-            patch_2d = st[pk_idx, fr0:fr1, fc0:fc1]
+            patch_2d = st[pk_idx, fr0:fr1, fc0:fc1].astype(np.float32)
         else:
             patch_2d = np.pad(
-                st[pk_idx, max(0, fr0) : min(h, fr1), max(0, fc0) : min(w, fc1)],
+                st[pk_idx, max(0, fr0) : min(h, fr1), max(0, fc0) : min(w, fc1)].astype(np.float32),
                 (
                     (max(0, -fr0), max(0, fr1 - h)),
                     (max(0, -fc0), max(0, fc1 - w)),
@@ -840,29 +866,29 @@ def _match_z0_histogram(
     return np.sort(np.unique(np.concatenate(chosen)))
 
 
-def _mutual_z0_match_indices(
+def _mutual_z0_match_with_status(
     pos_idx: np.ndarray,
     neg_idx: np.ndarray,
     z0: np.ndarray,
     *,
     n_bins: int = 8,
     rng: np.random.Generator,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Mutually match ``pos_idx`` & ``neg_idx`` across their shared ``z_0`` overlap so baseline AUC ~ 0.50."""
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Mutually match ``pos_idx`` & ``neg_idx`` across shared ``z_0`` overlap and report ``has_overlap``."""
     p_arr = np.asarray(pos_idx, dtype=np.int64)
     n_arr = np.asarray(neg_idx, dtype=np.int64)
     if p_arr.size < 4 or n_arr.size < 4:
-        return p_arr, n_arr
+        return p_arr, n_arr, False
     zp = np.asarray(z0[p_arr], dtype=np.float64)
     zn = np.asarray(z0[n_arr], dtype=np.float64)
     lo = max(float(zp.min()), float(zn.min()))
     hi = min(float(zp.max()), float(zn.max()))
     if hi <= lo:
-        return p_arr, n_arr
+        return p_arr, n_arr, False
     p_ov = p_arr[(zp >= lo) & (zp <= hi)]
     n_ov = n_arr[(zn >= lo) & (zn <= hi)]
     if p_ov.size < 4 or n_ov.size < 4:
-        return p_arr, n_arr
+        return p_arr, n_arr, False
     combined_z = np.concatenate([z0[p_ov], z0[n_ov]])
     nb = min(int(n_bins), max(2, min(p_ov.size, n_ov.size) // 3))
     edges = np.quantile(combined_z, np.linspace(0.0, 1.0, nb + 1))
@@ -879,8 +905,23 @@ def _mutual_z0_match_indices(
         p_sel.append(rng.choice(pb, size=take, replace=False) if pb.size > take else pb)
         n_sel.append(rng.choice(nb_idx, size=take, replace=False) if nb_idx.size > take else nb_idx)
     if not p_sel:
-        return p_arr, n_arr
-    return np.sort(np.concatenate(p_sel)), np.sort(np.concatenate(n_sel))
+        return p_arr, n_arr, False
+    p_out = np.sort(np.concatenate(p_sel))
+    n_out = np.sort(np.concatenate(n_sel))
+    return p_out, n_out, bool(p_out.size >= 4 and n_out.size >= 4)
+
+
+def _mutual_z0_match_indices(
+    pos_idx: np.ndarray,
+    neg_idx: np.ndarray,
+    z0: np.ndarray,
+    *,
+    n_bins: int = 8,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Mutually match ``pos_idx`` & ``neg_idx`` across their shared ``z_0`` overlap so baseline AUC ~ 0.50."""
+    p_out, n_out, _ok = _mutual_z0_match_with_status(pos_idx, neg_idx, z0, n_bins=n_bins, rng=rng)
+    return p_out, n_out
 
 
 def _shuffle_within_scroll_and_score_bin(
@@ -1538,12 +1579,19 @@ def run_exp1b_dinovol_loso(
     )
     t2_results: dict[str, dict[str, float]] = {k: {} for k in t2_keys}
     t2_double_loso_pairs_checked = 0
+    t2_skipped_no_overlap_pairs: list[dict[str, Any]] = []
+    t2_pair_counts_by_hn: dict[str, dict[str, int]] = {}
+    t2_univar_keys = ("roughness_z", "c2", "c4", "c_gap_mean", "c_gap_min", "delta_z_vx", "verso_bleed", "pol_margin")
+    t2_univar_pair_aucs: dict[str, list[float]] = {k: [] for k in t2_univar_keys}
 
     for held_hn in t2_hn_scrolls:
         te_hn_all = np.flatnonzero((source_kind == "train_hn") & (scrolls == held_hn))
         if te_hn_all.size < 2:
+            t2_pair_counts_by_hn[held_hn] = {"n_matched_pairs": 0, "n_skipped_pairs": 0}
             continue
         pair_scores: dict[str, list[float]] = {k: [] for k in t2_keys}
+        n_matched_hn = 0
+        n_skipped_hn = 0
         for held_lbl in t2_lbl_scrolls:
             te_pos_all = np.flatnonzero((source_kind == "labeled_ink") & (scrolls == held_lbl))
             if te_pos_all.size < 2:
@@ -1551,7 +1599,7 @@ def run_exp1b_dinovol_loso(
             tr_m = task2_mask & (scrolls != held_hn) & (scrolls != held_lbl)
             if not y_point[tr_m].any() or y_point[tr_m].all():
                 continue
-            p_m, n_m = _mutual_z0_match_indices(te_pos_all, te_hn_all, z0_arr, rng=rng)
+            p_m, n_m, has_overlap = _mutual_z0_match_with_status(te_pos_all, te_hn_all, z0_arr, rng=rng)
             te_idx = np.concatenate([p_m, n_m])
             y_te = np.concatenate([np.ones(p_m.size, dtype=bool), np.zeros(n_m.size, dtype=bool)])
             if not y_te.any() or y_te.all():
@@ -1560,10 +1608,30 @@ def run_exp1b_dinovol_loso(
             if not set(scrolls[tr_m].tolist()).isdisjoint(set(scrolls[te_idx].tolist())):
                 raise Rung1GuardError(f"Exp 1B Task 2 double-LOSO leakage on ({held_lbl}, {held_hn})")
 
-            # Baseline z0 AUC on matched test pair (verifies ~0.50!)
+            # Guardrail (#190): skip pairs with zero z0 overlap or unmatched baseline_z0_auc > 0.65
+            # so non-overlapping train_hn scrolls (e.g. PHerc0175A base_auc=1.0) cannot falsely inflate Task 2!
             b_auc = _safe_auc(z0_arr[te_idx], y_te)
-            if b_auc is not None:
-                pair_scores["baseline_z0"].append(b_auc)
+            if (not has_overlap) or (b_auc is None) or (b_auc > 0.65):
+                n_skipped_hn += 1
+                t2_skipped_no_overlap_pairs.append(
+                    {
+                        "held_lbl": held_lbl,
+                        "held_hn": held_hn,
+                        "has_overlap": bool(has_overlap),
+                        "raw_base_z0_auc": b_auc,
+                        "n_pos_raw": int(te_pos_all.size),
+                        "n_hn_raw": int(te_hn_all.size),
+                    }
+                )
+                continue
+
+            n_matched_hn += 1
+            pair_scores["baseline_z0"].append(b_auc)
+            for uk in t2_univar_keys:
+                if uk in feats:
+                    u_auc = _safe_auc(np.nan_to_num(feats[uk][te_idx], nan=0.0), y_te)
+                    if u_auc is not None:
+                        t2_univar_pair_aucs[uk].append(u_auc)
 
             # Estimate u_ink strictly inside tr_m (ZERO global u_ink leak!)
             u_fold = _estimate_canonical_ink_dipole(d_prof[tr_m], y_point[tr_m])
@@ -1603,11 +1671,12 @@ def run_exp1b_dinovol_loso(
                 pair_scores["dinovol_plus_physics"].append(auc_s)
             t2_double_loso_pairs_checked += 1
 
+        t2_pair_counts_by_hn[held_hn] = {"n_matched_pairs": n_matched_hn, "n_skipped_pairs": n_skipped_hn}
         for k in t2_keys:
             if pair_scores[k]:
                 t2_results[k][held_hn] = round(float(np.mean(pair_scores[k])), 6)
 
-    t2_summary = {
+    t2_summary: dict[str, Any] = {
         k: {
             "per_hn_scroll_auc": v,
             "macro_auc": round(float(np.mean(list(v.values()))), 6) if v else None,
@@ -1616,6 +1685,29 @@ def run_exp1b_dinovol_loso(
     }
     t2_summary["strict_double_loso_zero_overlap"] = True
     t2_summary["double_loso_pairs_checked"] = t2_double_loso_pairs_checked
+    t2_summary["per_hn_scroll_pair_counts"] = t2_pair_counts_by_hn
+    t2_summary["skipped_no_overlap_pairs"] = t2_skipped_no_overlap_pairs
+
+    # Univariate physics feature AUCs on Task 1 (labeled ink vs blank macro) & Task 2 (matched ink vs HN)
+    univar_t1: dict[str, dict[str, Any]] = {}
+    for uk in t2_univar_keys:
+        if uk not in feats:
+            continue
+        per_sc_u: dict[str, float] = {}
+        for sc in t2_lbl_scrolls:
+            sm = task1_mask & (scrolls == sc)
+            if sm.sum() >= 4 and y_point[sm].any() and (~y_point[sm]).any():
+                ua = _safe_auc(np.nan_to_num(feats[uk][sm], nan=0.0), y_point[sm])
+                if ua is not None:
+                    per_sc_u[sc] = ua
+        univar_t1[uk] = {
+            "per_scroll_auc": per_sc_u,
+            "macro_auc": round(float(np.mean(list(per_sc_u.values()))), 6) if per_sc_u else None,
+        }
+    univar_t2 = {
+        uk: round(float(np.mean(vals)), 6) if vals else None
+        for uk, vals in t2_univar_pair_aucs.items()
+    }
 
     # Sub-patch linear readout (Dh x Dw grid, 8x8 on real DinoVol v2 ps=8 on 64x64 cubes)
     # Downsample 64x64 ink mask into (Dh, Dw) sub-patch binary targets (ink_frac >= 0.25)
@@ -1672,6 +1764,10 @@ def run_exp1b_dinovol_loso(
             "within_scroll_shuffled_control_loso": t1_shuf,
         },
         "task2_z0_matched_ink_vs_hn": t2_summary,
+        "univariate_physics_aucs": {
+            "task1_ink_vs_same_scroll_blank": univar_t1,
+            "task2_matched_ink_vs_hn_macro": univar_t2,
+        },
         "subpatch_linear_readout_loso": {
             "grid_hw": [dh, dw],
             "per_scroll_auc": subpatch_per_scroll,
@@ -2151,6 +2247,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dinovol-cubes-per-scroll", type=int, default=1200)
     p.add_argument("--z-shift-crops-per-scroll", type=int, default=12)
     p.add_argument("--grad-batches", type=int, default=8)
+    p.add_argument(
+        "--max-labeled-segments-per-scroll",
+        type=int,
+        default=0,
+        help="Optional cap on labeled segments loaded per scroll (0 = all; e.g. 3 cuts --skip-exp1a scoring ~2x while covering all 5 scrolls)",
+    )
     p.add_argument("--skip-exp1a", action="store_true")
     p.add_argument("--skip-exp1b", action="store_true")
     p.add_argument("--skip-exp1c", action="store_true")
@@ -2281,6 +2383,16 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
             validate_rung1_input_firewall(scroll=v.scroll, role="labeled", extra_texts=[v.seg_id])
         for w in hn_windows:
             validate_rung1_input_firewall(scroll=w.scroll, mesh=w.mesh, split=w.split, role="hard_neg_train", extra_texts=[w.source_id])
+        max_per_sc = int(getattr(args, "max_labeled_segments_per_scroll", 0) or 0)
+        if max_per_sc > 0:
+            by_sc_v: dict[str, list[Any]] = {}
+            for v in labeled_vols:
+                by_sc_v.setdefault(v.scroll, []).append(v)
+            labeled_vols = [
+                v
+                for sc_k in sorted(by_sc_v)
+                for v in sorted(by_sc_v[sc_k], key=lambda item: item.seg_id)[:max_per_sc]
+            ]
     else:
         hard_neg_meshes_dir = args.hard_neg_meshes_dir
         if args.hard_neg_meshes_tar is not None:
@@ -2299,13 +2411,26 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
         if args.pooled_donor_manifest is not None:
             labeled_specs.extend(trainer.load_pooled_donor_manifest(Path(args.pooled_donor_manifest)))
 
-        labeled_vols = []
+        # Validate firewall on ALL candidate specs first, then apply optional deterministic per-scroll cap
         for spec in labeled_specs:
             validate_rung1_input_firewall(
                 scroll=str(spec.get("scroll", "")),
                 role="labeled",
                 extra_texts=[str(spec.get("id", "")), str(spec.get("surface_volume_uri", ""))],
             )
+        max_per_sc = int(getattr(args, "max_labeled_segments_per_scroll", 0) or 0)
+        if max_per_sc > 0:
+            by_sc_specs: dict[str, list[dict[str, Any]]] = {}
+            for spec in labeled_specs:
+                by_sc_specs.setdefault(str(spec.get("scroll", "")), []).append(spec)
+            filtered_specs: list[dict[str, Any]] = []
+            for sc_key in sorted(by_sc_specs):
+                sc_list = sorted(by_sc_specs[sc_key], key=lambda s: str(s.get("id", "")))
+                filtered_specs.extend(sc_list[:max_per_sc])
+            labeled_specs = filtered_specs
+
+        labeled_vols = []
+        for spec in labeled_specs:
             sp = str(spec.get("split", "train")).strip().lower()
             t_v, v_v = trainer._load_or_cache_labeled_segment(
                 spec,
@@ -2414,11 +2539,16 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
             )
 
     # 3. Score all 5 labeled scrolls & 24 train HNs with incumbent (shared by Exp 1A, 1B, 1C)
+    print(
+        f"[rung1] step 3/7 scoring {len(labeled_vols)} labeled segs + {len(hn_windows)} train HN windows "
+        f"(skip_exp1a={args.skip_exp1a}, skip_exp1b={args.skip_exp1b}, skip_exp1c={args.skip_exp1c}) ...",
+        flush=True,
+    )
     scored_labeled: list[dict[str, Any]] = []
     scored_hn: list[dict[str, Any]] = []
     polarity_audit: list[dict[str, Any]] = []
 
-    for vol in labeled_vols:
+    for idx_l, vol in enumerate(labeled_vols, 1):
         wanted = sb.grow(vol.supervision, 8)
         z0, zr = _score_volume_logits(inc_det, vol.stack, vol.valid, eval_hw=wanted)
         pol = audit_segment_polarity(
@@ -2426,8 +2556,13 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
         )
         polarity_audit.append(pol)
         scored_labeled.append({"vol": vol, "z0": z0, "zrev": zr})
+        if idx_l == len(labeled_vols) or idx_l % 5 == 0:
+            print(
+                f"[rung1] step 3/7 labeled {idx_l}/{len(labeled_vols)} ({vol.scroll}/{vol.seg_id}) wall={time.perf_counter() - wall_start:.1f}s",
+                flush=True,
+            )
 
-    for win in hn_windows:
+    for idx_h, win in enumerate(hn_windows, 1):
         st = np.ascontiguousarray(win.stack[::-1]) if win.polarity == "rev" else win.stack
         r0, c0 = int(win.row), int(win.col)
         r1, c1 = min(st.shape[1], r0 + int(win.window_px)), min(st.shape[2], c0 + int(win.window_px))
@@ -2439,8 +2574,14 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
         )
         polarity_audit.append(pol)
         scored_hn.append({"win": win, "stack": st, "ev_mask": ev_mask, "z0": z0, "zrev": zr})
+        if idx_h == len(hn_windows) or idx_h % 8 == 0:
+            print(
+                f"[rung1] step 3/7 train_hn {idx_h}/{len(hn_windows)} ({win.scroll}) wall={time.perf_counter() - wall_start:.1f}s",
+                flush=True,
+            )
 
     # 4. Collect spaced z0-matched sample pool shared across Exp 1A, 1B, 1C
+    print(f"[rung1] step 4/7 sampling points/cubes/fusion wall={time.perf_counter() - wall_start:.1f}s ...", flush=True)
     pt_d_prof: list[np.ndarray] = []
     pt_feats: dict[str, list[np.ndarray]] = {k: [] for k in ("delta_z_vx", "c_gap_mean", "c_gap_min", "c_gap_tail_8_10", "roughness_z", "verso_bleed", "c2", "c4", "z0", "zrev", "pol_margin")}
     pt_y: list[np.ndarray] = []
@@ -2465,7 +2606,17 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
     fus_pts_per_seg = max(8, int(args.fusion_points_per_segment))
     min_sp = 8 if args.synthetic_smoke else 16
     need_cubes = not args.skip_exp1b
-    max_cubes_per_seg = max(8, int(args.dinovol_cubes_per_scroll) // 2)
+    need_exp1a = not args.skip_exp1a
+
+    # Balance DinoVol cube budget evenly across every labeled & train-HN scroll
+    lbl_seg_counts: dict[str, int] = {}
+    for item in scored_labeled:
+        sc = item["vol"].scroll
+        lbl_seg_counts[sc] = lbl_seg_counts.get(sc, 0) + 1
+    hn_win_counts: dict[str, int] = {}
+    for item in scored_hn:
+        sc = item["win"].scroll
+        hn_win_counts[sc] = hn_win_counts.get(sc, 0) + 1
 
     def _crop_cube_64(st: np.ndarray, ink_hw: np.ndarray | None, r: int, c: int) -> tuple[np.ndarray, np.ndarray]:
         z_idx = fi.select_layer_indices(st.shape[0], 17, offset=0, direction="forward")
@@ -2505,106 +2656,162 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
             c_blk = c_blk_raw
         coords = np.vstack([c_pos, c_blk]) if (c_pos.size and c_blk.size) else (c_pos if c_pos.size else c_blk)
         if coords.shape[0] > 0:
-            f = extract_physics_features_at_coords(vol.stack, z0, zr, vol.valid, coords)
-            pt_d_prof.append(f["d_prof"])
-            for k, lst in pt_feats.items():
-                lst.append(f[k])
             y_c = np.concatenate([np.ones(c_pos.shape[0], dtype=bool), np.zeros(c_blk.shape[0], dtype=bool)])
             src_c = np.concatenate(
                 [np.full(c_pos.shape[0], "labeled_ink", dtype=object), np.full(c_blk.shape[0], "labeled_blank", dtype=object)]
             )
-            pt_y.append(y_c)
-            pt_scroll.append(np.full(coords.shape[0], vol.scroll, dtype=object))
-            pt_src.append(src_c)
+            seg_cube_budget = max(8, math.ceil(int(args.dinovol_cubes_per_scroll) / max(1, lbl_seg_counts[vol.scroll])))
+            if need_exp1a:
+                f = extract_physics_features_at_coords(vol.stack, z0, zr, vol.valid, coords)
+                pt_d_prof.append(f["d_prof"])
+                for k, lst in pt_feats.items():
+                    lst.append(f[k])
+                pt_y.append(y_c)
+                pt_scroll.append(np.full(coords.shape[0], vol.scroll, dtype=object))
+                pt_src.append(src_c)
+                if need_cubes:
+                    take_i = rng.choice(coords.shape[0], size=min(coords.shape[0], seg_cube_budget), replace=False)
+                    chunk_idx = len(pt_y) - 1
+                    for ii in take_i:
+                        cu, im = _crop_cube_64(vol.stack, vol.ink, int(coords[ii, 0]), int(coords[ii, 1]))
+                        pt_cubes.append((cu, im, int(ii), chunk_idx))
+            elif need_cubes:
+                # Fast --skip-exp1a path: compute local-crop physics strictly on sampled DinoVol cube coords only!
+                take_i = rng.choice(coords.shape[0], size=min(coords.shape[0], seg_cube_budget), replace=False)
+                f = extract_physics_features_at_coords(vol.stack, z0, zr, vol.valid, coords[take_i])
+                pt_d_prof.append(f["d_prof"])
+                for k, lst in pt_feats.items():
+                    lst.append(f[k])
+                pt_y.append(y_c[take_i])
+                pt_scroll.append(np.full(take_i.size, vol.scroll, dtype=object))
+                pt_src.append(src_c[take_i])
+                chunk_idx = len(pt_y) - 1
+                for local_k, ii in enumerate(take_i):
+                    cu, im = _crop_cube_64(vol.stack, vol.ink, int(coords[ii, 0]), int(coords[ii, 1]))
+                    pt_cubes.append((cu, im, int(local_k), chunk_idx))
+
             if v8_reader is not None and not args.skip_exp1c:
                 fi_idx = rng.choice(coords.shape[0], size=min(coords.shape[0], fus_pts_per_seg), replace=False)
+                fi_coords = coords[fi_idx]
                 v8_f, v8_r = score_v8in_at_coords(
-                    v8_reader["model"], vol.stack, coords[fi_idx], device=device_str, batch_size=int(args.v8in_batch_size)
+                    v8_reader["model"], vol.stack, fi_coords, device=device_str, batch_size=int(args.v8in_batch_size)
                 )
-                fus_z_a.append(f["z0"][fi_idx])
-                fus_z_a_rev.append(f["zrev"][fi_idx])
+                fus_z_a.append(z0[fi_coords[:, 0], fi_coords[:, 1]].astype(np.float32))
+                fus_z_a_rev.append(zr[fi_coords[:, 0], fi_coords[:, 1]].astype(np.float32))
                 fus_z_b.append(v8_f)
                 fus_z_b_rev.append(v8_r)
                 fus_y.append(y_c[fi_idx])
                 fus_scroll.append(np.full(fi_idx.size, vol.scroll, dtype=object))
                 fus_src.append(src_c[fi_idx])
-            if need_cubes:
-                take_i = rng.choice(coords.shape[0], size=min(coords.shape[0], max_cubes_per_seg), replace=False)
-                for ii in take_i:
-                    cu, im = _crop_cube_64(vol.stack, vol.ink, int(coords[ii, 0]), int(coords[ii, 1]))
-                    pt_cubes.append((cu, im, int(ii), len(pt_y) - 1))
 
-        # Connected-component features
-        cc = extract_fired_components_features(
-            vol.stack, z0, zr, vol.valid, scroll=vol.scroll, ink_hw=vol.ink, sup_hw=vol.supervision, is_hn=False, min_area_px=8 if args.synthetic_smoke else 16
-        )
-        if cc["count"] > 0:
-            cc_d_prof.append(cc["feats"]["d_prof"])
-            for k, lst in cc_feats.items():
-                lst.append(cc["feats"][k])
-            cc_y.append(cc["y"])
-            cc_scroll.append(cc["scroll"])
-            cc_src.append(cc["source_kind"])
+        if need_exp1a:
+            # Connected-component features (strictly needed for Exp 1A)
+            cc = extract_fired_components_features(
+                vol.stack, z0, zr, vol.valid, scroll=vol.scroll, ink_hw=vol.ink, sup_hw=vol.supervision, is_hn=False, min_area_px=8 if args.synthetic_smoke else 16
+            )
+            if cc["count"] > 0:
+                cc_d_prof.append(cc["feats"]["d_prof"])
+                for k, lst in cc_feats.items():
+                    lst.append(cc["feats"][k])
+                cc_y.append(cc["y"])
+                cc_scroll.append(cc["scroll"])
+                cc_src.append(cc["source_kind"])
 
     for item in scored_hn:
         win = item["win"]
         st, ev_m, z0, zr = item["stack"], item["ev_mask"], item["z0"], item["zrev"]
-        hn_m = win.valid & ev_m & (z0 >= -1.0)
+        valid_ev = win.valid & ev_m
+        hn_m = valid_ev & (z0 >= -1.0)
+        if int(hn_m.sum()) < 16 and int(valid_ev.sum()) >= 16:
+            # Guardrail (#190): sample top-10% highest-z0 hard-negative pixels instead of uniform unfired background!
+            thr90 = float(np.quantile(z0[valid_ev], 0.90))
+            hn_m = valid_ev & (z0 >= thr90)
         if int(hn_m.sum()) < 16:
-            hn_m = win.valid & ev_m
+            hn_m = valid_ev
         coords = _spaced_sample_coords(hn_m, pts_per_seg // 2, min_stride=min_sp, rng=rng)
         if coords.shape[0] > 0:
-            f = extract_physics_features_at_coords(st, z0, zr, win.valid, coords)
-            pt_d_prof.append(f["d_prof"])
-            for k, lst in pt_feats.items():
-                lst.append(f[k])
             y_h = np.zeros(coords.shape[0], dtype=bool)
             src_h = np.full(coords.shape[0], "train_hn", dtype=object)
-            pt_y.append(y_h)
-            pt_scroll.append(np.full(coords.shape[0], win.scroll, dtype=object))
-            pt_src.append(src_h)
+            hn_cube_budget = max(8, math.ceil(int(args.dinovol_cubes_per_scroll) / max(1, hn_win_counts[win.scroll])))
+            if need_exp1a:
+                f = extract_physics_features_at_coords(st, z0, zr, win.valid, coords)
+                pt_d_prof.append(f["d_prof"])
+                for k, lst in pt_feats.items():
+                    lst.append(f[k])
+                pt_y.append(y_h)
+                pt_scroll.append(np.full(coords.shape[0], win.scroll, dtype=object))
+                pt_src.append(src_h)
+                if need_cubes:
+                    take_i = rng.choice(coords.shape[0], size=min(coords.shape[0], hn_cube_budget), replace=False)
+                    chunk_idx = len(pt_y) - 1
+                    for ii in take_i:
+                        cu, im = _crop_cube_64(st, None, int(coords[ii, 0]), int(coords[ii, 1]))
+                        pt_cubes.append((cu, im, int(ii), chunk_idx))
+            elif need_cubes:
+                take_i = rng.choice(coords.shape[0], size=min(coords.shape[0], hn_cube_budget), replace=False)
+                f = extract_physics_features_at_coords(st, z0, zr, win.valid, coords[take_i])
+                pt_d_prof.append(f["d_prof"])
+                for k, lst in pt_feats.items():
+                    lst.append(f[k])
+                pt_y.append(y_h[take_i])
+                pt_scroll.append(np.full(take_i.size, win.scroll, dtype=object))
+                pt_src.append(src_h[take_i])
+                chunk_idx = len(pt_y) - 1
+                for local_k, ii in enumerate(take_i):
+                    cu, im = _crop_cube_64(st, None, int(coords[ii, 0]), int(coords[ii, 1]))
+                    pt_cubes.append((cu, im, int(local_k), chunk_idx))
+
             if v8_reader is not None and not args.skip_exp1c:
                 fi_idx = rng.choice(coords.shape[0], size=min(coords.shape[0], max(4, fus_pts_per_seg // 2)), replace=False)
+                fi_coords = coords[fi_idx]
                 v8_f, v8_r = score_v8in_at_coords(
-                    v8_reader["model"], st, coords[fi_idx], device=device_str, batch_size=int(args.v8in_batch_size)
+                    v8_reader["model"], st, fi_coords, device=device_str, batch_size=int(args.v8in_batch_size)
                 )
-                fus_z_a.append(f["z0"][fi_idx])
-                fus_z_a_rev.append(f["zrev"][fi_idx])
+                fus_z_a.append(z0[fi_coords[:, 0], fi_coords[:, 1]].astype(np.float32))
+                fus_z_a_rev.append(zr[fi_coords[:, 0], fi_coords[:, 1]].astype(np.float32))
                 fus_z_b.append(v8_f)
                 fus_z_b_rev.append(v8_r)
                 fus_y.append(y_h[fi_idx])
                 fus_scroll.append(np.full(fi_idx.size, win.scroll, dtype=object))
                 fus_src.append(src_h[fi_idx])
-            if need_cubes:
-                take_i = rng.choice(coords.shape[0], size=min(coords.shape[0], max_cubes_per_seg // 2), replace=False)
-                for ii in take_i:
-                    cu, im = _crop_cube_64(st, None, int(coords[ii, 0]), int(coords[ii, 1]))
-                    pt_cubes.append((cu, im, int(ii), len(pt_y) - 1))
 
-        cc = extract_fired_components_features(
-            st, z0, zr, win.valid & ev_m, scroll=win.scroll, is_hn=True, min_area_px=8 if args.synthetic_smoke else 16
-        )
-        if cc["count"] > 0:
-            cc_d_prof.append(cc["feats"]["d_prof"])
-            for k, lst in cc_feats.items():
-                lst.append(cc["feats"][k])
-            cc_y.append(cc["y"])
-            cc_scroll.append(cc["scroll"])
-            cc_src.append(cc["source_kind"])
+        if need_exp1a:
+            cc = extract_fired_components_features(
+                st, z0, zr, win.valid & ev_m, scroll=win.scroll, is_hn=True, min_area_px=8 if args.synthetic_smoke else 16
+            )
+            if cc["count"] > 0:
+                cc_d_prof.append(cc["feats"]["d_prof"])
+                for k, lst in cc_feats.items():
+                    lst.append(cc["feats"][k])
+                cc_y.append(cc["y"])
+                cc_scroll.append(cc["scroll"])
+                cc_src.append(cc["source_kind"])
 
-    # Concatenate flat point arrays
-    d_prof_all = np.vstack(pt_d_prof)
-    feats_all = {k: np.concatenate(v) for k, v in pt_feats.items()}
-    y_all = np.concatenate(pt_y)
-    sc_all = np.concatenate(pt_scroll)
-    src_all = np.concatenate(pt_src)
-
-    # Track chunk start offsets so DinoVol cube indices map back to exact point features
-    offsets = np.cumsum([0] + [int(a.size) for a in pt_y[:-1]])
+    # Concatenate flat point arrays (safe when both --skip-exp1a and --skip-exp1b are passed)
+    if pt_d_prof:
+        d_prof_all = np.vstack(pt_d_prof)
+        feats_all = {k: np.concatenate(v) for k, v in pt_feats.items()}
+        y_all = np.concatenate(pt_y)
+        sc_all = np.concatenate(pt_scroll)
+        src_all = np.concatenate(pt_src)
+        offsets = np.cumsum([0] + [int(a.size) for a in pt_y[:-1]])
+    else:
+        d_prof_all = np.zeros((0, 9), dtype=np.float32)
+        feats_all = {k: np.zeros(0, dtype=np.float32) for k in pt_feats}
+        y_all = np.zeros(0, dtype=bool)
+        sc_all = np.zeros(0, dtype=object)
+        src_all = np.zeros(0, dtype=object)
+        offsets = np.zeros(0, dtype=np.int64)
+    print(
+        f"[rung1] step 4/7 done: pts={y_all.size}, cubes={len(pt_cubes)}, fus_pts={sum(int(a.size) for a in fus_y)} "
+        f"wall={time.perf_counter() - wall_start:.1f}s",
+        flush=True,
+    )
 
     # 5. Exp 1A — 9-Scroll LOSO Physics Veto (Point + Component + Extended Tail + Z-Shift Sweep)
     exp1a_report: dict[str, Any] | None = None
     if not args.skip_exp1a:
+        print(f"[rung1] step 5/7 running Exp 1A wall={time.perf_counter() - wall_start:.1f}s ...", flush=True)
         pt_loso = evaluate_loso_physics_table(
             d_prof=d_prof_all,
             feats=feats_all,
@@ -2656,27 +2863,42 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
             "z_shift_sweep": z_sweep,
         }
         (run_dir / "exp1a_physics_loso.json").write_text(json.dumps(exp1a_report, indent=2), encoding="utf-8")
+        print(f"[rung1] step 5/7 Exp 1A written wall={time.perf_counter() - wall_start:.1f}s", flush=True)
 
     # 6. Exp 1B — Frozen DinoVol v2 (352500 MIT) LOSO Probe
     exp1b_report: dict[str, Any] | None = None
     if not args.skip_exp1b and pt_cubes:
+        print(f"[rung1] step 6/7 running Exp 1B on {len(pt_cubes)} cubes wall={time.perf_counter() - wall_start:.1f}s ...", flush=True)
         if args.synthetic_smoke and args.dinovol_backbone == "mock":
             dino_cfg = m3.DinoVolBackboneConfig.tiny_mock(embed_dim=24, depth=2, num_heads=2, patch_size=(8, 8, 8))
             vit = m3.build_dinovol_3d_vit(dino_cfg).to(device).eval()
             dino_audit = {"backbone": "mock", "firewall_checked": True}
         else:
-            d_path, d_sha, d_meta = m3.resolve_dinovol_backbone(
+            d_path, d_sha, d_meta = m3.resolve_dinovol_backbone_path(
                 str(args.dinovol_backbone),
-                cache_dir=cache_dir / "checkpoints" / "dinovol",
+                cache_dir=cache_dir / "checkpoints",
                 allow_download=bool(args.allow_download),
             )
+            if d_path is None or d_sha is None:
+                raise Rung1GuardError(f"Failed to resolve DinoVol backbone {args.dinovol_backbone!r}")
+            arch_overrides = (
+                dict(d_meta["arch"])
+                if isinstance(d_meta, Mapping) and isinstance(d_meta.get("arch"), Mapping)
+                else {}
+            )
             dino_cfg = m3.DinoVolBackboneConfig.from_dict(
-                {"backbone_spec": str(args.dinovol_backbone), "backbone_sha256": d_sha, "freeze_backbone": True, "lora_rank": 0}
+                {
+                    **arch_overrides,
+                    "backbone_spec": str(args.dinovol_backbone),
+                    "backbone_sha256": d_sha,
+                    "freeze_backbone": True,
+                    "lora_rank": 0,
+                }
             )
             vit = m3.build_dinovol_3d_vit(dino_cfg)
             load_info = m3.load_dinovol_pretrained_weights(vit, d_path, expected_sha256=d_sha)
             vit = vit.to(device).eval()
-            dino_audit = {**d_meta, **load_info, "path": str(d_path), "sha256": d_sha}
+            dino_audit = {**(d_meta or {}), **load_info, "path": str(d_path), "sha256": d_sha}
 
         cube_arr = np.stack([c[0] for c in pt_cubes], axis=0)
         ink_arr = np.stack([c[1] for c in pt_cubes], axis=0)
@@ -2698,10 +2920,16 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
         )
         exp1b_report["backbone_audit"] = dino_audit
         (run_dir / "exp1b_dinovol_loso.json").write_text(json.dumps(exp1b_report, indent=2), encoding="utf-8")
+        print(
+            f"[rung1] step 6/7 Exp 1B written verdict={exp1b_report['gate_verdict']['status']} "
+            f"wall={time.perf_counter() - wall_start:.1f}s",
+            flush=True,
+        )
 
     # 7. Exp 1C — Gradient Conflict + v8in InstanceNorm Swap + 4-Way Null-Calibrated Fusion
     exp1c_report: dict[str, Any] | None = None
     if not args.skip_exp1c:
+        print(f"[rung1] step 7/7 running Exp 1C wall={time.perf_counter() - wall_start:.1f}s ...", flush=True)
         n_gb = max(2, int(args.grad_batches))
         aug_inc = trainer.AugConfig(
             patch_size=64 if args.synthetic_smoke else int(inc_reader["patch"]),
@@ -2782,6 +3010,7 @@ def run_diagnostics(args: argparse.Namespace) -> dict[str, Any]:
             "null_calibrated_fusion": fusion_rep,
         }
         (run_dir / "exp1c_grad_and_fusion.json").write_text(json.dumps(exp1c_report, indent=2), encoding="utf-8")
+        print(f"[rung1] step 7/7 Exp 1C written wall={time.perf_counter() - wall_start:.1f}s", flush=True)
 
     # 8. Master receipt, Markdown summary & SHA256SUMS.json
     finished_utc = datetime.now(UTC).isoformat()
