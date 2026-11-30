@@ -2781,6 +2781,85 @@ def estimate_upright_angle(
     }
 
 
+def upright_recto_handedness(
+    mesh: tifxyz.Tifxyz,
+    *,
+    normal_sign: int = 1,
+    polarity: str = "fwd",
+    angle_deg: float = 0.0,
+    normal_convention: str = "row_cross_col",
+) -> dict[str, Any]:
+    """Compute 3D viewing handedness ``det = (u_down x u_right) . n_ink`` of an upright mesh render.
+
+    Matches right-handed recto-side viewing (``det = +1``, e.g. awarded ``PHerc0846B``) vs
+    horizontally mirror-reversed verso-side viewing (``det = -1``, requiring pre-inference
+    ``np.fliplr`` on the upright CT input stack and mask).
+
+    Because in-plane rotation ``angle_deg`` is a proper ``SO(2)`` transform, ``u_down`` and
+    ``u_right`` are rotated consistently with ``scipy.ndimage.rotate(..., angle_deg)`` and
+    evaluated directly against ``n_ink = (normal_sign * pol_sign) * raw_normal``.
+    """
+    sign = int(normal_sign)
+    if sign not in (-1, 1):
+        raise ValueError(f"normal_sign must be -1 or +1, got {normal_sign!r}")
+    pol_raw = str(polarity).strip().lower()
+    if pol_raw in ("fwd", "forward"):
+        pol_norm = "fwd"
+        pol_sign = 1
+    elif pol_raw in ("rev", "reverse"):
+        pol_norm = "rev"
+        pol_sign = -1
+    else:
+        raise ValueError(f"Unsupported polarity {polarity!r}; expected 'fwd'/'forward' or 'rev'/'reverse'")
+
+    if normal_convention not in tifxyz.NORMAL_CONVENTIONS:
+        raise ValueError(f"normal_convention must be one of {tifxyz.NORMAL_CONVENTIONS}")
+    t_row, t_col, valid_n = tifxyz.node_tangents(mesh.xyz, mesh.valid)
+    first, second = (t_row, t_col) if normal_convention == "row_cross_col" else (t_col, t_row)
+    raw_n = np.cross(first, second, axis=0)
+    ang = float(angle_deg)
+    c = float(special.cosdg(ang))
+    s = float(special.sindg(ang))
+    # Forward rotate_stack_upright maps p_rot = R(ang) p_orig, so moving +1 along rotated
+    # row/col corresponds to dp_orig = R(ang)^T e_row / e_col = (c, -s) / (s, c).
+    u_down = c * t_row - s * t_col
+    u_right = s * t_row + c * t_col
+
+    mask = (
+        np.asarray(valid_n, dtype=bool)
+        & np.isfinite(u_down).all(axis=0)
+        & np.isfinite(u_right).all(axis=0)
+        & np.isfinite(raw_n).all(axis=0)
+    )
+    if not mask.any():
+        raise ValueError("too few valid mesh tangent nodes to compute upright recto handedness")
+
+    ud = u_down[:, mask].astype(np.float64, copy=False)
+    ur = u_right[:, mask].astype(np.float64, copy=False)
+    rn = raw_n[:, mask].astype(np.float64, copy=False)
+    ud_norm = np.linalg.norm(ud, axis=0)
+    ur_norm = np.linalg.norm(ur, axis=0)
+    rn_norm = np.linalg.norm(rn, axis=0)
+    good = (ud_norm > 1e-12) & (ur_norm > 1e-12) & (rn_norm > 1e-12)
+    if not good.any():
+        raise ValueError("degenerate zero-length mesh tangents while computing upright recto handedness")
+
+    ud_hat = ud[:, good] / ud_norm[good]
+    ur_hat = ur[:, good] / ur_norm[good]
+    n_ink = (float(sign * pol_sign) * rn[:, good]) / rn_norm[good]
+    cross = np.cross(ud_hat, ur_hat, axis=0)
+    det_vals = np.einsum("ij,ij->j", cross, n_ink)
+    det_med = float(np.median(det_vals))
+    return {
+        "handedness_det": round(det_med, 6),
+        "needs_fliplr": bool(det_med < 0.0),
+        "normal_sign": sign,
+        "polarity": pol_norm,
+        "angle_deg": round(ang, 4),
+        "valid_nodes": int(det_vals.size),
+    }
+
+
 def rotate_stack_upright(
     stack: np.ndarray,
     angle_deg: float,
@@ -2788,11 +2867,14 @@ def rotate_stack_upright(
     masks: dict[str, np.ndarray] | None = None,
     order: int = 1,
     workers: int | None = None,
+    flip_h: bool = False,
 ) -> dict[str, Any]:
     """Rotate a layers-first ``[Z, H, W]`` render (and optional masks) upright by ``angle_deg`` (PR #2664).
 
     Depth layer order is untouched so ``forward`` / ``reverse`` polarity keeps its exact meaning.
     Zero-padded canvas corners are masked out via the ``> 0.99`` rotated-support threshold.
+    When ``flip_h=True``, applies a horizontal flip (``np.fliplr``) after rotation (so the combined
+    transform is ``F o R``) to enforce right-handed recto-side viewing (``det = +1``) BEFORE inference.
     Executes GIL-free ``scipy.ndimage.rotate`` concurrently across depth slices when ``workers > 1``
     for bit-identical results at ~6-8x higher throughput on large mega-sheet chunks.
     """
@@ -2800,19 +2882,23 @@ def rotate_stack_upright(
         raise ValueError(f"stack must be 3D [Z, H, W], got {stack.shape}")
     depth, height, width = stack.shape
     ang = float(angle_deg)
+    do_flip = bool(flip_h)
     rot_masks: dict[str, np.ndarray] = {}
     if abs(ang) < 1e-6:
+        out_id = np.ascontiguousarray(stack[:, :, ::-1]) if do_flip else stack
         if masks:
             for k, m in masks.items():
-                rot_masks[k] = np.asarray(m, dtype=bool).copy()
+                m_bool = np.asarray(m, dtype=bool)
+                rot_masks[k] = np.ascontiguousarray(m_bool[:, ::-1]) if do_flip else m_bool.copy()
         return {
-            "stack": stack,
+            "stack": out_id,
             "masks": rot_masks,
             "meta": {
                 "angle_deg": 0.0,
                 "orig_shape": [int(height), int(width)],
                 "rot_shape": [int(height), int(width)],
-                "is_identity": True,
+                "flip_h": do_flip,
+                "is_identity": not do_flip,
             },
         }
     eff_order = int(order)
@@ -2853,6 +2939,10 @@ def rotate_stack_upright(
             with ThreadPoolExecutor(max_workers=min(eff_workers, len(mask_items))) as pool:
                 for mk, m_bool in pool.map(_rot_mask, mask_items):
                     rot_masks[mk] = m_bool
+    if do_flip:
+        out = np.ascontiguousarray(out[:, :, ::-1])
+        for mk in list(rot_masks.keys()):
+            rot_masks[mk] = np.ascontiguousarray(rot_masks[mk][:, ::-1])
     return {
         "stack": out,
         "masks": rot_masks,
@@ -2860,6 +2950,7 @@ def rotate_stack_upright(
             "angle_deg": round(ang, 4),
             "orig_shape": [int(height), int(width)],
             "rot_shape": [rh, rw],
+            "flip_h": do_flip,
             "is_identity": False,
         },
     }
@@ -2873,11 +2964,18 @@ def rotate_map_from_upright(
     orig_mask: np.ndarray | None = None,
     clip_prob: bool = True,
     pad_value: float = 0.0,
+    flip_h: bool = False,
 ) -> np.ndarray:
-    """Exact inverse of :func:`rotate_stack_upright` mapping upright predictions back to ``orig_shape``."""
+    """Exact inverse of :func:`rotate_stack_upright` mapping upright predictions back to ``orig_shape``.
+
+    When ``flip_h=True``, applies horizontal un-flip first before inverse rotation (``R^-1 o F^-1``),
+    matching :func:`rotate_stack_upright`'s forward order ``F o R``.
+    """
     arr = np.asarray(pred_rot, dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"pred_rot must be 2D, got {arr.shape}")
+    if bool(flip_h):
+        arr = np.ascontiguousarray(arr[:, ::-1])
     rh, rw = arr.shape
     h, w = int(orig_shape[0]), int(orig_shape[1])
     ang = float(angle_deg)
@@ -2946,8 +3044,9 @@ def extract_upright_center_crop(
     center_rc_in_orig: tuple[float, float],
     window_px: int,
     pad_value: float = 0,
+    flip_h: bool = False,
 ) -> np.ndarray:
-    """Extract an axis-aligned ``(window_px, window_px)`` crop centered at the rotated window center."""
+    """Extract an axis-aligned ``(window_px, window_px)`` crop centered at the rotated/flipped window center."""
     arr = np.asarray(arr_rot)
     if arr.ndim != 2:
         raise ValueError(f"arr_rot must be 2D, got {arr.shape}")
@@ -2965,6 +3064,8 @@ def extract_upright_center_crop(
         p_rot = (np.array([rh, rw], dtype=np.float64) - 1.0) / 2.0 + fwd @ (
             p_orig - (np.array([h, w], dtype=np.float64) - 1.0) / 2.0
         )
+    if bool(flip_h):
+        p_rot = np.array([p_rot[0], (rw - 1.0) - p_rot[1]], dtype=np.float64)
     r_start = round(float(p_rot[0]) - (win - 1) / 2.0)
     c_start = round(float(p_rot[1]) - (win - 1) / 2.0)
     return extract_window_crop(
@@ -3560,16 +3661,22 @@ def read_stack_at_shift(
     upright_angle_deg: float = 0.0,
     z_interp: str = "linear",
     upright_order: int = 1,
+    upright_flip_h: bool = False,
     return_upright: bool = False,
 ) -> dict[str, Any]:
-    """Run ``flat_read`` at an integer or sub-voxel normal shift with optional upright rotation, TTA & scale back-projection."""
+    """Run ``flat_read`` at an integer or sub-voxel normal shift with optional upright rotation, flip, TTA & scale back-projection."""
     model_depth = int(reader.get("depth", 17))
     sub = slice_stack_at_shift(stack, offsets, shift, model_depth=model_depth, z_interp=z_interp)
     eff_input_mask = mask if input_mask is None else input_mask
     ang = float(upright_angle_deg)
-    if abs(ang) > 1e-6:
+    flip_h = bool(upright_flip_h)
+    if abs(ang) > 1e-6 or flip_h:
         rot = rotate_stack_upright(
-            sub, ang, masks={"mask": mask, "input_mask": eff_input_mask}, order=int(upright_order)
+            sub,
+            ang,
+            masks={"mask": mask, "input_mask": eff_input_mask},
+            order=int(upright_order),
+            flip_h=flip_h,
         )
         run_sub = rot["stack"]
         run_mask = rot["masks"]["mask"]
@@ -3592,13 +3699,14 @@ def read_stack_at_shift(
         flat_kw["tta"] = tta
     res = flat_read(run_sub, run_mask, reader, direction, **flat_kw)
     prob_work = res["probability"]
-    if abs(ang) > 1e-6:
-        prob_back = rotate_map_from_upright(prob_work, mask.shape, ang, orig_mask=mask)
+    if abs(ang) > 1e-6 or flip_h:
+        prob_back = rotate_map_from_upright(prob_work, mask.shape, ang, orig_mask=mask, flip_h=flip_h)
         res = {
             **res,
             "probability": prob_back,
             "uint8": (np.clip(prob_back, 0.0, 1.0) * 255.0).astype(np.uint8),
             "upright_angle_deg": round(ang, 4),
+            "upright_flip_h": flip_h,
         }
     if not is_identity:
         if mask_native is None:
@@ -3685,9 +3793,10 @@ def local_autofocus_read(
     upright_angle_deg: float = 0.0,
     z_interp: str = "linear",
     upright_order: int = 1,
+    upright_flip_h: bool = False,
     direct_sample_fn: Callable[[np.ndarray, list[float]], tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> dict[str, Any]:
-    """Two-stage sub-voxel local depth autofocus with optional upright rotation, direct 3D Zarr & D4 TTA.
+    """Two-stage sub-voxel local depth autofocus with optional upright rotation, recto flip, direct 3D Zarr & D4 TTA.
 
     Stage 1 sweeps ``shifts`` (non-TTA, using ``z_interp``) and solves a smooth, Lipschitz-bounded,
     confidence-gated continuous shift field ``shift_full[H, W]``.
@@ -3696,6 +3805,9 @@ def local_autofocus_read(
     ``"catmull_rom"``, or legacy ``"linear"``), then runs a single inference pass with optional TTA.
     When ``independent_control=True``, the opposite-polarity control solves its own symmetric
     Stage-1 shift field and Stage-2 refocused render (eliminating forward-only DOF inflation).
+    When ``upright_flip_h=True``, applies horizontal flip (``np.fliplr``) to the rotated input CT
+    stack and mask BEFORE neural inference (and un-flips via ``R^-1 o F^-1`` when projecting back
+    to native mesh coordinates) to enforce right-handed recto-side viewing (``det = +1``).
     Always returns upright probability maps (``probability_upright`` / ``control_probability_upright``)
     directly before inverse rotation (zero double XY rotation blur).
     """
@@ -3716,10 +3828,13 @@ def local_autofocus_read(
 
     ang = float(upright_angle_deg)
     rot_order = int(upright_order)
+    flip_h = bool(upright_flip_h)
     orig_dst_shape = (int(mask.shape[0]), int(mask.shape[1]))
     orig_dst_mask = np.asarray(mask, dtype=bool)
-    if abs(ang) > 1e-6:
-        rot_in = rotate_stack_upright(stack, ang, masks={"mask": orig_dst_mask}, order=rot_order)
+    if abs(ang) > 1e-6 or flip_h:
+        rot_in = rotate_stack_upright(
+            stack, ang, masks={"mask": orig_dst_mask}, order=rot_order, flip_h=flip_h
+        )
         work_stack = rot_in["stack"]
         work_mask = rot_in["masks"]["mask"]
     else:
@@ -3775,7 +3890,7 @@ def local_autofocus_read(
             return _resample_stack_along_z_offsets(
                 work_stack, in_off, target_offs, dz_full=shift_field_work, z_interp=interp_mode
             )
-        if abs(ang) > 1e-6:
+        if abs(ang) > 1e-6 or flip_h:
             sf_dst = rotate_map_from_upright(
                 shift_field_work,
                 orig_dst_shape,
@@ -3783,6 +3898,7 @@ def local_autofocus_read(
                 orig_mask=orig_dst_mask,
                 clip_prob=False,
                 pad_value=float(pad_anchor),
+                flip_h=flip_h,
             )
         else:
             sf_dst = shift_field_work
@@ -3816,9 +3932,9 @@ def local_autofocus_read(
             )
             direct_dst = rs_xy["stack"]
             direct_bounds_dst = rs_xy["masks"]["in_bounds"]
-        if abs(ang) > 1e-6:
+        if abs(ang) > 1e-6 or flip_h:
             rot_dir = rotate_stack_upright(
-                direct_dst, ang, masks={"in_bounds": direct_bounds_dst}, order=rot_order
+                direct_dst, ang, masks={"in_bounds": direct_bounds_dst}, order=rot_order, flip_h=flip_h
             )
             return rot_dir["stack"], rot_dir["masks"]["in_bounds"]
         return direct_dst, direct_bounds_dst
@@ -3901,11 +4017,15 @@ def local_autofocus_read(
             ctrl_res = flat_read(refocused_stack, work_mask, reader, opp_direction, **ctrl_kw)
             ctrl_prob_work = ctrl_res["probability"]
 
-    # Inverse-rotate back onto dst mesh grid when upright rotation was applied
-    if abs(ang) > 1e-6:
-        prob_dst = rotate_map_from_upright(prob_work, orig_dst_shape, ang, orig_mask=orig_dst_mask)
+    # Inverse-unflip & inverse-rotate back onto dst mesh grid when upright rotation/flip was applied
+    if abs(ang) > 1e-6 or flip_h:
+        prob_dst = rotate_map_from_upright(
+            prob_work, orig_dst_shape, ang, orig_mask=orig_dst_mask, flip_h=flip_h
+        )
         ctrl_prob_dst = (
-            rotate_map_from_upright(ctrl_prob_work, orig_dst_shape, ang, orig_mask=orig_dst_mask)
+            rotate_map_from_upright(
+                ctrl_prob_work, orig_dst_shape, ang, orig_mask=orig_dst_mask, flip_h=flip_h
+            )
             if ctrl_prob_work is not None
             else None
         )
@@ -3916,6 +4036,7 @@ def local_autofocus_read(
             orig_mask=orig_dst_mask,
             clip_prob=False,
             pad_value=float(field_res["anchor_shift"]),
+            flip_h=flip_h,
         )
         ctrl_shift_full_dst = (
             rotate_map_from_upright(
@@ -3925,6 +4046,7 @@ def local_autofocus_read(
                 orig_mask=orig_dst_mask,
                 clip_prob=False,
                 pad_value=float(ctrl_field_res["anchor_shift"]),
+                flip_h=flip_h,
             )
             if (ctrl_shift_full_work is not None and ctrl_field_res is not None)
             else None
@@ -3936,6 +4058,7 @@ def local_autofocus_read(
             orig_mask=orig_dst_mask,
             clip_prob=False,
             pad_value=0.0,
+            flip_h=flip_h,
         )
         refocused_ct_dst = np.rint(np.clip(ct_f32_rot, 0.0, 255.0)).astype(np.uint8)
     else:
@@ -4006,6 +4129,7 @@ def local_autofocus_read(
         "tta_views": eff_tta_views,
         "upright_angle_deg": round(ang, 4),
         "upright_order": rot_order,
+        "upright_flip_h": flip_h,
         "z_interp": "direct" if direct_sample_fn is not None else interp_mode,
         "used_direct_sample": direct_sample_fn is not None,
         "independent_control": bool(independent_control and evaluate_control),
@@ -4043,6 +4167,8 @@ def sweep_window_focus(
     keep_all_maps: bool = False,
     z_interp: str = "linear",
     upright_order: int = 1,
+    upright_flip_h: bool = False,
+    upright_flip_h_reverse: bool | None = None,
 ) -> dict[str, Any]:
     """Sweep integer or sub-voxel normal shifts on a window crop and retain optimal-shift maps.
 
@@ -4061,6 +4187,8 @@ def sweep_window_focus(
     maps_by_shift: dict[int | float, dict[str, np.ndarray]] = {}
     best_by_pol: dict[str, tuple[float, int | float, dict[str, np.ndarray]]] = {}
     shift0_maps: dict[str, np.ndarray] | None = None
+    flip_fwd = bool(upright_flip_h)
+    flip_rev = flip_fwd if upright_flip_h_reverse is None else bool(upright_flip_h_reverse)
 
     for raw_shift in shifts:
         shift_val = _canonical_shift_value(raw_shift)
@@ -4087,6 +4215,7 @@ def sweep_window_focus(
                 upright_angle_deg=upright_angle_deg,
                 z_interp=z_interp,
                 upright_order=upright_order,
+                upright_flip_h=flip_fwd if direction == "forward" else flip_rev,
             )
             prob = out["probability"]
             pair_probs[key] = prob

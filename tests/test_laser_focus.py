@@ -815,3 +815,406 @@ def test_fast_blind_pack_wave10_strict_symmetry_and_anti_giveaway_guards(tmp_pat
         strict_symmetry=True,
     )
     assert rep_edge["symmetry_audit"]["passed"] is True
+
+
+# ------------------------------------------------------------------------------------------
+# Upright Recto Handedness (det=+1 pre-inference np.fliplr) & job_pipeline --upright-recto-handed
+# ------------------------------------------------------------------------------------------
+
+
+def test_upright_recto_handedness_and_pre_inference_fliplr_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Exact 3D handedness det = (u_down x u_right) . n_ink across sign x polarity x SO(2) angles
+    mesh = _make_tilted_plane_mesh(16, 16, stride=4, angle_deg=22.0, z_down_sign=-1.0)
+    for ang in (0.0, 22.0, -109.0, 158.0):
+        h_pf = vr.upright_recto_handedness(mesh, normal_sign=1, polarity="fwd", angle_deg=ang)
+        h_nf = vr.upright_recto_handedness(mesh, normal_sign=-1, polarity="fwd", angle_deg=ang)
+        h_pr = vr.upright_recto_handedness(mesh, normal_sign=1, polarity="rev", angle_deg=ang)
+        h_nr = vr.upright_recto_handedness(mesh, normal_sign=-1, polarity="rev", angle_deg=ang)
+        assert h_pf["handedness_det"] > 0.99 and h_pf["needs_fliplr"] is False
+        assert h_nf["handedness_det"] < -0.99 and h_nf["needs_fliplr"] is True
+        assert h_pr["handedness_det"] < -0.99 and h_pr["needs_fliplr"] is True
+        assert h_nr["handedness_det"] > 0.99 and h_nr["needs_fliplr"] is False
+    with pytest.raises(ValueError, match="normal_sign"):
+        vr.upright_recto_handedness(mesh, normal_sign=0, polarity="fwd")
+    with pytest.raises(ValueError, match="polarity"):
+        vr.upright_recto_handedness(mesh, normal_sign=1, polarity="sideways")
+
+    # 2. Exact F o R forward + R^-1 o F^-1 inverse round-trip on asymmetric chiral L-shape (ang=0 & ang!=0)
+    h, w = 96, 112
+    chiral = np.zeros((3, h, w), dtype=np.uint8)
+    # Asymmetric L-shape in upper-left quadrant: vertical bar at cols 26..30, foot extending RIGHT to col 46
+    chiral[:, 24:54, 26:31] = 220
+    chiral[:, 49:54, 26:47] = 220
+    chiral_mask = np.ones((h, w), dtype=bool)
+    chiral_mask[:, :8] = False  # asymmetric mask border on LEFT only
+
+    for ang in (0.0, 35.0, -107.0):
+        rot_nf = vr.rotate_stack_upright(chiral, ang, masks={"m": chiral_mask}, order=1, flip_h=False)
+        rot_fl = vr.rotate_stack_upright(chiral, ang, masks={"m": chiral_mask}, order=1, flip_h=True)
+        assert rot_nf["meta"]["flip_h"] is False
+        assert rot_fl["meta"]["flip_h"] is True
+        assert rot_fl["meta"]["is_identity"] is False
+        assert np.array_equal(rot_fl["stack"], rot_nf["stack"][:, :, ::-1])
+        assert np.array_equal(rot_fl["masks"]["m"], rot_nf["masks"]["m"][:, ::-1])
+        # Exact inverse R^-1 o F^-1 recovers the exact same native-space map as unflipped inverse
+        inv_nf = vr.rotate_map_from_upright(
+            rot_nf["stack"][1].astype(np.float32) / 255.0, (h, w), ang, orig_mask=chiral_mask, flip_h=False
+        )
+        inv_fl = vr.rotate_map_from_upright(
+            rot_fl["stack"][1].astype(np.float32) / 255.0, (h, w), ang, orig_mask=chiral_mask, flip_h=True
+        )
+        assert np.allclose(inv_fl, inv_nf, atol=1e-6)
+
+    # 3. Asymmetric off-center extract_upright_center_crop(..., flip_h=True) tracks reflected center & mirrors chirality
+    asym_h, asym_w = 240, 320
+    asym_img = np.full((1, asym_h, asym_w), 110, dtype=np.uint8)
+    off_r, off_c = 95, 195  # deliberately off-center
+    asym_img[0, off_r - 2 : off_r + 3, off_c - 2 : off_c + 3] = 250
+    for ang in (0.0, 25.0, -40.0, 130.0):
+        rot_fl = vr.rotate_stack_upright(asym_img, ang, order=1, flip_h=True)
+        up_fl = vr.extract_upright_center_crop(
+            rot_fl["stack"][0],
+            orig_shape=(asym_h, asym_w),
+            angle_deg=ang,
+            center_rc_in_orig=(float(off_r), float(off_c)),
+            window_px=64,
+            pad_value=0,
+            flip_h=True,
+        )
+        mr, mc = np.nonzero(up_fl > 200)
+        assert mr.size > 0, f"Flipped off-center marker missed at angle={ang}"
+        assert abs(float(mr.mean()) - 31.5) <= 1.5
+        assert abs(float(mc.mean()) - 31.5) <= 1.5
+
+    # 4. Pre-inference proof with strictly chiral (non-flip-invariant) mock flat_read on BOTH
+    #    read_stack_at_shift AND local_autofocus_read (including direct_sample_fn!).
+    # Build CT stack with a bright vertical stripe on the LEFT (cols 20..28) and dark background on the RIGHT,
+    # plus an asymmetric mask (cols < 6 masked out on the left).
+    offsets = list(range(-10, 11))
+    sh_h, sh_w = 64, 64
+    base_stack = np.full((len(offsets), sh_h, sh_w), 40, dtype=np.uint8)
+    # Bright horizontal ramp increasing strictly to the RIGHT -> grad_x > 0 unflipped, grad_x < 0 flipped!
+    ramp = np.linspace(30.0, 230.0, sh_w, dtype=np.float32)
+    z_prof = np.exp(-0.5 * ((np.asarray(offsets, dtype=np.float32) - 1.0) / 2.0) ** 2)[:, None, None]
+    base_stack = np.broadcast_to(
+        np.clip(np.rint(30.0 + z_prof * ramp[None, None, :]), 0, 255).astype(np.uint8),
+        (len(offsets), sh_h, sh_w),
+    ).copy()
+    base_mask = np.ones((sh_h, sh_w), dtype=bool)
+    base_mask[:, :8] = False  # left-only invalid border
+
+    seen_calls: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def _chiral_flat_read(stack, mask, reader, direction, **kwargs):
+        seen_calls.append((stack.copy(), np.asarray(mask, dtype=bool).copy()))
+        mid = stack[stack.shape[0] // 2].astype(np.float32)
+        m = np.asarray(mask, dtype=bool)
+        # Strictly chiral detector: fires HIGH only where CT increases to the RIGHT (mid[:, c+2] > mid[:, c-2])!
+        gx = np.zeros_like(mid)
+        gx[:, 2:-2] = mid[:, 4:] - mid[:, :-4]
+        prob = np.where((gx > 2.0) & m, 0.85, 0.10).astype(np.float32) * m
+        return {
+            "probability": prob,
+            "uint8": (np.clip(prob, 0.0, 1.0) * 255.0).astype(np.uint8),
+            "tta_views": 1,
+        }
+
+    monkeypatch.setattr(vr, "flat_read", _chiral_flat_read)
+    fake_reader = {"depth": 17}
+
+    # read_stack_at_shift: upright_flip_h=False is bit-identical to default; upright_flip_h=True flips BEFORE inference!
+    seen_calls.clear()
+    r_def = vr.read_stack_at_shift(
+        base_stack, base_mask, fake_reader, "forward", shift=1, offsets=offsets, upright_angle_deg=0.0
+    )
+    r_nf = vr.read_stack_at_shift(
+        base_stack,
+        base_mask,
+        fake_reader,
+        "forward",
+        shift=1,
+        offsets=offsets,
+        upright_angle_deg=0.0,
+        upright_flip_h=False,
+    )
+    assert np.array_equal(r_def["probability"], r_nf["probability"])
+    seen_calls.clear()
+    r_fl = vr.read_stack_at_shift(
+        base_stack,
+        base_mask,
+        fake_reader,
+        "forward",
+        shift=1,
+        offsets=offsets,
+        upright_angle_deg=0.0,
+        upright_flip_h=True,
+    )
+    assert r_fl["upright_flip_h"] is True
+    assert len(seen_calls) == 1
+    in_stack_seen, in_mask_seen = seen_calls[0]
+    # Verify BOTH input CT stack AND input mask entered flat_read horizontally flipped!
+    assert np.array_equal(in_mask_seen, base_mask[:, ::-1])
+    assert in_mask_seen[:, -8:].sum() == 0 and in_mask_seen[:, :8].all()
+    assert float(in_stack_seen[8, 32, 16]) > float(in_stack_seen[8, 32, 48])  # ramp now decreases left->right!
+    # Because the ramp was flipped BEFORE inference, the right-gradient chiral detector drops from ~0.85 to ~0.10!
+    assert float(r_nf["probability"][32, 32]) > 0.80
+    assert float(r_fl["probability"][32, 32]) < 0.15
+    # Native-space output mask still respects original left-only masked border (after inverse un-flip)!
+    assert float(r_fl["probability"][:, :8].max()) == 0.0
+
+    # local_autofocus_read with direct_sample_fn: verify pre-inference flip & exact inverse shift-field alignment
+    def _direct_fn(sf_native: np.ndarray, sample_offs: list[float]) -> tuple[np.ndarray, np.ndarray]:
+        # Verify sf_native arrives in native orientation (zeros on left border if masked, valid everywhere else)
+        assert sf_native.shape == (sh_h, sh_w)
+        out_s = np.stack(
+            [
+                np.clip(
+                    np.rint(
+                        30.0
+                        + np.exp(-0.5 * ((o + sf_native - 1.0) / 2.0) ** 2) * ramp[None, :]
+                    ),
+                    0,
+                    255,
+                ).astype(np.uint8)
+                for o in sample_offs
+            ],
+            axis=0,
+        )
+        return out_s, base_mask.copy()
+
+    seen_calls.clear()
+    af_nf = vr.local_autofocus_read(
+        base_stack,
+        base_mask,
+        fake_reader,
+        "forward",
+        shifts=(-1.0, 0.0, 1.0),
+        offsets=offsets,
+        block_px=16,
+        upright_angle_deg=15.0,
+        upright_flip_h=False,
+        direct_sample_fn=_direct_fn,
+    )
+    af_nf_calls = list(seen_calls)
+    seen_calls.clear()
+    af_fl = vr.local_autofocus_read(
+        base_stack,
+        base_mask,
+        fake_reader,
+        "forward",
+        shifts=(-1.0, 0.0, 1.0),
+        offsets=offsets,
+        block_px=16,
+        upright_angle_deg=15.0,
+        upright_flip_h=True,
+        direct_sample_fn=_direct_fn,
+    )
+    assert af_nf["upright_flip_h"] is False
+    assert af_fl["upright_flip_h"] is True
+    assert len(af_fl_calls := list(seen_calls)) == len(af_nf_calls)
+    # Every Stage-1 sweep input stack & mask passed to flat_read was horizontally flipped BEFORE inference!
+    assert np.array_equal(af_fl_calls[0][1], af_nf_calls[0][1][:, ::-1])
+    assert np.array_equal(af_fl_calls[0][0], af_nf_calls[0][0][:, :, ::-1])
+    # Chiral detector response flips strongly (proving pre-inference flip, not post-hoc map flip)
+    assert float(af_nf["probability"][32, 32]) > 0.70
+    assert float(af_fl["probability"][32, 32]) < 0.20
+    assert float(af_fl["probability"][:, :8].max()) == 0.0
+
+
+def test_job_pipeline_upright_recto_handed_cli_and_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jp = _load_script("scripts/colab_pipeline/job_pipeline.py", "job_pipeline_recto_handed_test")
+
+    # 1. CLI + pipeline_config.json + per-patch override parsing
+    args_off = jp.parse_args(["--job-dir", str(tmp_path)])
+    assert args_off.upright_recto_handed is False
+    cfg_off = jp.resolve_runtime_config(args_off, tmp_path)
+    assert cfg_off["upright_recto_handed"] is False
+    assert jp.resolve_patch_options({}, args_off, runtime_cfg=cfg_off)["upright_recto_handed"] is False
+    assert (
+        jp.resolve_patch_options({"upright_recto_handed": True}, args_off, runtime_cfg=cfg_off)[
+            "upright_recto_handed"
+        ]
+        is True
+    )
+
+    args_on = jp.parse_args(["--job-dir", str(tmp_path), "--upright-recto-handed"])
+    assert args_on.upright_recto_handed is True
+    cfg_on = jp.resolve_runtime_config(args_on, tmp_path)
+    assert cfg_on["upright_recto_handed"] is True
+
+    # 2. End-to-end job_pipeline.main() on TWO patches:
+    #    - patch_pos: normal_sign=+1 (det=+1 for fwd) -> NO-OP bit-identical with vs without --upright-recto-handed!
+    #    - patch_neg: normal_sign=-1 (det=-1 for fwd) -> flips input CT & mask BEFORE inference when enabled!
+    mesh = _make_tilted_plane_mesh(36, 36, stride=4, angle_deg=15.0, origin_zyx=(196.0, 56.0, 32.0), z_down_sign=-1.0)
+    vol_arr = np.full((256, 256, 64), 45, dtype=np.uint8)
+    # Add Y-axis ramp (runs across upright cols) so flipping upright input CT changes chiral feature sign!
+    y_ramp = np.linspace(30.0, 210.0, 256, dtype=np.float32)[None, :, None]
+    x_idx = np.arange(64, dtype=np.float32)[None, None, :]
+    vol_arr = np.broadcast_to(
+        np.clip(np.rint(30.0 + np.exp(-0.5 * ((x_idx - 31.0) / 2.0) ** 2) * y_ramp), 0, 255).astype(np.uint8),
+        (256, 256, 64),
+    ).copy()
+    vol = _make_mem_volume(vol_arr)
+
+    monkeypatch.setattr(vr, "WINDOW_MM", 0.3)
+    monkeypatch.setattr(vr, "READ_MARGIN_PX", 4)
+    monkeypatch.setattr(jp, "MARGINS", (4,))
+    monkeypatch.setattr(vr, "PRIMARY_MARGIN_PX", 4)
+    monkeypatch.setattr(vr, "SECONDARY_MARGIN_PX", 4)
+    monkeypatch.setattr(cs, "open_s3_volume", lambda *a, **k: vol)
+    monkeypatch.setitem(sys.modules, "torch", type("FakeTorch", (), {"float16": None})())
+
+    def _run_job(run_name: str, extra_cli: list[str]) -> tuple[dict, dict[str, list[float]]]:
+        jdir = tmp_path / run_name
+        for pname in ("patch_pos", "patch_neg"):
+            pdir = jdir / "meshes" / pname
+            pdir.mkdir(parents=True)
+            _write_tifxyz_dir(pdir, mesh)
+        # Umbilicus at x=+200 (+x side, same side as raw_n -> normal_sign=+1 for patch_pos)
+        (jdir / "meshes" / "umb_pos.json").write_text(
+            json.dumps(
+                {
+                    "control_points": [{"x": 200.0, "y": 200.0, "z": 0.0}, {"x": 200.0, "y": 200.0, "z": 250.0}],
+                    "published": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Umbilicus at x=-200 (-x side, opposite raw_n -> normal_sign=-1 for patch_neg, like PHerc0257!)
+        (jdir / "meshes" / "umb_neg.json").write_text(
+            json.dumps(
+                {
+                    "control_points": [{"x": -200.0, "y": 200.0, "z": 0.0}, {"x": -200.0, "y": 200.0, "z": 250.0}],
+                    "published": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (jdir / "patches.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "patch_pos",
+                        "scroll": "PHerc0846B",
+                        "volume": "vol_mem",
+                        "umbilicus": "umb_pos.json",
+                        "pixel_um": 9.362,
+                        "windows": [{"row": 44, "col": 44}],
+                    },
+                    {
+                        "name": "patch_neg",
+                        "scroll": "PHerc0257",
+                        "volume": "vol_mem",
+                        "umbilicus": "umb_neg.json",
+                        "pixel_um": 9.362,
+                        "windows": [{"row": 44, "col": 44}],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        cp = jdir / "m_prim.pt"
+        cp.write_bytes(b"fake-prim")
+        monkeypatch.setattr(vr, "resolve_checkpoint", lambda name, **k: (cp, vr.sha256_file(cp)))
+        monkeypatch.setattr(
+            vr,
+            "load_flat_model",
+            lambda path, sha=None, **kw: {"depth": 17, "sha256": vr.sha256_file(path), "container": "fake"},
+        )
+
+        # Track horizontal gradient sign of input CT stack seen by flat_read for forward reads!
+        fwd_gx_log: dict[str, list[float]] = {"all": []}
+
+        def _chiral_reader(stack, mask, reader, direction, **kwargs):
+            m = np.asarray(mask, dtype=bool)
+            mid = stack[stack.shape[0] // 2].astype(np.float32)
+            gx = mid[:, 2:] - mid[:, :-2]
+            interior = m[:, 2:] & m[:, :-2]
+            if direction == "forward" and interior.any():
+                fwd_gx_log["all"].append(float(np.mean(gx[interior])))
+            if direction == "forward":
+                p = np.where(mid > 115.0, np.clip(mid / 255.0, 0.55, 0.95), 0.15)
+            else:
+                p = np.full(m.shape, 0.05, dtype=np.float32)
+            prob = (p * m).astype(np.float32)
+            return {
+                "probability": prob,
+                "uint8": (np.clip(prob, 0.0, 1.0) * 255.0).astype(np.uint8),
+                "tta_views": 1,
+            }
+
+        monkeypatch.setattr(vr, "flat_read", _chiral_reader)
+        jp.main(
+            [
+                "--job-dir",
+                str(jdir),
+                "--device",
+                "cpu",
+                "--checkpoint",
+                str(cp),
+                "--primary-label",
+                "argus_v2",
+                "--shifts",
+                "-1,0,1",
+                "--autofocus-shifts",
+                "-1.0,0.0,1.0",
+                "--local-autofocus",
+                "all",
+                "--autofocus-block-px",
+                "16",
+                "--upright-align",
+                "--upright-convention",
+                "neg_z_down",
+                "--save-upright-maps",
+                *extra_cli,
+            ]
+        )
+        res = json.loads((jdir / "out" / "results.json").read_text(encoding="utf-8"))
+        return res, fwd_gx_log
+
+    res_off, gx_off = _run_job("run_off", [])
+    res_on, gx_on = _run_job("run_on", ["--upright-recto-handed"])
+
+    # Verify input CT horizontal gradient passed to flat_read stays identical for patch_pos (first half of calls)
+    # and FLIPS SIGN for patch_neg (second half of calls), proving pre-inference input CT flip in job_pipeline!
+    assert len(gx_off["all"]) == len(gx_on["all"]) and len(gx_off["all"]) >= 8
+    half_calls = len(gx_off["all"]) // 2
+    assert np.allclose(gx_on["all"][:half_calls], gx_off["all"][:half_calls], atol=1e-6)
+    neg_pairs = list(zip(gx_off["all"][half_calls:], gx_on["all"][half_calls:], strict=True))
+    assert all(a * b < 0.0 and abs(a + b) < 0.05 for a, b in neg_pairs), f"Unexpected gx pairs: {neg_pairs}"
+    # Every fixed-shift call (whole-patch screen, Gate-1 sweep, AF Stage-1, Gate-2) is bit-exact negation!
+    exact_neg_count = sum(1 for a, b in neg_pairs if a * b < 0.0 and abs(a + b) < 1e-5)
+    assert exact_neg_count >= len(neg_pairs) - 1
+
+    # patch_pos has normal_sign=+1, det=+1 -> MUST be bit-identical no-op!
+    assert res_on["patch_pos"]["render"]["normal_sign"] == 1
+    assert res_on["patch_pos"]["upright_alignment"]["recto_handed_enabled"] is True
+    assert res_on["patch_pos"]["upright_alignment"]["handedness_fwd"]["handedness_det"] > 0.99
+    assert res_on["patch_pos"]["upright_alignment"]["pre_inference_fliplr_fwd"] is False
+    af_pos_off = res_off["patch_pos"]["autofocus_windows"]["patch_pos_r44_c44"]
+    af_pos_on = res_on["patch_pos"]["autofocus_windows"]["patch_pos_r44_c44"]
+    assert af_pos_on["upright_flip_h"] is False
+    assert af_pos_on["upright_recto_handed"] is True
+    assert af_pos_on["upright_primary_map_sha256"] == af_pos_off["upright_primary_map_sha256"]
+
+    # patch_neg has normal_sign=-1, det=-1 -> MUST flip input CT BEFORE inference & produce mirrored upright TIF!
+    assert res_on["patch_neg"]["render"]["normal_sign"] == -1
+    assert res_on["patch_neg"]["upright_alignment"]["recto_handed_enabled"] is True
+    assert res_on["patch_neg"]["upright_alignment"]["handedness_fwd"]["handedness_det"] < -0.99
+    assert res_on["patch_neg"]["upright_alignment"]["pre_inference_fliplr_fwd"] is True
+    af_neg_off = res_off["patch_neg"]["autofocus_windows"]["patch_neg_r44_c44"]
+    af_neg_on = res_on["patch_neg"]["autofocus_windows"]["patch_neg_r44_c44"]
+    assert af_neg_off["upright_flip_h"] is False
+    assert af_neg_on["upright_flip_h"] is True
+    assert af_neg_on["upright_recto_handed"] is True
+    assert af_neg_on["upright_handedness_det"] < -0.99
+    tif_neg_off = tifffile.imread(tmp_path / "run_off" / "out" / af_neg_off["upright_primary_map_path"])
+    tif_neg_on = tifffile.imread(tmp_path / "run_on" / "out" / af_neg_on["upright_primary_map_path"])
+    assert tif_neg_off.shape == tif_neg_on.shape
+    # Because y_ramp creates an asymmetric probability pattern across cols, flipped upright TIF matches np.fliplr(off)!
+    assert np.allclose(tif_neg_on.astype(np.float32), tif_neg_off[:, ::-1].astype(np.float32), atol=5.0)
+    assert float(np.mean(np.abs(tif_neg_on.astype(np.float32) - tif_neg_off.astype(np.float32)))) > 10.0

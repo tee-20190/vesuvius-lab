@@ -343,6 +343,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Save exact 2136x2136 upright center crops (0 black corner wedges) directly before inverse rotation.",
     )
     parser.add_argument(
+        "--upright-recto-handed",
+        action="store_true",
+        default=_env_bool("VESUVIUS_UPRIGHT_RECTO_HANDED", False),
+        help="Enforce right-handed recto-side viewing (det=+1): apply pre-inference horizontal flip (np.fliplr) to the upright CT input stack and mask whenever (u_down x u_right) . n_ink < 0.",
+    )
+    parser.add_argument(
         "--zpeak-refine",
         action="store_true",
         default=_env_bool("VESUVIUS_ZPEAK_REFINE", False),
@@ -591,6 +597,9 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
     if upright_convention not in vr.VALID_UPRIGHT_CONVENTIONS:
         raise ValueError(f"Unsupported upright_convention {upright_convention!r}")
     save_upright_maps = bool(getattr(args, "save_upright_maps", False) or file_cfg.get("save_upright_maps", False))
+    upright_recto_handed = bool(
+        getattr(args, "upright_recto_handed", False) or file_cfg.get("upright_recto_handed", False)
+    )
     af_independent_ctrl = bool(
         getattr(args, "autofocus_independent_control", False)
         or file_cfg.get("autofocus_independent_control", False)
@@ -638,6 +647,7 @@ def resolve_runtime_config(args: argparse.Namespace, job_dir: Path) -> dict[str,
         "upright_order": upright_order,
         "upright_convention": upright_convention,
         "save_upright_maps": save_upright_maps,
+        "upright_recto_handed": upright_recto_handed,
         "allow_zpeak_with_autofocus": allow_zpeak_with_af,
         "custom_model_json_path": custom_path_json if custom_path_json.is_file() else None,
         "pipeline_config_json_path": cfg_path if cfg_path.is_file() else None,
@@ -687,6 +697,11 @@ def resolve_patch_options(
     default_upright_order = runtime_cfg["upright_order"] if runtime_cfg is not None else int(getattr(args, "upright_order", 1))
     default_upright_conv = runtime_cfg["upright_convention"] if runtime_cfg is not None else str(getattr(args, "upright_convention", "pos_z_down"))
     default_save_up = runtime_cfg["save_upright_maps"] if runtime_cfg is not None else bool(getattr(args, "save_upright_maps", False))
+    default_recto_handed = (
+        runtime_cfg["upright_recto_handed"]
+        if runtime_cfg is not None
+        else bool(getattr(args, "upright_recto_handed", False))
+    )
     default_af_ind_ctrl = runtime_cfg["autofocus_independent_control"] if runtime_cfg is not None else bool(getattr(args, "autofocus_independent_control", False))
     default_z_interp = runtime_cfg["z_interp"] if runtime_cfg is not None else str(getattr(args, "z_interp", "linear"))
     default_allow_zp_af = runtime_cfg["allow_zpeak_with_autofocus"] if runtime_cfg is not None else bool(getattr(args, "allow_zpeak_with_autofocus", False))
@@ -721,6 +736,7 @@ def resolve_patch_options(
         "upright_order": int(patch_entry.get("upright_order", default_upright_order)),
         "upright_convention": str(patch_entry.get("upright_convention", default_upright_conv)).strip().lower(),
         "save_upright_maps": bool(patch_entry.get("save_upright_maps", default_save_up)),
+        "upright_recto_handed": bool(patch_entry.get("upright_recto_handed", default_recto_handed)),
     }
 
 
@@ -795,28 +811,42 @@ def _read_at_scale(
     tta: bool | str = False,
     upright_angle_deg: float = 0.0,
     upright_order: int = 1,
+    upright_flip_h: bool = False,
     pre_rotated_orig_shape: tuple[int, int] | None = None,
     pre_rotated_orig_mask: np.ndarray | None = None,
     return_upright: bool = False,
 ) -> dict[str, Any]:
     ang = float(upright_angle_deg)
-    if abs(ang) > 1e-6 and pre_rotated_orig_shape is None:
-        rot = vr.rotate_stack_upright(stack_dst, ang, masks={"mask": mask_dst}, order=int(upright_order))
-        run_stack = rot["stack"]
-        run_mask = rot["masks"]["mask"]
-        back_shape = (int(mask_dst.shape[0]), int(mask_dst.shape[1]))
-        back_mask = mask_dst
+    flip_h = bool(upright_flip_h)
+    if pre_rotated_orig_shape is None:
+        if abs(ang) > 1e-6 or flip_h:
+            rot = vr.rotate_stack_upright(
+                stack_dst, ang, masks={"mask": mask_dst}, order=int(upright_order), flip_h=flip_h
+            )
+            run_stack = rot["stack"]
+            run_mask = rot["masks"]["mask"]
+            back_shape: tuple[int, int] | None = (int(mask_dst.shape[0]), int(mask_dst.shape[1]))
+            back_mask: np.ndarray | None = mask_dst
+        else:
+            run_stack = stack_dst
+            run_mask = mask_dst
+            back_shape = None
+            back_mask = None
     else:
-        run_stack = stack_dst
-        run_mask = mask_dst
+        if flip_h:
+            run_stack = np.ascontiguousarray(stack_dst[:, :, ::-1])
+            run_mask = np.ascontiguousarray(mask_dst[:, ::-1])
+        else:
+            run_stack = stack_dst
+            run_mask = mask_dst
         back_shape = pre_rotated_orig_shape
         back_mask = pre_rotated_orig_mask
 
     res = gpu_read(run_stack, run_mask, model, direction, workers, device=device, batch=batch, tta=tta)
     prob_work = res["probability"]
     prob_dst = prob_work
-    if abs(ang) > 1e-6 and back_shape is not None:
-        prob_dst = vr.rotate_map_from_upright(prob_dst, back_shape, ang, orig_mask=back_mask)
+    if (abs(ang) > 1e-6 or flip_h) and back_shape is not None:
+        prob_dst = vr.rotate_map_from_upright(prob_dst, back_shape, ang, orig_mask=back_mask, flip_h=flip_h)
         res = {
             **res,
             "probability": prob_dst,
@@ -1008,6 +1038,7 @@ def _eval_gate2_models(
     tta: bool | str = False,
     upright_angle_deg: float = 0.0,
     upright_order: int = 1,
+    upright_flip_h_by_dir: dict[str, bool] | None = None,
     z_interp: str = "linear",
     pre_rotated_orig_shape: tuple[int, int] | None = None,
     pre_rotated_orig_mask: np.ndarray | None = None,
@@ -1024,6 +1055,7 @@ def _eval_gate2_models(
         probs: dict[str, np.ndarray] = {}
         shares: dict[str, float | None] = {}
         for direction, key in (("forward", "fwd"), ("reverse", "rev")):
+            dir_flip = bool(upright_flip_h_by_dir.get(direction, False)) if upright_flip_h_by_dir else False
             prob = _read_at_scale(
                 sub_crop,
                 region_dst,
@@ -1039,6 +1071,7 @@ def _eval_gate2_models(
                 tta=tta,
                 upright_angle_deg=upright_angle_deg,
                 upright_order=upright_order,
+                upright_flip_h=dir_flip,
                 pre_rotated_orig_shape=pre_rotated_orig_shape,
                 pre_rotated_orig_mask=pre_rotated_orig_mask,
             )["probability"]
@@ -1109,6 +1142,7 @@ def main(argv: list[str] | None = None) -> None:
         upright_order=runtime_cfg["upright_order"],
         upright_convention=runtime_cfg["upright_convention"],
         save_upright_maps=runtime_cfg["save_upright_maps"],
+        upright_recto_handed=runtime_cfg["upright_recto_handed"],
         gpu=torch.cuda.get_device_name(0) if use_cuda else "cpu",
         cpus=os.cpu_count(),
         zpeak_refine=bool(args.zpeak_refine),
@@ -1144,6 +1178,7 @@ def main(argv: list[str] | None = None) -> None:
         upright_order = int(opts["upright_order"])
         upright_convention = opts["upright_convention"]
         save_upright_maps = bool(opts["save_upright_maps"])
+        upright_recto_handed = bool(opts["upright_recto_handed"])
         af_ind_ctrl = bool(opts["autofocus_independent_control"])
 
         zpeak_requested = bool(opts["zpeak_refine"])
@@ -1235,6 +1270,44 @@ def main(argv: list[str] | None = None) -> None:
                 "save_upright_maps": save_upright_maps,
                 "is_identity": True,
             }
+        try:
+            handed_fwd = vr.upright_recto_handedness(
+                mesh, normal_sign=sign, polarity="fwd", angle_deg=upright_angle_deg
+            )
+            handed_rev = vr.upright_recto_handedness(
+                mesh, normal_sign=sign, polarity="rev", angle_deg=upright_angle_deg
+            )
+        except ValueError as exc:
+            handed_fwd = {
+                "handedness_det": None,
+                "needs_fliplr": False,
+                "normal_sign": int(sign),
+                "polarity": "fwd",
+                "angle_deg": round(upright_angle_deg, 4),
+                "fallback_reason": str(exc),
+            }
+            handed_rev = {
+                "handedness_det": None,
+                "needs_fliplr": False,
+                "normal_sign": int(sign),
+                "polarity": "rev",
+                "angle_deg": round(upright_angle_deg, 4),
+                "fallback_reason": str(exc),
+            }
+        flip_fwd = bool(upright_recto_handed and handed_fwd["needs_fliplr"])
+        flip_rev = bool(upright_recto_handed and handed_rev["needs_fliplr"])
+        flip_by_dir: dict[str, bool] = {
+            "forward": flip_fwd,
+            "fwd": flip_fwd,
+            "reverse": flip_rev,
+            "rev": flip_rev,
+        }
+        handed_by_pol: dict[str, dict[str, Any]] = {"fwd": handed_fwd, "rev": handed_rev}
+        upright_meta["recto_handed_enabled"] = upright_recto_handed
+        upright_meta["handedness_fwd"] = handed_fwd
+        upright_meta["handedness_rev"] = handed_rev
+        upright_meta["pre_inference_fliplr_fwd"] = flip_fwd
+        upright_meta["pre_inference_fliplr_rev"] = flip_rev
 
         entry: dict[str, Any] = {
             "scroll": p["scroll"],
@@ -1383,6 +1456,7 @@ def main(argv: list[str] | None = None) -> None:
                 tta=screen_tta,
                 upright_angle_deg=upright_angle_deg,
                 upright_order=upright_order,
+                upright_flip_h=flip_by_dir[direction],
                 pre_rotated_orig_shape=screen_back_shape,
                 pre_rotated_orig_mask=screen_back_mask,
             )
@@ -1624,6 +1698,7 @@ def main(argv: list[str] | None = None) -> None:
                 arr_rot: np.ndarray,
                 *,
                 pad_value: float = 0,
+                flip_h: bool = False,
                 _orig_shape: tuple[int, int] = orig_dst_shape,
                 _angle_deg: float = upright_angle_deg,
                 _center_rc: tuple[float, float] = center_dst,
@@ -1636,6 +1711,7 @@ def main(argv: list[str] | None = None) -> None:
                     center_rc_in_orig=_center_rc,
                     window_px=_win_px,
                     pad_value=pad_value,
+                    flip_h=flip_h,
                 )
 
             rows: list[dict[str, Any]] = []
@@ -1669,6 +1745,7 @@ def main(argv: list[str] | None = None) -> None:
                         tta=screen_tta,
                         upright_angle_deg=upright_angle_deg,
                         upright_order=upright_order,
+                        upright_flip_h=flip_by_dir[direction],
                         pre_rotated_orig_shape=crop_back_shape,
                         pre_rotated_orig_mask=crop_back_mask,
                         return_upright=save_upright_maps,
@@ -1766,6 +1843,7 @@ def main(argv: list[str] | None = None) -> None:
                             tta=tta_mode,
                             upright_angle_deg=upright_angle_deg,
                             upright_order=upright_order,
+                            upright_flip_h=flip_by_dir[direction],
                             pre_rotated_orig_shape=crop_back_shape,
                             pre_rotated_orig_mask=crop_back_mask,
                             return_upright=save_upright_maps,
@@ -1830,15 +1908,21 @@ def main(argv: list[str] | None = None) -> None:
                     "is_window_crop": True,
                 }
                 if save_upright_maps and opt_up_pair is not None:
+                    win_flip_opt = flip_by_dir[winning_polarity]
+                    ctrl_pol_opt = "rev" if winning_polarity == "fwd" else "fwd"
+                    ctrl_flip_opt = flip_by_dir[ctrl_pol_opt]
                     up_prim_opt = _crop_upright_window(
-                        (np.clip(opt_up_pair[winning_polarity], 0.0, 1.0) * 255.0).astype(np.uint8)
+                        (np.clip(opt_up_pair[winning_polarity], 0.0, 1.0) * 255.0).astype(np.uint8),
+                        flip_h=win_flip_opt,
                     )
                     up_ctrl_opt = _crop_upright_window(
-                        (
-                            np.clip(opt_up_pair["rev" if winning_polarity == "fwd" else "fwd"], 0.0, 1.0) * 255.0
-                        ).astype(np.uint8)
+                        (np.clip(opt_up_pair[ctrl_pol_opt], 0.0, 1.0) * 255.0).astype(np.uint8),
+                        flip_h=ctrl_flip_opt,
                     )
-                    up_mask_opt = _crop_upright_window(run_region_dst.astype(np.uint8)) > 0
+                    opt_mask_src = (
+                        np.ascontiguousarray(run_region_dst[:, ::-1]) if win_flip_opt else run_region_dst
+                    )
+                    up_mask_opt = _crop_upright_window(opt_mask_src.astype(np.uint8), flip_h=win_flip_opt) > 0
                     up_prim_fn = f"{label}_shift{shift_tag}_{pol_label}_{primary_slug}{opt_tta_tag}_upright_raw.tif"
                     up_ctrl_fn = f"{label}_shift{shift_tag}_{ctrl_label}_{primary_slug}{opt_tta_tag}_upright_raw.tif"
                     up_prim_out = OUT / "maps" / "optimal_shift" / up_prim_fn
@@ -1853,6 +1937,9 @@ def main(argv: list[str] | None = None) -> None:
                             "upright_control_map_sha256": vr.sha256_file(up_ctrl_out),
                             "upright_angle_deg": round(upright_angle_deg, 4),
                             "upright_convention": upright_convention,
+                            "upright_recto_handed": upright_recto_handed,
+                            "upright_flip_h": win_flip_opt,
+                            "upright_handedness_det": handed_by_pol[winning_polarity]["handedness_det"],
                             "upright_window_px": int(win_up_px),
                             "upright_valid_fraction": round(float(up_mask_opt.mean()), 6),
                             "upright_zero_wedge_px": int((~up_mask_opt).sum()),
@@ -1868,6 +1955,7 @@ def main(argv: list[str] | None = None) -> None:
                 pol_label = "forward" if winning_polarity == "fwd" else "reversed"
                 ctrl_label = "reversed" if winning_polarity == "fwd" else "forward"
                 af_dir = "forward" if winning_polarity == "fwd" else "reverse"
+                af_flip_h = flip_by_dir[winning_polarity]
                 af_tta: bool | str = tta_mode if tta_mode != "off" else False
                 direct_fn = (
                     _make_direct_sample_fn(mesh, volumes[p["volume"]], sign, r0, r1, c0, c1)
@@ -1900,6 +1988,7 @@ def main(argv: list[str] | None = None) -> None:
                     upright_angle_deg=upright_angle_deg,
                     z_interp=stage1_z_interp,
                     upright_order=upright_order,
+                    upright_flip_h=af_flip_h,
                     direct_sample_fn=direct_fn,
                 )
                 af_prim_prob_win = vr.extract_window_crop(
@@ -2020,13 +2109,22 @@ def main(argv: list[str] | None = None) -> None:
                 prim_up_prob_win: np.ndarray | None = None
                 ctrl_up_prob_win: np.ndarray | None = None
                 if save_upright_maps:
-                    prim_up_prob_win = _crop_upright_window(af_res["probability_upright"], pad_value=0.0)
+                    prim_up_prob_win = _crop_upright_window(
+                        af_res["probability_upright"], pad_value=0.0, flip_h=af_flip_h
+                    )
                     ctrl_up_prob_win = (
-                        _crop_upright_window(af_res["control_probability_upright"], pad_value=0.0)
+                        _crop_upright_window(
+                            af_res["control_probability_upright"], pad_value=0.0, flip_h=af_flip_h
+                        )
                         if af_res.get("control_probability_upright") is not None
                         else None
                     )
-                    af_up_mask = _crop_upright_window(af_res["upright_mask"].astype(np.uint8), pad_value=0) > 0
+                    af_up_mask = (
+                        _crop_upright_window(
+                            af_res["upright_mask"].astype(np.uint8), pad_value=0, flip_h=af_flip_h
+                        )
+                        > 0
+                    )
                     up_p_u8 = (np.clip(prim_up_prob_win, 0.0, 1.0) * 255.0).astype(np.uint8)
                     up_p_fn = f"{label}_autofocus_{pol_label}_{primary_slug}{af_tta_tag}_upright_raw.tif"
                     up_p_out = OUT / "maps" / "autofocus" / up_p_fn
@@ -2051,6 +2149,9 @@ def main(argv: list[str] | None = None) -> None:
                             ),
                             "upright_angle_deg": round(upright_angle_deg, 4),
                             "upright_convention": upright_convention,
+                            "upright_recto_handed": upright_recto_handed,
+                            "upright_flip_h": af_flip_h,
+                            "upright_handedness_det": handed_by_pol[winning_polarity]["handedness_det"],
                             "upright_window_px": int(win_up_px),
                             "upright_valid_fraction": round(float(af_up_mask.mean()), 6),
                             "upright_zero_wedge_px": int((~af_up_mask).sum()),
@@ -2115,6 +2216,7 @@ def main(argv: list[str] | None = None) -> None:
                             upright_angle_deg=upright_angle_deg,
                             z_interp=stage1_z_interp,
                             upright_order=upright_order,
+                            upright_flip_h=af_flip_h,
                             direct_sample_fn=direct_fn,
                         )
                         ex_p_win = vr.extract_window_crop(
@@ -2175,9 +2277,13 @@ def main(argv: list[str] | None = None) -> None:
                             ctrl_nat_stack.append(ex_c_win)
                             ctrl_full_stack.append(ex_res["control_probability"])
                         if save_upright_maps:
-                            ex_up_p = _crop_upright_window(ex_res["probability_upright"], pad_value=0.0)
+                            ex_up_p = _crop_upright_window(
+                                ex_res["probability_upright"], pad_value=0.0, flip_h=af_flip_h
+                            )
                             ex_up_c = (
-                                _crop_upright_window(ex_res["control_probability_upright"], pad_value=0.0)
+                                _crop_upright_window(
+                                    ex_res["control_probability_upright"], pad_value=0.0, flip_h=af_flip_h
+                                )
                                 if ex_res.get("control_probability_upright") is not None
                                 else None
                             )
@@ -2287,6 +2393,9 @@ def main(argv: list[str] | None = None) -> None:
                                 ),
                                 "upright_angle_deg": round(upright_angle_deg, 4),
                                 "upright_convention": upright_convention,
+                                "upright_recto_handed": upright_recto_handed,
+                                "upright_flip_h": af_flip_h,
+                                "upright_handedness_det": handed_by_pol[winning_polarity]["handedness_det"],
                                 "upright_window_px": int(win_up_px),
                                 "upright_valid_fraction": autofocus_meta.get("upright_valid_fraction"),
                                 "upright_zero_wedge_px": autofocus_meta.get("upright_zero_wedge_px"),
@@ -2404,6 +2513,7 @@ def main(argv: list[str] | None = None) -> None:
                 tta=screen_tta,
                 upright_angle_deg=upright_angle_deg,
                 upright_order=upright_order,
+                upright_flip_h_by_dir=flip_by_dir,
                 z_interp=stage1_z_interp,
                 pre_rotated_orig_shape=crop_back_shape,
                 pre_rotated_orig_mask=crop_back_mask,
@@ -2455,6 +2565,7 @@ def main(argv: list[str] | None = None) -> None:
                     tta=screen_tta,
                     upright_angle_deg=upright_angle_deg,
                     upright_order=upright_order,
+                    upright_flip_h_by_dir=flip_by_dir,
                     z_interp=stage1_z_interp,
                     pre_rotated_orig_shape=crop_back_shape,
                     pre_rotated_orig_mask=crop_back_mask,
@@ -2538,6 +2649,7 @@ def main(argv: list[str] | None = None) -> None:
                         tta=patch_tta,
                         upright_angle_deg=upright_angle_deg,
                         upright_order=upright_order,
+                        upright_flip_h=flip_by_dir[direction],
                         pre_rotated_orig_shape=patch_back_shape,
                         pre_rotated_orig_mask=patch_back_mask,
                     )
