@@ -368,3 +368,107 @@ def test_job_metal_detector_end_to_end_scale_match_and_resume(
     topk_resume = json.loads((out_dir / "metal_detector_topk.json").read_text(encoding="utf-8"))
     assert topk_resume["runtime"]["chunks_screened"] == 0
     assert topk_resume["runtime"]["chunks_resumed"] == 2
+
+
+def test_render_chunk_shift0_with_axis_and_tilted_upright_align(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify vr.normal_sign(sub_mesh, axis) orientation and tilted chunk upright alignment in job_metal_detector."""
+    jmd = _load_job_metal_detector()
+
+    vol_arr = np.full((256, 256, 64), 45, dtype=np.uint8)
+    x_idx = np.arange(64, dtype=np.float32)
+    prof = 45.0 + 165.0 * np.exp(-0.5 * ((x_idx - 32.0) / 1.8) ** 2)
+    vol_arr[:, :, :] = np.rint(prof).astype(np.uint8)[None, None, :]
+    vol = _make_mem_volume(vol_arr)
+
+    # 30-degree tilted mesh (17x17 nodes -> 289 valid nodes >= min_valid_grad=50 so upright angle is recovered!)
+    rr, cc = np.meshgrid(
+        np.arange(17, dtype=np.float32) * 8.0,
+        np.arange(17, dtype=np.float32) * 8.0,
+        indexing="ij",
+    )
+    rad = np.deg2rad(30.0)
+    c_ang, s_ang = float(np.cos(rad)), float(np.sin(rad))
+    x_grid = np.full((17, 17), 32.0, dtype=np.float32)
+    y_grid = (48.0 + s_ang * rr + c_ang * cc).astype(np.float32)
+    z_grid = (200.0 - (c_ang * rr - s_ang * cc)).astype(np.float32)
+    tilted_mesh = tifxyz.Tifxyz(
+        xyz=np.stack([x_grid, y_grid, z_grid], axis=0),
+        valid=np.ones((17, 17), dtype=bool),
+        stride=8.0,
+        meta={"format": "tifxyz", "scale": [0.125, 0.125], "uuid": "tilted_30"},
+    )
+
+    # Axis at x=60 (positive x side of plane at x=32) vs x=5 (negative x side) must flip normal_sign!
+    axis_pos = vr.axis_from_control_points([{"x": 60.0, "y": 100.0, "z": 0.0}, {"x": 60.0, "y": 100.0, "z": 300.0}])
+    axis_neg = vr.axis_from_control_points([{"x": 5.0, "y": 100.0, "z": 0.0}, {"x": 5.0, "y": 100.0, "z": 300.0}])
+    r_pos = md.render_chunk_shift0(tilted_mesh, vol, 0, 128, 0, 128, axis=axis_pos)
+    r_neg = md.render_chunk_shift0(tilted_mesh, vol, 0, 128, 0, 128, axis=axis_neg)
+    assert r_pos["sign"] == -r_neg["sign"]
+    assert r_pos["stack"].shape == (17, 128, 128)
+
+    # End-to-end with --umbilicus on tilted mesh + tiny sparse mesh (<50 nodes -> graceful upright fallback to 0.0)
+    pieces_root = tmp_path / "pieces_tilted"
+    _write_tifxyz_dir(pieces_root / "tilted_piece", tilted_mesh)
+    sparse_mesh = _make_plane_mesh(6, 6, stride=8, origin_xyz=(32.0, 48.0, 200.0), z_down_sign=-1.0)
+    _write_tifxyz_dir(pieces_root / "tiny_piece", sparse_mesh)
+
+    umb_path = tmp_path / "umb.json"
+    umb_path.write_text(
+        json.dumps({"control_points": [{"x": 60.0, "y": 100.0, "z": 0.0}, {"x": 60.0, "y": 100.0, "z": 300.0}]}),
+        encoding="utf-8",
+    )
+    ckpt = tmp_path / "argus.pth"
+    ckpt.write_bytes(b"fake-argus-weights")
+    ckpt_sha = vr.sha256_file(ckpt)
+
+    monkeypatch.setattr(md, "DEFAULT_WINDOW_MM", 0.35)
+    monkeypatch.setattr(vr, "PRIMARY_MARGIN_PX", 4)
+    monkeypatch.setattr(vr, "SECONDARY_MARGIN_PX", 0)
+    monkeypatch.setattr(cs, "open_s3_volume", lambda *a, **k: vol)
+    monkeypatch.setattr(
+        vr,
+        "load_flat_model",
+        lambda path, sha=None, **k: {"depth": 17, "sha256": sha or ckpt_sha, "container": "fake"},
+    )
+    monkeypatch.setattr(
+        vr,
+        "flat_read",
+        lambda stack, mask, model, direction, **k: {
+            "probability": (np.asarray(mask, dtype=np.float32) * (0.85 if direction == "forward" else 0.05)),
+            "uint8": (np.asarray(mask, dtype=np.uint8) * (216 if direction == "forward" else 12)),
+        },
+    )
+    monkeypatch.setitem(sys.modules, "torch", type("FakeTorch", (), {"float16": None})())
+
+    out_dir = tmp_path / "md_out_umb"
+    rc = jmd.main(
+        [
+            "--scroll",
+            "PHerc1545",
+            "--pieces-dir",
+            str(pieces_root),
+            "--umbilicus",
+            str(umb_path),
+            "--out-dir",
+            str(out_dir),
+            "--checkpoint",
+            str(ckpt),
+            "--checkpoint-sha256",
+            ckpt_sha,
+            "--device",
+            "cpu",
+            "--min-piece-cm2",
+            "0.0001",
+            "--lattice-px",
+            "32",
+            "--skip-protocol",
+        ]
+    )
+    assert rc == 0
+    recs = [json.loads(ln) for ln in (out_dir / "screened_chunks.jsonl").read_text(encoding="utf-8").splitlines()]
+    by_piece = {r["stats"]["piece"]: r["stats"] for r in recs}
+    assert abs(abs(float(by_piece["tilted_piece"]["upright_angle_deg"])) - 30.0) <= 2.0
+    assert float(by_piece["tiny_piece"]["upright_angle_deg"]) == 0.0
+

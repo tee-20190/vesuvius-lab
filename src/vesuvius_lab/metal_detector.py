@@ -311,7 +311,7 @@ def render_chunk_shift0(
     sub_mesh, loc_rows, loc_cols = slice_submesh_for_pixel_box(mesh, r0, r1, c0, c1)
     if loc_rows[1] <= loc_rows[0] or loc_cols[1] <= loc_cols[0]:
         raise ValueError(f"Empty local pixel box {loc_rows} x {loc_cols} for chunk {(r0, r1, c0, c1)}")
-    sign = int(vr.choose_normal_sign(sub_mesh, axis)) if axis is not None else 1
+    sign = int(vr.normal_sign(sub_mesh, axis)) if axis is not None else 1
     ps = tifxyz.pixel_surface(
         sub_mesh,
         loc_rows,

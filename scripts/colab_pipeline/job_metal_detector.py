@@ -324,9 +324,11 @@ def _screen_single_chunk(
     # Per-chunk upright alignment along scroll axis (crucial for spiraling 1.88M px mega-sheets)
     upright_angle_deg = 0.0
     if cfg["upright_align"]:
-        up_info = vr.estimate_upright_angle(sub_mesh, convention=cfg["upright_convention"])
-        if up_info.get("evaluable"):
+        try:
+            up_info = vr.estimate_upright_angle(sub_mesh, convention=cfg["upright_convention"])
             upright_angle_deg = float(up_info["angle_deg"])
+        except ValueError:
+            upright_angle_deg = 0.0
 
     if abs(upright_angle_deg) > 1e-6:
         rot = vr.rotate_stack_upright(
