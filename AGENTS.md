@@ -10,8 +10,10 @@ Simplicity and execution velocity are king. Keep this repository clean, modular,
 - **Never install PyTorch / CUDA wheels or download multi-GB volumes onto `C:`.**
 - **Local CPU PyTorch is enabled from `D:` cache:** `torch 2.10.0+cpu` (cp313) lives unpacked in `D:\vesuvius_data\cache\uv_cpu_audit\archive-v0`. Wire it cleanly via `uv run vesuvius-lab torch-env` (sets `PYTHONPATH`; zero `C:` installation, zero `sys.path.insert`). Use it freely for parity checks, single-patch reads, unit verification, and fast stress-bench slices.
 - **Heavy VC3D growth, multi-patch GPU reads, and training run on Google Colab Pro+** (`scripts/colab_pipeline/colab_driver.py`), streaming directly from `s3://vesuvius-challenge-open-data` (`us-east-1`, `--no-sign-request`).
-- **Colab Ultra Max-Velocity Policy:**
-  - Always prioritize top-tier Colab Ultra GPUs FIRST (**`A100` / `H100` / `Blackwell` [highest available] -> `G4` -> `L4` -> `T4-hm` -> `T4`**) — optimize for wall-clock velocity over penny-pinching CU when surplus CU is available.
+- **Colab Ultra Max-Velocity & Breakeven GPU Retry Policy:**
+  - Always prioritize top-tier Colab Ultra GPUs FIRST (**`H100` / `Blackwell (G4)` / `A100-hm` / `A100` -> `L4` -> `T4-hm` -> `T4`**) — optimize for wall-clock velocity over penny-pinching CU when surplus CU is available.
+  - **Breakeven retry rule (no instant downgrade on one HTTP 503):** For heavy or multi-hour workloads (Atlas sweeps, VC3D growth, Track A training, multi-model reads), never immediately drop to `L4`/`T4` after a single HTTP 503. Compute wall-clock breakeven (`t_wait + t_top < t_fallback`) and run paced retries across `H100` / `Blackwell (G4)` / `A100-hm` / `A100` for up to **20–30 min** first — top-tier VMs deliver `5–20×` GPU speed plus `12–24 vCPU / 80–167 GB RAM` (vs `2 vCPU / 12 GB RAM` on standard `T4`), saving hours of wall-clock time. Fall back to `L4` only after the 20–30 min retry window expires; **never run multi-hour heavy workloads on a `12 GB RAM` standard `T4`**.
+  - **`colab-cli 0.7.4` `--high-mem` guard:** **NEVER pass `--high-mem` on `G4` (95 GB Blackwell), `H100`, or `L4`** (`colab_cli/client.py:92` omits `G4`/`H100` from `HIGH_MEM_ONLY_ACCELERATORS`, causing spurious HTTP 400); pass `--high-mem` ONLY on `A100`, `T4`, or CPU.
   - Saturate up to 3 concurrent Colab Ultra slots whenever independent jobs are queued (sequential WSL `colab_driver.py` calls, `<= 7`-min heartbeats, SHA-256 verification before extract/stop, `0` idle VMs).
   - Offload heavy reads, evals, and training off local CPU to top-tier Colab GPUs.
 - Run `uv run vesuvius-lab doctor` before any heavy job; refuse execution if `C:` drops below `15 GB` free.
@@ -21,11 +23,13 @@ Simplicity and execution velocity are king. Keep this repository clean, modular,
 - **No `sys.path.insert` hacks and no vendored third-party packages.** Manage dependencies cleanly in `pyproject.toml` via `uv`.
 - **Verify SHA-256 before stopping any Colab runtime.** Always use `scripts/colab_pipeline/colab_driver.py` for grow/pipeline fetches so every downloaded tarball is hash-verified before extraction or `colab stop`.
 
-## 2a. Branches
+## 2a. Branches & GitHub Maintenance
 - **`main` is the trunk.** It always holds the current plan (`DIRECTION.md`), this contract, and current production code. Start every session on `main`.
 - **Never switch the shared checkout's branch.** Do work on a short-lived branch in a git worktree (`git worktree add -b <agent>/<topic> .git/<agent>-worktrees/<topic> main`).
-- **Fast-forward `main` only after full `pytest` and `ruff check .` pass** on the exact branch tip. No merge commits and no history rewrites on `main`.
-- `lead/v1-herculex-and-hunt` tracks `main` only until legacy Colab scripts referencing it are retired.
+- **Smart Tiered `pytest` & `ruff` Gate (no merge commits, no history rewrites on `main`):**
+  - **Docs-only PRs** (`*.md` only, `0` `.py`/`.toml` files): `git diff --name-only` + `uv run --no-sync ruff check .` ONLY (`0` pytest runs).
+  - **Code PRs:** Author runs `uv run ruff check .` + lazy-torch `uv run pytest tests/test_stage1_runner.py -q` + targeted module tests + full `torch-env pytest -q` once on the branch tip. `auditor` verifies diff/AST + `ruff` + lazy-torch `test_stage1_runner.py` + targeted module tests, re-running the full suite ONLY when touching shared core modules (`villa_reader.py`, `ct_sampling.py`, `diverse_models.py`) or resolving real merge conflicts — NEVER for trivial file-disjoint linear rebases.
+- **Sync GitHub immediately & clean up (`0` drift at closeout):** Immediately after every audited fast-forward merge onto `main`, fast-forward `lead/v1-herculex-and-hunt` to `main` (until legacy Colab scripts referencing it are retired), push BOTH `main` and `lead/v1-herculex-and-hunt` to `origin` (`tee-20190/vesuvius-lab`), and immediately remove merged worktrees and short-lived branches.
 
 ## 3. Multi-Model Division of Labor
 - **Primary Engine & ML/Detector Builders (`Antigravity` / `Gemini 4 Neon` and `Codex` / `GPT-6.2 Astra`):** Own all engine code, Track B VC3D scroll unwrapping campaigns, Colab GPU pipelines, **all Track A PyTorch detector R&D/training/hyperparameter & loss code**, stress diagnostics, and fast blind pack generation. Ship working code and real scroll coverage; never stall execution on unrequested ceremony or doc churn. **Do not put Claude/Anthropic models in the loop on ML training code, optimizer/hyperparameter configs, data loaders, or benchmark gating logic** (avoids frontier-ML guardrail friction and conservative deadlock loops observed in repo history).
