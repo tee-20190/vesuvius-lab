@@ -43,7 +43,8 @@ from scipy import ndimage
 
 MODEL_TYPE_FULL3D_GN_RESUNET = "full3d_gn_resunet"
 MODEL_TYPE_DINOVOL_FULL3D = "dinovol_full3d"
-FULL3D_MODEL_TYPES = frozenset({MODEL_TYPE_FULL3D_GN_RESUNET, MODEL_TYPE_DINOVOL_FULL3D})
+MODEL_TYPE_COUPLED_H1 = "coupled_h1"
+FULL3D_MODEL_TYPES = frozenset({MODEL_TYPE_FULL3D_GN_RESUNET, MODEL_TYPE_DINOVOL_FULL3D, MODEL_TYPE_COUPLED_H1})
 WEIGHT_CONTAINERS = ("ema_model", "state_dict", "model_state_dict", "model")
 
 DINOVOL_V2_PS8_PARIS4_SPEC = "dinovol_v2_ps8_paris4"
@@ -1599,6 +1600,289 @@ def _select_container(payload: Any, *, prefer_container: str | None = None) -> t
     raise ValueError(f"checkpoint has no model state; expected one of {WEIGHT_CONTAINERS}")
 
 
+# ------------------------------------------------------------------------------------------
+# Coupled H1: Local-3D (128^2) x Mesoscopic-2.5D (384^2) AMP-Safe Multiplicative Conjunction
+# ------------------------------------------------------------------------------------------
+
+COUPLED_H1_CONTEXT_KINDS = frozenset({"villa_unet", "scratch_context1"})
+
+
+@dataclass(frozen=True)
+class CoupledH1Config:
+    """Architecture config for ``coupled_h1`` (Local-3D core x Wider-Context 2.5D conjunction).
+
+    Supports two clean context backbones without touching frozen ``diverse_models.py``:
+      - ``context_kind="villa_unet"``: wraps a ``villa_reader.Local3DStem2DUNet`` (e.g. warm-started
+        from ``r3_q4_v1_s250`` or ``argus_q4_v2_s250``) as the wider-context branch ``b``.
+      - ``context_kind="scratch_context1"``: exact compact 6-stage GroupNorm 2.5D U-Net for strict
+        zero-pretrained-ancestry LOSO pilots.
+
+    During full-tile inference (``center_only=False``), ``local`` runs in batched ``core_size x core_size``
+    sub-blocks (e.g. ``3x3`` ``128x128`` tiles inside a ``384x384`` patch), preserving exact training
+    GroupNorm spatial statistics while emitting full ``[B, 1, H, W]`` drop-in logits at ~1.05x context speed.
+    """
+
+    input_depth: int = 17
+    core_size: int = 128
+    context_kind: str = "villa_unet"
+    context_arch: dict[str, Any] | None = None
+    context_widths: tuple[int, ...] = (8, 12, 16, 24, 32, 32)
+    local_widths: tuple[int, int, int] = (16, 24, 32)
+    local_norm_groups: int = 4
+    grad_checkpointing: bool = False
+
+    def __post_init__(self) -> None:
+        if int(self.input_depth) < 1:
+            raise ValueError(f"input_depth must be >= 1, got {self.input_depth!r}")
+        if int(self.core_size) < 16 or int(self.core_size) % 4 != 0:
+            raise ValueError(f"core_size must be >= 16 and divisible by 4, got {self.core_size!r}")
+        kind = str(self.context_kind).strip().lower()
+        if kind not in COUPLED_H1_CONTEXT_KINDS:
+            raise ValueError(f"context_kind must be in {sorted(COUPLED_H1_CONTEXT_KINDS)}, got {self.context_kind!r}")
+        if len(self.local_widths) != 3 or any(int(w) <= 0 for w in self.local_widths):
+            raise ValueError(f"local_widths must have 3 positive ints, got {self.local_widths!r}")
+        if int(self.local_norm_groups) <= 0:
+            raise ValueError(f"local_norm_groups must be > 0, got {self.local_norm_groups!r}")
+        if any(int(w) % int(self.local_norm_groups) != 0 for w in self.local_widths):
+            raise ValueError(
+                f"every local_widths entry {self.local_widths!r} must be divisible by "
+                f"local_norm_groups={self.local_norm_groups}"
+            )
+        if kind == "scratch_context1":
+            if len(self.context_widths) < 2 or any(int(w) <= 0 for w in self.context_widths):
+                raise ValueError(f"context_widths must have >= 2 positive ints, got {self.context_widths!r}")
+            if any(int(w) % 4 != 0 for w in self.context_widths):
+                raise ValueError(f"context_widths {self.context_widths!r} must be divisible by 4 for GroupNorm(4)")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "input_depth": int(self.input_depth),
+            "core_size": int(self.core_size),
+            "context_kind": str(self.context_kind).strip().lower(),
+            "context_arch": copy.deepcopy(self.context_arch) if self.context_arch is not None else None,
+            "context_widths": [int(w) for w in self.context_widths],
+            "local_widths": [int(w) for w in self.local_widths],
+            "local_norm_groups": int(self.local_norm_groups),
+            "grad_checkpointing": bool(self.grad_checkpointing),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CoupledH1Config:
+        raw_lw = data.get("local_widths", (16, 24, 32))
+        lw = tuple(int(v) for v in raw_lw)
+        if len(lw) != 3:
+            raise ValueError(f"local_widths must have 3 values, got {raw_lw!r}")
+        raw_cw = data.get("context_widths", (8, 12, 16, 24, 32, 32))
+        cw = tuple(int(v) for v in raw_cw)
+        raw_ca = data.get("context_arch")
+        return cls(
+            input_depth=int(data.get("input_depth", 17)),
+            core_size=int(data.get("core_size", 128)),
+            context_kind=str(data.get("context_kind", "villa_unet")).strip().lower(),
+            context_arch=copy.deepcopy(dict(raw_ca)) if isinstance(raw_ca, Mapping) else None,
+            context_widths=cw,
+            local_widths=(lw[0], lw[1], lw[2]),
+            local_norm_groups=int(data.get("local_norm_groups", 4)),
+            grad_checkpointing=bool(data.get("grad_checkpointing", False)),
+        )
+
+
+def coupled_h1_fuse_logits(local_logits, context_logits):
+    """Exact AMP-safe fp32 conjunction logit ``z = a + b - LSE(0, a, b)`` satisfying ``sigmoid(z) == sigmoid(a)*sigmoid(b)``."""
+    import torch
+
+    a = local_logits.float()
+    b = context_logits.float()
+    return a + b - torch.stack((torch.zeros_like(a), a, b), dim=0).logsumexp(dim=0)
+
+
+def coupled_h1_center_crop(tensor, side: int):
+    """Extract centered ``side x side`` spatial crop from ``[..., H, W]``."""
+    h, w = int(tensor.shape[-2]), int(tensor.shape[-1])
+    s = int(side)
+    if s > h or s > w:
+        raise ValueError(f"center crop side {s} exceeds tensor spatial size {(h, w)}")
+    r0 = (h - s) // 2
+    c0 = (w - s) // 2
+    return tensor[..., r0 : r0 + s, c0 : c0 + s]
+
+
+def build_coupled_h1_model(
+    cfg: CoupledH1Config,
+    *,
+    context_module=None,
+):
+    """Build ``CoupledH1Model`` (lazy ``torch`` import)."""
+    import torch
+    import torch.nn.functional as F
+    from torch import nn
+    from torch.utils.checkpoint import checkpoint as grad_ckpt
+
+    class ScratchContext1(nn.Module):
+        def __init__(self, depth: int, widths: tuple[int, ...]):
+            super().__init__()
+            self.input_depth = int(depth)
+            self.enc = nn.ModuleList()
+            self.dec = nn.ModuleList()
+            c = self.input_depth
+            for w in widths:
+                self.enc.append(
+                    nn.Sequential(
+                        nn.Conv2d(c, w, 3, stride=2, padding=1),
+                        nn.GroupNorm(4, w),
+                        nn.SiLU(),
+                        nn.Conv2d(w, w, 3, stride=1, padding=1),
+                        nn.GroupNorm(4, w),
+                        nn.SiLU(),
+                    )
+                )
+                c = w
+            for i in range(len(widths) - 2, -1, -1):
+                self.dec.append(
+                    nn.Sequential(
+                        nn.Conv2d(widths[i + 1] + widths[i], widths[i], 3, padding=1),
+                        nn.SiLU(),
+                    )
+                )
+            self.head = nn.Conv2d(widths[0], 1, 1)
+
+        def forward(self, image):
+            if image.ndim != 5 or image.shape[1] != 1 or image.shape[2] != self.input_depth:
+                raise ValueError(f"expected [B, 1, {self.input_depth}, Y, X], got {tuple(image.shape)}")
+            x = image[:, 0]
+            levels = []
+            h = x
+            for layer in self.enc:
+                h = layer(h)
+                levels.append(h)
+            for layer, skip in zip(self.dec, levels[-2::-1], strict=True):
+                up = F.interpolate(h, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+                h = layer(torch.cat((up, skip), dim=1))
+            return F.interpolate(self.head(h), size=x.shape[-2:], mode="bilinear", align_corners=False)
+
+    w0, w1, w2 = (int(v) for v in cfg.local_widths)
+    gn = int(cfg.local_norm_groups)
+    depth = int(cfg.input_depth)
+    core = int(cfg.core_size)
+
+    if cfg.context_kind == "villa_unet":
+        if context_module is None:
+            raise ValueError("context_module is required when cfg.context_kind == 'villa_unet'")
+        ctx = context_module
+    else:
+        ctx = ScratchContext1(depth=depth, widths=tuple(int(w) for w in cfg.context_widths))
+
+    class CoupledH1Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.arch_config = cfg
+            self.input_depth = depth
+            self.core_size = core
+            self.grad_checkpointing = bool(cfg.grad_checkpointing)
+            self.context = ctx
+            self.local = nn.Sequential(
+                nn.Conv3d(1, w0, 3, padding=1),
+                nn.GroupNorm(gn, w0),
+                nn.SiLU(),
+                nn.Conv3d(w0, w1, 3, stride=(1, 2, 2), padding=1),
+                nn.GroupNorm(gn, w1),
+                nn.SiLU(),
+                nn.Conv3d(w1, w2, 3, stride=(1, 2, 2), padding=1),
+                nn.GroupNorm(gn, w2),
+                nn.SiLU(),
+                nn.Conv3d(w2, w2, (1, 5, 5), padding=(0, 4, 4), dilation=(1, 2, 2)),
+                nn.SiLU(),
+                nn.Conv3d(w2, w2, (1, 5, 5), padding=(0, 4, 4), dilation=(1, 2, 2)),
+                nn.SiLU(),
+                nn.Conv3d(w2, 1, (depth, 1, 1)),
+            )
+
+        def forward_context(self, image):
+            if self.grad_checkpointing and self.training:
+                return grad_ckpt(self.context, image, use_reentrant=False)
+            return self.context(image)
+
+        def forward_local_block(self, x_block):
+            h, w = int(x_block.shape[-2]), int(x_block.shape[-1])
+            out = self.local(x_block).squeeze(2)
+            return F.interpolate(out, size=(h, w), mode="bilinear", align_corners=False)
+
+        def forward_local_tiled(self, image):
+            bsz, _, dep, h, w = image.shape
+            c = self.core_size
+            pad_h = (c - (h % c)) % c
+            pad_w = (c - (w % c)) % c
+            pad_top = pad_h // 2
+            pad_bot = pad_h - pad_top
+            pad_left = pad_w // 2
+            pad_right = pad_w - pad_left
+            work = (
+                F.pad(image, (pad_left, pad_right, pad_top, pad_bot, 0, 0), mode="replicate")
+                if (pad_h or pad_w)
+                else image
+            )
+            ph, pw = int(work.shape[-2]), int(work.shape[-1])
+            gh, gw = ph // c, pw // c
+            # [B, 1, D, gh, c, gw, c] -> [B*gh*gw, 1, D, c, c] so every block shares exact training GroupNorm size
+            blocks = (
+                work.reshape(bsz, 1, dep, gh, c, gw, c)
+                .permute(0, 3, 5, 1, 2, 4, 6)
+                .reshape(bsz * gh * gw, 1, dep, c, c)
+            )
+            loc_blocks = self.forward_local_block(blocks)
+            loc_full = (
+                loc_blocks.reshape(bsz, gh, gw, 1, c, c)
+                .permute(0, 3, 1, 4, 2, 5)
+                .reshape(bsz, 1, ph, pw)
+            )
+            if pad_h or pad_w:
+                loc_full = loc_full[..., pad_top : pad_top + h, pad_left : pad_left + w]
+            return loc_full
+
+        def forward(
+            self,
+            image,
+            *,
+            return_branches: bool = False,
+            center_only: bool = False,
+            branch: str = "fused",
+        ):
+            if image.ndim != 5 or image.shape[1] != 1 or image.shape[2] != self.input_depth:
+                raise ValueError(f"expected [B, 1, {self.input_depth}, Y, X], got {tuple(image.shape)}")
+            br = str(branch).strip().lower()
+            if br not in {"fused", "local", "context"}:
+                raise ValueError(f"branch must be 'fused', 'local', or 'context', got {branch!r}")
+
+            if center_only:
+                x_core = coupled_h1_center_crop(image, self.core_size)
+                a = self.forward_local_block(x_core).float()
+                b_full = self.forward_context(image)
+                b = coupled_h1_center_crop(b_full, self.core_size).float()
+                z = coupled_h1_fuse_logits(a, b)
+                if return_branches:
+                    return {
+                        "logits": z,
+                        "local_logits": a,
+                        "context_logits": b,
+                        "context_full_logits": b_full,
+                    }
+                return z if br == "fused" else (a if br == "local" else b)
+
+            if not return_branches:
+                if br == "local":
+                    return self.forward_local_tiled(image).float()
+                if br == "context":
+                    return self.forward_context(image).float()
+            a = self.forward_local_tiled(image).float()
+            b = self.forward_context(image).float()
+            z = coupled_h1_fuse_logits(a, b)
+            if return_branches:
+                return {"logits": z, "local_logits": a, "context_logits": b}
+            return z
+
+    return CoupledH1Model()
+
+
 def export_full3d_checkpoint(
     model,
     export_path: Path,
@@ -1609,14 +1893,17 @@ def export_full3d_checkpoint(
     ema_state: dict[str, Any] | None = None,
     verify_reload: bool = True,
     dinovol_backbone_path: Path | None = None,
+    canonical_z_center: bool = False,
+    canonical_z_target_offset: int = -2,
 ) -> dict[str, Any]:
-    """Export a ``weights_only=True``-safe ``full3d_gn_resunet`` or ``dinovol_full3d`` checkpoint & verify reload."""
+    """Export a ``weights_only=True``-safe ``full3d_gn_resunet``, ``dinovol_full3d``, or ``coupled_h1`` checkpoint."""
     import torch
 
     export_path = Path(export_path)
     export_path.parent.mkdir(parents=True, exist_ok=True)
     arch_cfg = model.arch_config
     is_dinovol = isinstance(arch_cfg, DinoVolFull3DConfig)
+    is_coupled_h1 = isinstance(arch_cfg, CoupledH1Config)
 
     if is_dinovol:
         dino_cfg = arch_cfg.dinovol
@@ -1629,6 +1916,12 @@ def export_full3d_checkpoint(
         model_state = extract_checkpoint_state_dict(model, external_pinned_dinovol=use_external_pinned)
         model_type = MODEL_TYPE_DINOVOL_FULL3D
         input_depth = int(arch_cfg.unet.input_depth)
+    elif is_coupled_h1:
+        use_external_pinned = False
+        backbone_state_mode = None
+        model_state = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
+        model_type = MODEL_TYPE_COUPLED_H1
+        input_depth = int(arch_cfg.input_depth)
     else:
         use_external_pinned = False
         backbone_state_mode = None
@@ -1636,14 +1929,19 @@ def export_full3d_checkpoint(
         model_type = MODEL_TYPE_FULL3D_GN_RESUNET
         input_depth = int(arch_cfg.input_depth)
 
+    img_norm: dict[str, Any] = {
+        "mode": "robust_mad",
+        "percentile_lower": 1.0,
+        "percentile_upper": 99.0,
+    }
+    if canonical_z_center:
+        img_norm["canonical_z_center"] = True
+        img_norm["canonical_z_target_offset"] = int(canonical_z_target_offset)
+
     cfg: dict[str, Any] = {
         "model_type": model_type,
         "crop_size": [input_depth, int(patch_size), int(patch_size)],
-        "image_normalization": {
-            "mode": "robust_mad",
-            "percentile_lower": 1.0,
-            "percentile_upper": 99.0,
-        },
+        "image_normalization": img_norm,
         "arch": arch_cfg.to_dict(),
     }
     if is_dinovol:
@@ -1708,7 +2006,7 @@ def load_full3d_model(
     backbone_path: Path | None = None,
     allow_backbone_download: bool = False,
 ) -> dict[str, Any]:
-    """Load & SHA-256-verify a ``full3d_gn_resunet`` or ``dinovol_full3d`` checkpoint (``weights_only=True`` safe)."""
+    """Load & SHA-256-verify a ``full3d_gn_resunet``, ``dinovol_full3d``, or ``coupled_h1`` checkpoint."""
     import torch
 
     path = Path(checkpoint)
@@ -1723,6 +2021,56 @@ def load_full3d_model(
     if model_type not in FULL3D_MODEL_TYPES:
         raise ValueError(f"expected model_type in {sorted(FULL3D_MODEL_TYPES)}, got {model_type!r}")
     container, state = _select_container(payload, prefer_container=prefer_container)
+    img_norm = cfg.get("image_normalization") if isinstance(cfg, Mapping) else None
+    canon_z_center = bool(img_norm.get("canonical_z_center", False)) if isinstance(img_norm, Mapping) else False
+    canon_z_offset = int(img_norm.get("canonical_z_target_offset", -2)) if isinstance(img_norm, Mapping) else -2
+
+    if model_type == MODEL_TYPE_COUPLED_H1:
+        arch_dict = copy.deepcopy(dict(cfg.get("arch") or {}))
+        arch_dict["grad_checkpointing"] = bool(grad_checkpointing)
+        arch_cfg_h1 = CoupledH1Config.from_dict(arch_dict)
+        crop_z, crop_y, crop_x = (int(v) for v in cfg.get("crop_size", [arch_cfg_h1.input_depth, 384, 384]))
+        if crop_y != crop_x:
+            raise ValueError(f"square patches only, got {cfg.get('crop_size')}")
+        ctx_module = None
+        if arch_cfg_h1.context_kind == "villa_unet":
+            from . import villa_reader as vr
+
+            ctx_prefix = "context."
+            ctx_state = {
+                k[len(ctx_prefix) :]: v for k, v in state.items() if k.startswith(ctx_prefix)
+            }
+            if not ctx_state:
+                raise ValueError(f"coupled_h1 villa_unet checkpoint {path} missing 'context.*' tensors")
+            ctx_module, inferred_ctx_arch = vr._build_ink_model(ctx_state, crop_z)
+            arch_cfg_h1 = CoupledH1Config(
+                input_depth=crop_z,
+                core_size=arch_cfg_h1.core_size,
+                context_kind="villa_unet",
+                context_arch=inferred_ctx_arch,
+                context_widths=arch_cfg_h1.context_widths,
+                local_widths=arch_cfg_h1.local_widths,
+                local_norm_groups=arch_cfg_h1.local_norm_groups,
+                grad_checkpointing=bool(grad_checkpointing),
+            )
+        model = build_coupled_h1_model(arch_cfg_h1, context_module=ctx_module)
+        model.load_state_dict({k: v.float() for k, v in state.items()}, strict=True)
+        model = model.float().eval().to(device)
+        return {
+            "model": model,
+            "family": MODEL_TYPE_COUPLED_H1,
+            "patch": crop_y,
+            "depth": crop_z,
+            "container": container,
+            "arch": arch_cfg_h1.to_dict(),
+            "sha256": observed,
+            "step": payload.get("step"),
+            "aliases_ignored": 0,
+            "checkpoint_path": str(path),
+            "raw_config": copy.deepcopy(cfg),
+            "canonical_z_center": canon_z_center,
+            "canonical_z_target_offset": canon_z_offset,
+        }
 
     if model_type == MODEL_TYPE_DINOVOL_FULL3D:
         arch_dict = copy.deepcopy(dict(cfg.get("arch") or {}))
@@ -1794,6 +2142,8 @@ def load_full3d_model(
             "raw_config": copy.deepcopy(cfg),
             "dinovol_backbone_state_mode": state_mode,
             "dinovol_backbone_info": loaded_backbone_info,
+            "canonical_z_center": canon_z_center,
+            "canonical_z_target_offset": canon_z_offset,
         }
 
     arch_dict = dict(cfg.get("arch") or {})
@@ -1818,4 +2168,6 @@ def load_full3d_model(
         "aliases_ignored": 0,
         "checkpoint_path": str(path),
         "raw_config": copy.deepcopy(cfg),
+        "canonical_z_center": canon_z_center,
+        "canonical_z_target_offset": canon_z_offset,
     }

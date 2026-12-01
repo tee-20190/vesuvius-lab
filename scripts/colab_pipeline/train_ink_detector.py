@@ -3363,6 +3363,124 @@ def sample_hardneg_batch(
     }
 
 
+def _plan_blank_donor_jobs(
+    labeled_jobs: Sequence[tuple[LabeledVolume, tuple[int, int], int]],
+    volumes: Sequence[LabeledVolume],
+    *,
+    aug_cfg: AugConfig,
+    rng: np.random.Generator,
+) -> list[tuple[LabeledVolume, tuple[int, int], int]]:
+    """Draw deterministic same-scroll verified-blank donor crop specs for H1 outer-context replacement."""
+    by_scroll: dict[str, list[LabeledVolume]] = {}
+    for vol in volumes:
+        by_scroll.setdefault(vol.scroll, []).append(vol)
+    half = aug_cfg.patch_size // 2
+    donor_jobs: list[tuple[LabeledVolume, tuple[int, int], int]] = []
+    for src_vol, _src_rc, _src_seed in labeled_jobs:
+        same_scroll = [v for v in by_scroll.get(src_vol.scroll, []) if v.blank_coords.shape[0] > 0]
+        if src_vol.blank_coords.shape[0] > 0:
+            dvol = src_vol if (len(same_scroll) <= 1 or rng.random() < 0.7) else same_scroll[int(rng.integers(0, len(same_scroll)))]
+        elif same_scroll:
+            dvol = same_scroll[int(rng.integers(0, len(same_scroll)))]
+        else:
+            with_blank = [v for v in volumes if v.blank_coords.shape[0] > 0]
+            dvol = with_blank[int(rng.integers(0, len(with_blank)))] if with_blank else src_vol
+        # Pick the candidate with lowest ink density inside patch_size among up to 5 draws (fast O(1) slice sum)
+        best_rc: tuple[int, int] | None = None
+        best_ink = float("inf")
+        n_cand = min(5, max(1, int(dvol.blank_coords.shape[0])))
+        h_v, w_v = dvol.ink.shape
+        for _ in range(n_cand):
+            if dvol.blank_coords.shape[0] > 0:
+                pt = dvol.blank_coords[int(rng.integers(0, dvol.blank_coords.shape[0]))]
+                cr, cc = int(pt[0]), int(pt[1])
+            else:
+                cr, cc = h_v // 2, w_v // 2
+            r0, r1 = max(0, cr - half), min(h_v, cr + half)
+            c0, c1 = max(0, cc - half), min(w_v, cc + half)
+            ink_cnt = int(dvol.ink[r0:r1, c0:c1].sum())
+            if ink_cnt < best_ink:
+                best_ink = ink_cnt
+                best_rc = (cr, cc)
+                if ink_cnt == 0:
+                    break
+        assert best_rc is not None
+        donor_jobs.append((dvol, best_rc, int(rng.integers(0, 2**63 - 1))))
+    return donor_jobs
+
+
+def _execute_blank_donor_job(
+    job: tuple[LabeledVolume, tuple[int, int], int],
+    *,
+    aug_cfg: AugConfig,
+    oversize: int,
+) -> np.ndarray:
+    vol, center_rc, child_seed = job
+    sample_rng = np.random.default_rng(child_seed)
+    slab, [ink_c, sup_c, val_c] = _extract_centered_crop(
+        vol.stack, [vol.ink, vol.supervision, vol.valid], center_rc, oversize
+    )
+    x_p, _ink_p, _sup_p, _val_p = augment_training_sample(
+        slab,
+        ink_c,
+        sup_c,
+        val_c,
+        src_pixel_um=vol.pixel_size_um,
+        cfg=aug_cfg,
+        rng=sample_rng,
+        canonical_z_offset=int(getattr(vol, "canonical_z_offset", 0)),
+    )
+    return x_p
+
+
+def build_protected_core_alt_context(
+    x_sup,
+    x_donor,
+    *,
+    core_size: int = 128,
+    feather_px: int = 16,
+):
+    """Replace ONLY the outer surround of already-normalized ``x_sup`` with ``x_donor``.
+
+    Preserves the central ``core_size x core_size`` slab **bit-for-bit** (enforced via
+    ``torch.equal``) and applies a smooth cosine feather band strictly OUTSIDE the protected
+    core so post-MAD normalization statistics of the central slab are never perturbed.
+    """
+    import torch
+
+    if x_sup.ndim != 5 or x_donor.shape != x_sup.shape:
+        raise ValueError(f"expected matching [B, 1, D, H, W] tensors, got {tuple(x_sup.shape)} vs {tuple(x_donor.shape)}")
+    h, w = int(x_sup.shape[-2]), int(x_sup.shape[-1])
+    c = int(core_size)
+    f = max(0, int(feather_px))
+    if c <= 0 or c > h or c > w:
+        raise ValueError(f"invalid core_size={c} for spatial size {(h, w)}")
+    r0 = (h - c) // 2
+    r1 = r0 + c
+    c0 = (w - c) // 2
+    c1 = c0 + c
+
+    ys = torch.arange(h, device=x_sup.device, dtype=torch.float32)[:, None]
+    xs = torch.arange(w, device=x_sup.device, dtype=torch.float32)[None, :]
+    dy = torch.clamp(torch.maximum(float(r0) - ys, ys - float(r1 - 1)), min=0.0)
+    dx = torch.clamp(torch.maximum(float(c0) - xs, xs - float(c1 - 1)), min=0.0)
+    dist = torch.maximum(dy, dx)  # 0 inside exact [r0:r1, c0:c1] core; >= 1 outside
+    if f > 0:
+        t = torch.clamp(dist / float(f), 0.0, 1.0)
+        keep_w = 0.5 * (1.0 + torch.cos(math.pi * t))
+    else:
+        keep_w = (dist <= 0.0).float()
+    keep_w = keep_w.to(dtype=x_sup.dtype)[None, None, None, :, :]
+
+    x_alt = x_sup * keep_w + x_donor * (1.0 - keep_w)
+    # Explicitly copy the central core to eliminate any floating-point rounding difference
+    x_alt = x_alt.clone()
+    x_alt[..., r0:r1, c0:c1] = x_sup[..., r0:r1, c0:c1]
+    if not bool(torch.equal(x_sup[..., r0:r1, c0:c1], x_alt[..., r0:r1, c0:c1])):
+        raise RuntimeError("protected-core invariant violated: central slab differs between x_sup and x_alt")
+    return x_alt
+
+
 def _sample_training_step_microbatches(
     *,
     tr_labeled: Sequence[LabeledVolume],
@@ -3379,6 +3497,7 @@ def _sample_training_step_microbatches(
     brier_blank_margin_px: int,
     compute_ring_masks: bool,
     compute_fiber_targets: bool,
+    sample_blank_donors: bool = False,
     executor: ThreadPoolExecutor | None = None,
 ) -> tuple[list[tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]], dict[str, int], dict[str, int]]:
     """Sample all ``grad_accum`` micro-batches for one optimizer step in one parallel fan-out.
@@ -3391,7 +3510,7 @@ def _sample_training_step_microbatches(
     lbl_counts: dict[str, int] = {}
     hn_counts: dict[str, int] = {}
     all_tasks: list[tuple[str, Any]] = []
-    micro_slices: list[tuple[int, int, int, int]] = []
+    micro_slices: list[tuple[int, int, int, int, int, int]] = []
 
     for _ in range(int(grad_accum)):
         l_start = len(all_tasks)
@@ -3407,6 +3526,13 @@ def _sample_training_step_microbatches(
             all_tasks.append(("lbl", job))
         l_end = len(all_tasks)
 
+        d_start = len(all_tasks)
+        if sample_blank_donors:
+            d_jobs = _plan_blank_donor_jobs(l_jobs, tr_labeled, aug_cfg=aug_cfg, rng=step_rng)
+            for job in d_jobs:
+                all_tasks.append(("donor", job))
+        d_end = len(all_tasks)
+
         h_start = len(all_tasks)
         if use_hn:
             h_jobs = _plan_hardneg_sample_jobs(
@@ -3418,7 +3544,7 @@ def _sample_training_step_microbatches(
             for job in h_jobs:
                 all_tasks.append(("hn", job))
         h_end = len(all_tasks)
-        micro_slices.append((l_start, l_end, h_start, h_end))
+        micro_slices.append((l_start, l_end, d_start, d_end, h_start, h_end))
 
     def _run_any(task: tuple[str, Any]) -> Any:
         kind, job = task
@@ -3433,6 +3559,8 @@ def _sample_training_step_microbatches(
                 compute_ring_masks=compute_ring_masks,
                 compute_fiber_targets=compute_fiber_targets,
             )
+        if kind == "donor":
+            return _execute_blank_donor_job(job, aug_cfg=aug_cfg, oversize=oversize)
         return _execute_hardneg_sample_job(job, aug_cfg=aug_cfg, oversize=oversize)
 
     if executor is not None and len(all_tasks) > 1:
@@ -3441,13 +3569,15 @@ def _sample_training_step_microbatches(
         raw_results = [_run_any(t) for t in all_tasks]
 
     micro_batches: list[tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]] = []
-    for l_start, l_end, h_start, h_end in micro_slices:
+    for l_start, l_end, d_start, d_end, h_start, h_end in micro_slices:
         sup_b = _collate_labeled_items(
             raw_results[l_start:l_end],
             compute_pu_masks=compute_pu_masks,
             compute_ring_masks=compute_ring_masks,
             compute_fiber_targets=compute_fiber_targets,
         )
+        if d_end > d_start:
+            sup_b["blank_donor_image"] = np.stack(raw_results[d_start:d_end], axis=0)
         if h_end > h_start:
             hpairs = raw_results[h_start:h_end]
             hn_b: dict[str, np.ndarray] | None = {
@@ -3855,6 +3985,192 @@ def compute_negative_suppression_loss(
             total = term if total is None else (total + term)
             parts["loss_rev"] = float(loss_rev.detach().item())
 
+    return total, parts
+
+
+def _masked_bce_dice_pair(logits_4d, y_raw, mask, *, cfg: LossConfig):
+    import torch
+    import torch.nn.functional as F
+
+    lf = logits_4d[:, 0].float()
+    m = mask.float()
+    msum = m.sum().clamp_min(1.0)
+    yr = y_raw.float()
+    smooth = float(cfg.bce_label_smoothing)
+    ys = yr * (1.0 - smooth) + 0.5 * smooth
+    pf = torch.sigmoid(lf)
+    bce_map = F.binary_cross_entropy_with_logits(lf, ys, reduction="none")
+    if float(cfg.dynamic_bg_weight) > 0.0:
+        bg_mask = (yr <= 0.5) & (m > 0.5)
+        pix_w = 1.0 + float(cfg.dynamic_bg_weight) * pf.detach() * bg_mask.float()
+        loss_bce = (bce_map * pix_w * m).sum() / (pix_w * m).sum().clamp_min(1.0)
+    else:
+        loss_bce = (bce_map * m).sum() / msum
+    inter = (pf * yr * m).sum()
+    denom = ((pf + yr) * m).sum()
+    loss_dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+    return loss_bce + float(cfg.dice_weight) * loss_dice, loss_bce, loss_dice
+
+
+def compute_coupled_h1_supervised_loss(
+    *,
+    z_fused,
+    z_local,
+    z_context,
+    ink_target,
+    sup_mask,
+    z_alt=None,
+    z_context_alt=None,
+    logits_sup_rev=None,
+    ring_neg_mask=None,
+    model=None,
+    init_params: dict[str, Any] | None = None,
+    cfg: LossConfig,
+    aux_branch_weight: float = 0.5,
+    alt_context_weight: float = 1.0,
+    consistency_weight: float = 0.2,
+    decouple_branches: bool = False,
+) -> tuple[Any, dict[str, float]]:
+    """Compute coupled H1 supervised loss on central ``core x core`` logits.
+
+    Implements the convergent GPT-6 Pro H1 objective:
+      ``L1 = B(z, Y; M) + w_aux*(B(a, Y; M) + B(b, Y; M)) + w_alt*B(z', Y; M) + w_cons*<|sig(z)-sig(z')|>_M``
+    plus polarity-margin contrast and L2-SP regularization (on warm-started ``context.*`` only).
+    When ``decouple_branches=True``, trains ``a`` and ``b`` independently with zero fused-logit gradient.
+    """
+    import torch
+
+    core = int(z_fused.shape[-1])
+    y_c = m3.coupled_h1_center_crop(ink_target, core)
+    m_c = m3.coupled_h1_center_crop(sup_mask, core)
+    r_c = m3.coupled_h1_center_crop(ring_neg_mask, core) if ring_neg_mask is not None else None
+
+    if decouple_branches:
+        loss_loc, bce_loc, dice_loc = _masked_bce_dice_pair(z_local, y_c, m_c, cfg=cfg)
+        loss_ctx, bce_ctx, dice_ctx = _masked_bce_dice_pair(z_context, y_c, m_c, cfg=cfg)
+        total = loss_loc + loss_ctx
+        parts: dict[str, float] = {
+            "loss_sup_bce": float(0.5 * (bce_loc.detach().item() + bce_ctx.detach().item())),
+            "loss_sup_dice": float(0.5 * (dice_loc.detach().item() + dice_ctx.detach().item())),
+            "loss_brier_nnpu": 0.0,
+            "loss_hardneg": 0.0,
+            "loss_rev": 0.0,
+            "loss_pol": 0.0,
+            "loss_aux_fiber": 0.0,
+            "loss_l2sp": 0.0,
+            "loss_h1_local": float(loss_loc.detach().item()),
+            "loss_h1_context": float(loss_ctx.detach().item()),
+            "loss_h1_alt": 0.0,
+            "loss_h1_cons": 0.0,
+        }
+        if z_context_alt is not None and (alt_context_weight > 0.0 or consistency_weight > 0.0):
+            loss_alt, _, _ = _masked_bce_dice_pair(z_context_alt, y_c, m_c, cfg=cfg)
+            m_f = m_c.float()
+            cons = ((torch.sigmoid(z_context[:, 0].float()) - torch.sigmoid(z_context_alt[:, 0].float())).abs() * m_f).sum() / m_f.sum().clamp_min(1.0)
+            if alt_context_weight > 0.0:
+                total = total + float(alt_context_weight) * loss_alt
+                parts["loss_h1_alt"] = float(loss_alt.detach().item())
+            if consistency_weight > 0.0:
+                total = total + float(consistency_weight) * cons
+                parts["loss_h1_cons"] = float(cons.detach().item())
+        if model is not None and init_params and cfg.l2sp_weight > 0.0:
+            sq_diff = z_local.new_tensor(0.0)
+            for name, param in model.named_parameters():
+                if param.requires_grad and name in init_params:
+                    sq_diff = sq_diff + (param.float() - init_params[name]).pow(2).sum()
+            loss_l2sp = 0.5 * sq_diff
+            total = total + cfg.l2sp_weight * loss_l2sp
+            parts["loss_l2sp"] = float((cfg.l2sp_weight * loss_l2sp).detach().item())
+        parts["loss_total"] = float(total.detach().item())
+        if not math.isfinite(parts["loss_total"]):
+            raise RuntimeError(f"non-finite decoupled H1 training loss: {parts}")
+        return total, parts
+
+    # Coupled mode: fused z via standard composite loss (sup BCE+Dice + polarity margin + L2-SP)
+    total, parts = compute_composite_loss(
+        z_fused,
+        y_c,
+        m_c,
+        logits_sup_rev=logits_sup_rev,
+        ring_neg_mask=r_c,
+        model=model,
+        init_params=init_params,
+        cfg=cfg,
+    )
+    parts["loss_h1_local"] = 0.0
+    parts["loss_h1_context"] = 0.0
+    parts["loss_h1_alt"] = 0.0
+    parts["loss_h1_cons"] = 0.0
+
+    if float(aux_branch_weight) > 0.0:
+        loss_loc, _, _ = _masked_bce_dice_pair(z_local, y_c, m_c, cfg=cfg)
+        loss_ctx, _, _ = _masked_bce_dice_pair(z_context, y_c, m_c, cfg=cfg)
+        total = total + float(aux_branch_weight) * (loss_loc + loss_ctx)
+        parts["loss_h1_local"] = float(loss_loc.detach().item())
+        parts["loss_h1_context"] = float(loss_ctx.detach().item())
+
+    if z_alt is not None:
+        if float(alt_context_weight) > 0.0:
+            loss_alt, _, _ = _masked_bce_dice_pair(z_alt, y_c, m_c, cfg=cfg)
+            total = total + float(alt_context_weight) * loss_alt
+            parts["loss_h1_alt"] = float(loss_alt.detach().item())
+        if float(consistency_weight) > 0.0:
+            m_f = m_c.float()
+            cons = (
+                (torch.sigmoid(z_fused[:, 0].float()) - torch.sigmoid(z_alt[:, 0].float())).abs() * m_f
+            ).sum() / m_f.sum().clamp_min(1.0)
+            total = total + float(consistency_weight) * cons
+            parts["loss_h1_cons"] = float(cons.detach().item())
+
+    parts["loss_total"] = float(total.detach().item())
+    if not math.isfinite(parts["loss_total"]):
+        raise RuntimeError(f"non-finite coupled H1 training loss: {parts}")
+    return total, parts
+
+
+def compute_coupled_h1_negative_loss(
+    *,
+    sup_mask_core=None,
+    logits_sup_rev_core=None,
+    hn_branches: dict[str, Any] | None = None,
+    hn_valid_mask=None,
+    logits_hn_rev=None,
+    cfg: LossConfig,
+    aux_hn_branch_weight: float = 0.25,
+    decouple_branches: bool = False,
+) -> tuple[Any | None, dict[str, float]]:
+    """Compute PCGrad-compatible negative suppression for ``coupled_h1`` (OHEM+mean HN BCE + rev; ZERO Dice)."""
+    z_hn = hn_branches["logits"] if (hn_branches is not None and not decouple_branches) else None
+    total, parts = compute_negative_suppression_loss(
+        sup_mask=sup_mask_core,
+        logits_sup_rev=logits_sup_rev_core,
+        logits_hn_fwd=z_hn,
+        hn_valid_mask=hn_valid_mask,
+        logits_hn_rev=logits_hn_rev,
+        cfg=cfg,
+    )
+    if hn_branches is not None and hn_valid_mask is not None and float(cfg.hard_neg_weight) > 0.0:
+        br_w = 1.0 if decouple_branches else float(aux_hn_branch_weight)
+        if br_w > 0.0:
+            cfg_hn_only = LossConfig(**{**asdict(cfg), "rev_suppression_weight": 0.0})
+            loc_loss, _ = compute_negative_suppression_loss(
+                logits_hn_fwd=hn_branches["local_logits"],
+                hn_valid_mask=hn_valid_mask,
+                cfg=cfg_hn_only,
+            )
+            ctx_loss, _ = compute_negative_suppression_loss(
+                logits_hn_fwd=hn_branches["context_logits"],
+                hn_valid_mask=hn_valid_mask,
+                cfg=cfg_hn_only,
+            )
+            br_term = None
+            if loc_loss is not None:
+                br_term = br_w * loc_loss
+            if ctx_loss is not None:
+                br_term = (br_w * ctx_loss) if br_term is None else (br_term + br_w * ctx_loss)
+            if br_term is not None:
+                total = br_term if total is None else (total + br_term)
+                parts["loss_hardneg"] = float(parts["loss_hardneg"] + br_term.detach().item() / max(float(cfg.hard_neg_weight), 1e-6))
     return total, parts
 
 
@@ -4725,6 +5041,7 @@ def _make_detector_from_reader(
     device: str,
     batch_size: int = 4,
     v8in_batch_size: int | None = None,
+    branch: str = "fused",
 ) -> sb.Detector:
     import torch
 
@@ -4756,6 +5073,7 @@ def _make_detector_from_reader(
     model = reader["model"]
     patch_size = int(reader["patch"])
     depth = int(reader["depth"])
+    is_coupled_h1 = reader.get("family") == m3.MODEL_TYPE_COUPLED_H1
     use_cuda = str(device).startswith("cuda")
     use_bf16 = bool(
         use_cuda
@@ -4768,7 +5086,7 @@ def _make_detector_from_reader(
         x = torch.from_numpy(batch_np).to(device, non_blocking=use_cuda)
         amp = torch.autocast("cuda", dtype=infer_dtype) if use_cuda else nullcontext()
         with torch.inference_mode(), amp:
-            logits = model(x).float()
+            logits = (model(x, branch=branch) if is_coupled_h1 else model(x)).float()
             probs = torch.sigmoid(logits)[:, 0]
         return probs.cpu().numpy()
 
@@ -4965,6 +5283,286 @@ def evaluate_reader_on_suite(
     return report
 
 
+def evaluate_blank_surround_causal_probe(
+    name: str,
+    reader: dict[str, Any],
+    *,
+    device: str,
+    val_labeled: Sequence[LabeledVolume],
+    core_size: int = 128,
+    feather_px: int = 16,
+    max_crops_per_vol: int = 16,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run the H1 causal protected-core blank-surround probe + identity-paste seam control on held-out val targets.
+
+    Works on BOTH ``coupled_h1`` and baseline ``local3d_2d_unet`` models for apples-to-apples comparison.
+    Normalization (``normalize_robust``) runs BEFORE surround replacement and ``torch.equal`` asserts
+    bit-identity of the central ``core_size x core_size`` slab entering all 3 conditions.
+    """
+    import torch
+
+    if reader.get("family") == "v8in":
+        return {"model": name, "supported": False, "reason": "v8in uses 64px tiles (no 384->128 surround)"}
+
+    model = reader["model"]
+    patch_size = int(reader["patch"])
+    depth = int(reader["depth"])
+    eff_core = min(int(core_size), patch_size)
+    canon_z = bool(reader.get("canonical_z_center", False))
+    canon_z_target = int(reader.get("canonical_z_target_offset", -2))
+    is_coupled = reader.get("family") == m3.MODEL_TYPE_COUPLED_H1
+    use_cuda = str(device).startswith("cuda")
+    use_bf16 = bool(
+        use_cuda and reader.get("family") in m3.FULL3D_MODEL_TYPES and detect_native_bf16_support(use_cuda)
+    )
+    infer_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    rng = np.random.default_rng(int(seed) + 9137)
+    per_vol: dict[str, Any] = {}
+    all_tp_orig_p: list[np.ndarray] = []
+    all_tp_blank_p: list[np.ndarray] = []
+    all_id_diffs: list[float] = []
+
+    def _prep_slab(stack_zyx: np.ndarray, valid_hw: np.ndarray, center_rc: tuple[int, int], z_off: int) -> np.ndarray:
+        slab, _ = _extract_centered_crop(stack_zyx, [valid_hw], center_rc, patch_size)
+        z_tot = int(slab.shape[0])
+        c0 = max(0, min(z_tot - depth, (z_tot - depth) // 2 + int(z_off)))
+        sub = slab[c0 : c0 + depth]
+        norm = vr.normalize_robust(sub).astype(np.float32, copy=False)
+        return norm[None, ...]  # [1, D, H, W]
+
+    model.eval()
+    for vol in val_labeled:
+        if vol.ink_coords.shape[0] == 0:
+            continue
+        h_v, w_v = vol.ink.shape
+        half = patch_size // 2
+        z_off = (
+            compute_canonical_z_peak_offset(vol.stack, vol.valid, target_offset=canon_z_target, max_applied_shift=2)
+            if canon_z
+            else 0
+        )
+        # Prefer interior positive ink coords so the full patch sits inside the volume
+        ic = vol.ink_coords
+        inside = (ic[:, 0] >= half) & (ic[:, 0] < h_v - half) & (ic[:, 1] >= half) & (ic[:, 1] < w_v - half)
+        pool = ic[inside] if inside.any() else ic
+        n_pick = min(int(max_crops_per_vol), int(pool.shape[0]))
+        if n_pick <= 0:
+            continue
+        idx = np.linspace(0, pool.shape[0] - 1, num=n_pick, dtype=int)
+        chosen_pos = pool[idx]
+
+        # Build matched same-volume verified-blank donors (lowest ink count across candidate blank coords)
+        x_orig_list, x_donor_list, y_core_list, m_core_list = [], [], [], []
+        for pt in chosen_pos:
+            cr, cc = int(pt[0]), int(pt[1])
+            slab_x = _prep_slab(vol.stack, vol.valid, (cr, cc), z_off)
+            _, [ink_c, sup_c] = _extract_centered_crop(vol.stack, [vol.ink, vol.supervision], (cr, cc), patch_size)
+            # Pick blank donor from same volume
+            best_rc = (h_v // 2, w_v // 2)
+            best_ink = float("inf")
+            b_pool = vol.blank_coords
+            for _ in range(min(8, max(1, int(b_pool.shape[0])))):
+                if b_pool.shape[0] > 0:
+                    bp = b_pool[int(rng.integers(0, b_pool.shape[0]))]
+                    br, bc = int(bp[0]), int(bp[1])
+                else:
+                    br, bc = h_v // 2, w_v // 2
+                r0, r1 = max(0, br - half), min(h_v, br + half)
+                c0, c1 = max(0, bc - half), min(w_v, bc + half)
+                icnt = int(vol.ink[r0:r1, c0:c1].sum())
+                if icnt < best_ink:
+                    best_ink = icnt
+                    best_rc = (br, bc)
+                    if icnt == 0:
+                        break
+            donor_x = _prep_slab(vol.stack, vol.valid, best_rc, z_off)
+            x_orig_list.append(slab_x)
+            x_donor_list.append(donor_x)
+            r0 = (patch_size - eff_core) // 2
+            c0 = (patch_size - eff_core) // 2
+            y_core_list.append(ink_c[r0 : r0 + eff_core, c0 : c0 + eff_core])
+            m_core_list.append(sup_c[r0 : r0 + eff_core, c0 : c0 + eff_core])
+
+        x_orig_t = torch.from_numpy(np.stack(x_orig_list, axis=0)).to(device)
+        x_donor_t = torch.from_numpy(np.stack(x_donor_list, axis=0)).to(device)
+        x_id_t = build_protected_core_alt_context(x_orig_t, x_orig_t, core_size=eff_core, feather_px=feather_px)
+        x_blank_t = build_protected_core_alt_context(x_orig_t, x_donor_t, core_size=eff_core, feather_px=feather_px)
+
+        amp = torch.autocast("cuda", dtype=infer_dtype) if use_cuda else nullcontext()
+        with torch.inference_mode(), amp:
+            if is_coupled:
+                p_orig = torch.sigmoid(model(x_orig_t, center_only=True).float())[:, 0].cpu().numpy()
+                p_id = torch.sigmoid(model(x_id_t, center_only=True).float())[:, 0].cpu().numpy()
+                p_blank = torch.sigmoid(model(x_blank_t, center_only=True).float())[:, 0].cpu().numpy()
+            else:
+                p_orig = torch.sigmoid(m3.coupled_h1_center_crop(model(x_orig_t).float(), eff_core))[:, 0].cpu().numpy()
+                p_id = torch.sigmoid(m3.coupled_h1_center_crop(model(x_id_t).float(), eff_core))[:, 0].cpu().numpy()
+                p_blank = torch.sigmoid(m3.coupled_h1_center_crop(model(x_blank_t).float(), eff_core))[:, 0].cpu().numpy()
+
+        y_arr = np.stack(y_core_list, axis=0).astype(bool)
+        m_arr = np.stack(m_core_list, axis=0).astype(bool)
+        pos_mask = y_arr & m_arr
+        tp_orig = pos_mask & (p_orig >= 0.50)
+        id_max_diff = float(np.max(np.abs(p_orig - p_id)))
+        all_id_diffs.append(id_max_diff)
+        if tp_orig.any():
+            po = p_orig[tp_orig]
+            pb = p_blank[tp_orig]
+            all_tp_orig_p.append(po)
+            all_tp_blank_p.append(pb)
+            ret = float((pb >= 0.50).mean())
+            med_abs = float(np.median(np.abs(pb - po)))
+            mean_delta = float(np.mean(pb - po))
+        else:
+            ret = med_abs = mean_delta = None
+        per_vol[vol.seg_id] = {
+            "crops": int(n_pick),
+            "tp_orig_px": int(tp_orig.sum()),
+            "tp_retention_frac": round(ret, 6) if ret is not None else None,
+            "median_tp_prob_abs_shift": round(med_abs, 6) if med_abs is not None else None,
+            "mean_tp_prob_delta": round(mean_delta, 6) if mean_delta is not None else None,
+            "identity_control_max_abs_diff": round(id_max_diff, 8),
+        }
+
+    if all_tp_orig_p:
+        po_all = np.concatenate(all_tp_orig_p)
+        pb_all = np.concatenate(all_tp_blank_p)
+        pooled_ret = round(float((pb_all >= 0.50).mean()), 6)
+        pooled_med_abs = round(float(np.median(np.abs(pb_all - po_all))), 6)
+        pooled_mean_delta = round(float(np.mean(pb_all - po_all)), 6)
+        total_tp = int(po_all.size)
+    else:
+        pooled_ret = pooled_med_abs = pooled_mean_delta = None
+        total_tp = 0
+
+    return {
+        "model": name,
+        "supported": True,
+        "core_size": eff_core,
+        "feather_px": int(feather_px),
+        "total_tp_orig_px": total_tp,
+        "pooled_tp_retention_frac": pooled_ret,
+        "pooled_median_tp_prob_abs_shift": pooled_med_abs,
+        "pooled_mean_tp_prob_delta": pooled_mean_delta,
+        "identity_control_max_abs_diff": round(max(all_id_diffs), 8) if all_id_diffs else None,
+        "passes_h1_causal_gate": bool(
+            pooled_ret is not None
+            and pooled_med_abs is not None
+            and pooled_ret >= 0.95
+            and pooled_med_abs <= 0.05
+            and (max(all_id_diffs) < 1e-4 if all_id_diffs else True)
+        ),
+        "per_volume": per_vol,
+    }
+
+
+def evaluate_coupled_h1_branch_diagnostics(
+    reader: dict[str, Any],
+    *,
+    device: str,
+    val_labeled: Sequence[LabeledVolume],
+    val_hardneg: Sequence[HardNegWindow],
+    batch_size: int = 8,
+) -> dict[str, Any]:
+    """Audit standalone ``local`` (a-only), ``context`` (b-only), and error correlation ``rho(a, b)`` on ``coupled_h1``."""
+    if reader.get("family") != m3.MODEL_TYPE_COUPLED_H1:
+        return {}
+
+    det_loc = _make_detector_from_reader("local_only", reader, device=device, batch_size=batch_size, branch="local")
+    det_ctx = _make_detector_from_reader("context_only", reader, device=device, batch_size=batch_size, branch="context")
+
+    loc_aucs: list[float] = []
+    ctx_aucs: list[float] = []
+    err_loc_all: list[np.ndarray] = []
+    err_ctx_all: list[np.ndarray] = []
+    per_vol: dict[str, Any] = {}
+
+    for vol in val_labeled:
+        wanted = sb.grow(vol.supervision, 8)
+        p_loc, cov_l = det_loc.predict(vol.stack, vol.valid, reverse=False, eval_hw=wanted, tta=1)
+        p_ctx, cov_c = det_ctx.predict(vol.stack, vol.valid, reverse=False, eval_hw=wanted, tta=1)
+        scored = vol.supervision & cov_l & cov_c
+        if not scored.any():
+            continue
+        y = vol.ink[scored]
+        pl = p_loc[scored]
+        pc = p_ctx[scored]
+        auc_l = metrics.roc_auc(pl, y) if (y.any() and not y.all()) else None
+        auc_c = metrics.roc_auc(pc, y) if (y.any() and not y.all()) else None
+        if auc_l is not None:
+            loc_aucs.append(float(auc_l))
+        if auc_c is not None:
+            ctx_aucs.append(float(auc_c))
+        el = pl - y.astype(np.float32)
+        ec = pc - y.astype(np.float32)
+        err_loc_all.append(el)
+        err_ctx_all.append(ec)
+        rho_v = (
+            float(np.corrcoef(el, ec)[0, 1])
+            if (el.size > 2 and float(np.std(el)) > 1e-8 and float(np.std(ec)) > 1e-8)
+            else None
+        )
+        per_vol[vol.seg_id] = {
+            "local_roc_auc": round(float(auc_l), 6) if auc_l is not None else None,
+            "context_roc_auc": round(float(auc_c), 6) if auc_c is not None else None,
+            "local_prob_std": round(float(np.std(pl)), 6),
+            "context_prob_std": round(float(np.std(pc)), 6),
+            "error_corr_rho": round(rho_v, 6) if rho_v is not None else None,
+        }
+
+    pooled_rho = None
+    if err_loc_all:
+        el_cat = np.concatenate(err_loc_all)
+        ec_cat = np.concatenate(err_ctx_all)
+        if el_cat.size > 2 and float(np.std(el_cat)) > 1e-8 and float(np.std(ec_cat)) > 1e-8:
+            pooled_rho = round(float(np.corrcoef(el_cat, ec_cat)[0, 1]), 6)
+
+    # Also score standalone local & context on val_hardneg to detect trivial constant-gate collapse
+    hn_loc_fp = 0
+    hn_ctx_fp = 0
+    hn_loc_rates: list[float] = []
+    hn_ctx_rates: list[float] = []
+    hn_per_win: dict[str, Any] = {}
+    for win in val_hardneg:
+        w_st = win.stack[::-1] if win.polarity == "rev" else win.stack
+        rl = sb.evaluate_hard_negative_window(
+            w_st, win.valid, det_loc, row=win.row, col=win.col, window_px=win.window_px, margin_px=win.margin_px, scroll=win.scroll
+        )
+        rc = sb.evaluate_hard_negative_window(
+            w_st, win.valid, det_ctx, row=win.row, col=win.col, window_px=win.window_px, margin_px=win.margin_px, scroll=win.scroll
+        )
+        lr50 = rl.get("positive_rate@0.50")
+        cr50 = rc.get("positive_rate@0.50")
+        if lr50 is not None:
+            hn_loc_rates.append(float(lr50))
+        if cr50 is not None:
+            hn_ctx_rates.append(float(cr50))
+        if rl.get("gate2_style_pass"):
+            hn_loc_fp += 1
+        if rc.get("gate2_style_pass"):
+            hn_ctx_fp += 1
+        hn_per_win[win.source_id] = {
+            "local_rate@0.50": lr50,
+            "local_g2_fp": bool(rl.get("gate2_style_pass")),
+            "context_rate@0.50": cr50,
+            "context_g2_fp": bool(rc.get("gate2_style_pass")),
+        }
+
+    return {
+        "local_macro_auc": round(float(np.mean(loc_aucs)), 6) if loc_aucs else None,
+        "context_macro_auc": round(float(np.mean(ctx_aucs)), 6) if ctx_aucs else None,
+        "pooled_error_corr_rho": pooled_rho,
+        "local_hard_neg_g2_fp": hn_loc_fp,
+        "local_hard_neg_mean@0.50": round(float(np.mean(hn_loc_rates)), 6) if hn_loc_rates else None,
+        "context_hard_neg_g2_fp": hn_ctx_fp,
+        "context_hard_neg_mean@0.50": round(float(np.mean(hn_ctx_rates)), 6) if hn_ctx_rates else None,
+        "per_volume": per_vol,
+        "per_hard_neg_window": hn_per_win,
+    }
+
+
 # ------------------------------------------------------------------------------------------
 # CLI & main training loop
 # ------------------------------------------------------------------------------------------
@@ -5017,10 +5615,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument(
         "--arch",
-        choices=("local3d_2d_unet", m3.MODEL_TYPE_FULL3D_GN_RESUNET, m3.MODEL_TYPE_DINOVOL_FULL3D, MODEL_TYPE_V8IN),
+        choices=(
+            "local3d_2d_unet",
+            m3.MODEL_TYPE_FULL3D_GN_RESUNET,
+            m3.MODEL_TYPE_DINOVOL_FULL3D,
+            m3.MODEL_TYPE_COUPLED_H1,
+            MODEL_TYPE_V8IN,
+        ),
         default="local3d_2d_unet",
-        help="detector architecture: 2.5D Local3DStem2DUNet, Full-3D GroupNorm ResUNet, DinoVol-Full3D, or pretrained ResNet3D-50 v8-in",
+        help="detector architecture: 2.5D Local3DStem2DUNet, Full-3D GroupNorm ResUNet, DinoVol-Full3D, Coupled-H1 (Local3D x 2.5D Context), or pretrained ResNet3D-50 v8-in",
     )
+    p.add_argument("--h1-core-size", type=int, default=128, help="central supervised & tiled-block core side for --arch coupled_h1 (default: 128)")
+    p.add_argument("--h1-local-widths", default="16,24,32", help="3 comma-separated Conv3d widths for --arch coupled_h1 local branch (default: 16,24,32)")
+    p.add_argument("--h1-lr-local", type=float, default=3e-4, help="differential learning rate for fresh Local3D branch in --arch coupled_h1 (default: 3e-4)")
+    p.add_argument("--h1-aux-branch-weight", type=float, default=0.5, help="auxiliary branch supervision weight on B(a)+B(b) in --arch coupled_h1 (default: 0.5)")
+    p.add_argument("--h1-alt-context-weight", type=float, default=1.0, help="blank-surround protected-core supervision weight B(z') in --arch coupled_h1 (default: 1.0)")
+    p.add_argument("--h1-consistency-weight", type=float, default=0.2, help="probability consistency weight |sig(z)-sig(z')| in --arch coupled_h1 (default: 0.2)")
+    p.add_argument("--h1-feather-px", type=int, default=16, help="outer cosine feather width strictly outside protected core in --arch coupled_h1 (default: 16)")
+    p.add_argument("--h1-decouple-branches", action="store_true", help="ablation: train local and context branches with independent BCE (zero fused-logit gradient)")
+    p.add_argument("--h1-skip-causal-probe", action="store_true", help="skip post-train causal blank-surround probe & branch diagnostics for --arch coupled_h1")
+    p.add_argument("--run-causal-probe", action="store_true", help="in --pareto-eval-only, run causal protected-core blank-surround probe on all supported checkpoints")
     p.add_argument(
         "--init-checkpoint",
         default="argus_v3_ik_clean",
@@ -5496,11 +6110,35 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     aux_fiber_mode = str(getattr(args, "aux_fiber_mode", "ortho2")).strip().lower()
     if aux_fiber_weight < 0.0:
         raise TrainingGuardError(f"--aux-fiber-weight must be >= 0.0, got {aux_fiber_weight!r}")
-    if aux_fiber_weight > 0.0 and arch not in m3.FULL3D_MODEL_TYPES:
+    if aux_fiber_weight > 0.0 and arch not in {m3.MODEL_TYPE_FULL3D_GN_RESUNET, m3.MODEL_TYPE_DINOVOL_FULL3D}:
         raise TrainingGuardError("--aux-fiber-weight > 0 requires --arch full3d_gn_resunet or dinovol_full3d")
     aux_fiber_channels = 0 if aux_fiber_weight <= 0.0 else (4 if aux_fiber_mode == "fiber_ink_4class" else 2)
 
     is_scratch_init = False
+    h1_warm_context_only = False
+    h1_core_size = int(getattr(args, "h1_core_size", 128))
+    h1_local_widths = _parse_int_tuple(str(getattr(args, "h1_local_widths", "16,24,32")), "--h1-local-widths")
+    h1_lr_local = float(getattr(args, "h1_lr_local", 3e-4))
+    h1_aux_branch_weight = float(getattr(args, "h1_aux_branch_weight", 0.5))
+    h1_alt_context_weight = float(getattr(args, "h1_alt_context_weight", 1.0))
+    h1_consistency_weight = float(getattr(args, "h1_consistency_weight", 0.2))
+    h1_feather_px = int(getattr(args, "h1_feather_px", 16))
+    h1_decouple_branches = bool(getattr(args, "h1_decouple_branches", False))
+    h1_skip_causal_probe = bool(getattr(args, "h1_skip_causal_probe", False))
+    if arch == m3.MODEL_TYPE_COUPLED_H1:
+        if len(h1_local_widths) != 3:
+            raise TrainingGuardError(f"--h1-local-widths must have exactly 3 positive ints, got {h1_local_widths!r}")
+        if args.synthetic_smoke and h1_core_size > patch_size:
+            h1_core_size = max(16, (patch_size // 2) // 4 * 4)
+        if h1_core_size < 16 or h1_core_size % 4 != 0 or h1_core_size > patch_size:
+            raise TrainingGuardError(
+                f"--h1-core-size must be >= 16, divisible by 4, and <= patch_size ({patch_size}), got {h1_core_size}"
+            )
+        if not math.isfinite(h1_lr_local) or h1_lr_local <= 0.0:
+            raise TrainingGuardError(f"--h1-lr-local must be finite and > 0, got {h1_lr_local!r}")
+        if h1_aux_branch_weight < 0.0 or h1_alt_context_weight < 0.0 or h1_consistency_weight < 0.0 or h1_feather_px < 0:
+            raise TrainingGuardError("all --h1-* weights and --h1-feather-px must be >= 0")
+
     dinovol_backbone_path: Path | None = None
     dinovol_backbone_audit: dict[str, Any] | None = None
     effective_init_spec = str(args.init_checkpoint)
@@ -5689,6 +6327,72 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 raise TrainingGuardError(
                     "Resumed dinovol_full3d checkpoint has aux_fiber_channels=0; cannot enable --aux-fiber-weight > 0"
                 )
+    elif arch == m3.MODEL_TYPE_COUPLED_H1:
+        if effective_init_spec == "scratch":
+            is_scratch_init = True
+            h1_cfg = m3.CoupledH1Config(
+                input_depth=17,
+                core_size=h1_core_size,
+                context_kind="scratch_context1",
+                local_widths=(h1_local_widths[0], h1_local_widths[1], h1_local_widths[2]),
+                grad_checkpointing=grad_checkpointing,
+            )
+            model = m3.build_coupled_h1_model(h1_cfg).to(device)
+            loaded_init = {
+                "model": model,
+                "family": m3.MODEL_TYPE_COUPLED_H1,
+                "container": "scratch",
+                "patch": int(patch_size),
+                "depth": int(h1_cfg.input_depth),
+                "sha256": None,
+                "aliases_ignored": 0,
+                "arch": h1_cfg.to_dict(),
+                "checkpoint_path": None,
+                "raw_config": {"model_type": m3.MODEL_TYPE_COUPLED_H1, "arch": h1_cfg.to_dict()},
+                "step": 0,
+            }
+        else:
+            loaded_ctx = load_init_checkpoint(
+                effective_init_spec,
+                data_root=args.data_root,
+                download_dir=cache_dir / "checkpoints",
+                allow_download=bool(args.allow_download),
+                device=device_str,
+            )
+            if loaded_ctx.get("family") == m3.MODEL_TYPE_COUPLED_H1:
+                model = loaded_ctx["model"]
+                model.grad_checkpointing = grad_checkpointing
+                h1_core_size = int(model.core_size)
+                loaded_init = loaded_ctx
+            elif loaded_ctx.get("family") == "unet":
+                h1_warm_context_only = True
+                h1_cfg = m3.CoupledH1Config(
+                    input_depth=int(loaded_ctx["depth"]),
+                    core_size=h1_core_size,
+                    context_kind="villa_unet",
+                    context_arch=copy.deepcopy(loaded_ctx["arch"]) if isinstance(loaded_ctx.get("arch"), dict) else None,
+                    local_widths=(h1_local_widths[0], h1_local_widths[1], h1_local_widths[2]),
+                    grad_checkpointing=grad_checkpointing,
+                )
+                model = m3.build_coupled_h1_model(h1_cfg, context_module=loaded_ctx["model"]).to(device)
+                loaded_init = {
+                    "model": model,
+                    "family": m3.MODEL_TYPE_COUPLED_H1,
+                    "container": f"warm_context:{loaded_ctx['container']}",
+                    "patch": int(patch_size),
+                    "depth": int(h1_cfg.input_depth),
+                    "sha256": loaded_ctx["sha256"],
+                    "aliases_ignored": int(loaded_ctx.get("aliases_ignored", 0)),
+                    "arch": h1_cfg.to_dict(),
+                    "checkpoint_path": loaded_ctx.get("checkpoint_path"),
+                    "raw_config": {"model_type": m3.MODEL_TYPE_COUPLED_H1, "arch": h1_cfg.to_dict()},
+                    "step": int(loaded_ctx.get("step") or 0),
+                }
+            else:
+                raise TrainingGuardError(
+                    f"--arch {m3.MODEL_TYPE_COUPLED_H1} requires --init-checkpoint scratch, a coupled_h1 .pth, "
+                    f"or a 2.5D villa_unet checkpoint (got family={loaded_ctx.get('family')!r}: {effective_init_spec})"
+                )
     elif arch == MODEL_TYPE_V8IN:
         if effective_init_spec == "argus_v3_ik_clean":
             effective_init_spec = "ink_8um_v8in"
@@ -5800,7 +6504,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     effective_l2sp_weight = 0.0 if is_scratch_init else float(args.l2sp_weight)
     initial_cpu_state = {name: p.detach().float().cpu().clone() for name, p in model.named_parameters() if p.requires_grad}
     init_params_dev = (
-        {name: tensor.to(device) for name, tensor in initial_cpu_state.items()}
+        {
+            name: tensor.to(device)
+            for name, tensor in initial_cpu_state.items()
+            if (not h1_warm_context_only) or name.startswith("context.")
+        }
         if effective_l2sp_weight > 0.0
         else None
     )
@@ -5823,6 +6531,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 ema_state=ema_dict,
                 verify_reload=verify_reload,
                 dinovol_backbone_path=dinovol_backbone_path,
+                canonical_z_center=canonical_z_center,
+                canonical_z_target_offset=canonical_z_target_offset,
             )
         if loaded_init.get("family") == "v8in":
             return export_v8in_checkpoint(
@@ -6167,11 +6877,22 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     # 3. Optimizer, AMP, EMA, augmentation & loss configs
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+    if arch == m3.MODEL_TYPE_COUPLED_H1:
+        local_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("local.")]
+        context_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("local.")]
+        opt_param_groups: list[dict[str, Any]] = []
+        if context_params:
+            opt_param_groups.append({"params": context_params, "lr": float(args.lr), "base_lr": float(args.lr), "name": "context"})
+        if local_params:
+            opt_param_groups.append({"params": local_params, "lr": float(h1_lr_local), "base_lr": float(h1_lr_local), "name": "local"})
+    else:
+        opt_param_groups = [{"params": trainable_params, "lr": float(args.lr), "base_lr": float(args.lr), "name": "all"}]
+
     if args.optimizer == "adamw":
-        optimizer = torch.optim.AdamW(trainable_params, lr=float(args.lr), weight_decay=float(args.weight_decay))
+        optimizer = torch.optim.AdamW(opt_param_groups, lr=float(args.lr), weight_decay=float(args.weight_decay))
     else:
         optimizer = torch.optim.SGD(
-            trainable_params,
+            opt_param_groups,
             lr=float(args.lr),
             momentum=float(args.momentum),
             weight_decay=float(args.weight_decay),
@@ -6309,6 +7030,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     use_pu_masks = loss_cfg.loss_mode in {"brier_nnpu", "hybrid_nnpu"}
     use_ring_masks = loss_cfg.ring_neg_weight > 0.0
     use_aux_fiber = loss_cfg.aux_fiber_weight > 0.0
+    use_coupled_h1 = arch == m3.MODEL_TYPE_COUPLED_H1
+    use_h1_alt_context = bool(use_coupled_h1 and (h1_alt_context_weight > 0.0 or h1_consistency_weight > 0.0))
     use_hn = bool(tr_hardneg) and hn_batch_size > 0 and (loss_cfg.hard_neg_weight > 0.0 or use_pu_masks)
     num_workers = int(getattr(args, "num_workers", 0))
     if num_workers < 0:
@@ -6364,6 +7087,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 brier_blank_margin_px=loss_cfg.brier_blank_margin_px,
                 compute_ring_masks=use_ring_masks,
                 compute_fiber_targets=use_aux_fiber,
+                sample_blank_donors=use_h1_alt_context,
                 executor=sample_pool,
             )
 
@@ -6385,9 +7109,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             for sk, cnt in hn_delta.items():
                 hardneg_scroll_draw_counts[sk] = hardneg_scroll_draw_counts.get(sk, 0) + cnt
 
-            lr_now = float(args.lr) * _lr_multiplier(step, steps, warmup_steps, float(args.min_lr_ratio))
+            lr_mult = _lr_multiplier(step, steps, warmup_steps, float(args.min_lr_ratio))
+            lr_now = float(args.lr) * lr_mult
             for group in optimizer.param_groups:
-                group["lr"] = lr_now
+                group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
             optimizer.zero_grad(set_to_none=True)
 
             step_parts: dict[str, float] = {}
@@ -6396,17 +7121,34 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
             for sup_batch, hn_batch in micro_batches:
                 x_sup = torch.from_numpy(sup_batch["image"]).to(device, non_blocking=use_cuda)
+                x_donor = (
+                    torch.from_numpy(sup_batch["blank_donor_image"]).to(device, non_blocking=use_cuda)
+                    if (use_h1_alt_context and "blank_donor_image" in sup_batch)
+                    else None
+                )
                 if scan_transfer_op is not None:
                     is_native = sup_batch["is_native"]
                     elig_np = (~is_native) if aug_cfg.scan_transfer_skip_native else np.ones_like(is_native, dtype=bool)
+                    elig_t = torch.from_numpy(elig_np).to(device)
                     scan_transfer_eligible_samples += int(elig_np.sum())
-                    x_sup = scan_transfer_op(x_sup, eligible=torch.from_numpy(elig_np).to(device))
+                    x_sup = scan_transfer_op(x_sup, eligible=elig_t)
                     scan_transfer_applied_samples += int(scan_transfer_op.last_applied_count)
+                    if x_donor is not None:
+                        x_donor = scan_transfer_op(x_donor, eligible=elig_t)
                 if native_psf_op is not None:
                     x_sup = native_psf_op(x_sup)
                     native_psf_blur_applied_samples += int(native_psf_op.last_applied_count)
+                    if x_donor is not None:
+                        x_donor = native_psf_op(x_donor)
                 if input_norm_mode == "v8in_clip200" and (scan_transfer_op is not None or native_psf_op is not None):
                     x_sup = x_sup.clamp(0.0, 200.0 / 255.0)
+                x_sup_alt = (
+                    build_protected_core_alt_context(
+                        x_sup, x_donor, core_size=h1_core_size, feather_px=h1_feather_px
+                    )
+                    if x_donor is not None
+                    else None
+                )
                 y_ink = torch.from_numpy(sup_batch["ink"]).to(device, non_blocking=use_cuda)
                 y_sup = torch.from_numpy(sup_batch["supervision"]).to(device, non_blocking=use_cuda)
                 y_val = (
@@ -6463,7 +7205,156 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     x_hn = m_hn = hn_ref_mu = hn_ref_sd = None
 
                 amp_ctx = torch.autocast("cuda", dtype=amp_dtype) if amp_enabled else nullcontext()
-                if grad_project_hn:
+                if use_coupled_h1 and grad_project_hn:
+                    assert pos_grad_accum is not None and neg_grad_accum is not None
+                    # Sub-pass A: Coupled H1 central-core supervision + blank-surround X' reuse of `a` (un-detached!)
+                    with amp_ctx:
+                        h1_out = model(x_sup, return_branches=True, center_only=True)
+                        z_sup = h1_out["logits"]
+                        a_sup = h1_out["local_logits"]
+                        b_sup = h1_out["context_logits"]
+                        if x_sup_alt is not None:
+                            bc_alt = m3.coupled_h1_center_crop(model.forward_context(x_sup_alt), h1_core_size).float()
+                            z_sup_alt = m3.coupled_h1_fuse_logits(a_sup, bc_alt)
+                        else:
+                            bc_alt = z_sup_alt = None
+                        logits_sup_rev_pos = (
+                            model(torch.flip(x_sup, dims=[2]), center_only=True)
+                            if (loss_cfg.polarity_margin_weight > 0.0 and not h1_decouple_branches)
+                            else None
+                        )
+                        loss_pos, parts = compute_coupled_h1_supervised_loss(
+                            z_fused=z_sup,
+                            z_local=a_sup,
+                            z_context=b_sup,
+                            ink_target=y_ink,
+                            sup_mask=y_sup,
+                            z_alt=z_sup_alt,
+                            z_context_alt=bc_alt,
+                            logits_sup_rev=logits_sup_rev_pos,
+                            ring_neg_mask=y_ring,
+                            model=model,
+                            init_params=init_params_dev,
+                            cfg=loss_cfg_pos,
+                            aux_branch_weight=h1_aux_branch_weight,
+                            alt_context_weight=h1_alt_context_weight,
+                            consistency_weight=h1_consistency_weight,
+                            decouple_branches=h1_decouple_branches,
+                        )
+                        scaled_pos = loss_pos / float(grad_accum)
+                    if scaler is not None and use_grad_scaler:
+                        scaler.scale(scaled_pos).backward()
+                    else:
+                        scaled_pos.backward()
+                    for pi, p in enumerate(trainable_params):
+                        if p.grad is not None:
+                            gf = p.grad.detach().float()
+                            pos_grad_accum[pi] = gf.clone() if pos_grad_accum[pi] is None else (pos_grad_accum[pi] + gf)
+                    optimizer.zero_grad(set_to_none=True)
+
+                    # Sub-pass B: PCGrad negative suppression on full-tile HN + rev
+                    want_neg_hn = x_hn is not None and float(loss_cfg.hard_neg_weight) > 0.0
+                    want_neg_rev = float(loss_cfg.rev_suppression_weight) > 0.0
+                    if want_neg_hn or want_neg_rev:
+                        with amp_ctx:
+                            logits_sup_rev_neg = (
+                                model(torch.flip(x_sup, dims=[2]), center_only=True) if want_neg_rev else None
+                            )
+                            hn_branches = (
+                                model(x_hn, return_branches=True, center_only=False)
+                                if (x_hn is not None and want_neg_hn)
+                                else None
+                            )
+                            logits_hn_rev = (
+                                model(torch.flip(x_hn, dims=[2]), center_only=False)
+                                if (x_hn is not None and want_neg_rev)
+                                else None
+                            )
+                            loss_neg, neg_parts = compute_coupled_h1_negative_loss(
+                                sup_mask_core=m3.coupled_h1_center_crop(y_sup, h1_core_size),
+                                logits_sup_rev_core=logits_sup_rev_neg,
+                                hn_branches=hn_branches,
+                                hn_valid_mask=m_hn,
+                                logits_hn_rev=logits_hn_rev,
+                                cfg=loss_cfg,
+                                decouple_branches=h1_decouple_branches,
+                            )
+                        if loss_neg is not None:
+                            scaled_neg = loss_neg / float(grad_accum)
+                            if scaler is not None and use_grad_scaler:
+                                scaler.scale(scaled_neg).backward()
+                            else:
+                                scaled_neg.backward()
+                            for pi, p in enumerate(trainable_params):
+                                if p.grad is not None:
+                                    gf = p.grad.detach().float()
+                                    neg_grad_accum[pi] = gf.clone() if neg_grad_accum[pi] is None else (neg_grad_accum[pi] + gf)
+                            optimizer.zero_grad(set_to_none=True)
+                            parts["loss_hardneg"] = neg_parts["loss_hardneg"]
+                            parts["loss_rev"] = neg_parts["loss_rev"]
+                            parts["loss_total"] = float(parts["loss_total"] + float(loss_neg.detach().item()))
+                elif use_coupled_h1:
+                    with amp_ctx:
+                        h1_out = model(x_sup, return_branches=True, center_only=True)
+                        z_sup = h1_out["logits"]
+                        a_sup = h1_out["local_logits"]
+                        b_sup = h1_out["context_logits"]
+                        if x_sup_alt is not None:
+                            bc_alt = m3.coupled_h1_center_crop(model.forward_context(x_sup_alt), h1_core_size).float()
+                            z_sup_alt = m3.coupled_h1_fuse_logits(a_sup, bc_alt)
+                        else:
+                            bc_alt = z_sup_alt = None
+                        need_sup_rev = (loss_cfg.rev_suppression_weight > 0.0) or (
+                            loss_cfg.polarity_margin_weight > 0.0 and not h1_decouple_branches
+                        )
+                        logits_sup_rev = model(torch.flip(x_sup, dims=[2]), center_only=True) if need_sup_rev else None
+                        loss_sup, parts = compute_coupled_h1_supervised_loss(
+                            z_fused=z_sup,
+                            z_local=a_sup,
+                            z_context=b_sup,
+                            ink_target=y_ink,
+                            sup_mask=y_sup,
+                            z_alt=z_sup_alt,
+                            z_context_alt=bc_alt,
+                            logits_sup_rev=logits_sup_rev if not h1_decouple_branches else None,
+                            ring_neg_mask=y_ring,
+                            model=model,
+                            init_params=init_params_dev,
+                            cfg=LossConfig(**{**asdict(loss_cfg), "hard_neg_weight": 0.0, "rev_suppression_weight": 0.0}),
+                            aux_branch_weight=h1_aux_branch_weight,
+                            alt_context_weight=h1_alt_context_weight,
+                            consistency_weight=h1_consistency_weight,
+                            decouple_branches=h1_decouple_branches,
+                        )
+                        hn_branches = (
+                            model(x_hn, return_branches=True, center_only=False)
+                            if (x_hn is not None and float(loss_cfg.hard_neg_weight) > 0.0)
+                            else None
+                        )
+                        logits_hn_rev = (
+                            model(torch.flip(x_hn, dims=[2]), center_only=False)
+                            if (x_hn is not None and float(loss_cfg.rev_suppression_weight) > 0.0)
+                            else None
+                        )
+                        loss_neg, neg_parts = compute_coupled_h1_negative_loss(
+                            sup_mask_core=m3.coupled_h1_center_crop(y_sup, h1_core_size),
+                            logits_sup_rev_core=logits_sup_rev if float(loss_cfg.rev_suppression_weight) > 0.0 else None,
+                            hn_branches=hn_branches,
+                            hn_valid_mask=m_hn,
+                            logits_hn_rev=logits_hn_rev,
+                            cfg=loss_cfg,
+                            decouple_branches=h1_decouple_branches,
+                        )
+                        total_loss = loss_sup if loss_neg is None else (loss_sup + loss_neg)
+                        parts["loss_hardneg"] = neg_parts["loss_hardneg"]
+                        parts["loss_rev"] = neg_parts["loss_rev"]
+                        parts["loss_total"] = float(total_loss.detach().item())
+                        scaled_loss = total_loss / float(grad_accum)
+                    if scaler is not None and use_grad_scaler:
+                        scaler.scale(scaled_loss).backward()
+                    else:
+                        scaled_loss.backward()
+                elif grad_project_hn:
                     assert pos_grad_accum is not None and neg_grad_accum is not None
                     # Sub-pass A: Supervised positive/blank (+ polarity margin + aux fiber + L2-SP)
                     with amp_ctx, v8in_scroll_norm_context(model, sup_ref_mu, sup_ref_sd):
@@ -6792,6 +7683,27 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             if arch == m3.MODEL_TYPE_DINOVOL_FULL3D and isinstance(loaded_init.get("arch"), dict)
             else None
         ),
+        "coupled_h1": (
+            {
+                "core_size": int(h1_core_size),
+                "local_widths": [int(w) for w in h1_local_widths],
+                "lr_context": float(args.lr),
+                "lr_local": float(h1_lr_local),
+                "aux_branch_weight": float(h1_aux_branch_weight),
+                "alt_context_weight": float(h1_alt_context_weight),
+                "consistency_weight": float(h1_consistency_weight),
+                "feather_px": int(h1_feather_px),
+                "decouple_branches": bool(h1_decouple_branches),
+                "warm_context_only_l2sp": bool(h1_warm_context_only),
+                "context_kind": (
+                    loaded_init["arch"].get("context_kind")
+                    if isinstance(loaded_init.get("arch"), dict)
+                    else None
+                ),
+            }
+            if use_coupled_h1
+            else None
+        ),
         "loss": asdict(loss_cfg),
         "augmentation": {**asdict(aug_cfg), "z_jitter_max": aug_cfg.z_jitter},
     }
@@ -6890,6 +7802,24 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             batch_size=eval_batch,
             v8in_batch_size=getattr(args, "v8in_batch_size", None),
         )
+        if use_coupled_h1 and not h1_skip_causal_probe:
+            eval_comparison["trained"]["coupled_h1_branch_diagnostics"] = evaluate_coupled_h1_branch_diagnostics(
+                trained_reader,
+                device=device_str,
+                val_labeled=va_labeled,
+                val_hardneg=va_hardneg,
+                batch_size=eval_batch,
+            )
+            eval_comparison["trained"]["blank_surround_causal_probe"] = evaluate_blank_surround_causal_probe(
+                "trained",
+                trained_reader,
+                device=device_str,
+                val_labeled=va_labeled,
+                core_size=h1_core_size,
+                feather_px=h1_feather_px,
+                max_crops_per_vol=4 if args.synthetic_smoke else 16,
+                seed=int(args.seed),
+            )
         if args.compare_baselines:
             for base_name in ("reader_v3", "argus_v3_ik_clean"):
                 b_loaded = load_init_checkpoint(
@@ -7871,6 +8801,33 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             pherc0846b_by_model[mname] = anchor_summary
             anchor_maps[mname] = map_bundle
 
+        h1_branch_diag = (
+            evaluate_coupled_h1_branch_diagnostics(
+                loaded,
+                device=device_str,
+                val_labeled=va_labeled,
+                val_hardneg=va_hardneg,
+                batch_size=eval_batch,
+            )
+            if (loaded.get("family") == m3.MODEL_TYPE_COUPLED_H1 and not bool(getattr(args, "h1_skip_causal_probe", False)))
+            else None
+        )
+        causal_probe = (
+            evaluate_blank_surround_causal_probe(
+                mname,
+                loaded,
+                device=device_str,
+                val_labeled=va_labeled,
+                core_size=int(getattr(loaded["model"], "core_size", getattr(args, "h1_core_size", 128))),
+                feather_px=int(getattr(args, "h1_feather_px", 16)),
+                max_crops_per_vol=4 if args.synthetic_smoke else 16,
+                seed=int(args.seed),
+            )
+            if (bool(getattr(args, "run_causal_probe", False)) or loaded.get("family") == m3.MODEL_TYPE_COUPLED_H1)
+            and not bool(getattr(args, "h1_skip_causal_probe", False))
+            else None
+        )
+
         models_out[mname] = {
             "spec": item["spec"],
             "family": loaded.get("family", "unet"),
@@ -7888,6 +8845,8 @@ def run_pareto_eval(args: argparse.Namespace) -> dict[str, Any]:
             "labeled_val_macro_auc": suite["labeled_val_macro_auc"],
             "hard_neg_val": suite["hard_neg_val"],
             "pherc0846b_anchor": anchor_summary,
+            "coupled_h1_branch_diagnostics": h1_branch_diag,
+            "blank_surround_causal_probe": causal_probe,
         }
         print(
             f"[pareto] {mname:18s} ({loaded['container']:11s}) macro_auc={suite['labeled_val_macro_auc']} "

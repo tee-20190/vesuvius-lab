@@ -2969,6 +2969,157 @@ def test_v8in_q4_canon_v2_e2e_smoke_reload_and_cli_parse(trainer, tmp_path: Path
     assert torch.isfinite(torch.tensor(hp["grad_hn_budget"]))
 
 
+def test_build_protected_core_alt_context_preserves_core_bit_for_bit(trainer) -> None:
+    torch = pytest.importorskip("torch")
+
+    x_sup = torch.randn(2, 1, 17, 96, 96)
+    x_donor = torch.randn(2, 1, 17, 96, 96) + 5.0
+    x_alt = trainer.build_protected_core_alt_context(x_sup, x_donor, core_size=32, feather_px=8)
+    # Exact bit-for-bit equality inside central [32:64, 32:64] core
+    assert bool(torch.equal(x_sup[..., 32:64, 32:64], x_alt[..., 32:64, 32:64]))
+    # Outside core + feather (distance >= 8, i.e. indices 0..23 and 72..95) strictly matches x_donor
+    assert torch.allclose(x_alt[..., :24, :], x_donor[..., :24, :], atol=1e-6)
+    assert torch.allclose(x_alt[..., 72:, :], x_donor[..., 72:, :], atol=1e-6)
+    # Identity control reproduces x_sup bit-for-bit everywhere
+    x_id = trainer.build_protected_core_alt_context(x_sup, x_sup, core_size=32, feather_px=8)
+    assert torch.allclose(x_id, x_sup, atol=1e-6)
+    assert bool(torch.equal(x_id[..., 32:64, 32:64], x_sup[..., 32:64, 32:64]))
+
+
+def test_coupled_h1_warm_villa_unet_and_scratch_synthetic_smoke_and_pareto(
+    trainer, tmp_path: Path, monkeypatch
+) -> None:
+    torch = pytest.importorskip("torch")
+
+    monkeypatch.setattr(trainer.storage, "check_disk_guards", lambda cfg: {"ok": True})
+    init_ckpt = _tiny_villa_checkpoint(tmp_path)
+    out_dir = tmp_path / "coupled_h1_runs"
+
+    # 1. Warm-start from villa_unet + PCGrad + differential LR + canonical-Z + grad checkpointing + causal probe
+    args = trainer.parse_args(
+        [
+            "--arch", "coupled_h1",
+            "--init-checkpoint", str(init_ckpt),
+            "--out-dir", str(out_dir),
+            "--run-id", "coupled_h1_warm_smoke",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--smoke-test",
+            "--steps", "2",
+            "--warmup-steps", "0",
+            "--eval-every", "1",
+            "--batch-size", "2",
+            "--hard-neg-batch-size", "2",
+            "--grad-accum", "1",
+            "--patch-size", "96",
+            "--h1-core-size", "32",
+            "--h1-local-widths", "8,12,16",
+            "--h1-feather-px", "8",
+            "--lr", "5e-5",
+            "--h1-lr-local", "3e-4",
+            "--grad-project-hn",
+            "--grad-hn-budget", "0.60",
+            "--pos-boundary-ignore-px", "4",
+            "--canonical-z-center",
+            "--canonical-z-target-offset", "-2",
+            "--grad-checkpointing",
+            "--ema-decay", "0.9",
+            "--seed", "42",
+        ]
+    )
+    receipt = trainer.run_training(args)
+    hp = receipt["hyperparameters"]
+    assert hp["arch"] == "coupled_h1"
+    assert hp["coupled_h1"]["core_size"] == 32
+    assert hp["coupled_h1"]["local_widths"] == [8, 12, 16]
+    assert hp["coupled_h1"]["lr_context"] == pytest.approx(5e-5)
+    assert hp["coupled_h1"]["lr_local"] == pytest.approx(3e-4)
+    assert hp["coupled_h1"]["warm_context_only_l2sp"] is True
+    assert hp["coupled_h1"]["context_kind"] == "villa_unet"
+    assert receipt["model_audit"]["weight_update_proof"]["all_trainable_updated"] is True
+    assert receipt["training_stats"]["grad_projection_summary"]["steps_measured"] == 2
+
+    eval_comp = json.loads((out_dir / "coupled_h1_warm_smoke" / "eval_comparison.json").read_text(encoding="utf-8"))
+    tr_eval = eval_comp["trained"]
+    assert "coupled_h1_branch_diagnostics" in tr_eval
+    assert "local_macro_auc" in tr_eval["coupled_h1_branch_diagnostics"]
+    assert "context_macro_auc" in tr_eval["coupled_h1_branch_diagnostics"]
+    assert "pooled_error_corr_rho" in tr_eval["coupled_h1_branch_diagnostics"]
+    probe = tr_eval["blank_surround_causal_probe"]
+    assert probe["supported"] is True
+    assert probe["identity_control_max_abs_diff"] is not None
+    assert probe["identity_control_max_abs_diff"] < 1e-5
+
+    # 2. Reload exported coupled_h1 checkpoint in --pareto-eval-only --run-causal-probe alongside baseline villa_unet
+    h1_ckpt = Path(receipt["model_audit"]["exported_checkpoint"]["path"])
+    h1_sha = receipt["model_audit"]["exported_checkpoint"]["sha256"]
+    pareto_args = trainer.parse_args(
+        [
+            "--pareto-eval-only",
+            "--run-causal-probe",
+            "--h1-core-size", "32",
+            "--h1-feather-px", "8",
+            "--out-dir", str(tmp_path / "h1_pareto"),
+            "--run-id", "h1_pareto_smoke",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--patch-size", "96",
+            "--eval-batch-size", "2",
+            "--eval-checkpoint", f"base_unet={init_ckpt}",
+            "--eval-checkpoint", f"h1_warm={h1_ckpt}::{h1_sha}",
+        ]
+    )
+    p_rep = trainer.run_pareto_eval(pareto_args)
+    assert p_rep["models"]["h1_warm"]["family"] == "coupled_h1"
+    assert p_rep["models"]["h1_warm"]["canonical_z_center"] is True
+    assert p_rep["models"]["h1_warm"]["coupled_h1_branch_diagnostics"] is not None
+    assert p_rep["models"]["h1_warm"]["blank_surround_causal_probe"]["supported"] is True
+    assert p_rep["models"]["base_unet"]["blank_surround_causal_probe"]["supported"] is True
+    assert p_rep["models"]["base_unet"]["blank_surround_causal_probe"]["identity_control_max_abs_diff"] < 1e-5
+
+    # 3. Scratch decoupled ablation smoke
+    scratch_args = trainer.parse_args(
+        [
+            "--arch", "coupled_h1",
+            "--init-checkpoint", "scratch",
+            "--h1-decouple-branches",
+            "--h1-skip-causal-probe",
+            "--out-dir", str(tmp_path / "h1_scratch"),
+            "--run-id", "h1_scratch_smoke",
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--smoke-test",
+            "--steps", "1",
+            "--batch-size", "2",
+            "--hard-neg-batch-size", "2",
+            "--patch-size", "64",
+            "--h1-core-size", "32",
+            "--h1-local-widths", "8,12,16",
+            "--h1-feather-px", "4",
+        ]
+    )
+    s_rec = trainer.run_training(scratch_args)
+    assert s_rec["hyperparameters"]["coupled_h1"]["context_kind"] == "scratch_context1"
+    assert s_rec["hyperparameters"]["coupled_h1"]["decouple_branches"] is True
+    assert s_rec["model_audit"]["weight_update_proof"]["all_trainable_updated"] is True
+
+    # 4. Guard check: --aux-fiber-weight > 0 refused on coupled_h1
+    bad_aux = trainer.parse_args(
+        [
+            "--arch", "coupled_h1",
+            "--init-checkpoint", "scratch",
+            "--aux-fiber-weight", "0.5",
+            "--out-dir", str(tmp_path / "bad_aux"),
+            "--device", "cpu",
+            "--synthetic-smoke",
+            "--steps", "1",
+        ]
+    )
+    with pytest.raises(trainer.TrainingGuardError, match="aux-fiber-weight"):
+        trainer.run_training(bad_aux)
+    assert torch.isfinite(torch.tensor(hp["grad_hn_budget"]))
+
+
 
 
 

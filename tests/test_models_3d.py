@@ -607,3 +607,108 @@ def _impl_dinovol_pretrained_loader_firewall_and_checkpoint_parity(tmp_path: Pat
 
 def test_dinovol_pretrained_loader_firewall_and_checkpoint_parity(tmp_path: Path) -> None:
     _run_torch_isolated("_impl_dinovol_pretrained_loader_firewall_and_checkpoint_parity", tmp_path=tmp_path)
+
+
+def _impl_coupled_h1_model_parity_and_checkpoint_roundtrip(tmp_path: Path) -> None:
+    import torch
+
+    from vesuvius_lab import villa_reader as vr
+
+    # 1. AMP-safe fused logit exact mathematical identity over extreme logits
+    a_ext = torch.tensor([-100.0, -5.0, 0.0, 2.5, 100.0], requires_grad=True)
+    b_ext = torch.tensor([-100.0, 3.0, 0.0, -1.5, 100.0], requires_grad=True)
+    z_ext = m3.coupled_h1_fuse_logits(a_ext, b_ext)
+    assert bool(torch.isfinite(z_ext).all())
+    assert float((z_ext.sigmoid() - a_ext.sigmoid() * b_ext.sigmoid()).abs().max().item()) < 1e-6
+    z_ext.sum().backward()
+    assert bool(torch.isfinite(a_ext.grad).all()) and bool(torch.isfinite(b_ext.grad).all())
+
+    # 2. Warm villa_unet context + Local3D (core=32 on 96x96 = exact 3x3 tiled blocks)
+    fake_state = {
+        "depth_fusion.features.0.weight": torch.zeros(4, 1, 3, 3, 3),
+        "network.shared_encoder.stem.convs.0.conv.weight": torch.zeros(8, 8, 3, 3),
+        "network.shared_encoder.stages.0.blocks.0.conv1.conv.weight": torch.zeros(8, 8, 3, 3),
+        "network.shared_encoder.stages.1.blocks.0.conv1.conv.weight": torch.zeros(16, 8, 3, 3),
+        "network.shared_decoder.transpconvs.0.weight": torch.zeros(16, 8, 2, 2),
+        "network.shared_decoder.stages.0.convs.0.conv.weight": torch.zeros(8, 16, 3, 3),
+        "network.task_heads.ink.weight": torch.zeros(1, 8, 1, 1),
+    }
+    ctx_mod, ctx_arch = vr._build_ink_model(fake_state, input_depth=17)
+    cfg = m3.CoupledH1Config(
+        input_depth=17,
+        core_size=32,
+        context_kind="villa_unet",
+        context_arch=ctx_arch,
+        local_widths=(8, 12, 16),
+        grad_checkpointing=True,
+    )
+    model = m3.build_coupled_h1_model(cfg, context_module=ctx_mod)
+    x = torch.randn(2, 1, 17, 96, 96)
+
+    # Train forward: center_only=True + un-detached reuse of local_logits on altered context + grad checkpointing
+    model.train()
+    out_c = model(x, return_branches=True, center_only=True)
+    assert out_c["logits"].shape == (2, 1, 32, 32)
+    assert out_c["local_logits"].shape == (2, 1, 32, 32)
+    assert out_c["context_logits"].shape == (2, 1, 32, 32)
+    x_alt = x.clone()
+    x_alt[..., :32, :] = 0.0
+    bc = m3.coupled_h1_center_crop(model.forward_context(x_alt), 32).float()
+    za = m3.coupled_h1_fuse_logits(out_c["local_logits"], bc)
+    (out_c["logits"].mean() + za.mean()).backward()
+    assert all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in model.local.parameters())
+    assert all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in model.context.parameters())
+
+    # Eval parity: 3x3 tiled center block matches center_only=True exactly (zero GroupNorm spatial shift!)
+    model.eval()
+    with torch.inference_mode():
+        full_out = model(x, return_branches=True, center_only=False)
+        ctr_out = model(x, return_branches=True, center_only=True)
+        assert full_out["logits"].shape == (2, 1, 96, 96)
+        assert torch.allclose(
+            m3.coupled_h1_center_crop(full_out["local_logits"], 32), ctr_out["local_logits"], atol=1e-5
+        )
+        assert torch.allclose(
+            m3.coupled_h1_center_crop(full_out["logits"], 32), ctr_out["logits"], atol=1e-5
+        )
+        assert torch.allclose(model(x, branch="local"), full_out["local_logits"], atol=1e-6)
+        assert torch.allclose(model(x, branch="context"), full_out["context_logits"], atol=1e-6)
+
+    # 3. Export & weights_only=True reload roundtrip with canonical_z metadata
+    ckpt = tmp_path / "coupled_h1_villa.pth"
+    rep = m3.export_full3d_checkpoint(
+        model,
+        ckpt,
+        step=25,
+        patch_size=96,
+        verify_reload=True,
+        canonical_z_center=True,
+        canonical_z_target_offset=-2,
+    )
+    assert rep["full3d_reload"]["verified"] is True
+    assert rep["full3d_reload"]["family"] == m3.MODEL_TYPE_COUPLED_H1
+    reloaded = m3.load_full3d_model(ckpt, expected_sha256=rep["sha256"], device="cpu")
+    assert reloaded["family"] == m3.MODEL_TYPE_COUPLED_H1
+    assert reloaded["canonical_z_center"] is True
+    assert reloaded["canonical_z_target_offset"] == -2
+    with torch.inference_mode():
+        assert torch.allclose(reloaded["model"](x), full_out["logits"], atol=1e-6)
+
+    # 4. Scratch Context1 roundtrip
+    cfg_s = m3.CoupledH1Config(
+        input_depth=17,
+        core_size=32,
+        context_kind="scratch_context1",
+        context_widths=(8, 12, 16, 16),
+        local_widths=(8, 12, 16),
+    )
+    m_s = m3.build_coupled_h1_model(cfg_s).eval()
+    ckpt_s = tmp_path / "coupled_h1_scratch.pth"
+    rep_s = m3.export_full3d_checkpoint(m_s, ckpt_s, step=5, patch_size=96, verify_reload=True)
+    rel_s = m3.load_full3d_model(ckpt_s, expected_sha256=rep_s["sha256"], device="cpu")
+    with torch.inference_mode():
+        assert torch.allclose(rel_s["model"](x), m_s(x), atol=1e-6)
+
+
+def test_coupled_h1_model_parity_and_checkpoint_roundtrip(tmp_path: Path) -> None:
+    _run_torch_isolated("_impl_coupled_h1_model_parity_and_checkpoint_roundtrip", tmp_path=tmp_path)
