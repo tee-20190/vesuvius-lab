@@ -41,15 +41,19 @@ def _catmull_rom_weights(t):
     return w0, w1, w2, w3
 
 
-def sample_3d_cubic_catmull_rom(volume, coords_zyx):
-    """Differentiable 3D separable 4-tap Catmull-Rom interpolation on [B, C, D, H, W].
+def _catmull_rom_weights_and_derivs(t):
+    """Exact 4-tap Catmull-Rom weights and analytic derivatives dw/dt for fractional offset t in [0, 1]."""
+    t2 = t * t
+    w0, w1, w2, w3 = _catmull_rom_weights(t)
+    dw0 = -1.5 * t2 + 2.0 * t - 0.5
+    dw1 = 4.5 * t2 - 5.0 * t
+    dw2 = -4.5 * t2 + 4.0 * t + 0.5
+    dw3 = 1.5 * t2 - t
+    return (w0, w1, w2, w3), (dw0, dw1, dw2, dw3)
 
-    Args:
-        volume: Float tensor `[B, C, D, H, W]`.
-        coords_zyx: Float tensor `[B, D, H, W, 3]` in voxel index coordinates `(z, y, x)`
-            where integer coordinates are voxel centers `[0, D-1]`, `[0, H-1]`, `[0, W-1]`.
-            Uses border clamping (NEVER reflect padding).
-    """
+
+def _sample_3d_cubic_catmull_rom_autograd_ref(volume, coords_zyx):
+    """Reference autograd-unrolled 64-tap Catmull-Rom 3D sampler (used for gradient parity verification)."""
     torch, _, _ = _require_torch()
     b, c, d, h, w = volume.shape
     v = volume.float()
@@ -61,25 +65,16 @@ def sample_3d_cubic_catmull_rom(volume, coords_zyx):
     iy = torch.floor(cy).long()
     ix = torch.floor(cx).long()
 
-    tz = cz - iz.float()
-    ty = cy - iy.float()
-    tx = cx - ix.float()
+    wz = _catmull_rom_weights(cz - iz.float())
+    wy = _catmull_rom_weights(cy - iy.float())
+    wx = _catmull_rom_weights(cx - ix.float())
 
-    wz = _catmull_rom_weights(tz)
-    wy = _catmull_rom_weights(ty)
-    wx = _catmull_rom_weights(tx)
-
-    # Border-clamp indices to [0, dim-1] (zero reflect padding!)
     z_idx = [torch.clamp(iz + o, 0, d - 1) for o in (-1, 0, 1, 2)]
     y_idx = [torch.clamp(iy + o, 0, h - 1) for o in (-1, 0, 1, 2)]
     x_idx = [torch.clamp(ix + o, 0, w - 1) for o in (-1, 0, 1, 2)]
 
-    # Flatten spatial dims to gather cleanly per batch without large intermediate tensors
     v_flat = v.reshape(b, c, d * h * w)
     out = torch.zeros((b, c, d * h * w), device=v.device, dtype=torch.float32)
-
-    # Separable accumulation: sum_{dz,dy,dx} wz*wy*wx * v[z,y,x]
-    # Note: 64 taps on a 4-channel texture tensor is tiny in VRAM & fast on Tensor/CUDA cores
     hw = h * w
     for dz_k in range(4):
         zk = z_idx[dz_k].reshape(b, -1) * hw
@@ -91,8 +86,142 @@ def sample_3d_cubic_catmull_rom(volume, coords_zyx):
                 lin = (zy_k + x_idx[dx_k].reshape(b, -1)).unsqueeze(1).expand(b, c, -1)
                 w_all = wzyk * wx[dx_k].reshape(b, 1, -1)
                 out = out + w_all * torch.gather(v_flat, 2, lin)
-
     return out.reshape(b, c, d, h, w).to(volume.dtype)
+
+
+_CATMULL_ROM_3D_FN: Any = None
+
+
+def _get_catmull_rom_3d_fn():
+    """Lazily construct and cache the exact analytic custom autograd.Function for 3D Catmull-Rom."""
+    global _CATMULL_ROM_3D_FN
+    if _CATMULL_ROM_3D_FN is not None:
+        return _CATMULL_ROM_3D_FN
+    torch, _, _ = _require_torch()
+
+    class _CatmullRom3DFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, vol_in, coords_in):
+            ctx.save_for_backward(vol_in, coords_in)
+            ctx.vol_dtype = vol_in.dtype
+            ctx.coords_dtype = coords_in.dtype
+            b, c, d, h, w = vol_in.shape
+            v = vol_in.float()
+            cz = coords_in[..., 0].float()
+            cy = coords_in[..., 1].float()
+            cx = coords_in[..., 2].float()
+
+            iz = torch.floor(cz).long()
+            iy = torch.floor(cy).long()
+            ix = torch.floor(cx).long()
+
+            wz = _catmull_rom_weights(cz - iz.float())
+            wy = _catmull_rom_weights(cy - iy.float())
+            wx = _catmull_rom_weights(cx - ix.float())
+
+            z_idx = [torch.clamp(iz + o, 0, d - 1) for o in (-1, 0, 1, 2)]
+            y_idx = [torch.clamp(iy + o, 0, h - 1) for o in (-1, 0, 1, 2)]
+            x_idx = [torch.clamp(ix + o, 0, w - 1) for o in (-1, 0, 1, 2)]
+
+            v_flat = v.reshape(b, c, d * h * w)
+            out = torch.zeros((b, c, d * h * w), device=v.device, dtype=torch.float32)
+            hw = h * w
+            for dz_k in range(4):
+                zk = z_idx[dz_k].reshape(b, -1) * hw
+                wzk = wz[dz_k].reshape(b, 1, -1)
+                for dy_k in range(4):
+                    zy_k = zk + y_idx[dy_k].reshape(b, -1) * w
+                    wzyk = wzk * wy[dy_k].reshape(b, 1, -1)
+                    for dx_k in range(4):
+                        lin = (zy_k + x_idx[dx_k].reshape(b, -1)).unsqueeze(1).expand(b, c, -1)
+                        w_all = wzyk * wx[dx_k].reshape(b, 1, -1)
+                        out.addcmul_(w_all, torch.gather(v_flat, 2, lin))
+            return out.reshape(b, c, d, h, w).to(vol_in.dtype)
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            vol_in, coords_in = ctx.saved_tensors
+            need_v, need_c = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+            b, c, d, h, w = vol_in.shape
+            n_vox = d * h * w
+            v_flat = vol_in.float().reshape(b, c, n_vox)
+            g_flat = grad_out.float().reshape(b, c, n_vox)
+
+            cz = coords_in[..., 0].float()
+            cy = coords_in[..., 1].float()
+            cx = coords_in[..., 2].float()
+
+            iz = torch.floor(cz).long()
+            iy = torch.floor(cy).long()
+            ix = torch.floor(cx).long()
+
+            wz, dwz = _catmull_rom_weights_and_derivs(cz - iz.float())
+            wy, dwy = _catmull_rom_weights_and_derivs(cy - iy.float())
+            wx, dwx = _catmull_rom_weights_and_derivs(cx - ix.float())
+
+            z_idx = [torch.clamp(iz + o, 0, d - 1) for o in (-1, 0, 1, 2)]
+            y_idx = [torch.clamp(iy + o, 0, h - 1) for o in (-1, 0, 1, 2)]
+            x_idx = [torch.clamp(ix + o, 0, w - 1) for o in (-1, 0, 1, 2)]
+
+            grad_v_flat = torch.zeros_like(v_flat) if need_v else None
+            grad_cz = torch.zeros((b, n_vox), device=v_flat.device, dtype=torch.float32) if need_c else None
+            grad_cy = torch.zeros((b, n_vox), device=v_flat.device, dtype=torch.float32) if need_c else None
+            grad_cx = torch.zeros((b, n_vox), device=v_flat.device, dtype=torch.float32) if need_c else None
+
+            hw = h * w
+            for dz_k in range(4):
+                zk = z_idx[dz_k].reshape(b, -1) * hw
+                wzk = wz[dz_k].reshape(b, n_vox)
+                dwzk = dwz[dz_k].reshape(b, n_vox)
+                for dy_k in range(4):
+                    zy_k = zk + y_idx[dy_k].reshape(b, -1) * w
+                    wyk = wy[dy_k].reshape(b, n_vox)
+                    dwyk = dwy[dy_k].reshape(b, n_vox)
+                    wzy = wzk * wyk
+                    dwz_wy = dwzk * wyk
+                    wz_dwy = wzk * dwyk
+                    for dx_k in range(4):
+                        lin_1 = zy_k + x_idx[dx_k].reshape(b, -1)
+                        lin = lin_1.unsqueeze(1).expand(b, c, -1)
+                        wxk = wx[dx_k].reshape(b, n_vox)
+                        if need_v:
+                            assert grad_v_flat is not None
+                            w_all = (wzy * wxk).unsqueeze(1)
+                            grad_v_flat.scatter_add_(2, lin, g_flat * w_all)
+                        if need_c:
+                            assert grad_cz is not None and grad_cy is not None and grad_cx is not None
+                            dot = (g_flat * torch.gather(v_flat, 2, lin)).sum(dim=1)
+                            dwxk = dwx[dx_k].reshape(b, n_vox)
+                            grad_cz.addcmul_(dot, dwz_wy * wxk)
+                            grad_cy.addcmul_(dot, wz_dwy * wxk)
+                            grad_cx.addcmul_(dot, wzy * dwxk)
+
+            grad_v = grad_v_flat.reshape(b, c, d, h, w).to(ctx.vol_dtype) if need_v else None
+            if need_c:
+                assert grad_cz is not None and grad_cy is not None and grad_cx is not None
+                grad_c = torch.stack(
+                    (
+                        grad_cz.reshape(b, d, h, w),
+                        grad_cy.reshape(b, d, h, w),
+                        grad_cx.reshape(b, d, h, w),
+                    ),
+                    dim=-1,
+                ).to(ctx.coords_dtype)
+            else:
+                grad_c = None
+            return grad_v, grad_c
+
+    _CATMULL_ROM_3D_FN = _CatmullRom3DFn
+    return _CATMULL_ROM_3D_FN
+
+
+def sample_3d_cubic_catmull_rom(volume, coords_zyx):
+    """Memory-efficient exact differentiable 3D separable 4-tap Catmull-Rom interpolation on [B, C, D, H, W].
+
+    Uses an exact analytic custom `autograd.Function` saving ONLY `(volume, coords_zyx)` (~0.11 GB at
+    `160^3` vs ~41 GB for unrolled 64-tap autograd gathers), with exact border clamping (NEVER reflect).
+    """
+    return _get_catmull_rom_3d_fn().apply(volume, coords_zyx)
 
 
 V1_BASE_CHANNELS: tuple[int, ...] = (16, 24, 48, 80)
@@ -200,7 +329,7 @@ def build_crop_ink_3d(
             self.ink = nn.Conv3d(c0 + (8 if geometry else 0), 1, 1)
 
         def _run_block(self, block, x):
-            if self.training and self.use_grad_checkpoint and x.requires_grad:
+            if self.training and self.use_grad_checkpoint:
                 return torch.utils.checkpoint.checkpoint(block, x, use_reentrant=False)
             return block(x)
 

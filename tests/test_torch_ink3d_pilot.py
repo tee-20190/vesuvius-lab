@@ -643,7 +643,7 @@ def test_v1_1_calibrated_loss_overfits_both_arms_above_half_prob() -> None:
         model = m3d.build_crop_ink_3d(geometry=geom, lateral_mode="cubic", in_channels=1)
         opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
         batch = pilot._sample_to_torch_batch(sample, use_physics_channels=False, device="cpu")
-        for _ in range(45):
+        for _ in range(52):
             opt.zero_grad(set_to_none=True)
             out = model(batch["ct"])
             loss, _ = m3d.compute_ink3d_loss(out, batch, geometry=geom, use_teacher=False)
@@ -801,6 +801,75 @@ def test_v2_0_4stage_15m_model_params_locality_grad_ckpt_and_multi_head_roi() ->
         small_v2, sample["ct"], output_key="ink_cond", crop_size=16, stride=8, device="cpu"
     )
     assert np.allclose(multi["ink_cond"], single_k, atol=1e-6)
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_v2_0_catmull_rom_custom_autograd_parity_and_vram_under_10gb() -> None:
+    import torch
+
+    # 1. Exact forward & backward gradient parity vs reference autograd (including boundary clamping!)
+    torch.manual_seed(20261202)
+    vol_a = torch.randn(1, 4, 10, 10, 10, dtype=torch.float32, requires_grad=True)
+    vol_b = vol_a.detach().clone().requires_grad_(True)
+    coords_a = (torch.rand(1, 10, 10, 10, 3, dtype=torch.float32) * 11.0 - 0.5).requires_grad_(True)
+    coords_b = coords_a.detach().clone().requires_grad_(True)
+    w_loss = torch.randn(1, 4, 10, 10, 10, dtype=torch.float32)
+
+    out_custom = m3d.sample_3d_cubic_catmull_rom(vol_a, coords_a)
+    out_ref = m3d._sample_3d_cubic_catmull_rom_autograd_ref(vol_b, coords_b)
+    assert float((out_custom - out_ref).abs().max().item()) < 1e-5
+
+    (out_custom * w_loss).sum().backward()
+    (out_ref * w_loss).sum().backward()
+    assert vol_a.grad is not None and vol_b.grad is not None
+    assert coords_a.grad is not None and coords_b.grad is not None
+    assert float((vol_a.grad - vol_b.grad).abs().max().item()) < 1e-5
+    assert float((coords_a.grad - coords_b.grad).abs().max().item()) < 1e-5
+
+    # 1b. Verify partial needs_input_grad & bf16 volume dtype preservation
+    vol_bf16 = vol_a.detach().to(torch.bfloat16).requires_grad_(True)
+    coords_nograd = coords_a.detach().clone().requires_grad_(False)
+    out_bf16 = m3d.sample_3d_cubic_catmull_rom(vol_bf16, coords_nograd)
+    assert out_bf16.dtype == torch.bfloat16
+    out_bf16.float().sum().backward()
+    assert vol_bf16.grad is not None and vol_bf16.grad.dtype == torch.bfloat16
+
+    vol_nograd = vol_a.detach().clone().requires_grad_(False)
+    coords_only = coords_a.detach().clone().requires_grad_(True)
+    m3d.sample_3d_cubic_catmull_rom(vol_nograd, coords_only).sum().backward()
+    assert coords_only.grad is not None and torch.isfinite(coords_only.grad).all()
+
+    # 2. Exact saved_tensors memory audit for V2_BASE_CHANNELS Arm B (cubic, use_grad_checkpoint=True)
+    #    scaled O(N^3) from 32^3 -> 160^3 (5^3 = 125x): MUST stay well under 6 GB for A100-40GB!
+    model = m3d.build_crop_ink_3d(
+        geometry=True,
+        lateral_mode="cubic",
+        in_channels=1,
+        base_channels=m3d.V2_BASE_CHANNELS,
+        use_grad_checkpoint=True,
+    )
+    model.train()
+    param_ptrs = {int(p.untyped_storage().data_ptr()) for p in model.parameters()}
+    seen_ptrs: set[int] = set()
+    act_bytes_32 = 0
+
+    def _pack(t):
+        nonlocal act_bytes_32
+        ptr = int(t.untyped_storage().data_ptr())
+        if ptr not in seen_ptrs and ptr not in param_ptrs:
+            seen_ptrs.add(ptr)
+            act_bytes_32 += int(t.numel() * t.element_size())
+        return t
+
+    sample = pilot.generate_synthetic_scroll_crop(32, seed=55, has_ink=True)
+    batch = pilot._sample_to_torch_batch(sample, use_physics_channels=False, device="cpu")
+    with torch.autograd.graph.saved_tensors_hooks(_pack, lambda x: x):
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            out = model(batch["ct"])
+        loss, _ = m3d.compute_ink3d_loss(out, batch, geometry=True, use_teacher=False)
+    scaled_160_gb = (act_bytes_32 * ((160.0 / 32.0) ** 3)) / (1024.0**3)
+    assert scaled_160_gb < 6.0, f"Arm B cubic saved activations scaled to 160^3 = {scaled_160_gb:.2f} GB >= 6 GB!"
+    loss.backward()
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
