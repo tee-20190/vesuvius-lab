@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import struct
 import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from vesuvius_lab import ink3d_dataset as ds
 from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import ink3d_model as m3d
 from vesuvius_lab import ink3d_physics as phys
@@ -223,8 +226,6 @@ def test_crop_ink_3d_locality_and_two_arm_smoke_receipt(tmp_path: Path) -> None:
     for arm_dir, fname in (("arm_a", "arm_a_ink_only_training_receipt.json"), ("arm_b", "arm_b_joint_cubic_training_receipt.json")):
         rec_p = tmp_path / "smoke" / arm_dir / fname
         assert rec_p.is_file()
-        import json
-
         rec = json.loads(rec_p.read_text(encoding="utf-8"))
         assert rec["frozen_param_count"] == 0
         assert rec["updated_trainable_tensors"] == rec["total_trainable_tensors"]
@@ -232,3 +233,163 @@ def test_crop_ink_3d_locality_and_two_arm_smoke_receipt(tmp_path: Path) -> None:
         assert rec["hyperparams"]["allow_z_flip"] is False
         assert rec["hyperparams"]["lateral_mode"] == "cubic"
         assert rec["teacher_ancestry_audit"]["PHerc0841"]["leave_scroll_out_clean"] is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Real-Data Registry, UV->XYZ->UV Round-Trip, Zarr v3 Shard Decoder & Job Pilot
+# ---------------------------------------------------------------------------
+
+
+def test_segment_registry_enforces_firewall_and_disjoint_splits() -> None:
+    audit = ds.validate_segment_registry(ds.PILOT_V1_SEGMENTS)
+    assert audit["valid"] is True
+    assert audit["train_segments"] == 5
+    assert audit["eval_segments"] == 2
+    assert set(audit["train_parents"]).isdisjoint(set(audit["eval_parents"]))
+    assert "PHerc0139" in audit["eval_parents"]
+
+    # Injecting a GP-13 scroll or sealed scroll or eval parent into train MUST fail
+    bad_gp = (
+        ds.DonorSegmentSpec(
+            segment_id="bad-gp",
+            scroll="PHerc0211",
+            split="train",
+            volume_id="20250821151803",
+            pitch_um=9.362,
+            volume_uri="https://data.aws.ash2txt.org/x",
+            tifxyz_uri="https://data.aws.ash2txt.org/x",
+            labels_uri="https://data.aws.ash2txt.org/x",
+            label_level="0",
+        ),
+    )
+    with pytest.raises(fw.HoldoutViolationError, match="PILOT FIREWALL"):
+        ds.validate_segment_registry(bad_gp)
+
+    bad_sealed = (
+        ds.DonorSegmentSpec(
+            segment_id="bad-1447",
+            scroll="PHerc1447",
+            split="eval",
+            volume_id="20250101000000",
+            pitch_um=9.362,
+            volume_uri="https://data.aws.ash2txt.org/x",
+            tifxyz_uri="https://data.aws.ash2txt.org/x",
+            labels_uri="https://data.aws.ash2txt.org/x",
+            label_level="0",
+        ),
+    )
+    with pytest.raises(fw.HoldoutViolationError, match="SEALED"):
+        ds.validate_segment_registry(bad_sealed)
+
+    bad_eval_leak = (
+        ds.DonorSegmentSpec(
+            segment_id="bad-0139-train",
+            scroll="PHerc0139",
+            split="train",
+            volume_id="20250728140407",
+            pitch_um=9.362,
+            volume_uri="https://data.aws.ash2txt.org/x",
+            tifxyz_uri="https://data.aws.ash2txt.org/x",
+            labels_uri="https://data.aws.ash2txt.org/x",
+            label_level="0",
+        ),
+    )
+    with pytest.raises(fw.HoldoutViolationError, match="SPLIT LEAK"):
+        ds.validate_segment_registry(bad_eval_leak)
+
+
+def test_uv_xyz_uv_roundtrip_and_zarr_v3_sharded_decoder() -> None:
+    rt = ds.verify_uv_xyz_uv_roundtrip(crop_size=32, pitch_um=9.362)
+    assert rt["passed"] is True
+    assert rt["weighted_ap"] == 1.0
+    assert rt["bleed_ratio"] == 0.0
+
+    # Construct synthetic 2x2 Zarr v3 sharded buffer (inner 4x4, shard 8x8) with 1 sparse missing tile
+    from numcodecs import Blosc
+
+    codec = Blosc(cname="zstd", clevel=3, shuffle=Blosc.BITSHUFFLE)
+    expected = np.zeros((8, 8), dtype=np.uint8)
+    expected[0:4, 0:4] = np.arange(16, dtype=np.uint8).reshape(4, 4)
+    expected[4:8, 4:8] = 255
+
+    t00 = codec.encode(expected[0:4, 0:4].tobytes())
+    t11 = codec.encode(expected[4:8, 4:8].tobytes())
+    off00 = 0
+    off11 = len(t00)
+    missing = struct.pack("<QQ", 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+    index = struct.pack("<QQ", off00, len(t00)) + missing + missing + struct.pack("<QQ", off11, len(t11))
+    buf_end = t00 + t11 + index + b"\x00\x00\x00\x00"
+    dec_end = ds.decode_zarr_v3_sharded_2d_buffer(
+        buf_end, shard_shape=(8, 8), inner_shape=(4, 4), index_location="end", inner_codec="blosc", has_crc32c=True
+    )
+    assert np.array_equal(dec_end, expected)
+
+    # Also verify index_location="start" without crc32c
+    idx_start_len = len(index)
+    index_start = (
+        struct.pack("<QQ", idx_start_len, len(t00))
+        + missing
+        + missing
+        + struct.pack("<QQ", idx_start_len + len(t00), len(t11))
+    )
+    buf_start = index_start + t00 + t11
+    dec_start = ds.decode_zarr_v3_sharded_2d_buffer(
+        buf_start, shard_shape=(8, 8), inner_shape=(4, 4), index_location="start", inner_codec="blosc", has_crc32c=False
+    )
+    assert np.array_equal(dec_start, expected)
+
+
+def _load_job_ink3d_pilot_module():
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "colab_pipeline" / "job_ink3d_pilot.py"
+    spec = importlib.util.spec_from_file_location("job_ink3d_pilot_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_job_ink3d_pilot_gpu_policy_and_lazy_torch() -> None:
+    mod = _load_job_ink3d_pilot_module()
+    if not HAS_TORCH:
+        assert "torch" not in sys.modules
+    assert mod.is_top_tier_gpu("NVIDIA H100 80GB HBM3") is True
+    assert mod.is_top_tier_gpu("NVIDIA RTX PRO 6000 Blackwell") is True
+    assert mod.is_top_tier_gpu("NVIDIA A100-SXM4-40GB") is True
+    assert mod.is_top_tier_gpu("Tesla T4") is False
+    assert mod.is_top_tier_gpu("NVIDIA L4") is False
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_job_ink3d_pilot_end_to_end_dry_test(tmp_path: Path) -> None:
+    mod = _load_job_ink3d_pilot_module()
+    work_dir = tmp_path / "work"
+    out_tar = tmp_path / "ink3d_pilot_v1_results.tar.gz"
+    sentinel = tmp_path / "ALL_INK3D_PILOT_DONE"
+
+    res = mod.run_pilot_pipeline(
+        work_dir=work_dir,
+        out_tar=out_tar,
+        done_sentinel=sentinel,
+        crop_size_train=16,
+        crop_size_eval=16,
+        force_updates=2,
+        synthetic_dry_test=True,
+    )
+    assert res["status"] == "ALL_INK3D_PILOT_DONE"
+    assert res["locality_passed"] is True
+    assert out_tar.is_file()
+    assert fw.sha256_file(out_tar) == res["tar_sha256"]
+
+    sent_data = json.loads(sentinel.read_text(encoding="utf-8"))
+    assert sent_data["tar_sha256"] == res["tar_sha256"]
+
+    summary = json.loads((work_dir / "PILOT_V1_RESULTS.json").read_text(encoding="utf-8"))
+    assert summary["roundtrip_geometry_check"]["passed"] is True
+    assert summary["registry_audit"]["valid"] is True
+    assert summary["paired_bootstrap_b_minus_a"] is not None
+    for arm_key in ("eval_arm_a", "eval_arm_b"):
+        ev = summary[arm_key]
+        assert "primary" in ev
+        assert "displaced_48um_null" in ev
+        assert "z_shuffled_null" in ev
+        assert "per_segment" in ev and len(ev["per_segment"]) == 2
