@@ -50,6 +50,8 @@ class PilotHyperparams:
     cu_budget_per_arm: float = 7.0
     lateral_mode: str = "cubic"
     use_physics_channels: bool = False
+    base_channels: tuple[int, ...] = m3d.V1_BASE_CHANNELS
+    use_grad_checkpoint: bool = False
     augmentation_policy: str = "xy_rot90_only_no_zflip"
     allow_z_flip: bool = False
 
@@ -351,6 +353,8 @@ def run_pilot_training_arm(
         geometry=geometry,
         lateral_mode=hp.lateral_mode,
         in_channels=in_ch,
+        base_channels=tuple(hp.base_channels),
+        use_grad_checkpoint=bool(hp.use_grad_checkpoint),
     ).to(device)
 
     # Copy exact shared encoder/decoder initialization so Arms A/B/C start identically

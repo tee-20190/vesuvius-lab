@@ -46,6 +46,26 @@ class DonorSegmentSpec:
     labels_uri: str
     label_level: str
     row_frac: tuple[float, float] = (0.0, 1.0)
+    label_shift_yx: tuple[int, int] = (0, 0)
+
+
+def shift_mask_2d(mask: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """Apply a non-wrapping zero-padded 2D integer pixel shift `(dy, dx)` matching train_ink_detector."""
+    if dy == 0 and dx == 0:
+        return mask
+    h, w = mask.shape
+    out = np.zeros_like(mask)
+    src_y0 = max(0, -dy)
+    src_y1 = min(h, h - dy)
+    dst_y0 = max(0, dy)
+    dst_y1 = min(h, h + dy)
+    src_x0 = max(0, -dx)
+    src_x1 = min(w, w - dx)
+    dst_x0 = max(0, dx)
+    dst_x1 = min(w, w + dx)
+    if src_y1 > src_y0 and src_x1 > src_x0:
+        out[dst_y0:dst_y1, dst_x0:dst_x1] = mask[src_y0:src_y1, src_x0:src_x1]
+    return out
 
 
 # Live-verified HTTP 200 non-superseded donor & eval segments (0 GP-13 parents, 0 PHerc1447/0841)
@@ -264,6 +284,27 @@ PILOT_V1_1_SEGMENTS: tuple[DonorSegmentSpec, ...] = (
     ),
 )
 
+# V2.0 aligned registry: applies model-free CT-to-CT high-pass NCC verified `label_shift_yx` per mesh:
+# - PHerc0814 uses `-t2.tifxyz` (matching `-t2.zarr`, train-only rows [0.25..0.55] NCC +0.7534 at [0,0] vs -0.0990 at [-8,-7]) -> (0, 0).
+# - PHerc0009B uses non-t2 `8.64um.tifxyz` vs `2.401um` non-t2 labels (shape 6340x5130, NCC -0.0357 -> +0.5297 at [-5,-8]) -> (-5, -8).
+# - PHerc0139 w040/w044 native & Paris4/1667 -> (0, 0).
+PILOT_V2_0_SEGMENTS: tuple[DonorSegmentSpec, ...] = tuple(
+    DonorSegmentSpec(
+        segment_id=s.segment_id,
+        scroll=s.scroll,
+        split=s.split,
+        volume_id=s.volume_id,
+        pitch_um=s.pitch_um,
+        volume_uri=s.volume_uri,
+        tifxyz_uri=s.tifxyz_uri,
+        labels_uri=s.labels_uri,
+        label_level=s.label_level,
+        row_frac=s.row_frac,
+        label_shift_yx=((-5, -8) if s.scroll == "PHerc0009B" else (0, 0)),
+    )
+    for s in PILOT_V1_1_SEGMENTS
+)
+
 
 def uri_to_https(uri: str) -> str:
     """Resolve `s3://vesuvius-challenge-open-data/...` or `https://...` to a public HTTPS URL."""
@@ -419,11 +460,23 @@ def rasterize_mesh_crop_targets(
     ink_sigma_um: float = 8.0,
     ink_trunc_um: float = 18.0,
     void_margin_um: float = 55.0,
+    normal_offset_um: float = 0.0,
+    ct_zyx: np.ndarray | None = None,
+    air_only_recto_void: bool = False,
 ) -> dict[str, np.ndarray]:
-    """Rasterize 2D UV surface mesh + ink/supervision labels into an axis-aligned 3D CT crop."""
+    """Rasterize 2D UV surface mesh + ink/supervision labels into an axis-aligned 3D CT crop.
+
+    V2.0 fixes:
+    - `normal_offset_um`: shifts mesh nodes along their local unit normal (`pts + (offset/pitch)*nrm`)
+      to snap onto the model-free CT density peak before KD-tree distance/target rasterization.
+    - `air_only_recto_void`: when True with `ct_zyx`, supervises `recto=0` strictly on CT-confirmed
+      air/inter-wrap void (`ct < air_p25` or immediate low-CT flank `18 < d <= 45 um`) and leaves
+      unlabeled distant bright papyrus wraps ignored (`recto_mask=0`), eliminating the `1/N_wraps`
+      multi-wrap Bayes ceiling discovered in V1.1 forensics.
+    """
     z0, y0, x0 = (int(v) for v in crop_origin_zyx)
     d = h = w = int(crop_size)
-    halo_vx = max(4.0, (void_margin_um + 10.0) / float(pitch_um))
+    halo_vx = max(4.0, (void_margin_um + abs(float(normal_offset_um)) + 10.0) / float(pitch_um))
 
     def _zeros_f() -> np.ndarray:
         return np.zeros((d, h, w), dtype=np.float32)
@@ -494,6 +547,8 @@ def rasterize_mesh_crop_targets(
 
     pts_f = pts_xyz[in_halo]
     nrm_f = nrm_xyz[in_halo]
+    if abs(float(normal_offset_um)) > 1e-6:
+        pts_f = pts_f + (float(normal_offset_um) / float(pitch_um)) * nrm_f
     lr_idx = np.clip(np.round(rr_g[in_halo] * scale_r).astype(np.int64), 0, lh - 1)
     lc_idx = np.clip(np.round(cc_g[in_halo] * scale_c).astype(np.int64), 0, lw - 1)
     ink_f = (ink_2d[lr_idx, lc_idx] > 0).astype(np.float32)
@@ -522,13 +577,18 @@ def rasterize_mesh_crop_targets(
     in_recto_core = in_proj & (dists_um <= 18.0)
     in_ink_band = in_proj & (dists_um <= ink_trunc_um) & (sup_f[nn_idx] > 0.5)
 
-    # V1.1 calibrated targets:
-    # - Crisp binary `ink` in {0, 1} weighted by Gaussian `ink_mask` w(d) = exp(-0.5*(d/10)^2)
-    #   so BCE Bayes optimum is 1.0 on ink and 0.0 on blank (no soft-target dilution ceiling!).
-    # - Crisp binary `recto` in {0, 1} inside `<= 18 um` with confirmed void >= void_margin_um
-    #   so `h.sigmoid()` cleanly approaches 1.0 on the papyrus surface and 0.0 in void.
     recto = np.where(in_recto_core, 1.0, 0.0).astype(np.float32)
-    recto_mask = (in_recto_core | (dists_um >= void_margin_um)).astype(np.float32)
+    if air_only_recto_void and ct_zyx is not None:
+        ct_flat = np.asarray(ct_zyx, dtype=np.float32).ravel()
+        if ct_flat.size != d * h * w:
+            raise ValueError(f"ct_zyx shape {ct_zyx.shape} does not match crop_size={crop_size}")
+        air_p25 = float(np.clip(np.percentile(ct_flat, 25.0), 20.0, 85.0))
+        flank_p45 = float(np.clip(np.percentile(ct_flat, 45.0), 30.0, 105.0))
+        in_air_void = (ct_flat < air_p25) & (dists_um > 18.0)
+        in_flank_void = in_proj & (dists_um > 18.0) & (dists_um <= 45.0) & (ct_flat < flank_p45)
+        recto_mask = (in_recto_core | in_air_void | in_flank_void).astype(np.float32)
+    else:
+        recto_mask = (in_recto_core | (dists_um >= void_margin_um)).astype(np.float32)
 
     ink_val = np.where(in_ink_band, ink_f[nn_idx], 0.0).astype(np.float32)
     ink_mask = np.where(
@@ -856,6 +916,7 @@ def _read_ct_crop_clamped(
 
 
 NORMAL_PROFILE_OFFSETS_UM: tuple[int, ...] = (-60, -40, -24, -12, 0, 12, 24, 40, 60)
+NORMAL_SNAP_OFFSETS_UM: tuple[int, ...] = tuple(range(-48, 52, 4))
 
 
 def audit_crop_normal_profile(
@@ -865,15 +926,18 @@ def audit_crop_normal_profile(
     *,
     pitch_um: float = 9.362,
     offsets_um: tuple[int, ...] = NORMAL_PROFILE_OFFSETS_UM,
+    base_normal_offset_um: float = 0.0,
 ) -> dict[str, Any]:
-    """Measure CT intensity profile along the local mesh normal inside a crop (d in [-60, +60] um).
+    """Measure raw CT intensity profile along the local mesh normal inside a crop (strictly model-free / zero ink labels).
 
     Detects dead-air / grossly misaligned mesh crops (`air_gap_rejected=True` when `d=0` sits in
     dark air `<45` while a bright papyrus peak `>= d0 + 35` sits `>= 40 um` away).
+    When `base_normal_offset_um` is set, probes offsets relative to the snapped surface `pts + (base/pitch)*nrm`.
     """
     z0, y0, x0 = (int(v) for v in crop_origin_zyx)
     d, h, w = ct_zyx.shape
-    margin_vx = max(2.0, max(abs(o) for o in offsets_um) / float(pitch_um))
+    max_probe_um = max(abs(float(base_normal_offset_um) + float(o)) for o in offsets_um)
+    margin_vx = max(2.0, max_probe_um / float(pitch_um))
     mx, my, mz = mesh.xyz[0], mesh.xyz[1], mesh.xyz[2]
     inside = (
         mesh.valid
@@ -909,6 +973,8 @@ def audit_crop_normal_profile(
             "air_gap_rejected": False,
             "profile_um": {},
         }
+    if abs(float(base_normal_offset_um)) > 1e-6:
+        pts = pts + (float(base_normal_offset_um) / float(pitch_um)) * nrm
     vol_f = np.asarray(ct_zyx, dtype=np.float32)
     prof: dict[int, float] = {}
     for off in offsets_um:
@@ -954,6 +1020,11 @@ def build_s3_crop_bank(
     seed: int = 20261201,
     firewall: fw.HoldoutFirewall | None = None,
     reject_air_gap_blocks: bool = True,
+    snap_to_ct_peak: bool = False,
+    max_snap_um: float = 35.0,
+    air_only_recto_void: bool = False,
+    max_attempts_per_kind: int | None = None,
+    require_post_snap_aligned_frac: float = 0.90,
 ) -> dict[str, Any]:
     """Stream and cache balanced firewall-verified real 3D CT + target crops/blocks over HTTPS/S3."""
     fwall = firewall or fw.HoldoutFirewall()
@@ -972,16 +1043,25 @@ def build_s3_crop_bank(
     for seg in ordered_segments:
         seg_dir = cache_root / seg.split / seg.segment_id
         mesh = _download_http_tifxyz(seg.tifxyz_uri, seg_dir / "mesh")
-        ink_2d = read_http_zarr_v3_2d(f"{seg.labels_uri}/inklabels.zarr/{seg.label_level}")
+        ink_2d_raw = read_http_zarr_v3_2d(f"{seg.labels_uri}/inklabels.zarr/{seg.label_level}")
         sup_2d_raw = read_http_zarr_v3_2d(f"{seg.labels_uri}/supervision.zarr/{seg.label_level}")
-        if ink_2d.shape != sup_2d_raw.shape:
-            raise ValueError(f"{seg.segment_id}: inklabels shape {ink_2d.shape} != supervision shape {sup_2d_raw.shape}")
+        if ink_2d_raw.shape != sup_2d_raw.shape:
+            raise ValueError(f"{seg.segment_id}: inklabels shape {ink_2d_raw.shape} != supervision shape {sup_2d_raw.shape}")
 
-        lh, lw = ink_2d.shape
+        lh, lw = ink_2d_raw.shape
+        pix_h, pix_w = mesh.pixel_shape
+        scale_r = lh / max(1.0, float(pix_h))
+        scale_c = lw / max(1.0, float(pix_w))
+        dy_mesh, dx_mesh = int(seg.label_shift_yx[0]), int(seg.label_shift_yx[1])
+        dy_lbl = round(dy_mesh * scale_r)
+        dx_lbl = round(dx_mesh * scale_c)
+        ink_2d = shift_mask_2d(ink_2d_raw, dy_lbl, dx_lbl)
+        sup_2d_shifted = shift_mask_2d(sup_2d_raw, dy_lbl, dx_lbl)
+
         r_lo = max(0, round(seg.row_frac[0] * lh))
         r_hi = min(lh, round(seg.row_frac[1] * lh))
-        sup_2d = np.zeros_like(sup_2d_raw)
-        sup_2d[r_lo:r_hi, :] = sup_2d_raw[r_lo:r_hi, :]
+        sup_2d = np.zeros_like(sup_2d_shifted)
+        sup_2d[r_lo:r_hi, :] = sup_2d_shifted[r_lo:r_hi, :]
 
         eval_surface_refs: dict[str, str] = {}
         if seg.split in ("eval", "val_same_scroll"):
@@ -995,7 +1075,6 @@ def build_s3_crop_bank(
                 "sup_2d_path": str(sup_npy.relative_to(cache_root).as_posix()),
             }
 
-        pix_h, pix_w = mesh.pixel_shape
         inv_sr = pix_h / max(1.0, float(lh))
         inv_sc = pix_w / max(1.0, float(lw))
 
@@ -1010,9 +1089,12 @@ def build_s3_crop_bank(
 
         ct_vol, ct_fetcher = _open_http_ct_volume(seg.volume_uri)
         seg_d0_vals: list[float] = []
-        seg_peak_offsets: list[int] = []
+        seg_pre_offsets: list[int] = []
+        seg_post_offsets: list[int] = []
         seg_rejected_air = 0
+        seg_rejected_drift = 0
         seg_rejected_overlap = 0
+        probe_offsets = NORMAL_SNAP_OFFSETS_UM if snap_to_ct_peak else NORMAL_PROFILE_OFFSETS_UM
         try:
             nz, ny, nx = ct_vol.spec.shape
             c_idx = 0
@@ -1020,10 +1102,17 @@ def build_s3_crop_bank(
                 if target_cnt <= 0 or len(pool) == 0:
                     continue
                 order = rng.permutation(len(pool))
+                attempt_cap = (
+                    int(max_attempts_per_kind)
+                    if max_attempts_per_kind is not None
+                    else max(64, int(target_cnt) * 12)
+                )
                 collected = 0
+                attempts = 0
                 for idx in order:
-                    if collected >= target_cnt:
+                    if collected >= target_cnt or attempts >= attempt_cap:
                         break
+                    attempts += 1
                     lr, lc = int(pool[idx, 0]), int(pool[idx, 1])
                     pr = np.array([lr * inv_sr], dtype=np.float64)
                     pc = np.array([lc * inv_sc], dtype=np.float64)
@@ -1051,10 +1140,29 @@ def build_s3_crop_bank(
                             continue
 
                     ct_u8 = _read_ct_crop_clamped(ct_vol, (z0, y0, x0), csize)
-                    norm_audit = audit_crop_normal_profile(ct_u8, (z0, y0, x0), mesh, pitch_um=seg.pitch_um)
+                    norm_audit = audit_crop_normal_profile(
+                        ct_u8, (z0, y0, x0), mesh, pitch_um=seg.pitch_um, offsets_um=probe_offsets
+                    )
                     if reject_air_gap_blocks and norm_audit["air_gap_rejected"]:
                         seg_rejected_air += 1
                         continue
+
+                    snap_um = 0.0
+                    post_audit = norm_audit
+                    if snap_to_ct_peak:
+                        raw_peak = norm_audit["peak_offset_um"]
+                        if raw_peak is None or abs(float(raw_peak)) > float(max_snap_um):
+                            seg_rejected_drift += 1
+                            continue
+                        snap_um = float(raw_peak)
+                        post_audit = audit_crop_normal_profile(
+                            ct_u8,
+                            (z0, y0, x0),
+                            mesh,
+                            pitch_um=seg.pitch_um,
+                            offsets_um=(-24, -12, 0, 12, 24),
+                            base_normal_offset_um=snap_um,
+                        )
 
                     targets = rasterize_mesh_crop_targets(
                         mesh,
@@ -1063,13 +1171,18 @@ def build_s3_crop_bank(
                         (z0, y0, x0),
                         crop_size=csize,
                         pitch_um=seg.pitch_um,
+                        normal_offset_um=snap_um,
+                        ct_zyx=ct_u8,
+                        air_only_recto_void=air_only_recto_void,
                     )
                     if int((targets["ink_mask"] > 0.05).sum()) == 0:
                         continue
 
                     if norm_audit["d0_ct_mean"] is not None:
-                        seg_d0_vals.append(float(norm_audit["d0_ct_mean"]))
-                        seg_peak_offsets.append(int(norm_audit["peak_offset_um"]))
+                        seg_d0_vals.append(float(post_audit["d0_ct_mean"] or norm_audit["d0_ct_mean"]))
+                        seg_pre_offsets.append(int(norm_audit["peak_offset_um"]))
+                        if post_audit["peak_offset_um"] is not None:
+                            seg_post_offsets.append(int(post_audit["peak_offset_um"]))
 
                     out_npz = seg_dir / f"crop_{c_idx:03d}_{kind}.npz"
                     out_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -1083,13 +1196,18 @@ def build_s3_crop_bank(
                         "volume_id": seg.volume_id,
                         "pitch_um": seg.pitch_um,
                         "row_frac": list(seg.row_frac),
+                        "label_shift_yx": [dy_mesh, dx_mesh],
+                        "label_shift_yx_applied_lbl": [dy_lbl, dx_lbl],
                         "kind": kind,
                         "crop_origin_zyx": [z0, y0, x0],
                         "crop_size": csize,
                         "ink_voxels_pos": int(((targets["ink"] > 0.5) & (targets["ink_mask"] > 0.05)).sum()),
                         "ink_mask_voxels": int((targets["ink_mask"] > 0.05).sum()),
-                        "d0_ct_mean": norm_audit["d0_ct_mean"],
-                        "peak_offset_um": norm_audit["peak_offset_um"],
+                        "d0_ct_mean": post_audit["d0_ct_mean"],
+                        "pre_snap_peak_offset_um": norm_audit["peak_offset_um"],
+                        "normal_snap_um": snap_um,
+                        "peak_offset_um": post_audit["peak_offset_um"],
+                        "air_only_recto_void": bool(air_only_recto_void),
                         "path": str(out_npz.relative_to(cache_root).as_posix()),
                         "sha256": digest,
                     }
@@ -1105,10 +1223,16 @@ def build_s3_crop_bank(
 
         segment_normal_audits[f"{seg.split}:{seg.segment_id}"] = {
             "collected_crops": c_idx,
+            "label_shift_yx": [dy_mesh, dx_mesh],
             "rejected_air_gap": seg_rejected_air,
+            "rejected_unrecoverable_drift": seg_rejected_drift,
             "rejected_3d_overlap": seg_rejected_overlap,
             "mean_d0_ct": round(float(np.mean(seg_d0_vals)), 2) if seg_d0_vals else None,
-            "median_peak_offset_um": float(np.median(seg_peak_offsets)) if seg_peak_offsets else None,
+            "median_pre_snap_offset_um": float(np.median(seg_pre_offsets)) if seg_pre_offsets else None,
+            "median_peak_offset_um": float(np.median(seg_post_offsets)) if seg_post_offsets else None,
+            "post_snap_aligned_le_12um_frac": (
+                round(float(np.mean([abs(o) <= 12 for o in seg_post_offsets])), 4) if seg_post_offsets else None
+            ),
         }
 
     # Final independent assertion: zero 3D box overlaps between train and val_same_scroll
@@ -1123,11 +1247,23 @@ def build_s3_crop_bank(
     if overlap_cnt > 0:
         raise fw.HoldoutViolationError(f"Same-scroll train/val 3D box overlap detected: {overlap_cnt}")
 
+    all_post = [int(r["peak_offset_um"]) for r in records if r.get("peak_offset_um") is not None]
+    post_aligned_frac = round(float(np.mean([abs(o) <= 12 for o in all_post])), 4) if all_post else 0.0
+    if snap_to_ct_peak and all_post and post_aligned_frac < float(require_post_snap_aligned_frac):
+        raise RuntimeError(
+            f"Post-snap alignment gate failed: {post_aligned_frac:.4f} < {require_post_snap_aligned_frac:.2f} "
+            f"(only {sum(abs(o) <= 12 for o in all_post)}/{len(all_post)} blocks within +-12 um)"
+        )
+
     manifest = {
-        "schema": "vesuvius_ink3d_v1_crop_bank/v2",
+        "schema": "vesuvius_ink3d_v2_crop_bank/v1" if snap_to_ct_peak or air_only_recto_void else "vesuvius_ink3d_v1_crop_bank/v2",
         "holdout_manifest_sha256": fwall.manifest_sha256,
         "seed": seed,
         "dataset_sha256": manifest_hasher.hexdigest(),
+        "snap_to_ct_peak": bool(snap_to_ct_peak),
+        "max_snap_um": float(max_snap_um),
+        "air_only_recto_void": bool(air_only_recto_void),
+        "post_snap_aligned_le_12um_frac": post_aligned_frac,
         "total_crops": len(records),
         "train_crops": sum(1 for r in records if r["split"] == "train"),
         "val_same_scroll_crops": sum(1 for r in records if r["split"] == "val_same_scroll"),

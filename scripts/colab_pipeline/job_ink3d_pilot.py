@@ -131,7 +131,13 @@ def meter_steady_state_sec_per_update(
     import torch
 
     in_ch = 4 if hp.use_physics_channels else 1
-    model = m3d.build_crop_ink_3d(geometry=True, lateral_mode=hp.lateral_mode, in_channels=in_ch).to(device)
+    model = m3d.build_crop_ink_3d(
+        geometry=True,
+        lateral_mode=hp.lateral_mode,
+        in_channels=in_ch,
+        base_channels=tuple(hp.base_channels),
+        use_grad_checkpoint=bool(hp.use_grad_checkpoint),
+    ).to(device)
     model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=hp.lr, weight_decay=hp.weight_decay)
     rng = np.random.default_rng(hp.seed + 777)
@@ -170,11 +176,12 @@ def meter_steady_state_sec_per_update(
     return elapsed / float(n_t)
 
 
-def evaluate_arm_on_eval_cubes(
+def evaluate_arm_heads_on_eval_cubes(
     model,
     eval_samples: list[dict[str, np.ndarray]],
     eval_recs: list[dict[str, Any]],
     *,
+    output_keys: tuple[str, ...] = ("ink",),
     crop_size: int,
     stride: int,
     device: str,
@@ -182,20 +189,19 @@ def evaluate_arm_on_eval_cubes(
     cache_root: Path | None = None,
     displaced_shift_um: float = 48.0,
     seed: int = 20261201,
-) -> tuple[dict[str, Any], list[tuple[np.ndarray, np.ndarray, float, int]]]:
-    """Score Hann-windowed 3D predictions on held-out cubes + +48 um displaced null + Z-shuffled null.
+) -> dict[str, tuple[dict[str, Any], list[tuple[np.ndarray, np.ndarray, float, int]]]]:
+    """Score Hann-windowed 3D predictions for one or more output heads in a single inference pass.
 
-    When real eval meshes & 2D UV ground truth are present (`mesh_dir`, `ink_2d_path`, `sup_2d_path`),
-    samples immutable 3D predictions onto the 2D UV surface mesh slab `(-16, -8, 0, +8, +16) um` per
-    DESIGN_3D_INK_V1.md §6 so binary labels and mm^2 blank area are exact with zero stroke-halo mislabeling.
-    In synthetic dry-test mode (no mesh on disk), excludes the soft halo transition zone `(0 < ink <= 0.35)`.
+    When real eval meshes & 2D UV ground truth are present, samples 3D predictions onto the 2D UV
+    surface mesh slab centered at the model-free CT-snapped offset `base_shift = normal_snap_um`,
+    and computes the `+48 um` displaced null symmetrically at `base_shift + 48.0 um`.
     """
-    all_scores: list[np.ndarray] = []
-    all_labels: list[np.ndarray] = []
-    null_z_scores: list[np.ndarray] = []
-    null_disp_scores: list[np.ndarray] = []
-    win_tuples: list[tuple[np.ndarray, np.ndarray, float, int]] = []
-    seg_buckets: dict[str, dict[str, list[np.ndarray]]] = {}
+    per_key_all_s: dict[str, list[np.ndarray]] = {k: [] for k in output_keys}
+    per_key_all_y: dict[str, list[np.ndarray]] = {k: [] for k in output_keys}
+    per_key_null_z: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {k: [] for k in output_keys}
+    per_key_null_disp: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {k: [] for k in output_keys}
+    per_key_wins: dict[str, list[tuple[np.ndarray, np.ndarray, float, int]]] = {k: [] for k in output_keys}
+    per_key_seg_buckets: dict[str, dict[str, dict[str, list[np.ndarray]]]] = {k: {} for k in output_keys}
     seg_pitch: dict[str, float] = {}
     mesh_cache: dict[str, tuple[tifxyz.Tifxyz, np.ndarray, np.ndarray]] = {}
     eval_modes: set[str] = set()
@@ -204,14 +210,27 @@ def evaluate_arm_on_eval_cubes(
     for sample, rec in zip(eval_samples, eval_recs, strict=True):
         pitch_um = float(rec.get("pitch_um", 9.362))
         seg_id = str(rec.get("segment_id", "unknown"))
+        base_shift_um = float(rec.get("normal_snap_um", 0.0))
 
-        pred = m3d.predict_volume_roi_3d(
-            model, sample["ct"], crop_size=crop_size, stride=stride, device=device, use_bf16=use_bf16
+        preds = m3d.predict_volume_roi_3d_multi(
+            model,
+            sample["ct"],
+            output_keys=output_keys,
+            crop_size=crop_size,
+            stride=stride,
+            device=device,
+            use_bf16=use_bf16,
         )
         z_perm = rng.permutation(sample["ct"].shape[0])
         ct_shuf = sample["ct"][z_perm]
-        pred_shuf = m3d.predict_volume_roi_3d(
-            model, ct_shuf, crop_size=crop_size, stride=stride, device=device, use_bf16=use_bf16
+        preds_shuf = m3d.predict_volume_roi_3d_multi(
+            model,
+            ct_shuf,
+            output_keys=output_keys,
+            crop_size=crop_size,
+            stride=stride,
+            device=device,
+            use_bf16=use_bf16,
         )
 
         has_mesh_surface = (
@@ -233,109 +252,208 @@ def evaluate_arm_on_eval_cubes(
             mesh, ink_2d, sup_2d = mesh_cache[m_key]
             origin = tuple(int(v) for v in rec["crop_origin_zyx"])
 
-            s_vec, y_vec, eff_um = ds.evaluate_3d_volume_on_mesh_crop(
-                pred,
-                origin,
-                mesh,
-                ink_2d,
-                sup_2d,
-                pitch_um=pitch_um,
-                slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
-                normal_shift_um=0.0,
-            )
-            if s_vec.size == 0:
-                continue
-            disp_vec, y_disp, _ = ds.evaluate_3d_volume_on_mesh_crop(
-                pred,
-                origin,
-                mesh,
-                ink_2d,
-                sup_2d,
-                pitch_um=pitch_um,
-                slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
-                normal_shift_um=displaced_shift_um,
-            )
-            shuf_vec, _, _ = ds.evaluate_3d_volume_on_mesh_crop(
-                pred_shuf,
-                origin,
-                mesh,
-                ink_2d,
-                sup_2d,
-                pitch_um=pitch_um,
-                slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
-                normal_shift_um=0.0,
-            )
-            seg_pitch[seg_id] = eff_um
-            all_scores.append(s_vec)
-            all_labels.append(y_vec)
-            if disp_vec.size > 0:
-                null_disp_scores.append((disp_vec, y_disp))
-            null_z_scores.append((shuf_vec, y_vec))
+            for ok in output_keys:
+                pred = preds[ok]
+                pred_shuf = preds_shuf[ok]
+                s_vec, y_vec, eff_um = ds.evaluate_3d_volume_on_mesh_crop(
+                    pred,
+                    origin,
+                    mesh,
+                    ink_2d,
+                    sup_2d,
+                    pitch_um=pitch_um,
+                    slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
+                    normal_shift_um=base_shift_um,
+                )
+                if s_vec.size == 0:
+                    continue
+                disp_vec, y_disp, _ = ds.evaluate_3d_volume_on_mesh_crop(
+                    pred,
+                    origin,
+                    mesh,
+                    ink_2d,
+                    sup_2d,
+                    pitch_um=pitch_um,
+                    slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
+                    normal_shift_um=base_shift_um + float(displaced_shift_um),
+                )
+                shuf_vec, _, _ = ds.evaluate_3d_volume_on_mesh_crop(
+                    pred_shuf,
+                    origin,
+                    mesh,
+                    ink_2d,
+                    sup_2d,
+                    pitch_um=pitch_um,
+                    slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
+                    normal_shift_um=base_shift_um,
+                )
+                seg_pitch[seg_id] = eff_um
+                per_key_all_s[ok].append(s_vec)
+                per_key_all_y[ok].append(y_vec)
+                if disp_vec.size > 0:
+                    per_key_null_disp[ok].append((disp_vec, y_disp))
+                per_key_null_z[ok].append((shuf_vec, y_vec))
+                stratum = 1 if np.any(y_vec > 0) else 0
+                per_key_wins[ok].append((s_vec, y_vec, 1.0, stratum))
+                b = per_key_seg_buckets[ok].setdefault(seg_id, {"scores": [], "labels": []})
+                b["scores"].append(s_vec)
+                b["labels"].append(y_vec)
         else:
             eval_modes.add("3d_synthetic_halo_excluded")
             mask = sample["ink_mask"] > 0.05
-            # Exclude soft outer stroke halo transition zone (0 < ink <= 0.35) so it is never scored as y=0
             eval_mask = mask & ((sample["ink"] == 0.0) | (sample["ink"] > 0.35))
             if not np.any(eval_mask):
                 continue
-            s_vec = pred[eval_mask].astype(np.float64)
             y_vec = (sample["ink"][eval_mask] > 0.35).astype(np.uint8)
             seg_pitch[seg_id] = pitch_um
-            all_scores.append(s_vec)
-            all_labels.append(y_vec)
-
-            d_vol, h_vol, w_vol = pred.shape
+            d_vol, h_vol, w_vol = preds[output_keys[0]].shape
             mz, my, mx = np.nonzero(eval_mask)
             nrm = sample["normal_xyz"]
             shift_vx = float(displaced_shift_um) / pitch_um
             qz = np.clip(mz.astype(np.float32) + shift_vx * nrm[2, mz, my, mx], 0.0, float(d_vol - 1))
             qy = np.clip(my.astype(np.float32) + shift_vx * nrm[1, mz, my, mx], 0.0, float(h_vol - 1))
             qx = np.clip(mx.astype(np.float32) + shift_vx * nrm[0, mz, my, mx], 0.0, float(w_vol - 1))
-            disp_vec = ndimage.map_coordinates(
-                pred.astype(np.float32), np.stack([qz, qy, qx], axis=0), order=1, mode="nearest"
-            ).astype(np.float64)
-            null_disp_scores.append((disp_vec, y_vec))
-            null_z_scores.append((pred_shuf[eval_mask].astype(np.float64), y_vec))
+            coords_disp = np.stack([qz, qy, qx], axis=0)
+            stratum = 1 if np.any(y_vec > 0) else 0
 
-        stratum = 1 if np.any(y_vec > 0) else 0
-        win_tuples.append((s_vec, y_vec, 1.0, stratum))
-        b = seg_buckets.setdefault(seg_id, {"scores": [], "labels": []})
-        b["scores"].append(s_vec)
-        b["labels"].append(y_vec)
-
-    if not all_scores:
-        return {"error": "no_valid_eval_voxels"}, []
+            for ok in output_keys:
+                pred = preds[ok]
+                pred_shuf = preds_shuf[ok]
+                s_vec = pred[eval_mask].astype(np.float64)
+                disp_vec = ndimage.map_coordinates(
+                    pred.astype(np.float32), coords_disp, order=1, mode="nearest"
+                ).astype(np.float64)
+                per_key_all_s[ok].append(s_vec)
+                per_key_all_y[ok].append(y_vec)
+                per_key_null_disp[ok].append((disp_vec, y_vec))
+                per_key_null_z[ok].append((pred_shuf[eval_mask].astype(np.float64), y_vec))
+                per_key_wins[ok].append((s_vec, y_vec, 1.0, stratum))
+                b = per_key_seg_buckets[ok].setdefault(seg_id, {"scores": [], "labels": []})
+                b["scores"].append(s_vec)
+                b["labels"].append(y_vec)
 
     primary_um = float(np.mean(list(seg_pitch.values()))) if seg_pitch else 9.362
-    cat_s = np.concatenate(all_scores)
-    cat_y = np.concatenate(all_labels)
-    primary_sc = fw.score_3d_ink_predictions(cat_s, cat_y, pixel_um=primary_um)
-
-    if null_disp_scores:
-        disp_s = np.concatenate([p[0] for p in null_disp_scores])
-        disp_y = np.concatenate([p[1] for p in null_disp_scores])
-        disp_null_sc = fw.score_3d_ink_predictions(disp_s, disp_y, pixel_um=primary_um)
-    else:
-        disp_null_sc = None
-
-    z_s = np.concatenate([p[0] for p in null_z_scores])
-    z_y = np.concatenate([p[1] for p in null_z_scores])
-    z_null_sc = fw.score_3d_ink_predictions(z_s, z_y, pixel_um=primary_um)
-
-    per_segment = {
-        sid: fw.score_3d_ink_predictions(
-            np.concatenate(b["scores"]), np.concatenate(b["labels"]), pixel_um=seg_pitch[sid]
+    out_by_key: dict[str, tuple[dict[str, Any], list[tuple[np.ndarray, np.ndarray, float, int]]]] = {}
+    for ok in output_keys:
+        if not per_key_all_s[ok]:
+            out_by_key[ok] = ({"error": "no_valid_eval_voxels"}, [])
+            continue
+        cat_s = np.concatenate(per_key_all_s[ok])
+        cat_y = np.concatenate(per_key_all_y[ok])
+        primary_sc = fw.score_3d_ink_predictions(cat_s, cat_y, pixel_um=primary_um)
+        if per_key_null_disp[ok]:
+            disp_s = np.concatenate([p[0] for p in per_key_null_disp[ok]])
+            disp_y = np.concatenate([p[1] for p in per_key_null_disp[ok]])
+            disp_null_sc = fw.score_3d_ink_predictions(disp_s, disp_y, pixel_um=primary_um)
+        else:
+            disp_null_sc = None
+        z_s = np.concatenate([p[0] for p in per_key_null_z[ok]])
+        z_y = np.concatenate([p[1] for p in per_key_null_z[ok]])
+        z_null_sc = fw.score_3d_ink_predictions(z_s, z_y, pixel_um=primary_um)
+        per_segment = {
+            sid: fw.score_3d_ink_predictions(
+                np.concatenate(b["scores"]), np.concatenate(b["labels"]), pixel_um=seg_pitch[sid]
+            )
+            for sid, b in sorted(per_key_seg_buckets[ok].items())
+        }
+        out_by_key[ok] = (
+            {
+                "output_key": ok,
+                "eval_geometry_mode": next(iter(eval_modes)) if len(eval_modes) == 1 else sorted(eval_modes),
+                "effective_pixel_um": round(primary_um, 4),
+                "primary": primary_sc,
+                "displaced_48um_null": disp_null_sc,
+                "z_shuffled_null": z_null_sc,
+                "per_segment": per_segment,
+            },
+            per_key_wins[ok],
         )
-        for sid, b in sorted(seg_buckets.items())
+    return out_by_key
+
+
+def evaluate_arm_on_eval_cubes(
+    model,
+    eval_samples: list[dict[str, np.ndarray]],
+    eval_recs: list[dict[str, Any]],
+    *,
+    crop_size: int,
+    stride: int,
+    device: str,
+    use_bf16: bool,
+    cache_root: Path | None = None,
+    displaced_shift_um: float = 48.0,
+    seed: int = 20261201,
+) -> tuple[dict[str, Any], list[tuple[np.ndarray, np.ndarray, float, int]]]:
+    """Single-head wrapper returning `('ink', ...)` evaluation scorecard + window tuples."""
+    return evaluate_arm_heads_on_eval_cubes(
+        model,
+        eval_samples,
+        eval_recs,
+        output_keys=("ink",),
+        crop_size=crop_size,
+        stride=stride,
+        device=device,
+        use_bf16=use_bf16,
+        cache_root=cache_root,
+        displaced_shift_um=displaced_shift_um,
+        seed=seed,
+    )["ink"]
+
+
+def evaluate_v2_0_kill_gate(
+    eval_same_a: dict[str, Any] | None,
+    eval_same_b_hk: dict[str, Any] | None,
+    eval_same_b_k: dict[str, Any] | None,
+    *,
+    min_ap_lift: float = 0.15,
+    min_null_margin: float = 0.05,
+) -> dict[str, Any]:
+    """Evaluate the pre-registered V2.0 <=8 CU falsification gate on same-scroll PHerc0814-val."""
+    arms = {
+        "arm_a_ink": eval_same_a,
+        "arm_b_hk": eval_same_b_hk,
+        "arm_b_k_sigmoid": eval_same_b_k,
     }
+    checks: dict[str, Any] = {}
+    any_passed = False
+    for name, doc in arms.items():
+        if not doc or "primary" not in doc:
+            checks[name] = {"available": False, "passed": False}
+            continue
+        prim = doc["primary"]
+        disp = doc.get("displaced_48um_null") or {}
+        zsh = doc.get("z_shuffled_null") or {}
+        ap = float(prim["weighted_ap"])
+        prev = float(prim["weighted_prevalence"])
+        lift = ap - prev
+        null_aps = [float(d["weighted_ap"]) for d in (disp, zsh) if d and "weighted_ap" in d]
+        max_null = max(null_aps) if null_aps else 0.0
+        null_margin = ap - max_null
+        non_zero = not bool(prim.get("all_zero_predictions", True))
+        ok = (lift >= min_ap_lift) and (null_margin > min_null_margin) and non_zero
+        if ok:
+            any_passed = True
+        checks[name] = {
+            "available": True,
+            "weighted_ap": round(ap, 6),
+            "weighted_prevalence": round(prev, 6),
+            "ap_lift": round(lift, 6),
+            "max_null_ap": round(max_null, 6),
+            "null_margin": round(null_margin, 6),
+            "all_zero_predictions": bool(prim.get("all_zero_predictions", True)),
+            "ap_lift_ge_0p15": lift >= min_ap_lift,
+            "beats_nulls_by_0p05": null_margin > min_null_margin,
+            "calibrated_non_zero": non_zero,
+            "passed": ok,
+        }
     return {
-        "eval_geometry_mode": next(iter(eval_modes)) if len(eval_modes) == 1 else sorted(eval_modes),
-        "effective_pixel_um": round(primary_um, 4),
-        "primary": primary_sc,
-        "displaced_48um_null": disp_null_sc,
-        "z_shuffled_null": z_null_sc,
-        "per_segment": per_segment,
-    }, win_tuples
+        "schema": "vesuvius_ink3d_v2_0_kill_gate/v1",
+        "min_ap_lift": min_ap_lift,
+        "min_null_margin": min_null_margin,
+        "arms": checks,
+        "gate_passed": any_passed,
+        "verdict": "PASS_PROMOTE_V2_1" if any_passed else "FAIL_HOLD_FOR_FORENSICS",
+    }
 
 
 def run_pilot_pipeline(
@@ -343,13 +461,15 @@ def run_pilot_pipeline(
     work_dir: Path,
     out_tar: Path,
     done_sentinel: Path,
-    pilot_version: str = "v1.1",
+    pilot_version: str = "v2.0",
     crops_per_train_segment: int = 8,
     crops_per_eval_segment: int = 8,
     block_size_train: int = 192,
-    crop_size_train: int = 96,
-    crop_size_eval: int = 128,
-    arm_cu_budget: float = 6.0,
+    crop_size_train: int | None = None,
+    crop_size_eval: int | None = None,
+    base_channels: tuple[int, ...] | None = None,
+    use_grad_checkpoint: bool | None = None,
+    arm_cu_budget: float | None = None,
     max_updates: int = 1200,
     force_updates: int | None = None,
     use_physics_channels: bool = False,
@@ -361,7 +481,26 @@ def run_pilot_pipeline(
 
     t_pipeline_start = time.monotonic()
     firewall = fw.HoldoutFirewall()
-    segments = ds.PILOT_V1_1_SEGMENTS if pilot_version == "v1.1" else ds.PILOT_V1_SEGMENTS
+    is_v2 = pilot_version == "v2.0"
+    if is_v2:
+        segments = ds.PILOT_V2_0_SEGMENTS
+        resolved_train_crop = int(crop_size_train if crop_size_train is not None else 160)
+        resolved_eval_crop = int(crop_size_eval if crop_size_eval is not None else 160)
+        resolved_channels = tuple(base_channels) if base_channels is not None else m3d.V2_BASE_CHANNELS
+        resolved_grad_ckpt = bool(True if use_grad_checkpoint is None else use_grad_checkpoint)
+        resolved_arm_cu = float(3.5 if arm_cu_budget is None else arm_cu_budget)
+        total_cu_cap = 8.0
+    else:
+        segments = ds.PILOT_V1_1_SEGMENTS if pilot_version == "v1.1" else ds.PILOT_V1_SEGMENTS
+        resolved_train_crop = int(crop_size_train if crop_size_train is not None else 96)
+        resolved_eval_crop = int(crop_size_eval if crop_size_eval is not None else 128)
+        resolved_channels = tuple(base_channels) if base_channels is not None else m3d.V1_BASE_CHANNELS
+        resolved_grad_ckpt = bool(False if use_grad_checkpoint is None else use_grad_checkpoint)
+        resolved_arm_cu = float(6.0 if arm_cu_budget is None else arm_cu_budget)
+        total_cu_cap = 25.0 if pilot_version == "v1.1" else 30.0
+    crop_size_train = resolved_train_crop
+    crop_size_eval = resolved_eval_crop
+
     reg_audit = ds.validate_segment_registry(segments, firewall)
     rt_check = ds.verify_uv_xyz_uv_roundtrip(crop_size=32, pitch_um=9.362)
     if not rt_check["passed"]:
@@ -392,7 +531,10 @@ def run_pilot_pipeline(
         if rec_a.get("n_updates_completed") != rec_b.get("n_updates_completed"):
             raise RuntimeError("arm_a and arm_b receipts disagree on n_updates_completed")
 
-        hp = pilot.PilotHyperparams(**rec_a["hyperparams"])
+        hp_raw = dict(rec_a["hyperparams"])
+        if "base_channels" in hp_raw and isinstance(hp_raw["base_channels"], list):
+            hp_raw["base_channels"] = tuple(int(c) for c in hp_raw["base_channels"])
+        hp = pilot.PilotHyperparams(**hp_raw)
         crop_size_train = hp.crop_size_train
         crop_size_eval = hp.crop_size_infer
         n_updates = int(rec_a["n_updates_completed"])
@@ -489,6 +631,9 @@ def run_pilot_pipeline(
                 crop_size_eval=crop_size_eval,
                 seed=20261201,
                 firewall=firewall,
+                snap_to_ct_peak=is_v2,
+                max_snap_um=35.0,
+                air_only_recto_void=is_v2,
             )
             ds_sha = bank_meta["dataset_sha256"]
             train_samples, _ = _load_crop_bank_samples(cache_root, "train")
@@ -502,15 +647,23 @@ def run_pilot_pipeline(
             stride_infer=max(8, crop_size_eval - 32),
             grad_accum_steps=2 if synthetic_dry_test else 4,
             max_updates_per_arm=max_updates,
-            cu_budget_total=25.0 if pilot_version == "v1.1" else 30.0,
-            cu_budget_per_arm=arm_cu_budget,
+            cu_budget_total=total_cu_cap,
+            cu_budget_per_arm=resolved_arm_cu,
             lateral_mode="cubic",
             use_physics_channels=use_physics_channels,
+            base_channels=resolved_channels,
+            use_grad_checkpoint=resolved_grad_ckpt,
         )
 
         torch.manual_seed(hp.seed)
         in_ch = 4 if hp.use_physics_channels else 1
-        ref_model = m3d.build_crop_ink_3d(geometry=False, lateral_mode=hp.lateral_mode, in_channels=in_ch)
+        ref_model = m3d.build_crop_ink_3d(
+            geometry=False,
+            lateral_mode=hp.lateral_mode,
+            in_channels=in_ch,
+            base_channels=tuple(hp.base_channels),
+            use_grad_checkpoint=bool(hp.use_grad_checkpoint),
+        )
         shared_init = pilot._shared_encoder_decoder_state(ref_model)
 
         if force_updates is not None:
@@ -526,7 +679,7 @@ def run_pilot_pipeline(
                 n_timed=3,
             )
             n_updates = pilot.compute_matched_updates_for_cu_budget(
-                arm_cu_budget=arm_cu_budget,
+                arm_cu_budget=resolved_arm_cu,
                 cu_per_hour=cu_rate,
                 sec_per_update=meter_s,
                 max_updates=max_updates,
@@ -573,9 +726,21 @@ def run_pilot_pipeline(
         if not any(name == h or name.startswith(f"{h}.") for h in expected_unused_b)
     ]
 
-    model_a = m3d.build_crop_ink_3d(geometry=False, lateral_mode=hp.lateral_mode, in_channels=in_ch).to(device)
+    model_a = m3d.build_crop_ink_3d(
+        geometry=False,
+        lateral_mode=hp.lateral_mode,
+        in_channels=in_ch,
+        base_channels=tuple(hp.base_channels),
+        use_grad_checkpoint=False,
+    ).to(device)
     model_a.load_state_dict(torch.load(ckpt_a_path, map_location=device)["state_dict"])
-    model_b = m3d.build_crop_ink_3d(geometry=True, lateral_mode=hp.lateral_mode, in_channels=in_ch).to(device)
+    model_b = m3d.build_crop_ink_3d(
+        geometry=True,
+        lateral_mode=hp.lateral_mode,
+        in_channels=in_ch,
+        base_channels=tuple(hp.base_channels),
+        use_grad_checkpoint=False,
+    ).to(device)
     model_b.load_state_dict(torch.load(ckpt_b_path, map_location=device)["state_dict"])
 
     eval_a, wins_a = evaluate_arm_on_eval_cubes(
@@ -588,16 +753,19 @@ def run_pilot_pipeline(
         use_bf16=use_bf16,
         cache_root=eval_cache_root,
     )
-    eval_b, wins_b = evaluate_arm_on_eval_cubes(
+    eval_b_heads = evaluate_arm_heads_on_eval_cubes(
         model_b,
         eval_samples,
         eval_recs,
+        output_keys=("ink", "ink_cond"),
         crop_size=crop_size_eval,
         stride=hp.stride_infer,
         device=device,
         use_bf16=use_bf16,
         cache_root=eval_cache_root,
     )
+    eval_b, wins_b = eval_b_heads["ink"]
+    eval_b_k, wins_b_k = eval_b_heads["ink_cond"]
 
     n_boot = 200 if synthetic_dry_test else 2000
     paired_ci = (
@@ -605,9 +773,14 @@ def run_pilot_pipeline(
         if wins_a and len(wins_a) == len(wins_b)
         else None
     )
+    paired_ci_bk = (
+        fw.paired_stratified_bootstrap_ap_diff(wins_a, wins_b_k, n_resamples=n_boot, seed=hp.seed)
+        if wins_a and len(wins_a) == len(wins_b_k)
+        else None
+    )
 
     # Dual held-out diagnostic: same-scroll spatially-disjoint validation (PHerc0814)
-    eval_same_a = eval_same_b = paired_ci_same = None
+    eval_same_a = eval_same_b = eval_same_b_k = paired_ci_same = paired_ci_same_bk = None
     if val_same_samples:
         eval_same_a, wins_same_a = evaluate_arm_on_eval_cubes(
             model_a,
@@ -619,30 +792,42 @@ def run_pilot_pipeline(
             use_bf16=use_bf16,
             cache_root=eval_cache_root,
         )
-        eval_same_b, wins_same_b = evaluate_arm_on_eval_cubes(
+        eval_same_b_heads = evaluate_arm_heads_on_eval_cubes(
             model_b,
             val_same_samples,
             val_same_recs,
+            output_keys=("ink", "ink_cond"),
             crop_size=crop_size_eval,
             stride=hp.stride_infer,
             device=device,
             use_bf16=use_bf16,
             cache_root=eval_cache_root,
         )
+        eval_same_b, wins_same_b = eval_same_b_heads["ink"]
+        eval_same_b_k, wins_same_b_k = eval_same_b_heads["ink_cond"]
         paired_ci_same = (
             fw.paired_stratified_bootstrap_ap_diff(wins_same_a, wins_same_b, n_resamples=n_boot, seed=hp.seed)
             if wins_same_a and len(wins_same_a) == len(wins_same_b)
             else None
         )
+        paired_ci_same_bk = (
+            fw.paired_stratified_bootstrap_ap_diff(wins_same_a, wins_same_b_k, n_resamples=n_boot, seed=hp.seed)
+            if wins_same_a and len(wins_same_a) == len(wins_same_b_k)
+            else None
+        )
 
-    loc_a = m3d.verify_crop_locality(model_a.to("cpu"), crop_size=min(32, crop_size_eval))
-    loc_b = m3d.verify_crop_locality(model_b.to("cpu"), crop_size=min(32, crop_size_eval))
+    v2_kill_gate = evaluate_v2_0_kill_gate(eval_same_a, eval_same_b, eval_same_b_k) if val_same_samples else None
+
+    min_loc_sz = 16 if len(hp.base_channels) >= 5 else 8
+    loc_crop = max(min_loc_sz, min(32, crop_size_eval))
+    loc_a = m3d.verify_crop_locality(model_a.to("cpu"), crop_size=loc_crop)
+    loc_b = m3d.verify_crop_locality(model_b.to("cpu"), crop_size=loc_crop)
 
     wall_s = round(time.monotonic() - t_pipeline_start, 2)
     est_cu = round(wall_s * cu_rate / 3600.0, 3)
 
     summary = {
-        "schema": "vesuvius_ink3d_v1_pilot_results/v3",
+        "schema": "vesuvius_ink3d_v2_pilot_results/v1" if is_v2 else "vesuvius_ink3d_v1_pilot_results/v3",
         "pilot_version": pilot_version,
         "created_utc": datetime.now(UTC).isoformat(),
         "eval_only_reuse": bool(eval_only),
@@ -665,12 +850,17 @@ def run_pilot_pipeline(
             "unexpected_unchanged_tensors_arm_a": unexpected_unchanged_a,
             "unexpected_unchanged_tensors_arm_b": unexpected_unchanged_b,
         },
+        "v2_0_kill_gate": v2_kill_gate,
         "eval_same_scroll_arm_a": eval_same_a,
         "eval_same_scroll_arm_b": eval_same_b,
+        "eval_same_scroll_arm_b_ink_cond": eval_same_b_k,
         "paired_bootstrap_same_scroll_b_minus_a": paired_ci_same,
+        "paired_bootstrap_same_scroll_bk_minus_a": paired_ci_same_bk,
         "eval_arm_a": eval_a,
         "eval_arm_b": eval_b,
+        "eval_arm_b_ink_cond": eval_b_k,
         "paired_bootstrap_b_minus_a": paired_ci,
+        "paired_bootstrap_bk_minus_a": paired_ci_bk,
         "locality_arm_a": loc_a,
         "locality_arm_b": loc_b,
     }
@@ -719,14 +909,16 @@ def run_pilot_pipeline(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-test", action="store_true", help="Zero-CU local synthetic end-to-end pipeline dry-test.")
-    ap.add_argument("--pilot-version", choices=("v1.1", "v1.0"), default="v1.1")
-    ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v1_1"))
-    ap.add_argument("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v1_1_results.tar.gz"))
+    ap.add_argument("--pilot-version", choices=("v2.0", "v1.1", "v1.0"), default="v2.0")
+    ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v2_0"))
+    ap.add_argument("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v2_0_results.tar.gz"))
     ap.add_argument("--done-sentinel", type=Path, default=Path("/content/ALL_INK3D_PILOT_DONE"))
     ap.add_argument("--crops-per-train-seg", type=int, default=8)
     ap.add_argument("--crops-per-eval-seg", type=int, default=8)
     ap.add_argument("--block-size-train", type=int, default=192)
-    ap.add_argument("--arm-cu-budget", type=float, default=6.0)
+    ap.add_argument("--crop-size-train", type=int, default=None)
+    ap.add_argument("--crop-size-eval", type=int, default=None)
+    ap.add_argument("--arm-cu-budget", type=float, default=None)
     ap.add_argument("--max-updates", type=int, default=1200)
     ap.add_argument("--force-updates", type=int, default=None)
     ap.add_argument("--use-physics-channels", action="store_true")
@@ -741,14 +933,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_test:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            dry_chs = (8, 8, 16, 16, 24) if args.pilot_version == "v2.0" else m3d.V1_BASE_CHANNELS
             res = run_pilot_pipeline(
                 work_dir=tmp / "work",
-                out_tar=tmp / "ink3d_pilot_v1_1_results.tar.gz",
+                out_tar=tmp / "ink3d_pilot_results.tar.gz",
                 done_sentinel=tmp / "ALL_INK3D_PILOT_DONE",
                 pilot_version=args.pilot_version,
                 block_size_train=24,
                 crop_size_train=16,
                 crop_size_eval=16,
+                base_channels=dry_chs,
                 force_updates=2,
                 use_physics_channels=args.use_physics_channels,
                 synthetic_dry_test=True,
@@ -765,6 +959,8 @@ def main(argv: list[str] | None = None) -> int:
         crops_per_train_segment=args.crops_per_train_seg,
         crops_per_eval_segment=args.crops_per_eval_seg,
         block_size_train=args.block_size_train,
+        crop_size_train=args.crop_size_train,
+        crop_size_eval=args.crop_size_eval,
         arm_cu_budget=args.arm_cu_budget,
         max_updates=args.max_updates,
         force_updates=args.force_updates,

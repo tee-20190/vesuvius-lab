@@ -655,3 +655,196 @@ def test_v1_1_calibrated_loss_overfits_both_arms_above_half_prob() -> None:
         ap = fw.weighted_average_precision_tied(p[m], sample["ink"][m] > 0.5)
         assert float(p[m].max()) > 0.70  # crosses 0.50 cleanly (no V1 probability ceiling!)
         assert ap is not None and ap > 0.90
+
+
+def test_v2_0_registry_label_shift_and_ct_peak_snap_alignment() -> None:
+    from vesuvius_lab import tifxyz
+
+    audit = ds.validate_segment_registry(ds.PILOT_V2_0_SEGMENTS)
+    assert audit["valid"] is True
+    by_id = {s.segment_id: s for s in ds.PILOT_V2_0_SEGMENTS}
+    assert by_id["PHerc0814-20260226000000"].label_shift_yx == (0, 0)
+    assert by_id["PHerc0814-20260226000000-val"].label_shift_yx == (0, 0)
+    assert by_id["PHerc0009B-20250919125754"].label_shift_yx == (-5, -8)
+    assert by_id["PHerc0139-w040"].label_shift_yx == (0, 0)
+    assert by_id["PHerc0139-w044"].label_shift_yx == (0, 0)
+
+    # Zero-padded non-wrapping 2D shift parity with train_ink_detector._shift_mask_2d
+    m = np.zeros((20, 20), dtype=np.uint8)
+    m[10, 10] = 255
+    ms = ds.shift_mask_2d(m, -8, -7)
+    assert ms[2, 3] == 255 and int(ms.sum()) == 255
+    assert ds.shift_mask_2d(m, -15, 0).sum() == 0  # clipped cleanly, never wrapped!
+
+    # Model-free CT normal-peak snap on a +20 um drifted sheet
+    gh, gw = 10, 10
+    stride = 4.0
+    gi, gj = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    xyz = np.stack([np.full_like(gi, 14.0), gj * stride, gi * stride], axis=0)
+    mesh = tifxyz.Tifxyz(
+        xyz=xyz, valid=np.ones((gh, gw), dtype=bool), stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]}
+    )
+    # Place real papyrus peak at x=16.5 (+2.5 vx ~ +23.4 um from mesh x=14.0 along normal -x or +x)
+    t_row, t_col, _ = tifxyz.node_tangents(mesh.xyz, mesh.valid)
+    raw_n = np.cross(t_row, t_col, axis=0)
+    nx_sign = 1.0 if float(raw_n[0, 5, 5]) > 0 else -1.0
+    peak_x = 14.0 + nx_sign * 2.5
+    xx = np.arange(36, dtype=np.float32)[None, None, :]
+    ct = np.clip(20.0 + 160.0 * np.exp(-0.5 * ((xx - peak_x) / 1.2) ** 2), 0.0, 255.0).astype(np.uint8)
+    ct = np.broadcast_to(ct, (36, 36, 36)).copy()
+
+    pre = ds.audit_crop_normal_profile(ct, (0, 0, 0), mesh, pitch_um=9.362, offsets_um=ds.NORMAL_SNAP_OFFSETS_UM)
+    assert pre["peak_offset_um"] is not None and 16 <= int(pre["peak_offset_um"]) <= 28
+    snap_um = float(pre["peak_offset_um"])
+    post = ds.audit_crop_normal_profile(
+        ct, (0, 0, 0), mesh, pitch_um=9.362, offsets_um=(-24, -12, 0, 12, 24), base_normal_offset_um=snap_um
+    )
+    assert post["peak_offset_um"] == 0
+
+
+def test_v2_0_air_only_recto_void_ignores_adjacent_bright_wraps() -> None:
+    from vesuvius_lab import tifxyz
+
+    gh, gw = 10, 10
+    stride = 4.0
+    gi, gj = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    xyz = np.stack([np.full_like(gi, 12.0), gj * stride, gi * stride], axis=0)
+    mesh = tifxyz.Tifxyz(
+        xyz=xyz, valid=np.ones((gh, gw), dtype=bool), stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]}
+    )
+    pix_h, pix_w = mesh.pixel_shape
+    ink_2d = np.zeros((pix_h, pix_w), dtype=np.uint8)
+    sup_2d = np.ones((pix_h, pix_w), dtype=np.uint8)
+
+    # Two identical bright papyrus wraps: target at x=12, unlabeled neighbor wrap at x=24 (~112 um away), air at x=18
+    ct = np.full((36, 36, 36), 15, dtype=np.uint8)
+    ct[:, :, 11:14] = 170
+    ct[:, :, 23:26] = 170
+
+    t_legacy = ds.rasterize_mesh_crop_targets(
+        mesh, ink_2d, sup_2d, (0, 0, 0), crop_size=36, pitch_um=9.362, ct_zyx=ct, air_only_recto_void=False
+    )
+    t_v2 = ds.rasterize_mesh_crop_targets(
+        mesh, ink_2d, sup_2d, (0, 0, 0), crop_size=36, pitch_um=9.362, ct_zyx=ct, air_only_recto_void=True
+    )
+    # Legacy wrongly supervises bright neighbor wrap x=24 as recto=0 (recto_mask==1)
+    assert float(t_legacy["recto_mask"][18, 18, 24]) == 1.0
+    assert float(t_legacy["recto"][18, 18, 24]) == 0.0
+    # V2.0 ignores bright neighbor wrap x=24 (recto_mask==0), supervises air x=18 as void, target x=12 as recto=1
+    assert float(t_v2["recto_mask"][18, 18, 24]) == 0.0
+    assert float(t_v2["recto_mask"][18, 18, 18]) == 1.0 and float(t_v2["recto"][18, 18, 18]) == 0.0
+    assert float(t_v2["recto_mask"][18, 18, 12]) == 1.0 and float(t_v2["recto"][18, 18, 12]) == 1.0
+
+
+def test_v2_0_kill_gate_logic() -> None:
+    import importlib.util
+
+    job_path = Path(__file__).resolve().parents[1] / "scripts" / "colab_pipeline" / "job_ink3d_pilot.py"
+    spec = importlib.util.spec_from_file_location("job_ink3d_pilot_gate_test", job_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    passing_doc = {
+        "primary": {"weighted_ap": 0.62, "weighted_prevalence": 0.40, "all_zero_predictions": False},
+        "displaced_48um_null": {"weighted_ap": 0.45},
+        "z_shuffled_null": {"weighted_ap": 0.42},
+    }
+    failing_all_zero = {
+        "primary": {"weighted_ap": 0.62, "weighted_prevalence": 0.40, "all_zero_predictions": True},
+        "displaced_48um_null": {"weighted_ap": 0.45},
+        "z_shuffled_null": {"weighted_ap": 0.42},
+    }
+    failing_null = {
+        "primary": {"weighted_ap": 0.56, "weighted_prevalence": 0.40, "all_zero_predictions": False},
+        "displaced_48um_null": {"weighted_ap": 0.53},
+        "z_shuffled_null": {"weighted_ap": 0.42},
+    }
+    g_pass = mod.evaluate_v2_0_kill_gate(failing_null, failing_all_zero, passing_doc)
+    assert g_pass["gate_passed"] is True and g_pass["verdict"] == "PASS_PROMOTE_V2_1"
+    assert g_pass["arms"]["arm_b_k_sigmoid"]["passed"] is True
+    assert g_pass["arms"]["arm_b_hk"]["passed"] is False
+
+    g_fail = mod.evaluate_v2_0_kill_gate(failing_null, failing_all_zero, failing_null)
+    assert g_fail["gate_passed"] is False and g_fail["verdict"] == "FAIL_HOLD_FOR_FORENSICS"
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_v2_0_4stage_15m_model_params_locality_grad_ckpt_and_multi_head_roi() -> None:
+    model_full = m3d.build_crop_ink_3d(
+        geometry=True, lateral_mode="cubic", in_channels=1, base_channels=m3d.V2_BASE_CHANNELS, use_grad_checkpoint=True
+    )
+    n_params = sum(p.numel() for p in model_full.parameters())
+    assert 14_000_000 <= n_params <= 17_500_000, f"Unexpected V2.0 param count: {n_params}"
+    assert len(model_full.enc) == 5 and len(model_full.dec) == 4  # 4 downsample stages!
+
+    # Lightweight 4-stage model for fast CPU locality + grad-checkpoint + multi-head ROI parity check
+    small_v2 = m3d.build_crop_ink_3d(
+        geometry=True, lateral_mode="cubic", in_channels=1, base_channels=(8, 8, 16, 16, 24), use_grad_checkpoint=True
+    )
+    loc = m3d.verify_crop_locality(small_v2, crop_size=16)
+    assert loc["passed_1e6"] is True and loc["max_abs_diff"] <= 1e-6
+
+    small_v2.train()
+    sample = pilot.generate_synthetic_scroll_crop(16, seed=91, has_ink=True)
+    batch = pilot._sample_to_torch_batch(sample, use_physics_channels=False, device="cpu")
+    out = small_v2(batch["ct"])
+    loss, _ = m3d.compute_ink3d_loss(out, batch, geometry=True, use_teacher=False)
+    loss.backward()
+    grads_present = sum(1 for p in small_v2.parameters() if p.grad is not None and float(p.grad.abs().sum().item()) > 0)
+    assert grads_present >= len(list(small_v2.parameters())) - 2  # only unused ir head has 0 grad when ir_mask==0
+
+    multi = m3d.predict_volume_roi_3d_multi(
+        small_v2, sample["ct"], output_keys=("ink", "ink_cond"), crop_size=16, stride=8, device="cpu"
+    )
+    single_k = m3d.predict_volume_roi_3d(
+        small_v2, sample["ct"], output_key="ink_cond", crop_size=16, stride=8, device="cpu"
+    )
+    assert np.allclose(multi["ink_cond"], single_k, atol=1e-6)
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_v2_0_pipeline_dry_test_and_eval_only_roundtrip(tmp_path: Path) -> None:
+    import importlib.util
+
+    job_path = Path(__file__).resolve().parents[1] / "scripts" / "colab_pipeline" / "job_ink3d_pilot.py"
+    spec = importlib.util.spec_from_file_location("job_ink3d_pilot_v2_test", job_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    work = tmp_path / "v2_work"
+    res = mod.run_pilot_pipeline(
+        work_dir=work,
+        out_tar=tmp_path / "v2.tar.gz",
+        done_sentinel=tmp_path / "DONE_V2",
+        pilot_version="v2.0",
+        block_size_train=24,
+        crop_size_train=16,
+        crop_size_eval=16,
+        base_channels=(8, 8, 16, 16, 24),
+        force_updates=2,
+        synthetic_dry_test=True,
+    )
+    assert res["locality_passed"] is True
+    summary = json.loads((work / "PILOT_V1_RESULTS.json").read_text(encoding="utf-8"))
+    assert summary["pilot_version"] == "v2.0"
+    assert summary["v2_0_kill_gate"] is not None
+    assert "eval_same_scroll_arm_b_ink_cond" in summary
+    assert "eval_arm_b_ink_cond" in summary
+    assert summary["arm_b_receipt"]["hyperparams"]["base_channels"] == [8, 8, 16, 16, 24]
+    assert summary["arm_b_receipt"]["hyperparams"]["use_grad_checkpoint"] is True
+
+    # Verify --eval-only cleanly deserializes base_channels list->tuple & matches receipts
+    res_ev = mod.run_pilot_pipeline(
+        work_dir=work,
+        out_tar=tmp_path / "v2_ev.tar.gz",
+        done_sentinel=tmp_path / "DONE_V2_EV",
+        pilot_version="v2.0",
+        block_size_train=24,
+        crop_size_train=16,
+        crop_size_eval=16,
+        eval_only=True,
+        synthetic_dry_test=True,
+    )
+    assert res_ev["locality_passed"] is True

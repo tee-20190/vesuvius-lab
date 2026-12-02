@@ -95,18 +95,29 @@ def sample_3d_cubic_catmull_rom(volume, coords_zyx):
     return out.reshape(b, c, d, h, w).to(volume.dtype)
 
 
+V1_BASE_CHANNELS: tuple[int, ...] = (16, 24, 48, 80)
+V2_BASE_CHANNELS: tuple[int, ...] = (32, 64, 128, 224, 352)
+
+
 def build_crop_ink_3d(
     *,
     geometry: bool = True,
     lateral_mode: str = "cubic",
     in_channels: int = 1,
-    base_channels: tuple[int, int, int, int] = (16, 24, 48, 80),
+    base_channels: tuple[int, ...] = V1_BASE_CHANNELS,
+    use_grad_checkpoint: bool = False,
 ):
-    """Build CropInk3D module (Arm A: geometry=False; Arm B/C: geometry=True, lateral_mode='cubic')."""
+    """Build CropInk3D module (3-stage V1/V1.1 or 4-stage ~15.5M-param V2.0 GroupNorm 3D ResUNet)."""
     torch, nn, F = _require_torch()
     if lateral_mode not in ("cubic", "trilinear"):
         raise ValueError(f"Unsupported lateral_mode={lateral_mode!r}; choose 'cubic' or 'trilinear'")
-    c0, c1, c2, c3 = base_channels
+    chs = tuple(int(c) for c in base_channels)
+    if len(chs) < 3:
+        raise ValueError(f"base_channels must have >= 3 stages, got {chs}")
+    for c in chs:
+        if c % 8 != 0:
+            raise ValueError(f"Every base_channels width must be divisible by 8 for GroupNorm, got {chs}")
+    c0 = chs[0]
 
     class Residual3D(nn.Module):
         def __init__(self, cin: int, cout: int) -> None:
@@ -173,10 +184,14 @@ def build_crop_ink_3d(
             self.geometry = geometry
             self.lateral_mode = lateral_mode
             self.in_channels = in_channels
+            self.base_channels = chs
+            self.use_grad_checkpoint = bool(use_grad_checkpoint)
             self.enc = nn.ModuleList(
-                [Residual3D(in_channels, c0), Residual3D(c0, c1), Residual3D(c1, c2), Residual3D(c2, c3)]
+                [Residual3D(in_channels if i == 0 else chs[i - 1], chs[i]) for i in range(len(chs))]
             )
-            self.dec = nn.ModuleList([Residual3D(c3 + c2, c2), Residual3D(c2 + c1, c1), Residual3D(c1 + c0, c0)])
+            self.dec = nn.ModuleList(
+                [Residual3D(chs[i + 1] + chs[i], chs[i]) for i in range(len(chs) - 2, -1, -1)]
+            )
             if geometry:
                 self.surface = nn.Conv3d(c0, 1, 1)
                 self.normal = nn.Conv3d(c0, 3, 1)
@@ -184,15 +199,20 @@ def build_crop_ink_3d(
                 self.ir = nn.Conv3d(c0, 1, 1)
             self.ink = nn.Conv3d(c0 + (8 if geometry else 0), 1, 1)
 
+        def _run_block(self, block, x):
+            if self.training and self.use_grad_checkpoint and x.requires_grad:
+                return torch.utils.checkpoint.checkpoint(block, x, use_reentrant=False)
+            return block(x)
+
         def forward(self, ct):
-            f = self.enc[0](local_contrast(ct))
+            f = self._run_block(self.enc[0], local_contrast(ct))
             skips = []
             for block in self.enc[1:]:
                 skips.append(f)
-                f = block(F.avg_pool3d(f, 2))
+                f = self._run_block(block, F.avg_pool3d(f, 2))
             for block, skip in zip(self.dec, reversed(skips), strict=True):
                 up = F.interpolate(f, size=skip.shape[-3:], mode="trilinear", align_corners=False)
-                f = block(torch.cat((up, skip), dim=1))
+                f = self._run_block(block, torch.cat((up, skip), dim=1))
             if not self.geometry:
                 ink_logit = self.ink(f).float()
                 return {"ink": ink_logit.sigmoid(), "ink_logit": ink_logit}
@@ -337,16 +357,17 @@ def _tile_starts(length: int, crop: int, stride: int) -> list[int]:
     return starts
 
 
-def predict_volume_roi_3d(
+def predict_volume_roi_3d_multi(
     model,
     raw_ct_zyx: np.ndarray,
     *,
+    output_keys: tuple[str, ...] = ("ink",),
     crop_size: int = 128,
     stride: int = 96,
     device: str = "cpu",
     use_bf16: bool = False,
-) -> np.ndarray:
-    """Raw-cube sliding-window 3D inference with Hann blending (zero cross-crop context)."""
+) -> dict[str, np.ndarray]:
+    """Raw-cube sliding-window 3D inference returning Hann-blended outputs for all requested keys in one pass."""
     torch, _, _ = _require_torch()
     arr = np.asarray(raw_ct_zyx, dtype=np.float32)
     if arr.ndim != 3:
@@ -363,7 +384,7 @@ def predict_volume_roi_3d(
         work = arr
 
     wd, wh, ww = work.shape
-    num = np.zeros((wd, wh, ww), dtype=np.float32)
+    nums = {k: np.zeros((wd, wh, ww), dtype=np.float32) for k in output_keys}
     den = np.zeros((wd, wh, ww), dtype=np.float32)
     hann = make_hann_window_3d(crop_size, floor=0.05)
 
@@ -384,12 +405,37 @@ def predict_volume_roi_3d(
                     crop = work[z0 : z0 + crop_size, y0 : y0 + crop_size, x0 : x0 + crop_size]
                     t = torch.from_numpy(crop[None, None, ...]).to(device=device, dtype=torch.float32)
                     with amp_ctx:
-                        pred = model(t)["ink"].float().cpu().numpy()[0, 0]
-                    num[z0 : z0 + crop_size, y0 : y0 + crop_size, x0 : x0 + crop_size] += hann * pred
+                        out_d = model(t)
+                    for k in output_keys:
+                        ten = out_d[k] if k in out_d else out_d["ink"]
+                        pred = ten.float().cpu().numpy()[0, 0]
+                        nums[k][z0 : z0 + crop_size, y0 : y0 + crop_size, x0 : x0 + crop_size] += hann * pred
                     den[z0 : z0 + crop_size, y0 : y0 + crop_size, x0 : x0 + crop_size] += hann
 
-    out = num / np.maximum(den, 1e-8)
-    return out[:d, :h, :w].astype(np.float32)
+    den_safe = np.maximum(den, 1e-8)
+    return {k: (nums[k] / den_safe)[:d, :h, :w].astype(np.float32) for k in output_keys}
+
+
+def predict_volume_roi_3d(
+    model,
+    raw_ct_zyx: np.ndarray,
+    *,
+    crop_size: int = 128,
+    stride: int = 96,
+    device: str = "cpu",
+    use_bf16: bool = False,
+    output_key: str = "ink",
+) -> np.ndarray:
+    """Raw-cube sliding-window 3D inference with Hann blending (zero cross-crop context)."""
+    return predict_volume_roi_3d_multi(
+        model,
+        raw_ct_zyx,
+        output_keys=(output_key,),
+        crop_size=crop_size,
+        stride=stride,
+        device=device,
+        use_bf16=use_bf16,
+    )[output_key]
 
 
 def verify_crop_locality(model, *, crop_size: int = 32, seed: int = 20261201) -> dict[str, Any]:
