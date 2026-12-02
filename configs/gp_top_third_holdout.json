@@ -1,0 +1,867 @@
+{
+  "title": "2027 Grand Prize volumes used for the 3D Ink Detection Prize",
+  "verified_as_of": "2026-12-01",
+  "prize_usd": 150000,
+  "deadline": "2027-01-10T23:59:00-08:00",
+  "sources": {
+    "official_roster": "https://scrollprize.org/prizes#2027-grand-prize",
+    "official_3d_ink_terms": "https://scrollprize.org/prizes#3d-ink-detection-prize",
+    "catalog_snapshot": "https://vesuvius-challenge-open-data.s3.amazonaws.com/metadata/history/20261201T094618Z/metadata.json",
+    "snapshot_id": "20261201T094618Z",
+    "snapshot_index": "https://vesuvius-challenge-open-data.s3.amazonaws.com/metadata/history/index.json",
+    "bucket_list_example": "https://vesuvius-challenge-open-data.s3.amazonaws.com/?list-type=2&delimiter=%2F&prefix=PHerc1203%2Fvolumes%2F",
+    "join": "Listed reconstruction ID → catalog samples[scroll].volumes[id] → public ome-zarr and ome-zarr-vcd3d origins. For all 13, the catalog shape, v2 level-zero shape and v3 level-zero shape agree. The v2 multiscales axes are z,y,x. Distinct scan IDs were checked against each sample's volumes/ listing."
+  },
+  "interval_convention": {
+    "indexing": "Level-0 reconstructed voxel indices. ZYX array order, zero-based. Increasing array z defines the reserve irrespective of mounting orientation. All x and y are included.",
+    "z_range": "[0, N-1] for N = shape_zyx_L0[0]. Scanner stage travel, export z_crop_start, occupied slices and last nonempty chunks are different quantities.",
+    "rounding": "Reserve the last ceil(N/3) slices. z_holdout_min = (2*N)//3. The organizer specifies the highest third without prescribing how to allocate a fractional slice. For N % 3 != 0, allocating floor(N/3) slices would move the start up by one. rounding_sensitive_slice is the one slice this manifest additionally reserves, otherwise null.",
+    "endpoints": "holdout_z_inclusive = [z_holdout_min,z_max]. training_z_half_open = [0,z_holdout_min) describes native-coordinate support eligible under this rule.",
+    "scope": "No training signal or non-exempt pretrained weights from these physical regions at any resolution. Applies to SSL, supervision, distillation, teacher inputs, pseudo-labels and annotations. The published rules permit evaluation there during development and explicitly except organizer-released DINOVOL checkpoints. The proposed pilot uses the stricter zero-exposure choice in the request."
+  },
+  "volume_count": 13,
+  "volumes": [
+    {
+      "scroll_id": "PHerc0125",
+      "listed_volume_id": "20250821151825",
+      "acquisition_id": "20250720091415",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [20840, 8387, 8387],
+      "z_min": 0,
+      "z_max": 20839,
+      "z_holdout_min": 13893,
+      "holdout_z_inclusive": [13893, 20839],
+      "training_z_half_open": [0, 13893],
+      "reserved_slice_count": 6947,
+      "rounding_sensitive_slice": 13893,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr",
+        "umbilicus"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0125"
+    },
+    {
+      "scroll_id": "PHerc0191",
+      "listed_volume_id": "20250821151635",
+      "acquisition_id": "20250720024445",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [18977, 8387, 8387],
+      "z_min": 0,
+      "z_max": 18976,
+      "z_holdout_min": 12651,
+      "holdout_z_inclusive": [12651, 18976],
+      "training_z_half_open": [0, 12651],
+      "reserved_slice_count": 6326,
+      "rounding_sensitive_slice": 12651,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0191"
+    },
+    {
+      "scroll_id": "PHerc0211",
+      "listed_volume_id": "20250821151803",
+      "acquisition_id": "20250720140115",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [19416, 7948, 7948],
+      "z_min": 0,
+      "z_max": 19415,
+      "z_holdout_min": 12944,
+      "holdout_z_inclusive": [12944, 19415],
+      "training_z_half_open": [0, 12944],
+      "reserved_slice_count": 6472,
+      "rounding_sensitive_slice": null,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr",
+        "umbilicus"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0211"
+    },
+    {
+      "scroll_id": "PHerc0257",
+      "listed_volume_id": "20250821151750",
+      "acquisition_id": "20250720113058",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [18872, 8388, 8388],
+      "z_min": 0,
+      "z_max": 18871,
+      "z_holdout_min": 12581,
+      "holdout_z_inclusive": [12581, 18871],
+      "training_z_half_open": [0, 12581],
+      "reserved_slice_count": 6291,
+      "rounding_sensitive_slice": 12581,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0257"
+    },
+    {
+      "scroll_id": "PHerc0268",
+      "listed_volume_id": "20251110183117",
+      "acquisition_id": "20250511054932",
+      "pitch_um": 8.64,
+      "shape_zyx_L0": [14833, 12145, 12145],
+      "z_min": 0,
+      "z_max": 14832,
+      "z_holdout_min": 9888,
+      "holdout_z_inclusive": [9888, 14832],
+      "training_z_half_open": [0, 9888],
+      "reserved_slice_count": 4945,
+      "rounding_sensitive_slice": 9888,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0268"
+    },
+    {
+      "scroll_id": "PHerc0358",
+      "listed_volume_id": "20250821151737",
+      "acquisition_id": "20250719150703",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [14744, 7783, 7783],
+      "z_min": 0,
+      "z_max": 14743,
+      "z_holdout_min": 9829,
+      "holdout_z_inclusive": [9829, 14743],
+      "training_z_half_open": [0, 9829],
+      "reserved_slice_count": 4915,
+      "rounding_sensitive_slice": 9829,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0358/volumes/20250821151737-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0358/volumes/20250821151737-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0358/volumes/20250821151737-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0358/volumes/20250821151737-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr",
+        "umbilicus"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0358"
+    },
+    {
+      "scroll_id": "PHerc0800",
+      "listed_volume_id": "20250521135224",
+      "acquisition_id": "20250510225703",
+      "pitch_um": 8.64,
+      "shape_zyx_L0": [24298, 9867, 9867],
+      "z_min": 0,
+      "z_max": 24297,
+      "z_holdout_min": 16198,
+      "holdout_z_inclusive": [16198, 24297],
+      "training_z_half_open": [0, 16198],
+      "reserved_slice_count": 8100,
+      "rounding_sensitive_slice": 16198,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr",
+        "umbilicus"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0800"
+    },
+    {
+      "scroll_id": "PHerc0813",
+      "listed_volume_id": "20250821151723",
+      "acquisition_id": "20250720160015",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [16993, 7947, 7947],
+      "z_min": 0,
+      "z_max": 16992,
+      "z_holdout_min": 11328,
+      "holdout_z_inclusive": [11328, 16992],
+      "training_z_half_open": [0, 11328],
+      "reserved_slice_count": 5665,
+      "rounding_sensitive_slice": 11328,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr",
+        "umbilicus"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0813"
+    },
+    {
+      "scroll_id": "PHerc0826",
+      "listed_volume_id": "20250821151701",
+      "acquisition_id": "20250720174915",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [16920, 8169, 8169],
+      "z_min": 0,
+      "z_max": 16919,
+      "z_holdout_min": 11280,
+      "holdout_z_inclusive": [11280, 16919],
+      "training_z_half_open": [0, 11280],
+      "reserved_slice_count": 5640,
+      "rounding_sensitive_slice": null,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr",
+        "umbilicus"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc0826"
+    },
+    {
+      "scroll_id": "PHerc1203",
+      "listed_volume_id": "20250820131727",
+      "acquisition_id": "20250720004030",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [18977, 6844, 6844],
+      "z_min": 0,
+      "z_max": 18976,
+      "z_holdout_min": 12651,
+      "holdout_z_inclusive": [12651, 18976],
+      "training_z_half_open": [0, 12651],
+      "reserved_slice_count": 6326,
+      "rounding_sensitive_slice": 12651,
+      "other_acquisition_volume_ids": [
+        "20260319130212"
+      ],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr",
+        "umbilicus"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc1203"
+    },
+    {
+      "scroll_id": "PHerc1218",
+      "listed_volume_id": "20250521120456",
+      "acquisition_id": "20250510170249",
+      "pitch_um": 8.64,
+      "shape_zyx_L0": [23247, 7593, 7593],
+      "z_min": 0,
+      "z_max": 23246,
+      "z_holdout_min": 15498,
+      "holdout_z_inclusive": [15498, 23246],
+      "training_z_half_open": [0, 15498],
+      "reserved_slice_count": 7749,
+      "rounding_sensitive_slice": null,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc1218"
+    },
+    {
+      "scroll_id": "PHerc1447",
+      "listed_volume_id": "20250521151220",
+      "acquisition_id": "20250509011039",
+      "pitch_um": 8.64,
+      "shape_zyx_L0": [24297, 8343, 8343],
+      "z_min": 0,
+      "z_max": 24296,
+      "z_holdout_min": 16198,
+      "holdout_z_inclusive": [16198, 24296],
+      "training_z_half_open": [0, 16198],
+      "reserved_slice_count": 8099,
+      "rounding_sensitive_slice": null,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc1447"
+    },
+    {
+      "scroll_id": "PHerc1545",
+      "listed_volume_id": "20250821151648",
+      "acquisition_id": "20250720045926",
+      "pitch_um": 9.362,
+      "shape_zyx_L0": [20961, 7506, 7506],
+      "z_min": 0,
+      "z_max": 20960,
+      "z_holdout_min": 13974,
+      "holdout_z_inclusive": [13974, 20960],
+      "training_z_half_open": [0, 13974],
+      "reserved_slice_count": 6987,
+      "rounding_sensitive_slice": null,
+      "other_acquisition_volume_ids": [],
+      "s3_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1545/volumes/20250821151648-9.362um-1.2m-113keV-masked.zarr/",
+      "canonical_L0_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1545/volumes/20250821151648-9.362um-1.2m-113keV-masked.zarr/0/.zarray",
+      "axis_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1545/volumes/20250821151648-9.362um-1.2m-113keV-masked.zarr/.zattrs",
+      "same_scan_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1545/volumes/20250821151648-9.362um-1.2m-113keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+      "same_scan_products": [
+        "lasagna",
+        "normal-grids",
+        "surface-prediction-zarr"
+      ],
+      "organizer_sample_page": "https://scrollprize.org/data_browser/PHerc1545"
+    }
+  ],
+  "physical_overlap": {
+    "catalog_scope": "13 named samples, 14 distinct CT reconstructions and acquisition IDs in the pinned S3 catalog. The extra acquisition is PHerc1203. These counts describe public catalog entries, not all possible external mirrors or future releases.",
+    "same_acquisition": "For each row, both CT encodings, all pyramid levels, unmasked or rewindowed copies, projections, segments, labels and derived products carry the physical restriction wherever their support intersects the listed range. The v3 encoding is another representation of the same reconstruction.",
+    "other_same_specimen_acquisitions": [
+      {
+        "scroll_id": "PHerc1203",
+        "listed_volume_id": "20250820131727",
+        "other_volume_id": "20260319130212",
+        "other_acquisition_id": "20250721080303",
+        "pitch_um": 2.403,
+        "shape_zyx_L0": [15137, 26493, 26493],
+        "other_own_z_inclusive": [0, 15136],
+        "center_spacing_note": "The other volume's upper third has no independent prize status.",
+        "source_array": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr/0/.zarray",
+        "other_vcd3d_L0": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked-fast-q1-c64-v0.3.2.vcd3d.zarr/0/zarr.json",
+        "organizer_rigid_transform": null,
+        "organizer_transform_evidence": "The pinned sample properties.volume_transforms and both volume properties.transforms are null. Both OME pyramids publish within-array scales. Acquisition z_start/z_end are stage coordinates.",
+        "overlap_assessment": "No reserved intersection indicated by the independent coarse CT fit. This is an empirical physical placement, not a published registration. The pilot can use other donors without depending on this fit.",
+        "official_rescan_z_exclusion_in_rescan_frame": null,
+        "estimated_reserved_intersection_in_rescan_frame": [],
+        "registration_check": {
+          "purpose": "Physical identification only. This transform is not a model input, target or model weight.",
+          "inputs": [
+            "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/5/.zarray",
+            "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr/5/.zarray"
+          ],
+          "spacing_um_coarse_fine_L5": [299.584, 76.896],
+          "transform": "q_coarse_L5_xyz = A @ q_fine_L5_xyz + t; integer indices refer to array samples",
+          "A": [
+            [0.256675731, 0.00021969578, 0.000225347374],
+            [-0.000219471302, 0.256675703, -0.000255657528],
+            [-0.000225566004, 0.000255464652, 0.256675698]
+          ],
+          "t": [-1.12095496, 0.42145561, 247.67497156],
+          "method": "Coarse/fine level 5. Initialize z from cross-section morphology, in-plane rotation and center from the mask principal axes. Scale fixed at 2.403/9.362. Fit a 3D rigid pose by maximizing Pearson correlation of in-plane difference-of-Gaussian CT intensities, trilinear sampling of the coarse image, Powell optimization. Coarse sigmas 0.8 and 3 voxels; fine sigmas divided by the scale. Fit one in 13 XY samples on each axis of the fine image within its CT>8 mask eroded by seven fine pixels.",
+          "fit_fine_L5_z": [36, 116, 197, 276, 356, 435],
+          "test_fine_L5_z": [7, 77, 157, 236, 316, 397, 464],
+          "test_slice_pearson_r": [0.95, 0.947, 0.963, 0.952, 0.962, 0.947, 0.96],
+          "test_best_additional_coarse_L5_z_shift": [0, 0, 0, 0, 0, 0, 0],
+          "shift_test": "Per test slice, every 12th XY point, integer shifts -20 through +20 coarse L5 slices. Pooled test correlation at stride 13 was 0.9567.",
+          "fit_coarse_L0_z_outward_envelope": [7915, 11822],
+          "envelope_derivation": "Map all eight corners of the complete fine L5 array cell box x,y=[-0.5,827.5], z=[-0.5,473.5] and multiply by the declared coarse pyramid scale 32. Outward integer rounding also covers the partial last fine cells.",
+          "illustrative_margin_L0": 96,
+          "margin_rationale": "Two coarse level-5 samples for registration tolerance and one for pyramid phase. This sensitivity test is not a formal upper error bound.",
+          "expanded_coarse_L0_z": [7819, 11918],
+          "distance_from_expanded_upper_to_holdout_min_L0": 733
+        }
+      }
+    ],
+    "support_test": "In the canonical frame, intersect the complete input and label footprint (including registration uncertainty, teacher context, interpolation, blur and pyramid pooling) with [z_holdout_min,z_max+1). For a bounded affine, transform all eight outer voxel-cell corners; for a nonlinear map use a bounded deformation over the full footprint. Voxel cells centered at i have edges i ± 0.5. Compare edges to the reserved lower face z_holdout_min - 0.5. A bbox touching that face only has zero volume of intersection. Work in L0 coordinates; never transfer a z fraction between scans by name or pitch alone.",
+    "unregistered_source": "An unlocated derivative or alternative scan has unknown physical support. Other identified training examples remain available. This inventory distinguishes missing registration from verified overlap."
+  },
+  "unified_hf_identity_audit": {
+    "dataset": "vincentl065/herculaneum-ink-labels",
+    "revision": "65dec0e2993eceda71a843384e0240b2ce065957",
+    "entries_source": "https://huggingface.co/datasets/vincentl065/herculaneum-ink-labels/resolve/65dec0e2993eceda71a843384e0240b2ce065957/entries.csv",
+    "entries_sha256": "3ba716d95f405b8abcaac3fcbdbf0b69441e556c9861686795f91cfe36dc1706",
+    "total_entries": 1609,
+    "comparison": "For the PHerc1667 and PHercParis4_Scroll1 rows, extract all standalone 14-digit IDs in the segment field. Resolve each exact ID against samples[*].segments in the pinned S3 catalog. Correct a row only when the union of matches has exactly one physical parent and disagrees with its declared scroll. Some segment strings contain two timestamps.",
+    "declared_parent": "PHerc1667",
+    "physical_parent": "PHercParis4",
+    "source_family": "retraced_9um",
+    "declared_1667_retraced_rows": 81,
+    "correctly_attributed_1667_retraced_rows": 7,
+    "misidentified_rows": 74,
+    "misidentified_segment_groups": 31,
+    "record_key": "PHerc1667/{hf_segment}/{entry}. Keep this immutable source path and attach the corrected physical parent to supervision, deduplication and folds.",
+    "corrections": [
+      {
+        "hf_segment": "20230702185753",
+        "official_paris4_segment_ids": [
+          "20230702185753"
+        ],
+        "entries": [
+          "ec_4_1007511373_5_4",
+          "ec_4_19762216_0_0",
+          "ec_4_285163857_7_0",
+          "ec_4_35418302_7_1",
+          "ec_4_466925592_4_4",
+          "ec_4_675137972_0_6",
+          "ec_4_922561706_6_1"
+        ]
+      },
+      {
+        "hf_segment": "20230929220926",
+        "official_paris4_segment_ids": [
+          "20230929220926"
+        ],
+        "entries": [
+          "ec_4_1304087248_3_4",
+          "ec_4_203036015_3_5",
+          "ec_5_1428867874_4_7",
+          "ec_5_7383687_0_7"
+        ]
+      },
+      {
+        "hf_segment": "20231007101619",
+        "official_paris4_segment_ids": [
+          "20231007101619"
+        ],
+        "entries": [
+          "ec_4_1084629452_3_2",
+          "ec_4_1109398285_0_4",
+          "ec_4_1376472092_0_1",
+          "ec_4_576249867_1_2",
+          "ec_4_871486941_1_6",
+          "ec_4_926861736_6_5",
+          "ec_8_1268690263_4_3",
+          "ec_8_1956802899_3_3"
+        ]
+      },
+      {
+        "hf_segment": "20231012184424",
+        "official_paris4_segment_ids": [
+          "20231012184424"
+        ],
+        "entries": [
+          "ec_5_1456632477_3_4",
+          "ec_8_944907811_2_1"
+        ]
+      },
+      {
+        "hf_segment": "20231016151002",
+        "official_paris4_segment_ids": [
+          "20231016151002"
+        ],
+        "entries": [
+          "ec_4_1141005846_1_7",
+          "ec_4_1141005846_3_3",
+          "ec_4_125866599_0_6",
+          "ec_4_125866599_1_3",
+          "ec_4_2011901882_2_0",
+          "ec_4_999439916_2_2",
+          "ec_5_79485867_1_4"
+        ]
+      },
+      {
+        "hf_segment": "20231031143852",
+        "official_paris4_segment_ids": [
+          "20231031143852"
+        ],
+        "entries": [
+          "ec_4_1580399114_4_1",
+          "ec_4_693106332_6_6",
+          "ec_8_486692359_7_3"
+        ]
+      },
+      {
+        "hf_segment": "20231106155351",
+        "official_paris4_segment_ids": [
+          "20231106155351"
+        ],
+        "entries": [
+          "ec_4_2060404526_5_5",
+          "ec_4_2073815627_5_1"
+        ]
+      },
+      {
+        "hf_segment": "20231210121321",
+        "official_paris4_segment_ids": [
+          "20231210121321"
+        ],
+        "entries": [
+          "ec_4_2082255023_5_7",
+          "ec_4_297320852_0_0",
+          "ec_4_516222081_3_1",
+          "ec_8_1079939203_4_2"
+        ]
+      },
+      {
+        "hf_segment": "20260603222816-20231005123336_v2_flatboi",
+        "official_paris4_segment_ids": [
+          "20231005123336",
+          "20260603222816"
+        ],
+        "entries": [
+          "ec_5_2059407495_6_2",
+          "ec_8_773398583_3_2"
+        ]
+      },
+      {
+        "hf_segment": "20260604223808-20231210121321_v8",
+        "official_paris4_segment_ids": [
+          "20231210121321",
+          "20260604223808"
+        ],
+        "entries": [
+          "ec_8_1402188060_3_2"
+        ]
+      },
+      {
+        "hf_segment": "20260623141135-w046-052_jordi",
+        "official_paris4_segment_ids": [
+          "20260623141135"
+        ],
+        "entries": [
+          "ec_5_1252690452_1_7",
+          "ec_8_1361507547_0_1",
+          "ec_8_1361507547_4_3"
+        ]
+      },
+      {
+        "hf_segment": "20260623142658-w028-037",
+        "official_paris4_segment_ids": [
+          "20260623142658"
+        ],
+        "entries": [
+          "ec_8_1762602794_1_1",
+          "ec_8_1762602794_1_5"
+        ]
+      },
+      {
+        "hf_segment": "20260623143441-w038-045",
+        "official_paris4_segment_ids": [
+          "20260623143441"
+        ],
+        "entries": [
+          "ec_8_2120999482_3_3"
+        ]
+      },
+      {
+        "hf_segment": "20260623144224-w046-052",
+        "official_paris4_segment_ids": [
+          "20260623144224"
+        ],
+        "entries": [
+          "ec_8_223764293_2_7",
+          "ec_8_552685014_1_6"
+        ]
+      },
+      {
+        "hf_segment": "20260623144957-w053-058",
+        "official_paris4_segment_ids": [
+          "20260623144957"
+        ],
+        "entries": [
+          "ec_8_1309261973_3_0",
+          "ec_8_1309261973_6_0",
+          "ec_8_395569546_6_3"
+        ]
+      },
+      {
+        "hf_segment": "20260623145652-w059-063",
+        "official_paris4_segment_ids": [
+          "20260623145652"
+        ],
+        "entries": [
+          "ec_8_806971762_6_0"
+        ]
+      },
+      {
+        "hf_segment": "20260623150417-w064-068",
+        "official_paris4_segment_ids": [
+          "20260623150417"
+        ],
+        "entries": [
+          "ec_5_354445802_1_1",
+          "ec_5_354445802_6_1",
+          "ec_8_783425626_3_0"
+        ]
+      },
+      {
+        "hf_segment": "20260623151729-w073-076",
+        "official_paris4_segment_ids": [
+          "20260623151729"
+        ],
+        "entries": [
+          "ec_8_943971447_3_7"
+        ]
+      },
+      {
+        "hf_segment": "20260623153216-w081-084",
+        "official_paris4_segment_ids": [
+          "20260623153216"
+        ],
+        "entries": [
+          "ec_8_1277353609_6_5",
+          "ec_8_84648843_6_3"
+        ]
+      },
+      {
+        "hf_segment": "20260623154617-w089-091",
+        "official_paris4_segment_ids": [
+          "20260623154617"
+        ],
+        "entries": [
+          "ec_5_884085447_5_0"
+        ]
+      },
+      {
+        "hf_segment": "20260623155240-w092-094",
+        "official_paris4_segment_ids": [
+          "20260623155240"
+        ],
+        "entries": [
+          "ec_5_1236319463_4_3"
+        ]
+      },
+      {
+        "hf_segment": "20260623161233",
+        "official_paris4_segment_ids": [
+          "20260623161233"
+        ],
+        "entries": [
+          "ec_5_1320894540_6_6",
+          "ec_5_1627781152_6_4"
+        ]
+      },
+      {
+        "hf_segment": "20260623164141-w113-115",
+        "official_paris4_segment_ids": [
+          "20260623164141"
+        ],
+        "entries": [
+          "ec_5_1539498935_1_0"
+        ]
+      },
+      {
+        "hf_segment": "20260623165230-w118-119",
+        "official_paris4_segment_ids": [
+          "20260623165230"
+        ],
+        "entries": [
+          "ec_8_1789560279_6_1",
+          "ec_8_661883941_4_1"
+        ]
+      },
+      {
+        "hf_segment": "20260623170305-w122-123",
+        "official_paris4_segment_ids": [
+          "20260623170305"
+        ],
+        "entries": [
+          "ec_5_1174487900_0_1",
+          "ec_5_1992864969_5_2",
+          "ec_8_1111807420_3_3"
+        ]
+      },
+      {
+        "hf_segment": "20260701183124",
+        "official_paris4_segment_ids": [
+          "20260701183124"
+        ],
+        "entries": [
+          "ec_5_303624960_3_4"
+        ]
+      },
+      {
+        "hf_segment": "20260701183125",
+        "official_paris4_segment_ids": [
+          "20260701183125"
+        ],
+        "entries": [
+          "ec_5_1893606657_3_5"
+        ]
+      },
+      {
+        "hf_segment": "20260701183133",
+        "official_paris4_segment_ids": [
+          "20260701183133"
+        ],
+        "entries": [
+          "ec_5_466886729_0_0"
+        ]
+      },
+      {
+        "hf_segment": "20260701183134",
+        "official_paris4_segment_ids": [
+          "20260701183134"
+        ],
+        "entries": [
+          "ec_5_855109117_4_1"
+        ]
+      },
+      {
+        "hf_segment": "20260701183140",
+        "official_paris4_segment_ids": [
+          "20260701183140"
+        ],
+        "entries": [
+          "ec_5_1599135258_4_6"
+        ]
+      },
+      {
+        "hf_segment": "20260701183146",
+        "official_paris4_segment_ids": [
+          "20260701183146"
+        ],
+        "entries": [
+          "ec_5_82830574_7_1"
+        ]
+      }
+    ],
+    "unmatched_paris4_rows_by_this_join": 161,
+    "unmatched_note": "These Paris4 rows did not resolve to a unique parent by this timestamp join. Their original pack or legacy geometry can supply independent evidence. They are not included in the 74 corrections.",
+    "reverse_layer_audit": {
+      "source": "https://huggingface.co/datasets/vincentl065/herculaneum-ink-labels/resolve/65dec0e2993eceda71a843384e0240b2ce065957/reversed_layer_order.csv",
+      "sha256": "ccd5c23a189d2df93e52797e1c4a6899096699508b98fd24bfeb7bd451ceb091",
+      "reported_stack_reversals": 74,
+      "by_declared_parent": {
+        "PHerc1667": 16,
+        "PHercParis4_Scroll1": 58
+      },
+      "intersection_entries": [
+        "ec_5_1428867874_4_7"
+      ],
+      "interpretation": "These flags refer to the local depth order of surface renders. They do not prescribe a flip of the raw CT z axis."
+    },
+    "related_gp_record": {
+      "scroll_id": "PHerc0211",
+      "family": "winner_0211",
+      "role": "machine",
+      "official_tifxyz": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/segments/20261028201525-crop1711-lines123-v9/mesh/20261028201525-on-20250821151803-9.362um.tifxyz/meta.json",
+      "published_mesh_L0_z_extrema": [7537.84423828125, 9310.8359375],
+      "holdout_min": 12944,
+      "interpretation": "The published winning mesh is below the reserve. Its prediction-derived label is not independent pixel truth. Any use as training evidence still depends on the generating weights and full footprint."
+    }
+  },
+  "checkpoint_provenance": {
+    "rule_source": "https://scrollprize.org/prizes#3d-ink-detection-prize",
+    "organizer_exception": "The 3D prize explicitly allows official Vesuvius Challenge DINOVOL releases on Hugging Face as teachers, initialization or components even with reserved-region exposure. That exception is specific to these checkpoints; the usual physical exclusion continues to apply to new training inputs and labels.",
+    "pilot_choice": "Start the student from random weights. Use the two Paris4 ink heads only for the separately identified distillation arm. Their documented ancestors use no named GP-13 parent. Exclude the following three broad backbones from this zero-exposure pilot and distinguish prior exposure to any benchmark scroll from eligibility under the prize.",
+    "broad_dinovol_collection": "https://huggingface.co/collections/scrollprize/dinovol-6ae3b9c0b267f00aef9d7f25",
+    "broad_checkpoint_evidence": "Read bytes 0–524287 from each pinned PyTorch ZIP archive over HTTP, locate the leading data.pkl ZIP member and inspect its string opcodes with pickletools.genops. Each configuration references all 13 exact canonical CT paths in this manifest. No per-crop sampling trace was present in that evidence. This establishes exposure risk and volume membership, not which individual reserved voxels were seen.",
+    "broad_dinovol": [
+      {
+        "model": "scrollprize/dinovol_8um_ps192_102126",
+        "revision": "1dcc3f533ef4fee2c615cedd850732113bdca633",
+        "filename": "teacher_step_640000.pt",
+        "download": "https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/1dcc3f533ef4fee2c615cedd850732113bdca633/teacher_step_640000.pt",
+        "data_pkl_sha256": "210057b02ab5a46e345f656dd56f8ff6d24b6049076d817d1330ad69eab665df",
+        "matched_listed_volume_ids": 13
+      },
+      {
+        "model": "scrollprize/dinovol_ps8_9.6um_101626",
+        "revision": "02164a5b60bc948fad038617cd7d5c5255fa4333",
+        "filename": "teacher_305k.pt",
+        "download": "https://huggingface.co/scrollprize/dinovol_ps8_9.6um_101626/resolve/02164a5b60bc948fad038617cd7d5c5255fa4333/teacher_305k.pt",
+        "data_pkl_sha256": "588d0544b51b54df91b779583e66ba86cf04e3b56d3a08f764981fffe59dafe1",
+        "matched_listed_volume_ids": 13
+      },
+      {
+        "model": "scrollprize/g256_compassrope_qknorm_step_781000",
+        "revision": "b84d07080a77ae12a76df6bd3e5a46a6e302b0ae",
+        "filename": "g256_compass_qknorm_checkpoint_step_781000.pt",
+        "download": "https://huggingface.co/scrollprize/g256_compassrope_qknorm_step_781000/resolve/b84d07080a77ae12a76df6bd3e5a46a6e302b0ae/g256_compass_qknorm_checkpoint_step_781000.pt",
+        "data_pkl_sha256": "6c88437a3922211ac82bf9d97b87f9fc906d8dd9176814106a38b25843156dc0",
+        "matched_listed_volume_ids": 13
+      }
+    ],
+    "older_shared_backbone": {
+      "model": "scrollprize/dinovol_v2_ps8_with_paris4_352500",
+      "revision": "6a8cccbafef191a966da815e22ff5c6eae075aae",
+      "card": "https://huggingface.co/scrollprize/dinovol_v2_ps8_with_paris4_352500/blob/6a8cccbafef191a966da815e22ff5c6eae075aae/README.md",
+      "weights": "dinovol_v2_ps8_paris4_step352500_teacher_backbone.pt",
+      "weight_sha256_hf": "e041ca870dd2570f8a44d1dd26db1197b3f74121f62023bc774fbc9d40e51a59",
+      "training_parents_as_named_on_card": [
+        "PHerc0009B",
+        "PHerc0500P2",
+        "PHerc0814",
+        "PHerc1299",
+        "PHerc0343P",
+        "PHerc0332",
+        "PHerc0139",
+        "PHercMAN5",
+        "PHerc1451",
+        "PHercMANB",
+        "PHercParis4"
+      ],
+      "gp13_intersection": [],
+      "evidence_limit": "Published list of source volumes; no independent reconstruction of every training iteration."
+    },
+    "paris4_ink_teachers": [
+      {
+        "model": "scrollprize/ink_3d_dino_guided",
+        "revision": "73a79525466037432191284dfa237baf830c49ec",
+        "card": "https://huggingface.co/scrollprize/ink_3d_dino_guided/blob/73a79525466037432191284dfa237baf830c49ec/README.md",
+        "config": "https://huggingface.co/scrollprize/ink_3d_dino_guided/resolve/73a79525466037432191284dfa237baf830c49ec/config.json",
+        "weights": "ckpt_78k_fullsup.pth",
+        "weight_sha256_hf": "5a148c2c1bb730bfa683f2b3e3cdfc2000424003605e42300b527ff90118b303",
+        "named_surface_teacher_parents": [
+          "PHercParis4",
+          "PHerc0139",
+          "PHerc0500P2",
+          "PHerc0814",
+          "PHerc0841",
+          "PHerc1667",
+          "PHercMAN5",
+          "PHerc0009B"
+        ],
+        "final_ct_volume": "PHercParis4/20260411134726@L0",
+        "ancestry": "Eight-scroll surface teacher, Paris4-guided 352500 backbone, masking and self-distillation. Use EMA for score generation.",
+        "public_prediction_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4/representations/predictions/ink-3d/20260411134726-ink3d-20260428123845-v3-78k-fullsup.zarr/.zattrs"
+      },
+      {
+        "model": "scrollprize/ink_paris4_3d_4.8um_gambiarra",
+        "revision": "4c7119858d4390747e14ddfea6cedcebe65e0530",
+        "card": "https://huggingface.co/scrollprize/ink_paris4_3d_4.8um_gambiarra/blob/4c7119858d4390747e14ddfea6cedcebe65e0530/README.md",
+        "recipe": "https://huggingface.co/scrollprize/ink_paris4_3d_4.8um_gambiarra/blob/4c7119858d4390747e14ddfea6cedcebe65e0530/RECIPE.md",
+        "weights": "model.safetensors",
+        "weight_sha256_hf": "a3986efb473364251af075bbcfa1a982a21a08106d7a5d48b9e954dfeca1a433",
+        "final_ct_volume": "PHercParis4/20260411134726@L0",
+        "ancestry": "Paris4 DINO teacher starts from 352500. Paris4 student was distilled and trained on all 9,627 released labeled locations by the final stage. Those locations are training evidence for this model.",
+        "public_prediction_metadata": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4/representations/predictions/ink-3d/20260411134726-ink3d-20260926084000-student-v12A-25000-c7766be9-L1.zarr/.zattrs"
+      }
+    ],
+    "benchmark_implication": "PHerc0139, PHerc0814, PHerc1667 and Paris4 appear in teacher ancestry. Correcting folder names and withholding those CT crops from the student does not make the corresponding teacher-assisted scores leave-scroll-out."
+  }
+}

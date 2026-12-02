@@ -1,0 +1,226 @@
+"""Unit tests for 3D Ink Detection V1 pilot: holdout firewall, physics channels, cubic CropInk3D, receipts."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from vesuvius_lab import ink3d_firewall as fw
+from vesuvius_lab import ink3d_model as m3d
+from vesuvius_lab import ink3d_physics as phys
+from vesuvius_lab import ink3d_pilot as pilot
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+
+
+# ---------------------------------------------------------------------------
+# 1. Torch-free Holdout Firewall & Scorecard Tests
+# ---------------------------------------------------------------------------
+
+
+def test_ink3d_modules_do_not_eagerly_import_torch() -> None:
+    if not HAS_TORCH:
+        assert "torch" not in sys.modules
+
+
+def test_holdout_firewall_loads_audited_manifest_and_74_hf_corrections() -> None:
+    firewall = fw.HoldoutFirewall()
+    assert firewall.manifest_sha256.startswith("5ba6f0d537d8")
+    assert len(firewall.gp_volumes) == 13
+    assert len(firewall.hf_misfiled_parent_overrides) == 74
+    # Spot-check known misfiled PHerc1667 -> PHercParis4 row from manifest
+    assert (
+        firewall.resolve_physical_parent("PHerc1667", "PHerc1667/20230702185753/ec_4_1007511373_5_4")
+        == "PHercParis4"
+    )
+    assert firewall.resolve_physical_parent("PHerc1667", "PHerc1667/genuine_row") == "PHerc1667"
+
+
+def test_holdout_firewall_enforces_pherc1447_seal_and_top_third_reserve() -> None:
+    firewall = fw.HoldoutFirewall()
+
+    # PHerc1447 is permanently SEALED even with allow_gp_lower=True and low z
+    with pytest.raises(fw.HoldoutViolationError, match="SEALED"):
+        firewall.assert_training_box_allowed("PHerc1447", 0, 128, allow_gp_lower=True)
+
+    # PHerc0841 is reserved for final quantitative evaluation
+    with pytest.raises(fw.HoldoutViolationError, match="reserved"):
+        firewall.assert_training_box_allowed("PHerc0841", 0, 128, allow_gp_lower=True)
+
+    # Pilot default excludes all GP-13 volumes
+    with pytest.raises(fw.HoldoutViolationError, match="PILOT FIREWALL"):
+        firewall.assert_training_box_allowed("PHerc0211", 0, 128, allow_gp_lower=False)
+
+    # Post-pilot lower region strictly below z_holdout_min (12944 for PHerc0211) is allowed
+    ok = firewall.assert_training_box_allowed("PHerc0211", 0, 12944, allow_gp_lower=True)
+    assert ok["allowed"] is True and ok["margin_slices"] == 0
+
+    # Crossing into highest third by even 1 slice MUST raise
+    with pytest.raises(fw.HoldoutViolationError, match="TOP-THIRD RESERVE"):
+        firewall.assert_training_box_allowed("PHerc0211", 12800, 12945, allow_gp_lower=True)
+
+    # Misfiled PHerc1667 row belonging to PHercParis4 must be caught when Paris4 is in eval_parents
+    with pytest.raises(fw.HoldoutViolationError, match="SPLIT LEAK"):
+        firewall.assert_training_box_allowed(
+            "PHerc1667",
+            0,
+            128,
+            hf_row_path="PHerc1667/20230702185753/ec_4_1007511373_5_4",
+            eval_parents=frozenset({"PHercParis4"}),
+        )
+
+
+def test_holdout_firewall_crop_limit_and_teacher_ancestry() -> None:
+    firewall = fw.HoldoutFirewall()
+    firewall.assert_inference_crop_legal(128, 9.362)
+    firewall.assert_inference_crop_legal(267, 9.362)
+    with pytest.raises(fw.HoldoutViolationError, match="CROP LIMIT"):
+        firewall.assert_inference_crop_legal(268, 9.362)
+
+    # PHerc0841 & PHerc0139 flagged as teacher-exposed under ink_3d_dino_guided
+    t_0841 = firewall.check_teacher_ancestry(["scrollprize/ink_3d_dino_guided"], "PHerc0841")
+    assert t_0841["teacher_exposed"] is True
+    assert t_0841["leave_scroll_out_clean"] is False
+    assert t_0841["reserved_final_eval_scroll"] is True
+
+    # Scratch arm (0 teachers) is clean on PHerc0841
+    t_clean = firewall.check_teacher_ancestry([], "PHerc0841")
+    assert t_clean["leave_scroll_out_clean"] is True
+
+
+def test_deterministic_eval_window_selector_and_tied_ap_scorecard() -> None:
+    arr = np.full((128, 128), 255, dtype=np.uint8)
+    arr[0:64, 0:64] = 0
+    arr[0:64, 64:128] = 0
+    arr[0:10, 64:74] = 1
+    sel = fw.select_eval_windows({"row/a": arr}, window_px=64, per_stratum=8)
+    assert sel["population_blank_windows"] == 1
+    assert sel["population_ink_windows"] == 1
+    assert sel["sampled_ink_pixels"] == 100
+
+    # Tied constant score AP MUST equal weighted prevalence identically
+    labels = np.array([1, 1, 0, 0, 0], dtype=np.uint8)
+    weights = np.array([2.0, 2.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    const_scores = np.full(5, 0.25, dtype=np.float64)
+    sc = fw.score_3d_ink_predictions(const_scores, labels, weights)
+    assert abs(sc["weighted_ap"] - sc["weighted_prevalence"]) < 1e-12
+    assert sc["all_zero_predictions"] is True
+    assert sc["precision"] is None  # zero denominator never hidden
+
+    # Paired bootstrap diff sanity
+    win_a = [(np.array([0.1, 0.2, 0.3, 0.4]), np.array([0, 0, 1, 1]), 1.0, 1)] * 4
+    win_b = [(np.array([0.1, 0.2, 0.8, 0.9]), np.array([0, 0, 1, 1]), 1.0, 1)] * 4
+    boot = fw.paired_stratified_bootstrap_ap_diff(win_a, win_b, n_resamples=100, seed=20261201)
+    assert boot["diff_b_minus_a"] == 0.0 and boot["valid_resamples"] == 100
+
+
+# ---------------------------------------------------------------------------
+# 2. Torch-free Physics & Augmentation Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cubic_vs_linear_parity_phantom_suppresses_spurious_odd_signal() -> None:
+    res = phys.verify_cubic_vs_linear_parity_phantom()
+    assert res["max_spurious_odd_linear"] > 0.005
+    assert res["cubic_passes_1e3"] is True
+    assert res["suppression_ratio"] > 10.0
+
+
+def test_smith_eig3x3_matches_numpy_eigh_and_physics_channels_finite() -> None:
+    rng = np.random.default_rng(42)
+    a = rng.normal(size=(4, 4, 4, 3, 3))
+    j = np.einsum("...ik,...jk->...ij", a, a) + 0.1 * np.eye(3)
+    l1, l2, l3, v1 = phys.smith_eig3x3_symmetric(
+        j[..., 0, 0], j[..., 0, 1], j[..., 0, 2], j[..., 1, 1], j[..., 1, 2], j[..., 2, 2]
+    )
+    evals, evecs = np.linalg.eigh(j)
+    assert np.allclose(l1, evals[..., 2], atol=1e-4)
+    assert np.allclose(l2, evals[..., 1], atol=1e-4)
+    assert np.allclose(l3, evals[..., 0], atol=1e-4)
+    dots = np.abs(np.einsum("c...,...c->...", v1, evecs[..., :, 2]))
+    assert float(np.min(dots)) > 0.999
+
+    sample = pilot.generate_synthetic_scroll_crop(crop_size=16, seed=7)
+    ch = phys.compute_deterministic_physics_channels(sample["ct"], rho_n=3.0, sigma_o=2.0, half_mass_ray=4)
+    for key in ("ct_norm", "planarity", "areal_mass", "subsurface_odd_q"):
+        assert ch[key].shape == (16, 16, 16)
+        assert np.all(np.isfinite(ch[key]))
+
+
+def test_no_zflip_augmentation_preserves_z_axis_and_cu_formula() -> None:
+    sample = pilot.generate_synthetic_scroll_crop(crop_size=16, seed=11)
+    # Tag unique gradient strictly along z
+    z_ramp = np.arange(16, dtype=np.float32)[:, None, None] * np.ones((1, 16, 16), dtype=np.float32)
+    sample["ink"] = z_ramp.copy()
+    aug = pilot.augment_crop_no_zflip(sample, np.random.default_rng(99), noise_std_range=(0.0, 0.0))
+    assert np.array_equal(aug["ink"], z_ramp)  # Z-order 100% preserved!
+
+    # Degradation pitch ratio check (40 / 3.90083 with random subvoxel phase -> 9 or 10 per axis)
+    hi = np.full((40, 40, 40), 120.0, dtype=np.float32)
+    deg = pilot.degrade_hires_to_native_survey(hi, src_pitch_um=2.400, dst_pitch_um=9.362, noise_std_u8=0.0)
+    assert all(9 <= s <= 10 for s in deg.shape)
+    assert np.allclose(deg, 120.0, atol=1e-3)
+
+    # Matched updates CU formula check (7 CU @ 18 CU/hr, 1.5s/update -> floor(0.9*7*3600/(18*1.5)) = 840 -> capped 800)
+    assert pilot.compute_matched_updates_for_cu_budget(arm_cu_budget=7.0, cu_per_hour=18.0, sec_per_update=1.5) == 800
+    assert pilot.compute_matched_updates_for_cu_budget(arm_cu_budget=7.0, cu_per_hour=18.0, sec_per_update=3.0) == 420
+
+
+# ---------------------------------------------------------------------------
+# 3. PyTorch Model, Cubic Lateral Sampling, Locality & 2-Arm Smoke Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_catmull_rom_3d_symmetry_polynomial_reproduction_and_gradients() -> None:
+    import torch
+
+    d = h = w = 12
+    zz, yy, xx = torch.meshgrid(
+        torch.arange(d, dtype=torch.float32),
+        torch.arange(h, dtype=torch.float32),
+        torch.arange(w, dtype=torch.float32),
+        indexing="ij",
+    )
+    # Quadratic field f(z, y, x) = 0.2*x^2 + 0.3*y - 0.1*z + 1.5 (reproduced identically in interior!)
+    vol = (0.2 * xx * xx + 0.3 * yy - 0.1 * zz + 1.5)[None, None, ...].requires_grad_(True)
+    # Query off-grid interior coordinates
+    coords = torch.stack([zz + 0.25, yy - 0.35, xx + 0.4], dim=-1).unsqueeze(0)
+    sampled = m3d.sample_3d_cubic_catmull_rom(vol, coords)
+    cz, cy, cx = coords[..., 0], coords[..., 1], coords[..., 2]
+    exact = (0.2 * cx * cx + 0.3 * cy - 0.1 * cz + 1.5).unsqueeze(1)
+    # Interior [2:-2, 2:-2, 2:-2] avoids border clamping
+    err = float((sampled[:, :, 2:-2, 2:-2, 2:-2] - exact[:, :, 2:-2, 2:-2, 2:-2]).abs().max().item())
+    assert err < 1e-4
+
+    # Verify gradient flow
+    sampled.sum().backward()
+    assert vol.grad is not None and float(vol.grad.abs().sum().item()) > 0.0
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_crop_ink_3d_locality_and_two_arm_smoke_receipt(tmp_path: Path) -> None:
+    res = pilot.run_synthetic_smoke_pilot(tmp_path / "smoke", crop_size=16, n_updates=2)
+    assert res["status"] == "SMOKE_PASS"
+    assert res["locality_check"]["passed_1e6"] is True
+    assert res["locality_check"]["max_abs_diff"] <= 1e-6
+    assert res["roi_pred_shape"] == [16, 16, 16]
+    assert 0.0 <= res["roi_pred_range"][0] <= res["roi_pred_range"][1] <= 1.0
+
+    # Verify 100% of trainable tensors updated in BOTH arms (0 accidentally frozen weights)
+    for arm_dir, fname in (("arm_a", "arm_a_ink_only_training_receipt.json"), ("arm_b", "arm_b_joint_cubic_training_receipt.json")):
+        rec_p = tmp_path / "smoke" / arm_dir / fname
+        assert rec_p.is_file()
+        import json
+
+        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        assert rec["frozen_param_count"] == 0
+        assert rec["updated_trainable_tensors"] == rec["total_trainable_tensors"]
+        assert rec["unchanged_trainable_tensors"] == []
+        assert rec["hyperparams"]["allow_z_flip"] is False
+        assert rec["hyperparams"]["lateral_mode"] == "cubic"
+        assert rec["teacher_ancestry_audit"]["PHerc0841"]["leave_scroll_out_clean"] is True
