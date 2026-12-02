@@ -92,6 +92,32 @@ def _load_crop_bank_samples(cache_root: Path, split: str) -> tuple[list[dict[str
     return samples, recs
 
 
+def _load_and_verify_saved_arm(
+    work_dir: Path, subdir: str, arm_name: str, firewall: fw.HoldoutFirewall
+) -> tuple[dict[str, Any], Path]:
+    """Load saved training receipt & checkpoint and assert exact SHA-256 + holdout firewall match."""
+    arm_dir = work_dir / subdir
+    rec_path = arm_dir / f"{arm_name}_training_receipt.json"
+    if not rec_path.is_file():
+        raise FileNotFoundError(f"Missing saved training receipt for --eval-only: {rec_path}")
+    receipt = json.loads(rec_path.read_text(encoding="utf-8"))
+    if receipt.get("holdout_manifest_sha256") != firewall.manifest_sha256:
+        raise RuntimeError(
+            f"{arm_name}: receipt holdout_manifest_sha256 {receipt.get('holdout_manifest_sha256')!r} "
+            f"!= firewall {firewall.manifest_sha256!r}"
+        )
+    ckpt_path = arm_dir / f"{arm_name}_final.pth"
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Missing saved checkpoint for --eval-only: {ckpt_path}")
+    observed_sha = fw.sha256_file(ckpt_path)
+    expected_sha = receipt.get("checkpoint_sha256")
+    if observed_sha != expected_sha:
+        raise RuntimeError(
+            f"{arm_name}: checkpoint SHA-256 mismatch (observed={observed_sha}, receipt={expected_sha})"
+        )
+    return receipt, ckpt_path
+
+
 def meter_steady_state_sec_per_update(
     *,
     hp: pilot.PilotHyperparams,
@@ -323,6 +349,7 @@ def run_pilot_pipeline(
     force_updates: int | None = None,
     use_physics_channels: bool = False,
     require_top_tier_gpu: bool = False,
+    eval_only: bool = False,
     synthetic_dry_test: bool = False,
 ) -> dict[str, Any]:
     import torch
@@ -346,103 +373,163 @@ def run_pilot_pipeline(
 
     work_dir.mkdir(parents=True, exist_ok=True)
     cache_root = work_dir / "crop_bank"
-    if synthetic_dry_test:
-        train_samples = [
-            pilot.generate_synthetic_scroll_crop(crop_size_train, seed=200 + i, has_ink=(i % 2 == 0)) for i in range(6)
-        ]
-        eval_samples = [
-            pilot.generate_synthetic_scroll_crop(crop_size_eval, seed=400 + i, has_ink=(i % 2 == 0)) for i in range(4)
-        ]
-        eval_recs = [
-            {"segment_id": f"synth_eval_{i % 2}", "scroll": "PHerc0139", "pitch_um": 9.362}
-            for i in range(len(eval_samples))
-        ]
-        ds_sha = hashlib.sha256(b"".join(s["ct"].tobytes() for s in train_samples)).hexdigest()
-        bank_meta = {
-            "mode": "synthetic_dry_test",
-            "dataset_sha256": ds_sha,
-            "train_crops": len(train_samples),
-            "eval_crops": len(eval_samples),
-        }
-        eval_cache_root: Path | None = None
-    else:
-        bank_meta = ds.build_s3_crop_bank(
-            cache_root,
-            crops_per_train_segment=crops_per_train_segment,
-            crops_per_eval_segment=crops_per_eval_segment,
-            crop_size_train=crop_size_train,
-            crop_size_eval=crop_size_eval,
-            seed=20261201,
-            firewall=firewall,
-        )
-        ds_sha = bank_meta["dataset_sha256"]
-        train_samples, _ = _load_crop_bank_samples(cache_root, "train")
-        eval_samples, eval_recs = _load_crop_bank_samples(cache_root, "eval")
-        eval_cache_root = cache_root
 
-    hp = pilot.PilotHyperparams(
-        crop_size_train=crop_size_train,
-        crop_size_infer=crop_size_eval,
-        stride_infer=max(8, crop_size_eval - 32),
-        grad_accum_steps=2 if synthetic_dry_test else 4,
-        max_updates_per_arm=max_updates,
-        cu_budget_per_arm=arm_cu_budget,
-        lateral_mode="cubic",
-        use_physics_channels=use_physics_channels,
-    )
+    if eval_only:
+        rec_a, ckpt_a_path = _load_and_verify_saved_arm(work_dir, "arm_a", "arm_a_ink_only", firewall)
+        rec_b, ckpt_b_path = _load_and_verify_saved_arm(work_dir, "arm_b", "arm_b_joint_cubic", firewall)
+        if rec_a.get("dataset_sha256") != rec_b.get("dataset_sha256"):
+            raise RuntimeError("arm_a and arm_b receipts disagree on dataset_sha256")
+        if rec_a.get("hyperparams") != rec_b.get("hyperparams"):
+            raise RuntimeError("arm_a and arm_b receipts disagree on hyperparams")
+        if rec_a.get("n_updates_completed") != rec_b.get("n_updates_completed"):
+            raise RuntimeError("arm_a and arm_b receipts disagree on n_updates_completed")
 
-    torch.manual_seed(hp.seed)
-    in_ch = 4 if hp.use_physics_channels else 1
-    ref_model = m3d.build_crop_ink_3d(geometry=False, lateral_mode=hp.lateral_mode, in_channels=in_ch)
-    shared_init = pilot._shared_encoder_decoder_state(ref_model)
-
-    if force_updates is not None:
-        n_updates = int(force_updates)
+        hp = pilot.PilotHyperparams(**rec_a["hyperparams"])
+        crop_size_train = hp.crop_size_train
+        crop_size_eval = hp.crop_size_infer
+        n_updates = int(rec_a["n_updates_completed"])
         meter_s = 0.0
+        in_ch = 4 if hp.use_physics_channels else 1
+
+        if synthetic_dry_test:
+            train_samples = [
+                pilot.generate_synthetic_scroll_crop(crop_size_train, seed=200 + i, has_ink=(i % 2 == 0))
+                for i in range(6)
+            ]
+            eval_samples = [
+                pilot.generate_synthetic_scroll_crop(crop_size_eval, seed=400 + i, has_ink=(i % 2 == 0))
+                for i in range(4)
+            ]
+            eval_recs = [
+                {"segment_id": f"synth_eval_{i % 2}", "scroll": "PHerc0139", "pitch_um": 9.362}
+                for i in range(len(eval_samples))
+            ]
+            ds_sha = hashlib.sha256(b"".join(s["ct"].tobytes() for s in train_samples)).hexdigest()
+            if ds_sha != rec_a["dataset_sha256"]:
+                raise RuntimeError("Synthetic --eval-only dataset_sha256 mismatch vs saved receipts")
+            bank_meta = {
+                "mode": "synthetic_dry_test_eval_only",
+                "dataset_sha256": ds_sha,
+                "train_crops": len(train_samples),
+                "eval_crops": len(eval_samples),
+            }
+            eval_cache_root: Path | None = None
+        else:
+            cb_man_path = cache_root / "crop_bank_manifest.json"
+            if not cb_man_path.is_file():
+                raise FileNotFoundError(f"Missing crop_bank_manifest.json for --eval-only: {cb_man_path}")
+            bank_meta = json.loads(cb_man_path.read_text(encoding="utf-8"))
+            if bank_meta.get("holdout_manifest_sha256") != firewall.manifest_sha256:
+                raise RuntimeError("crop_bank_manifest.json holdout_manifest_sha256 mismatch")
+            if bank_meta.get("dataset_sha256") != rec_a["dataset_sha256"]:
+                raise RuntimeError(
+                    f"crop_bank dataset_sha256 {bank_meta.get('dataset_sha256')!r} != receipt {rec_a['dataset_sha256']!r}"
+                )
+            train_samples, _ = _load_crop_bank_samples(cache_root, "train")
+            eval_samples, eval_recs = _load_crop_bank_samples(cache_root, "eval")
+            eval_cache_root = cache_root
     else:
-        meter_s = meter_steady_state_sec_per_update(
+        if synthetic_dry_test:
+            train_samples = [
+                pilot.generate_synthetic_scroll_crop(crop_size_train, seed=200 + i, has_ink=(i % 2 == 0))
+                for i in range(6)
+            ]
+            eval_samples = [
+                pilot.generate_synthetic_scroll_crop(crop_size_eval, seed=400 + i, has_ink=(i % 2 == 0))
+                for i in range(4)
+            ]
+            eval_recs = [
+                {"segment_id": f"synth_eval_{i % 2}", "scroll": "PHerc0139", "pitch_um": 9.362}
+                for i in range(len(eval_samples))
+            ]
+            ds_sha = hashlib.sha256(b"".join(s["ct"].tobytes() for s in train_samples)).hexdigest()
+            bank_meta = {
+                "mode": "synthetic_dry_test",
+                "dataset_sha256": ds_sha,
+                "train_crops": len(train_samples),
+                "eval_crops": len(eval_samples),
+            }
+            eval_cache_root = None
+        else:
+            bank_meta = ds.build_s3_crop_bank(
+                cache_root,
+                crops_per_train_segment=crops_per_train_segment,
+                crops_per_eval_segment=crops_per_eval_segment,
+                crop_size_train=crop_size_train,
+                crop_size_eval=crop_size_eval,
+                seed=20261201,
+                firewall=firewall,
+            )
+            ds_sha = bank_meta["dataset_sha256"]
+            train_samples, _ = _load_crop_bank_samples(cache_root, "train")
+            eval_samples, eval_recs = _load_crop_bank_samples(cache_root, "eval")
+            eval_cache_root = cache_root
+
+        hp = pilot.PilotHyperparams(
+            crop_size_train=crop_size_train,
+            crop_size_infer=crop_size_eval,
+            stride_infer=max(8, crop_size_eval - 32),
+            grad_accum_steps=2 if synthetic_dry_test else 4,
+            max_updates_per_arm=max_updates,
+            cu_budget_per_arm=arm_cu_budget,
+            lateral_mode="cubic",
+            use_physics_channels=use_physics_channels,
+        )
+
+        torch.manual_seed(hp.seed)
+        in_ch = 4 if hp.use_physics_channels else 1
+        ref_model = m3d.build_crop_ink_3d(geometry=False, lateral_mode=hp.lateral_mode, in_channels=in_ch)
+        shared_init = pilot._shared_encoder_decoder_state(ref_model)
+
+        if force_updates is not None:
+            n_updates = int(force_updates)
+            meter_s = 0.0
+        else:
+            meter_s = meter_steady_state_sec_per_update(
+                hp=hp,
+                samples=train_samples,
+                device=device,
+                use_bf16=use_bf16,
+                n_warmup=1,
+                n_timed=3,
+            )
+            n_updates = pilot.compute_matched_updates_for_cu_budget(
+                arm_cu_budget=arm_cu_budget,
+                cu_per_hour=cu_rate,
+                sec_per_update=meter_s,
+                max_updates=max_updates,
+            )
+
+        rec_a = pilot.run_pilot_training_arm(
+            arm_name="arm_a_ink_only",
+            geometry=False,
+            use_teacher=False,
             hp=hp,
+            shared_init_state=copy.deepcopy(shared_init),
             samples=train_samples,
+            n_updates=n_updates,
+            out_dir=work_dir / "arm_a",
+            firewall=firewall,
             device=device,
             use_bf16=use_bf16,
-            n_warmup=1,
-            n_timed=3,
+            dataset_sha256=ds_sha,
         )
-        n_updates = pilot.compute_matched_updates_for_cu_budget(
-            arm_cu_budget=arm_cu_budget,
-            cu_per_hour=cu_rate,
-            sec_per_update=meter_s,
-            max_updates=max_updates,
+        rec_b = pilot.run_pilot_training_arm(
+            arm_name="arm_b_joint_cubic",
+            geometry=True,
+            use_teacher=False,
+            hp=hp,
+            shared_init_state=copy.deepcopy(shared_init),
+            samples=train_samples,
+            n_updates=n_updates,
+            out_dir=work_dir / "arm_b",
+            firewall=firewall,
+            device=device,
+            use_bf16=use_bf16,
+            dataset_sha256=ds_sha,
         )
-
-    rec_a = pilot.run_pilot_training_arm(
-        arm_name="arm_a_ink_only",
-        geometry=False,
-        use_teacher=False,
-        hp=hp,
-        shared_init_state=copy.deepcopy(shared_init),
-        samples=train_samples,
-        n_updates=n_updates,
-        out_dir=work_dir / "arm_a",
-        firewall=firewall,
-        device=device,
-        use_bf16=use_bf16,
-        dataset_sha256=ds_sha,
-    )
-    rec_b = pilot.run_pilot_training_arm(
-        arm_name="arm_b_joint_cubic",
-        geometry=True,
-        use_teacher=False,
-        hp=hp,
-        shared_init_state=copy.deepcopy(shared_init),
-        samples=train_samples,
-        n_updates=n_updates,
-        out_dir=work_dir / "arm_b",
-        firewall=firewall,
-        device=device,
-        use_bf16=use_bf16,
-        dataset_sha256=ds_sha,
-    )
+        ckpt_a_path = Path(rec_a["checkpoint_path"])
+        ckpt_b_path = Path(rec_b["checkpoint_path"])
 
     # Explicitly document heads with zero training supervision in V1 (e.g. `ir` when ir_mask.sum()==0)
     has_ir_sup = any(float(s["ir_mask"].sum()) > 0.0 for s in train_samples)
@@ -455,9 +542,9 @@ def run_pilot_pipeline(
     ]
 
     model_a = m3d.build_crop_ink_3d(geometry=False, lateral_mode=hp.lateral_mode, in_channels=in_ch).to(device)
-    model_a.load_state_dict(torch.load(rec_a["checkpoint_path"], map_location=device)["state_dict"])
+    model_a.load_state_dict(torch.load(ckpt_a_path, map_location=device)["state_dict"])
     model_b = m3d.build_crop_ink_3d(geometry=True, lateral_mode=hp.lateral_mode, in_channels=in_ch).to(device)
-    model_b.load_state_dict(torch.load(rec_b["checkpoint_path"], map_location=device)["state_dict"])
+    model_b.load_state_dict(torch.load(ckpt_b_path, map_location=device)["state_dict"])
 
     eval_a, wins_a = evaluate_arm_on_eval_cubes(
         model_a,
@@ -496,6 +583,7 @@ def run_pilot_pipeline(
     summary = {
         "schema": "vesuvius_ink3d_v1_pilot_results/v2",
         "created_utc": datetime.now(UTC).isoformat(),
+        "eval_only_reuse": bool(eval_only),
         "gpu_name": gpu_name,
         "top_tier_gpu": is_top_tier_gpu(gpu_name),
         "device": device,
@@ -566,7 +654,7 @@ def run_pilot_pipeline(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-test", action="store_true", help="Zero-CU local synthetic end-to-end pipeline dry-test.")
-    ap.add_argument("--work-dir", type=Path, default=Path("/content/ink3d_pilot_v1"))
+    ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v1"))
     ap.add_argument("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v1_results.tar.gz"))
     ap.add_argument("--done-sentinel", type=Path, default=Path("/content/ALL_INK3D_PILOT_DONE"))
     ap.add_argument("--crops-per-train-seg", type=int, default=24)
@@ -576,6 +664,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force-updates", type=int, default=None)
     ap.add_argument("--use-physics-channels", action="store_true")
     ap.add_argument("--require-top-tier-gpu", action="store_true")
+    ap.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Reuse existing crop_bank + saved checkpoints in --work-dir after asserting SHA-256 match vs receipts.",
+    )
     args = ap.parse_args(argv)
 
     if args.dry_test:
@@ -606,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         force_updates=args.force_updates,
         use_physics_channels=args.use_physics_channels,
         require_top_tier_gpu=args.require_top_tier_gpu,
+        eval_only=args.eval_only,
         synthetic_dry_test=False,
     )
     print(json.dumps(res, indent=2))

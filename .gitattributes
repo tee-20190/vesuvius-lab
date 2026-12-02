@@ -3,5 +3,7 @@
 configs/benchmarks/** text eol=lf
 # Stage configs are sealed the same way.
 configs/stage1/** text eol=lf
+# Holdout firewall manifest is SHA-256 pinned as LF across platforms.
+configs/gp_top_third_holdout.json text eol=lf
 # Reader responses are committed byte for byte, exactly as the reader wrote them.
 configs/reviews/**/responses/** -text

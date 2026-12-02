@@ -481,3 +481,90 @@ def test_steady_state_metering_and_2d_mesh_slab_eval(tmp_path: Path) -> None:
     assert ev["primary"]["n_positive"] == int((ink_2d > 0).sum())
     assert ev["displaced_48um_null"] is not None
     assert ev["z_shuffled_null"] is not None
+
+
+def test_vectorized_weighted_ap_matches_reference_loop() -> None:
+    def _ref_loop_ap(scores: np.ndarray, labels: np.ndarray, weights: np.ndarray) -> float | None:
+        s = np.asarray(scores, dtype=np.float64).ravel()
+        y = (np.asarray(labels).ravel() > 0).astype(np.float64)
+        w = np.asarray(weights, dtype=np.float64).ravel()
+        total_pos = float(np.sum(w * y))
+        if s.size == 0 or total_pos <= 0.0:
+            return None
+        order = np.argsort(-s, kind="mergesort")
+        s_ord, wy_ord, w_ord = s[order], (w * y)[order], w[order]
+        _, starts = np.unique(-s_ord, return_index=True)
+        ends = np.append(starts[1:], s_ord.size)
+        cum_tp = cum_w = ap = prev_rec = 0.0
+        for st, en in zip(starts, ends, strict=True):
+            cum_tp += float(np.sum(wy_ord[st:en]))
+            cum_w += float(np.sum(w_ord[st:en]))
+            rec = cum_tp / total_pos
+            prec = cum_tp / cum_w if cum_w > 0.0 else 0.0
+            ap += (rec - prev_rec) * prec
+            prev_rec = rec
+        return float(ap)
+
+    rng = np.random.default_rng(20261202)
+    cases = [
+        # Continuous float32 scores
+        (rng.random(500).astype(np.float32), rng.integers(0, 2, size=500), rng.uniform(0.1, 3.0, size=500)),
+        # Heavy ties (quantized scores)
+        (np.round(rng.random(400), 1), rng.integers(0, 2, size=400), rng.uniform(0.5, 2.0, size=400)),
+        # Zero-weight groups at start, middle, and end + ties
+        (
+            np.array([0.9, 0.9, 0.5, 0.5, 0.2, 0.1]),
+            np.array([1, 0, 1, 0, 1, 0]),
+            np.array([0.0, 0.0, 2.0, 1.0, 3.0, 0.0]),
+        ),
+        # All-tied constant scores
+        (np.full(50, 0.42), (np.arange(50) % 3 == 0).astype(np.uint8), rng.uniform(0.5, 5.0, size=50)),
+        # Single positive element
+        (np.array([0.7]), np.array([1]), np.array([2.5])),
+    ]
+    for sc, lb, wt in cases:
+        got = fw.weighted_average_precision_tied(sc, lb, wt)
+        ref = _ref_loop_ap(sc, lb, wt)
+        assert got is not None and ref is not None
+        assert abs(got - ref) <= 1e-12
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_job_ink3d_pilot_eval_only_verifies_checkpoint_sha256(tmp_path: Path) -> None:
+    mod = _load_job_ink3d_pilot_module()
+    work_dir = tmp_path / "work"
+    res1 = mod.run_pilot_pipeline(
+        work_dir=work_dir,
+        out_tar=tmp_path / "run1.tar.gz",
+        done_sentinel=tmp_path / "DONE1",
+        crop_size_train=16,
+        crop_size_eval=16,
+        force_updates=2,
+        synthetic_dry_test=True,
+    )
+    res2 = mod.run_pilot_pipeline(
+        work_dir=work_dir,
+        out_tar=tmp_path / "run2.tar.gz",
+        done_sentinel=tmp_path / "DONE2",
+        crop_size_train=16,
+        crop_size_eval=16,
+        eval_only=True,
+        synthetic_dry_test=True,
+    )
+    assert res2["status"] == "ALL_INK3D_PILOT_DONE"
+    assert res2["locality_passed"] is True
+    assert res2["paired_bootstrap_b_minus_a"] == res1["paired_bootstrap_b_minus_a"]
+    summary2 = json.loads((work_dir / "PILOT_V1_RESULTS.json").read_text(encoding="utf-8"))
+    assert summary2["eval_only_reuse"] is True
+
+    # Tampering with saved checkpoint MUST trigger SHA-256 mismatch error
+    ckpt_b = work_dir / "arm_b" / "arm_b_joint_cubic_final.pth"
+    ckpt_b.write_bytes(ckpt_b.read_bytes() + b"\x00")
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        mod.run_pilot_pipeline(
+            work_dir=work_dir,
+            out_tar=tmp_path / "run3.tar.gz",
+            done_sentinel=tmp_path / "DONE3",
+            eval_only=True,
+            synthetic_dry_test=True,
+        )
