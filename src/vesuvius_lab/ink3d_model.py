@@ -202,6 +202,8 @@ def build_crop_ink_3d(
             k = self.ink(torch.cat([f, *sides], dim=1)).float()
             return {
                 "ink": h.sigmoid() * k.sigmoid(),
+                "ink_logit": k,
+                "ink_cond": k.sigmoid(),
                 "surface_logit": h,
                 "normal_xyz": n,
                 "ir": self.ir(f).float().sigmoid(),
@@ -217,26 +219,40 @@ def compute_ink3d_loss(
     geometry: bool = True,
     use_teacher: bool = False,
 ) -> tuple[Any, dict[str, float]]:
-    """Exact DESIGN_3D_INK_V1.md §4 masked FP32 composite objective.
+    """Exact masked FP32 composite objective with calibrated binary BCE + non-degenerate soft Dice.
 
     Total: L_ink + 0.5*L_s + 0.15*L_n + 0.2*L_ir + 0.15*L_adj + L_teacher.
-    Returns differentiable zero on empty masks so gradient graph never breaks.
+    V1.1 fixes:
+    - Supervises `ink_logit` directly on `ink_mask` (eliminating Arm B's `h*k` BCE probability ceiling).
+    - Supports both binary masks and Gaussian spatial weights in `ink_mask` with crisp binary `ink` targets.
+    - Computes soft Dice only when the supervised mask contains positive ink (avoiding degenerate `l_dice=1.0`
+      spikes on pure-blank crops).
     """
     _torch, _, F = _require_torch()
-    ink_prob = out["ink"].float().clamp(1e-6, 1.0 - 1e-6)
-    zero = ink_prob.sum() * 0.0
+    ink_prob_joint = out["ink"].float().clamp(1e-6, 1.0 - 1e-6)
+    zero = ink_prob_joint.sum() * 0.0
 
-    # 1. Ink loss: masked BCE + 0.5 soft Dice
+    # 1. Ink loss: weighted BCE-with-logits on `ink_logit` (+ 0.5 soft Dice when positives exist)
     ink_target = batch["ink"].float()
     ink_mask = batch["ink_mask"].float()
     ink_cnt = ink_mask.sum()
     if ink_cnt > 0:
-        bce_map = F.binary_cross_entropy(ink_prob, ink_target, reduction="none")
+        if "ink_logit" in out:
+            ink_logit = out["ink_logit"].float()
+            bce_map = F.binary_cross_entropy_with_logits(ink_logit, ink_target, reduction="none")
+            ink_prob_sup = ink_logit.sigmoid()
+        else:
+            bce_map = F.binary_cross_entropy(ink_prob_joint, ink_target, reduction="none")
+            ink_prob_sup = ink_prob_joint
         l_bce = (bce_map * ink_mask).sum() / ink_cnt
-        inter = (ink_prob * ink_target * ink_mask).sum()
-        denom = (ink_prob * ink_mask).sum() + (ink_target * ink_mask).sum()
-        l_dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
-        l_ink = l_bce + 0.5 * l_dice
+        pos_w = (ink_target * ink_mask).sum()
+        if pos_w > 0:
+            inter = (ink_prob_sup * ink_target * ink_mask).sum()
+            denom = (ink_prob_sup * ink_mask).sum() + pos_w
+            l_dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+            l_ink = l_bce + 0.5 * l_dice
+        else:
+            l_ink = l_bce
     else:
         l_ink = zero
 
@@ -285,7 +301,7 @@ def compute_ink3d_loss(
         # 5. Adjacent blank winding bleed penalty
         adj_mask = batch["adj_blank_mask"].float()
         adj_cnt = adj_mask.sum()
-        l_adj = (ink_prob * adj_mask).sum() / adj_cnt if adj_cnt > 0 else zero
+        l_adj = (ink_prob_joint * adj_mask).sum() / adj_cnt if adj_cnt > 0 else zero
         total = total + 0.15 * l_adj
         losses["l_adj"] = float(l_adj.detach().item())
 
@@ -295,7 +311,7 @@ def compute_ink3d_loss(
         if t_cnt > 0:
             q_t = batch["q_teacher"].float().clamp(1e-6, 1.0 - 1e-6)
             w_t = batch["teacher_weight"].float()  # 0.2 * (1 - |q1 - q2|)
-            t_bce = F.binary_cross_entropy(ink_prob, q_t, reduction="none")
+            t_bce = F.binary_cross_entropy(ink_prob_joint, q_t, reduction="none")
             l_teacher = (t_bce * w_t * t_mask).sum() / t_cnt
         else:
             l_teacher = zero

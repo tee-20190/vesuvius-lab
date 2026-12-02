@@ -69,28 +69,88 @@ def compute_matched_updates_for_cu_budget(
     return max(1, min(int(max_updates), int(raw)))
 
 
+def sample_random_subcrop(
+    sample: dict[str, np.ndarray],
+    crop_size: int,
+    rng: np.random.Generator,
+    *,
+    prefer_ink: bool | None = None,
+) -> dict[str, np.ndarray]:
+    """Slice a random `crop_size^3` subcrop from a larger cached block (e.g., 192^3 -> 96^3).
+
+    Anchors near a valid surface voxel (`ink_mask > 0.05`) using a 4x strided probe (<0.5 ms) so
+    every random 96^3 view intersects the papyrus sheet while maximizing spatial diversity.
+    Returns `sample` directly if already equal to `crop_size^3`.
+    """
+    ct = sample["ct"]
+    d, h, w = ct.shape
+    c = int(crop_size)
+    if d == c and h == c and w == c:
+        return sample
+    if d < c or h < c or w < c:
+        raise ValueError(f"Cached block shape {(d, h, w)} is smaller than crop_size={c}")
+
+    # Fast 4x strided anchor search inside valid surface band
+    step = 4 if min(d, h, w) >= 64 else 1
+    mask_sub = sample["ink_mask"][::step, ::step, ::step] > 0.05
+    ink_sub = sample["ink"][::step, ::step, ::step] > 0.5
+    if prefer_ink is True:
+        cand = np.argwhere(mask_sub & ink_sub)
+    elif prefer_ink is False:
+        cand = np.argwhere(mask_sub & (~ink_sub))
+    else:
+        cand = np.argwhere(mask_sub)
+    if len(cand) == 0:
+        cand = np.argwhere(mask_sub)
+
+    if len(cand) > 0:
+        cz, cy, cx = cand[int(rng.integers(0, len(cand)))] * step
+        jitter = max(1, c // 4)
+        z0 = int(cz) - c // 2 + int(rng.integers(-jitter, jitter + 1))
+        y0 = int(cy) - c // 2 + int(rng.integers(-jitter, jitter + 1))
+        x0 = int(cx) - c // 2 + int(rng.integers(-jitter, jitter + 1))
+        z0 = max(0, min(d - c, z0))
+        y0 = max(0, min(h - c, y0))
+        x0 = max(0, min(w - c, x0))
+    else:
+        z0 = int(rng.integers(0, d - c + 1))
+        y0 = int(rng.integers(0, h - c + 1))
+        x0 = int(rng.integers(0, w - c + 1))
+
+    out: dict[str, np.ndarray] = {}
+    for k, arr in sample.items():
+        if arr.ndim == 4:
+            out[k] = arr[:, z0 : z0 + c, y0 : y0 + c, x0 : x0 + c]
+        elif arr.ndim == 3:
+            out[k] = arr[z0 : z0 + c, y0 : y0 + c, x0 : x0 + c]
+        else:
+            out[k] = arr
+    return out
+
+
 def augment_crop_no_zflip(
     sample: dict[str, np.ndarray],
     rng: np.random.Generator,
     *,
-    gain_range: tuple[float, float] = (0.92, 1.08),
-    bias_range: tuple[float, float] = (-8.0, 8.0),
-    noise_std_range: tuple[float, float] = (0.0, 4.0),
+    gain_range: tuple[float, float] = (0.88, 1.12),
+    bias_range: tuple[float, float] = (-12.0, 12.0),
+    gamma_range: tuple[float, float] = (0.90, 1.12),
+    mtf_sigma_range: tuple[float, float] = (0.0, 0.70),
+    noise_std_range: tuple[float, float] = (0.0, 5.0),
 ) -> dict[str, np.ndarray]:
-    """Acquisition-frame augmentation: XY quarter turns around Z + mild intensity/noise ONLY.
+    """Acquisition-frame augmentation: XY quarter turns + X-flip + intensity/MTF/noise ONLY.
 
     Strictly forbids Z-flip and any axis permutation exchanging Z with X or Y (DESIGN_3D_INK_V1.md §3).
-    Rotates vector normal `(nx, ny, nz)` consistently with the XY quarter turn!
+    Rotates and flips vector normal `(nx, ny, nz)` consistently with the XY transform!
     """
-    k = int(rng.integers(0, 4))  # 0, 90, 180, 270 deg CCW in (y, x) plane (axes=(1, 2) on [D, H, W])
+    k = int(rng.integers(0, 4))  # 0, 90, 180, 270 deg CCW in (y, x) plane
+    flip_x = bool(rng.integers(0, 2))
     out: dict[str, np.ndarray] = {}
 
     for key, arr in sample.items():
         if key == "normal_xyz":
-            # Shape (3, D, H, W) ordered (nx, ny, nz)
             rot = np.rot90(arr, k=k, axes=(2, 3)).copy()
             nx, ny, nz = rot[0].copy(), rot[1].copy(), rot[2].copy()
-            # np.rot90(..., k=1, axes=(y, x)) maps (y, x) -> (H-1-x, y), i.e. dx' = +dy, dy' = -dx
             if k == 1:
                 rot[0], rot[1] = ny, -nx
             elif k == 2:
@@ -98,12 +158,27 @@ def augment_crop_no_zflip(
             elif k == 3:
                 rot[0], rot[1] = -ny, nx
             rot[2] = nz
+            if flip_x:
+                rot = np.flip(rot, axis=3).copy()
+                rot[0] = -rot[0]
             out[key] = rot.astype(np.float32)
+        elif arr.ndim == 3:
+            v = np.rot90(arr, k=k, axes=(1, 2))
+            if flip_x:
+                v = np.flip(v, axis=2)
+            out[key] = v.copy()
         else:
-            out[key] = np.rot90(arr, k=k, axes=(1, 2)).copy() if arr.ndim == 3 else arr.copy()
+            out[key] = arr.copy()
 
-    # Apply mild gain/bias/noise strictly to raw CT channel
+    # Apply realistic CT domain-shift jitter (optional MTF blur + gamma + gain/bias + noise)
     ct = out["ct"].astype(np.float32)
+    if mtf_sigma_range[1] > 0.0 and float(rng.random()) < 0.5:
+        sig = float(rng.uniform(*mtf_sigma_range))
+        if sig > 0.05:
+            ct = ndimage.gaussian_filter(ct, sigma=sig, mode="nearest")
+    gamma = float(rng.uniform(*gamma_range))
+    if abs(gamma - 1.0) > 1e-3:
+        ct = 255.0 * np.power(np.clip(ct / 255.0, 0.0, 1.0), gamma)
     gain = float(rng.uniform(*gain_range))
     bias = float(rng.uniform(*bias_range))
     nstd = float(rng.uniform(*noise_std_range))
@@ -184,9 +259,13 @@ def generate_synthetic_scroll_crop(
     ct = 40.0 + 135.0 * (sheet0 + sheet1) + 22.0 * ink_3d + rng.normal(0.0, 4.0, size=(d, h, w)).astype(np.float32)
     ct = np.clip(ct, 0.0, 255.0).astype(np.float32)
 
-    recto = np.exp(-0.5 * ((s_coord - 1.8) / 1.3) ** 2).astype(np.float32)
-    recto_mask = (np.abs(s_coord - 1.8) <= 4.0).astype(np.float32)
-    ink_mask = (np.abs(s_coord - 1.8) <= 2.5).astype(np.float32)
+    recto = (np.abs(s_coord - 1.8) <= 1.8).astype(np.float32)
+    recto_mask = ((np.abs(s_coord - 1.8) <= 1.8) | (np.abs(s_coord - 1.8) >= 4.0)).astype(np.float32)
+    ink_mask = np.where(
+        np.abs(s_coord - 1.8) <= 2.5,
+        np.exp(-0.5 * ((s_coord - 1.8) / 1.5) ** 2),
+        0.0,
+    ).astype(np.float32)
     adj_blank_mask = ((np.abs(s_coord - 11.8) <= 2.5) * stroke_xy).astype(np.float32)
 
     normal_xyz = np.zeros((3, d, h, w), dtype=np.float32)
@@ -294,6 +373,16 @@ def run_pilot_training_arm(
         prog = float(step_idx - warmup_steps) / float(max(1, n_updates - warmup_steps))
         return hp.lr_min + 0.5 * (hp.lr - hp.lr_min) * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
+    # Stratified pools so every optimizer update mixes ink-rich & blank/mixed crops across scrolls
+    pos_indices = [i for i, s in enumerate(samples) if bool((s["ink"] > 0.5).any())]
+    neg_indices = [
+        i for i, s in enumerate(samples) if bool(((s["ink_mask"] > 0.05) & (s["ink"] < 0.5)).any())
+    ]
+    if not pos_indices:
+        pos_indices = list(range(len(samples)))
+    if not neg_indices:
+        neg_indices = list(range(len(samples)))
+
     t0 = time.monotonic()
     history: list[dict[str, float]] = []
     model.train()
@@ -306,10 +395,16 @@ def run_pilot_training_arm(
         step_losses: dict[str, float] = {}
 
         for acc in range(hp.grad_accum_steps):
-            # Seeded strictly by (hp.seed, upd, acc) so Arms A/B/C see identical crop & aug order!
+            # Seeded strictly by (hp.seed, upd, acc) so Arms A/B/C see identical block, subcrop & aug!
             aug_rng = np.random.default_rng(hp.seed + upd * 1000 + acc)
-            raw_sample = samples[(upd * hp.grad_accum_steps + acc) % len(samples)]
-            aug_sample = augment_crop_no_zflip(raw_sample, aug_rng)
+            prefer_ink = (acc % 2 == 0)
+            pool = pos_indices if prefer_ink else neg_indices
+            s_idx = pool[int(aug_rng.integers(0, len(pool)))]
+            raw_sample = samples[s_idx]
+            sub_sample = sample_random_subcrop(
+                raw_sample, hp.crop_size_train, aug_rng, prefer_ink=prefer_ink
+            )
+            aug_sample = augment_crop_no_zflip(sub_sample, aug_rng)
             batch = _sample_to_torch_batch(aug_sample, use_physics_channels=hp.use_physics_channels, device=device)
 
             if use_bf16 and "cuda" in str(device):
@@ -353,8 +448,15 @@ def run_pilot_training_arm(
         for sc in ("PHerc0139", "PHerc0172", "PHerc0306B", "PHerc0841")
     }
 
+    last_window = history[-20:] if history else []
+    loss_last20_mean = (
+        {k: round(float(np.mean([h[k] for h in last_window if k in h])), 5) for k in last_window[-1]}
+        if last_window
+        else None
+    )
+
     receipt = {
-        "schema": "vesuvius_ink3d_v1_training_receipt/v1",
+        "schema": "vesuvius_ink3d_v1_training_receipt/v2",
         "created_utc": datetime.now(UTC).isoformat(),
         "arm": arm_name,
         "geometry_enabled": geometry,
@@ -376,6 +478,7 @@ def run_pilot_training_arm(
         "checkpoint_sha256": fw.sha256_file(ckpt_path),
         "loss_first_update": history[0] if history else None,
         "loss_last_update": history[-1] if history else None,
+        "loss_last20_mean": loss_last20_mean,
     }
     receipt_path = out_dir / f"{arm_name}_training_receipt.json"
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")

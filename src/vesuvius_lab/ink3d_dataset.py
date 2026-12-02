@@ -38,13 +38,14 @@ PILOT_EVAL_PARENTS: frozenset[str] = frozenset({"PHerc0139", "PHerc0172", "PHerc
 class DonorSegmentSpec:
     segment_id: str
     scroll: str
-    split: str  # "train" or "eval"
+    split: str  # "train", "eval", or "val_same_scroll"
     volume_id: str
     pitch_um: float
     volume_uri: str
     tifxyz_uri: str
     labels_uri: str
     label_level: str
+    row_frac: tuple[float, float] = (0.0, 1.0)
 
 
 # Live-verified HTTP 200 non-superseded donor & eval segments (0 GP-13 parents, 0 PHerc1447/0841)
@@ -131,6 +132,138 @@ PILOT_V1_SEGMENTS: tuple[DonorSegmentSpec, ...] = (
     ),
 )
 
+# Live-verified HTTP 200 V1.1 registry: 7 train segments (4 scrolls), 1 spatially-disjoint same-scroll
+# val split (PHerc0814 rows [0.80, 1.0] vs train [0.0, 0.68], >=2.4 mm buffer), and 3 cross-scroll eval
+# segments (PHerc0139 w040/w044/w045, all verified sheet-aligned).
+PILOT_V1_1_SEGMENTS: tuple[DonorSegmentSpec, ...] = (
+    # --- Native & near-survey training donors (7 segments across 4 non-GP parent scrolls) ---
+    DonorSegmentSpec(
+        segment_id="PHerc0814-20260226000000",
+        scroll="PHerc0814",
+        split="train",
+        volume_id="20250804134230",
+        pitch_um=9.362,
+        volume_uri="s3://vesuvius-challenge-open-data/PHerc0814/volumes/20250804134230-9.362um-1.2m-113keV-masked.zarr/0",
+        tifxyz_uri="s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/mesh/20260226000000-on-20250804134230-9.362um-t2.tifxyz",
+        labels_uri="s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/ink-labels/2.399um-volume-20260309142202/20260918",
+        label_level="2",
+        row_frac=(0.0, 0.68),
+    ),
+    DonorSegmentSpec(
+        segment_id="PHerc0009B-20250919125754",
+        scroll="PHerc0009B",
+        split="train",
+        volume_id="20250521125136",
+        pitch_um=8.640,
+        volume_uri="s3://vesuvius-challenge-open-data/PHerc0009B/volumes/20250521125136-8.640um-1.2m-116keV-masked.zarr/0",
+        tifxyz_uri="s3://vesuvius-challenge-open-data/PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/mesh/20250919125754-on-20250521125136-8.64um.tifxyz",
+        labels_uri="s3://vesuvius-challenge-open-data/PHerc0009B/segments/20250919125754-auto_grown_20250919055754487_inp_hr/ink-labels/2.401um-volume-20250820154339/20260918",
+        label_level="2",
+    ),
+    DonorSegmentSpec(
+        segment_id="PHercParis4-20231012184424",
+        scroll="PHercParis4",
+        split="train",
+        volume_id="20230205180739",
+        pitch_um=7.910,
+        volume_uri="https://data.aws.ash2txt.org/samples/PHercParis4/volumes/20230205180739-7.910um-54keV-masked.zarr/0",
+        tifxyz_uri="https://data.aws.ash2txt.org/samples/PHercParis4/segments/20231012184424/mesh/20231012184424-on-20230205180739-7.91um.tifxyz",
+        labels_uri="https://data.aws.ash2txt.org/samples/PHercParis4/segments/20231012184424/ink-labels/2.4um-volume-20260411134726/20260918",
+        label_level="2",
+    ),
+    DonorSegmentSpec(
+        segment_id="PHercParis4-20231007101619",
+        scroll="PHercParis4",
+        split="train",
+        volume_id="20230205180739",
+        pitch_um=7.910,
+        volume_uri="https://data.aws.ash2txt.org/samples/PHercParis4/volumes/20230205180739-7.910um-54keV-masked.zarr/0",
+        tifxyz_uri="https://data.aws.ash2txt.org/samples/PHercParis4/segments/20231007101619/mesh/20231007101619-on-20230205180739-7.91um.tifxyz",
+        labels_uri="https://data.aws.ash2txt.org/samples/PHercParis4/segments/20231007101619/ink-labels/2.4um-volume-20260411134726/20260918",
+        label_level="2",
+    ),
+    DonorSegmentSpec(
+        segment_id="PHercParis4-20231210121321",
+        scroll="PHercParis4",
+        split="train",
+        volume_id="20230205180739",
+        pitch_um=7.910,
+        volume_uri="https://data.aws.ash2txt.org/samples/PHercParis4/volumes/20230205180739-7.910um-54keV-masked.zarr/0",
+        tifxyz_uri="https://data.aws.ash2txt.org/samples/PHercParis4/segments/20231210121321/mesh/20231210121321-on-20230205180739-7.91um.tifxyz",
+        labels_uri="https://data.aws.ash2txt.org/samples/PHercParis4/segments/20231210121321/ink-labels/2.4um-volume-20260411134726/20260918",
+        label_level="2",
+    ),
+    DonorSegmentSpec(
+        segment_id="PHerc1667-20240304144031",
+        scroll="PHerc1667",
+        split="train",
+        volume_id="20231117161658",
+        pitch_um=7.910,
+        volume_uri="https://data.aws.ash2txt.org/samples/PHerc1667/volumes/20231117161658-7.910um-53keV-masked.zarr/0",
+        tifxyz_uri="https://data.aws.ash2txt.org/samples/PHerc1667/segments/20240304144031-w018_20240304144031_flatboi/mesh/20240304144031-on-20231117161658-7.91um.tifxyz",
+        labels_uri="https://data.aws.ash2txt.org/samples/PHerc1667/segments/20240304144031-w018_20240304144031_flatboi/ink-labels/2.399um-volume-20251217075048/20260918",
+        label_level="2",
+    ),
+    DonorSegmentSpec(
+        segment_id="PHerc1667-20240304161941",
+        scroll="PHerc1667",
+        split="train",
+        volume_id="20231117161658",
+        pitch_um=7.910,
+        volume_uri="https://data.aws.ash2txt.org/samples/PHerc1667/volumes/20231117161658-7.910um-53keV-masked.zarr/0",
+        tifxyz_uri="https://data.aws.ash2txt.org/samples/PHerc1667/segments/20240304161941-w023_20240304161941_flatboi/mesh/20240304161941-on-20231117161658-7.91um.tifxyz",
+        labels_uri="https://data.aws.ash2txt.org/samples/PHerc1667/segments/20240304161941-w023_20240304161941_flatboi/ink-labels/2.399um-volume-20251217075048/20260918",
+        label_level="2",
+    ),
+    # --- Spatially-disjoint same-scroll held-out validation (PHerc0814 rows [0.80, 1.0]) ---
+    DonorSegmentSpec(
+        segment_id="PHerc0814-20260226000000-val",
+        scroll="PHerc0814",
+        split="val_same_scroll",
+        volume_id="20250804134230",
+        pitch_um=9.362,
+        volume_uri="s3://vesuvius-challenge-open-data/PHerc0814/volumes/20250804134230-9.362um-1.2m-113keV-masked.zarr/0",
+        tifxyz_uri="s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/mesh/20260226000000-on-20250804134230-9.362um-t2.tifxyz",
+        labels_uri="s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/ink-labels/2.399um-volume-20260309142202/20260918",
+        label_level="2",
+        row_frac=(0.80, 1.0),
+    ),
+    # --- Strictly parent-disjoint held-out native 9.362 um evaluation scroll (PHerc0139) ---
+    DonorSegmentSpec(
+        segment_id="PHerc0139-w040",
+        scroll="PHerc0139",
+        split="eval",
+        volume_id="20250728140407",
+        pitch_um=9.362,
+        volume_uri="s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr/0",
+        tifxyz_uri="s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/mesh/20250831000000-on-20250728140407-9.362um-t2.tifxyz",
+        labels_uri="s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/ink-labels/9.362um-volume-20250728140407/20260918",
+        label_level="0",
+    ),
+    DonorSegmentSpec(
+        segment_id="PHerc0139-w044",
+        scroll="PHerc0139",
+        split="eval",
+        volume_id="20250728140407",
+        pitch_um=9.362,
+        volume_uri="s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr/0",
+        tifxyz_uri="s3://vesuvius-challenge-open-data/PHerc0139/segments/20260115000000-w044_2026011522/mesh/20260115000000-on-20250728140407-9.362um-t2.tifxyz",
+        labels_uri="s3://vesuvius-challenge-open-data/PHerc0139/segments/20260115000000-w044_2026011522/ink-labels/9.362um-volume-20250728140407/20260918",
+        label_level="0",
+    ),
+    DonorSegmentSpec(
+        segment_id="PHerc0139-w045",
+        scroll="PHerc0139",
+        split="eval",
+        volume_id="20250728140407",
+        pitch_um=9.362,
+        volume_uri="s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr/0",
+        tifxyz_uri="s3://vesuvius-challenge-open-data/PHerc0139/segments/20260126000000-w045_2026012619/mesh/20260126000000-on-20250728140407-9.362um-t2.tifxyz",
+        labels_uri="s3://vesuvius-challenge-open-data/PHerc0139/segments/20260126000000-w045_2026012619/ink-labels/2.399um-volume-20260102150214/20260918",
+        label_level="2",
+    ),
+)
+
 
 def uri_to_https(uri: str) -> str:
     """Resolve `s3://vesuvius-challenge-open-data/...` or `https://...` to a public HTTPS URL."""
@@ -151,11 +284,18 @@ def validate_segment_registry(
     fwall = firewall or fw.HoldoutFirewall()
     train_parents: set[str] = set()
     eval_parents: set[str] = set()
+    val_same_parents: set[str] = set()
+    train_row_ranges: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    val_same_row_ranges: dict[tuple[str, str], list[tuple[float, float]]] = {}
+
     for seg in segments:
         fwall.assert_not_sealed(seg.scroll, context=f"registry:{seg.segment_id}")
         uri_to_https(seg.volume_uri)
         uri_to_https(seg.tifxyz_uri)
         uri_to_https(seg.labels_uri)
+        lo, hi = seg.row_frac
+        if not (0.0 <= lo < hi <= 1.0):
+            raise ValueError(f"Invalid row_frac={seg.row_frac!r} on {seg.segment_id}")
         if seg.split == "train":
             fwall.assert_training_box_allowed(
                 seg.scroll,
@@ -166,19 +306,45 @@ def validate_segment_registry(
                 eval_parents=PILOT_EVAL_PARENTS,
             )
             train_parents.add(seg.scroll)
+            train_row_ranges.setdefault((seg.scroll, seg.tifxyz_uri), []).append((lo, hi))
         elif seg.split == "eval":
             eval_parents.add(seg.scroll)
+        elif seg.split == "val_same_scroll":
+            # Same-scroll validation is diagnostic only; must never touch sealed/GP/eval parents
+            fwall.assert_training_box_allowed(
+                seg.scroll,
+                0,
+                96,
+                volume_id=seg.volume_id,
+                allow_gp_lower=False,
+                eval_parents=PILOT_EVAL_PARENTS,
+            )
+            val_same_parents.add(seg.scroll)
+            val_same_row_ranges.setdefault((seg.scroll, seg.tifxyz_uri), []).append((lo, hi))
         else:
             raise ValueError(f"Unknown split {seg.split!r} on {seg.segment_id}")
 
     overlap = train_parents & eval_parents
     if overlap:
         raise fw.HoldoutViolationError(f"Train/eval parent overlap detected: {sorted(overlap)}")
+
+    # Verify same-scroll val row_frac intervals are strictly disjoint from train intervals with >=0.05 gap
+    for key, val_ranges in val_same_row_ranges.items():
+        for vlo, vhi in val_ranges:
+            for tlo, thi in train_row_ranges.get(key, []):
+                if not (vlo >= thi + 0.05 or tlo >= vhi + 0.05):
+                    raise fw.HoldoutViolationError(
+                        f"Same-scroll train/val row_frac overlap or <0.05 buffer on {key[0]}: "
+                        f"train={(tlo, thi)} vs val={(vlo, vhi)}"
+                    )
+
     return {
         "valid": True,
         "train_segments": sum(1 for s in segments if s.split == "train"),
+        "val_same_scroll_segments": sum(1 for s in segments if s.split == "val_same_scroll"),
         "eval_segments": sum(1 for s in segments if s.split == "eval"),
         "train_parents": sorted(train_parents),
+        "val_same_scroll_parents": sorted(val_same_parents),
         "eval_parents": sorted(eval_parents),
         "holdout_manifest_sha256": fwall.manifest_sha256,
     }
@@ -353,13 +519,21 @@ def rasterize_mesh_crop_targets(
     tang_sq = np.maximum(dists_um**2 - abs_d_um**2, 0.0)
     in_proj = tang_sq <= (0.85 * float(pitch_um)) ** 2
     in_recto_band = in_proj & (dists_um <= recto_trunc_um)
+    in_recto_core = in_proj & (dists_um <= 18.0)
     in_ink_band = in_proj & (dists_um <= ink_trunc_um) & (sup_f[nn_idx] > 0.5)
 
-    recto = np.where(in_recto_band, np.exp(-0.5 * (abs_d_um / recto_sigma_um) ** 2), 0.0).astype(np.float32)
-    recto_mask = (in_recto_band | (dists_um >= void_margin_um)).astype(np.float32)
+    # V1.1 calibrated targets:
+    # - Crisp binary `ink` in {0, 1} weighted by Gaussian `ink_mask` w(d) = exp(-0.5*(d/10)^2)
+    #   so BCE Bayes optimum is 1.0 on ink and 0.0 on blank (no soft-target dilution ceiling!).
+    # - Crisp binary `recto` in {0, 1} inside `<= 18 um` with confirmed void >= void_margin_um
+    #   so `h.sigmoid()` cleanly approaches 1.0 on the papyrus surface and 0.0 in void.
+    recto = np.where(in_recto_core, 1.0, 0.0).astype(np.float32)
+    recto_mask = (in_recto_core | (dists_um >= void_margin_um)).astype(np.float32)
 
-    ink_val = np.where(in_ink_band, ink_f[nn_idx] * np.exp(-0.5 * (abs_d_um / ink_sigma_um) ** 2), 0.0).astype(np.float32)
-    ink_mask = in_ink_band.astype(np.float32)
+    ink_val = np.where(in_ink_band, ink_f[nn_idx], 0.0).astype(np.float32)
+    ink_mask = np.where(
+        in_ink_band, np.exp(-0.5 * (abs_d_um / max(1.0, ink_sigma_um + 2.0)) ** 2), 0.0
+    ).astype(np.float32)
 
     n_grid = np.moveaxis(n_nn.reshape(d, h, w, 3), -1, 0).astype(np.float32)
     n_band = in_recto_band.reshape(d, h, w).astype(np.float32)
@@ -681,6 +855,94 @@ def _read_ct_crop_clamped(
     return sub
 
 
+NORMAL_PROFILE_OFFSETS_UM: tuple[int, ...] = (-60, -40, -24, -12, 0, 12, 24, 40, 60)
+
+
+def audit_crop_normal_profile(
+    ct_zyx: np.ndarray,
+    crop_origin_zyx: tuple[int, int, int],
+    mesh: tifxyz.Tifxyz,
+    *,
+    pitch_um: float = 9.362,
+    offsets_um: tuple[int, ...] = NORMAL_PROFILE_OFFSETS_UM,
+) -> dict[str, Any]:
+    """Measure CT intensity profile along the local mesh normal inside a crop (d in [-60, +60] um).
+
+    Detects dead-air / grossly misaligned mesh crops (`air_gap_rejected=True` when `d=0` sits in
+    dark air `<45` while a bright papyrus peak `>= d0 + 35` sits `>= 40 um` away).
+    """
+    z0, y0, x0 = (int(v) for v in crop_origin_zyx)
+    d, h, w = ct_zyx.shape
+    margin_vx = max(2.0, max(abs(o) for o in offsets_um) / float(pitch_um))
+    mx, my, mz = mesh.xyz[0], mesh.xyz[1], mesh.xyz[2]
+    inside = (
+        mesh.valid
+        & (mx >= x0 + margin_vx)
+        & (mx <= x0 + w - 1 - margin_vx)
+        & (my >= y0 + margin_vx)
+        & (my <= y0 + h - 1 - margin_vx)
+        & (mz >= z0 + margin_vx)
+        & (mz <= z0 + d - 1 - margin_vx)
+    )
+    rs, cs = np.nonzero(inside)
+    if rs.size == 0:
+        return {
+            "n_probe_nodes": 0,
+            "d0_ct_mean": None,
+            "peak_offset_um": None,
+            "peak_ct_mean": None,
+            "sheet_contrast": None,
+            "air_gap_rejected": False,
+            "profile_um": {},
+        }
+    stride = float(mesh.stride)
+    step = max(1, rs.size // 64)
+    pts, nrm, ok = _interp_mesh_and_normals(mesh, rs[::step] * stride, cs[::step] * stride)
+    pts, nrm = pts[ok], nrm[ok]
+    if len(pts) == 0:
+        return {
+            "n_probe_nodes": 0,
+            "d0_ct_mean": None,
+            "peak_offset_um": None,
+            "peak_ct_mean": None,
+            "sheet_contrast": None,
+            "air_gap_rejected": False,
+            "profile_um": {},
+        }
+    vol_f = np.asarray(ct_zyx, dtype=np.float32)
+    prof: dict[int, float] = {}
+    for off in offsets_um:
+        q = pts + (float(off) / float(pitch_um)) * nrm
+        vals = ndimage.map_coordinates(
+            vol_f, [q[:, 2] - z0, q[:, 1] - y0, q[:, 0] - x0], order=1, mode="nearest"
+        )
+        prof[int(off)] = round(float(np.mean(vals)), 2)
+
+    d0_v = prof.get(0, 0.0)
+    peak_o = max(prof, key=lambda k: (prof[k], -abs(k)))
+    peak_v = prof[peak_o]
+    min_v = min(prof.values())
+    air_rejected = bool(d0_v < 45.0 and (peak_v - d0_v) > 35.0 and abs(peak_o) >= 40)
+    return {
+        "n_probe_nodes": len(pts),
+        "d0_ct_mean": d0_v,
+        "peak_offset_um": int(peak_o),
+        "peak_ct_mean": peak_v,
+        "sheet_contrast": round(peak_v - min_v, 2),
+        "air_gap_rejected": air_rejected,
+        "profile_um": {str(k): v for k, v in prof.items()},
+    }
+
+
+def _boxes_overlap_3d(
+    orig_a: tuple[int, int, int], size_a: int, orig_b: tuple[int, int, int], size_b: int
+) -> bool:
+    return all(
+        (orig_a[k] < orig_b[k] + size_b) and (orig_b[k] < orig_a[k] + size_a)
+        for k in range(3)
+    )
+
+
 def build_s3_crop_bank(
     cache_root: Path,
     *,
@@ -691,26 +953,38 @@ def build_s3_crop_bank(
     crop_size_eval: int = 128,
     seed: int = 20261201,
     firewall: fw.HoldoutFirewall | None = None,
+    reject_air_gap_blocks: bool = True,
 ) -> dict[str, Any]:
-    """Stream and cache balanced firewall-verified real 3D CT + target crops over public HTTPS/S3."""
+    """Stream and cache balanced firewall-verified real 3D CT + target crops/blocks over HTTPS/S3."""
     fwall = firewall or fw.HoldoutFirewall()
     validate_segment_registry(segments, fwall)
     cache_root.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
 
     records: list[dict[str, Any]] = []
+    train_boxes_by_vol: dict[tuple[str, str], list[tuple[tuple[int, int, int], int]]] = {}
+    segment_normal_audits: dict[str, dict[str, Any]] = {}
     manifest_hasher = hashlib.sha256()
 
-    for seg in segments:
+    # Always process train segments first so val_same_scroll can assert strict 3D box disjointness
+    ordered_segments = sorted(segments, key=lambda s: 0 if s.split == "train" else 1)
+
+    for seg in ordered_segments:
         seg_dir = cache_root / seg.split / seg.segment_id
         mesh = _download_http_tifxyz(seg.tifxyz_uri, seg_dir / "mesh")
         ink_2d = read_http_zarr_v3_2d(f"{seg.labels_uri}/inklabels.zarr/{seg.label_level}")
-        sup_2d = read_http_zarr_v3_2d(f"{seg.labels_uri}/supervision.zarr/{seg.label_level}")
-        if ink_2d.shape != sup_2d.shape:
-            raise ValueError(f"{seg.segment_id}: inklabels shape {ink_2d.shape} != supervision shape {sup_2d.shape}")
+        sup_2d_raw = read_http_zarr_v3_2d(f"{seg.labels_uri}/supervision.zarr/{seg.label_level}")
+        if ink_2d.shape != sup_2d_raw.shape:
+            raise ValueError(f"{seg.segment_id}: inklabels shape {ink_2d.shape} != supervision shape {sup_2d_raw.shape}")
+
+        lh, lw = ink_2d.shape
+        r_lo = max(0, round(seg.row_frac[0] * lh))
+        r_hi = min(lh, round(seg.row_frac[1] * lh))
+        sup_2d = np.zeros_like(sup_2d_raw)
+        sup_2d[r_lo:r_hi, :] = sup_2d_raw[r_lo:r_hi, :]
 
         eval_surface_refs: dict[str, str] = {}
-        if seg.split == "eval":
+        if seg.split in ("eval", "val_same_scroll"):
             ink_npy = seg_dir / "ink_2d.npy"
             sup_npy = seg_dir / "sup_2d.npy"
             np.save(ink_npy, ink_2d, allow_pickle=False)
@@ -721,7 +995,6 @@ def build_s3_crop_bank(
                 "sup_2d_path": str(sup_npy.relative_to(cache_root).as_posix()),
             }
 
-        lh, lw = ink_2d.shape
         pix_h, pix_w = mesh.pixel_shape
         inv_sr = pix_h / max(1.0, float(lh))
         inv_sc = pix_w / max(1.0, float(lw))
@@ -736,6 +1009,10 @@ def build_s3_crop_bank(
         n_blk_target = min(len(blk_rc), n_want - n_pos_target)
 
         ct_vol, ct_fetcher = _open_http_ct_volume(seg.volume_uri)
+        seg_d0_vals: list[float] = []
+        seg_peak_offsets: list[int] = []
+        seg_rejected_air = 0
+        seg_rejected_overlap = 0
         try:
             nz, ny, nx = ct_vol.spec.shape
             c_idx = 0
@@ -767,8 +1044,18 @@ def build_s3_crop_bank(
                             allow_gp_lower=False,
                             eval_parents=PILOT_EVAL_PARENTS,
                         )
+                    elif seg.split == "val_same_scroll":
+                        existing = train_boxes_by_vol.get((seg.scroll, seg.volume_id), [])
+                        if any(_boxes_overlap_3d((z0, y0, x0), csize, bo, bs) for bo, bs in existing):
+                            seg_rejected_overlap += 1
+                            continue
 
                     ct_u8 = _read_ct_crop_clamped(ct_vol, (z0, y0, x0), csize)
+                    norm_audit = audit_crop_normal_profile(ct_u8, (z0, y0, x0), mesh, pitch_um=seg.pitch_um)
+                    if reject_air_gap_blocks and norm_audit["air_gap_rejected"]:
+                        seg_rejected_air += 1
+                        continue
+
                     targets = rasterize_mesh_crop_targets(
                         mesh,
                         ink_2d,
@@ -777,8 +1064,12 @@ def build_s3_crop_bank(
                         crop_size=csize,
                         pitch_um=seg.pitch_um,
                     )
-                    if int((targets["ink_mask"] > 0.5).sum()) == 0:
+                    if int((targets["ink_mask"] > 0.05).sum()) == 0:
                         continue
+
+                    if norm_audit["d0_ct_mean"] is not None:
+                        seg_d0_vals.append(float(norm_audit["d0_ct_mean"]))
+                        seg_peak_offsets.append(int(norm_audit["peak_offset_um"]))
 
                     out_npz = seg_dir / f"crop_{c_idx:03d}_{kind}.npz"
                     out_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -791,30 +1082,58 @@ def build_s3_crop_bank(
                         "segment_id": seg.segment_id,
                         "volume_id": seg.volume_id,
                         "pitch_um": seg.pitch_um,
+                        "row_frac": list(seg.row_frac),
                         "kind": kind,
                         "crop_origin_zyx": [z0, y0, x0],
                         "crop_size": csize,
-                        "ink_voxels_pos": int((targets["ink"] > 0.35).sum()),
-                        "ink_mask_voxels": int((targets["ink_mask"] > 0.5).sum()),
+                        "ink_voxels_pos": int(((targets["ink"] > 0.5) & (targets["ink_mask"] > 0.05)).sum()),
+                        "ink_mask_voxels": int((targets["ink_mask"] > 0.05).sum()),
+                        "d0_ct_mean": norm_audit["d0_ct_mean"],
+                        "peak_offset_um": norm_audit["peak_offset_um"],
                         "path": str(out_npz.relative_to(cache_root).as_posix()),
                         "sha256": digest,
                     }
                     if eval_surface_refs:
                         rec_entry.update(eval_surface_refs)
                     records.append(rec_entry)
+                    if seg.split == "train":
+                        train_boxes_by_vol.setdefault((seg.scroll, seg.volume_id), []).append(((z0, y0, x0), csize))
                     c_idx += 1
                     collected += 1
         finally:
             ct_fetcher.close()
 
+        segment_normal_audits[f"{seg.split}:{seg.segment_id}"] = {
+            "collected_crops": c_idx,
+            "rejected_air_gap": seg_rejected_air,
+            "rejected_3d_overlap": seg_rejected_overlap,
+            "mean_d0_ct": round(float(np.mean(seg_d0_vals)), 2) if seg_d0_vals else None,
+            "median_peak_offset_um": float(np.median(seg_peak_offsets)) if seg_peak_offsets else None,
+        }
+
+    # Final independent assertion: zero 3D box overlaps between train and val_same_scroll
+    overlap_cnt = 0
+    for r in records:
+        if r["split"] == "val_same_scroll":
+            bo = tuple(int(v) for v in r["crop_origin_zyx"])
+            bs = int(r["crop_size"])
+            for to, ts in train_boxes_by_vol.get((r["scroll"], r["volume_id"]), []):
+                if _boxes_overlap_3d(bo, bs, to, ts):
+                    overlap_cnt += 1
+    if overlap_cnt > 0:
+        raise fw.HoldoutViolationError(f"Same-scroll train/val 3D box overlap detected: {overlap_cnt}")
+
     manifest = {
-        "schema": "vesuvius_ink3d_v1_crop_bank/v1",
+        "schema": "vesuvius_ink3d_v1_crop_bank/v2",
         "holdout_manifest_sha256": fwall.manifest_sha256,
         "seed": seed,
         "dataset_sha256": manifest_hasher.hexdigest(),
         "total_crops": len(records),
         "train_crops": sum(1 for r in records if r["split"] == "train"),
+        "val_same_scroll_crops": sum(1 for r in records if r["split"] == "val_same_scroll"),
         "eval_crops": sum(1 for r in records if r["split"] == "eval"),
+        "same_scroll_3d_box_overlap_count": overlap_cnt,
+        "segment_normal_audits": segment_normal_audits,
         "records": records,
     }
     (cache_root / "crop_bank_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

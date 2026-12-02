@@ -138,9 +138,12 @@ def meter_steady_state_sec_per_update(
 
     def _run_one_update() -> None:
         opt.zero_grad(set_to_none=True)
-        for _ in range(hp.grad_accum_steps):
+        for acc in range(hp.grad_accum_steps):
             raw_s = samples[int(rng.integers(0, len(samples)))]
-            aug_s = pilot.augment_crop_no_zflip(raw_s, rng)
+            sub_s = pilot.sample_random_subcrop(
+                raw_s, hp.crop_size_train, rng, prefer_ink=(acc % 2 == 0)
+            )
+            aug_s = pilot.augment_crop_no_zflip(sub_s, rng)
             batch = pilot._sample_to_torch_batch(aug_s, use_physics_channels=hp.use_physics_channels, device=device)
             if use_bf16 and "cuda" in str(device):
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
@@ -270,7 +273,7 @@ def evaluate_arm_on_eval_cubes(
             null_z_scores.append((shuf_vec, y_vec))
         else:
             eval_modes.add("3d_synthetic_halo_excluded")
-            mask = sample["ink_mask"] > 0.5
+            mask = sample["ink_mask"] > 0.05
             # Exclude soft outer stroke halo transition zone (0 < ink <= 0.35) so it is never scored as y=0
             eval_mask = mask & ((sample["ink"] == 0.0) | (sample["ink"] > 0.35))
             if not np.any(eval_mask):
@@ -340,12 +343,14 @@ def run_pilot_pipeline(
     work_dir: Path,
     out_tar: Path,
     done_sentinel: Path,
-    crops_per_train_segment: int = 24,
+    pilot_version: str = "v1.1",
+    crops_per_train_segment: int = 8,
     crops_per_eval_segment: int = 8,
+    block_size_train: int = 192,
     crop_size_train: int = 96,
     crop_size_eval: int = 128,
-    arm_cu_budget: float = 7.0,
-    max_updates: int = 800,
+    arm_cu_budget: float = 6.0,
+    max_updates: int = 1200,
     force_updates: int | None = None,
     use_physics_channels: bool = False,
     require_top_tier_gpu: bool = False,
@@ -356,7 +361,8 @@ def run_pilot_pipeline(
 
     t_pipeline_start = time.monotonic()
     firewall = fw.HoldoutFirewall()
-    reg_audit = ds.validate_segment_registry(ds.PILOT_V1_SEGMENTS, firewall)
+    segments = ds.PILOT_V1_1_SEGMENTS if pilot_version == "v1.1" else ds.PILOT_V1_SEGMENTS
+    reg_audit = ds.validate_segment_registry(segments, firewall)
     rt_check = ds.verify_uv_xyz_uv_roundtrip(crop_size=32, pitch_um=9.362)
     if not rt_check["passed"]:
         raise RuntimeError(f"UV->XYZ->UV geometry round-trip failed: {rt_check}")
@@ -373,6 +379,8 @@ def run_pilot_pipeline(
 
     work_dir.mkdir(parents=True, exist_ok=True)
     cache_root = work_dir / "crop_bank"
+    val_same_samples: list[dict[str, np.ndarray]] = []
+    val_same_recs: list[dict[str, Any]] = []
 
     if eval_only:
         rec_a, ckpt_a_path = _load_and_verify_saved_arm(work_dir, "arm_a", "arm_a_ink_only", firewall)
@@ -392,9 +400,18 @@ def run_pilot_pipeline(
         in_ch = 4 if hp.use_physics_channels else 1
 
         if synthetic_dry_test:
+            blk_sz = max(crop_size_train, block_size_train)
             train_samples = [
-                pilot.generate_synthetic_scroll_crop(crop_size_train, seed=200 + i, has_ink=(i % 2 == 0))
+                pilot.generate_synthetic_scroll_crop(blk_sz, seed=200 + i, has_ink=(i % 2 == 0))
                 for i in range(6)
+            ]
+            val_same_samples = [
+                pilot.generate_synthetic_scroll_crop(crop_size_eval, seed=350 + i, has_ink=(i % 2 == 0))
+                for i in range(2)
+            ]
+            val_same_recs = [
+                {"segment_id": "synth_same_scroll_0814", "scroll": "PHerc0814", "pitch_um": 9.362}
+                for _ in val_same_samples
             ]
             eval_samples = [
                 pilot.generate_synthetic_scroll_crop(crop_size_eval, seed=400 + i, has_ink=(i % 2 == 0))
@@ -411,6 +428,7 @@ def run_pilot_pipeline(
                 "mode": "synthetic_dry_test_eval_only",
                 "dataset_sha256": ds_sha,
                 "train_crops": len(train_samples),
+                "val_same_scroll_crops": len(val_same_samples),
                 "eval_crops": len(eval_samples),
             }
             eval_cache_root: Path | None = None
@@ -426,13 +444,23 @@ def run_pilot_pipeline(
                     f"crop_bank dataset_sha256 {bank_meta.get('dataset_sha256')!r} != receipt {rec_a['dataset_sha256']!r}"
                 )
             train_samples, _ = _load_crop_bank_samples(cache_root, "train")
+            val_same_samples, val_same_recs = _load_crop_bank_samples(cache_root, "val_same_scroll")
             eval_samples, eval_recs = _load_crop_bank_samples(cache_root, "eval")
             eval_cache_root = cache_root
     else:
         if synthetic_dry_test:
+            blk_sz = max(crop_size_train, block_size_train)
             train_samples = [
-                pilot.generate_synthetic_scroll_crop(crop_size_train, seed=200 + i, has_ink=(i % 2 == 0))
+                pilot.generate_synthetic_scroll_crop(blk_sz, seed=200 + i, has_ink=(i % 2 == 0))
                 for i in range(6)
+            ]
+            val_same_samples = [
+                pilot.generate_synthetic_scroll_crop(crop_size_eval, seed=350 + i, has_ink=(i % 2 == 0))
+                for i in range(2)
+            ]
+            val_same_recs = [
+                {"segment_id": "synth_same_scroll_0814", "scroll": "PHerc0814", "pitch_um": 9.362}
+                for _ in val_same_samples
             ]
             eval_samples = [
                 pilot.generate_synthetic_scroll_crop(crop_size_eval, seed=400 + i, has_ink=(i % 2 == 0))
@@ -447,21 +475,24 @@ def run_pilot_pipeline(
                 "mode": "synthetic_dry_test",
                 "dataset_sha256": ds_sha,
                 "train_crops": len(train_samples),
+                "val_same_scroll_crops": len(val_same_samples),
                 "eval_crops": len(eval_samples),
             }
             eval_cache_root = None
         else:
             bank_meta = ds.build_s3_crop_bank(
                 cache_root,
+                segments=segments,
                 crops_per_train_segment=crops_per_train_segment,
                 crops_per_eval_segment=crops_per_eval_segment,
-                crop_size_train=crop_size_train,
+                crop_size_train=max(crop_size_train, block_size_train),
                 crop_size_eval=crop_size_eval,
                 seed=20261201,
                 firewall=firewall,
             )
             ds_sha = bank_meta["dataset_sha256"]
             train_samples, _ = _load_crop_bank_samples(cache_root, "train")
+            val_same_samples, val_same_recs = _load_crop_bank_samples(cache_root, "val_same_scroll")
             eval_samples, eval_recs = _load_crop_bank_samples(cache_root, "eval")
             eval_cache_root = cache_root
 
@@ -471,6 +502,7 @@ def run_pilot_pipeline(
             stride_infer=max(8, crop_size_eval - 32),
             grad_accum_steps=2 if synthetic_dry_test else 4,
             max_updates_per_arm=max_updates,
+            cu_budget_total=25.0 if pilot_version == "v1.1" else 30.0,
             cu_budget_per_arm=arm_cu_budget,
             lateral_mode="cubic",
             use_physics_channels=use_physics_channels,
@@ -531,7 +563,7 @@ def run_pilot_pipeline(
         ckpt_a_path = Path(rec_a["checkpoint_path"])
         ckpt_b_path = Path(rec_b["checkpoint_path"])
 
-    # Explicitly document heads with zero training supervision in V1 (e.g. `ir` when ir_mask.sum()==0)
+    # Explicitly document heads with zero training supervision in V1/V1.1 (e.g. `ir` when ir_mask.sum()==0)
     has_ir_sup = any(float(s["ir_mask"].sum()) > 0.0 for s in train_samples)
     expected_unused_b = [] if has_ir_sup else ["ir"]
     unexpected_unchanged_a = list(rec_a["unchanged_trainable_tensors"])
@@ -574,6 +606,35 @@ def run_pilot_pipeline(
         else None
     )
 
+    # Dual held-out diagnostic: same-scroll spatially-disjoint validation (PHerc0814)
+    eval_same_a = eval_same_b = paired_ci_same = None
+    if val_same_samples:
+        eval_same_a, wins_same_a = evaluate_arm_on_eval_cubes(
+            model_a,
+            val_same_samples,
+            val_same_recs,
+            crop_size=crop_size_eval,
+            stride=hp.stride_infer,
+            device=device,
+            use_bf16=use_bf16,
+            cache_root=eval_cache_root,
+        )
+        eval_same_b, wins_same_b = evaluate_arm_on_eval_cubes(
+            model_b,
+            val_same_samples,
+            val_same_recs,
+            crop_size=crop_size_eval,
+            stride=hp.stride_infer,
+            device=device,
+            use_bf16=use_bf16,
+            cache_root=eval_cache_root,
+        )
+        paired_ci_same = (
+            fw.paired_stratified_bootstrap_ap_diff(wins_same_a, wins_same_b, n_resamples=n_boot, seed=hp.seed)
+            if wins_same_a and len(wins_same_a) == len(wins_same_b)
+            else None
+        )
+
     loc_a = m3d.verify_crop_locality(model_a.to("cpu"), crop_size=min(32, crop_size_eval))
     loc_b = m3d.verify_crop_locality(model_b.to("cpu"), crop_size=min(32, crop_size_eval))
 
@@ -581,7 +642,8 @@ def run_pilot_pipeline(
     est_cu = round(wall_s * cu_rate / 3600.0, 3)
 
     summary = {
-        "schema": "vesuvius_ink3d_v1_pilot_results/v2",
+        "schema": "vesuvius_ink3d_v1_pilot_results/v3",
+        "pilot_version": pilot_version,
         "created_utc": datetime.now(UTC).isoformat(),
         "eval_only_reuse": bool(eval_only),
         "gpu_name": gpu_name,
@@ -603,6 +665,9 @@ def run_pilot_pipeline(
             "unexpected_unchanged_tensors_arm_a": unexpected_unchanged_a,
             "unexpected_unchanged_tensors_arm_b": unexpected_unchanged_b,
         },
+        "eval_same_scroll_arm_a": eval_same_a,
+        "eval_same_scroll_arm_b": eval_same_b,
+        "paired_bootstrap_same_scroll_b_minus_a": paired_ci_same,
         "eval_arm_a": eval_a,
         "eval_arm_b": eval_b,
         "paired_bootstrap_b_minus_a": paired_ci,
@@ -654,13 +719,15 @@ def run_pilot_pipeline(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-test", action="store_true", help="Zero-CU local synthetic end-to-end pipeline dry-test.")
-    ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v1"))
-    ap.add_argument("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v1_results.tar.gz"))
+    ap.add_argument("--pilot-version", choices=("v1.1", "v1.0"), default="v1.1")
+    ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v1_1"))
+    ap.add_argument("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v1_1_results.tar.gz"))
     ap.add_argument("--done-sentinel", type=Path, default=Path("/content/ALL_INK3D_PILOT_DONE"))
-    ap.add_argument("--crops-per-train-seg", type=int, default=24)
+    ap.add_argument("--crops-per-train-seg", type=int, default=8)
     ap.add_argument("--crops-per-eval-seg", type=int, default=8)
-    ap.add_argument("--arm-cu-budget", type=float, default=7.0)
-    ap.add_argument("--max-updates", type=int, default=800)
+    ap.add_argument("--block-size-train", type=int, default=192)
+    ap.add_argument("--arm-cu-budget", type=float, default=6.0)
+    ap.add_argument("--max-updates", type=int, default=1200)
     ap.add_argument("--force-updates", type=int, default=None)
     ap.add_argument("--use-physics-channels", action="store_true")
     ap.add_argument("--require-top-tier-gpu", action="store_true")
@@ -676,8 +743,10 @@ def main(argv: list[str] | None = None) -> int:
             tmp = Path(td)
             res = run_pilot_pipeline(
                 work_dir=tmp / "work",
-                out_tar=tmp / "ink3d_pilot_v1_results.tar.gz",
+                out_tar=tmp / "ink3d_pilot_v1_1_results.tar.gz",
                 done_sentinel=tmp / "ALL_INK3D_PILOT_DONE",
+                pilot_version=args.pilot_version,
+                block_size_train=24,
                 crop_size_train=16,
                 crop_size_eval=16,
                 force_updates=2,
@@ -692,8 +761,10 @@ def main(argv: list[str] | None = None) -> int:
         work_dir=args.work_dir,
         out_tar=args.out_tar,
         done_sentinel=args.done_sentinel,
+        pilot_version=args.pilot_version,
         crops_per_train_segment=args.crops_per_train_seg,
         crops_per_eval_segment=args.crops_per_eval_seg,
+        block_size_train=args.block_size_train,
         arm_cu_budget=args.arm_cu_budget,
         max_updates=args.max_updates,
         force_updates=args.force_updates,

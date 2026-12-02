@@ -370,6 +370,7 @@ def test_job_ink3d_pilot_end_to_end_dry_test(tmp_path: Path) -> None:
         work_dir=work_dir,
         out_tar=out_tar,
         done_sentinel=sentinel,
+        block_size_train=24,
         crop_size_train=16,
         crop_size_eval=16,
         force_updates=2,
@@ -537,6 +538,7 @@ def test_job_ink3d_pilot_eval_only_verifies_checkpoint_sha256(tmp_path: Path) ->
         work_dir=work_dir,
         out_tar=tmp_path / "run1.tar.gz",
         done_sentinel=tmp_path / "DONE1",
+        block_size_train=24,
         crop_size_train=16,
         crop_size_eval=16,
         force_updates=2,
@@ -546,6 +548,7 @@ def test_job_ink3d_pilot_eval_only_verifies_checkpoint_sha256(tmp_path: Path) ->
         work_dir=work_dir,
         out_tar=tmp_path / "run2.tar.gz",
         done_sentinel=tmp_path / "DONE2",
+        block_size_train=24,
         crop_size_train=16,
         crop_size_eval=16,
         eval_only=True,
@@ -556,6 +559,9 @@ def test_job_ink3d_pilot_eval_only_verifies_checkpoint_sha256(tmp_path: Path) ->
     assert res2["paired_bootstrap_b_minus_a"] == res1["paired_bootstrap_b_minus_a"]
     summary2 = json.loads((work_dir / "PILOT_V1_RESULTS.json").read_text(encoding="utf-8"))
     assert summary2["eval_only_reuse"] is True
+    assert summary2["eval_same_scroll_arm_a"] is not None
+    assert summary2["eval_same_scroll_arm_b"] is not None
+    assert summary2["paired_bootstrap_same_scroll_b_minus_a"] is not None
 
     # Tampering with saved checkpoint MUST trigger SHA-256 mismatch error
     ckpt_b = work_dir / "arm_b" / "arm_b_joint_cubic_final.pth"
@@ -565,6 +571,87 @@ def test_job_ink3d_pilot_eval_only_verifies_checkpoint_sha256(tmp_path: Path) ->
             work_dir=work_dir,
             out_tar=tmp_path / "run3.tar.gz",
             done_sentinel=tmp_path / "DONE3",
+            block_size_train=24,
             eval_only=True,
             synthetic_dry_test=True,
         )
+
+
+def test_v1_1_registry_same_scroll_disjointness_and_normal_audit() -> None:
+    from vesuvius_lab import tifxyz
+
+    audit = ds.validate_segment_registry(ds.PILOT_V1_1_SEGMENTS)
+    assert audit["valid"] is True
+    assert audit["train_segments"] == 7
+    assert audit["val_same_scroll_segments"] == 1
+    assert audit["eval_segments"] == 3
+    assert set(audit["train_parents"]).isdisjoint(set(audit["eval_parents"]))
+
+    # Overlapping same-scroll train/val row_frac MUST fail HoldoutViolationError
+    bad_overlap = (
+        ds.PILOT_V1_1_SEGMENTS[0],
+        ds.DonorSegmentSpec(
+            segment_id="PHerc0814-bad-val",
+            scroll="PHerc0814",
+            split="val_same_scroll",
+            volume_id="20250804134230",
+            pitch_um=9.362,
+            volume_uri=ds.PILOT_V1_1_SEGMENTS[0].volume_uri,
+            tifxyz_uri=ds.PILOT_V1_1_SEGMENTS[0].tifxyz_uri,
+            labels_uri=ds.PILOT_V1_1_SEGMENTS[0].labels_uri,
+            label_level="2",
+            row_frac=(0.70, 1.0),  # gap 0.02 < 0.05!
+        ),
+    )
+    with pytest.raises(fw.HoldoutViolationError, match="buffer"):
+        ds.validate_segment_registry(bad_overlap)
+
+    # Normal profile audit: centered sheet passes, air-gap offset rejected
+    gh, gw = 8, 8
+    stride = 4.0
+    gi, gj = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    xyz = np.stack([np.full_like(gi, 16.0), gj * stride, gi * stride], axis=0)
+    mesh = tifxyz.Tifxyz(
+        xyz=xyz, valid=np.ones((gh, gw), dtype=bool), stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]}
+    )
+    ct_good = np.full((32, 32, 32), 20, dtype=np.uint8)
+    ct_good[:, :, 14:19] = 150  # bright papyrus centered at x=16 (d=0)
+    a_good = ds.audit_crop_normal_profile(ct_good, (0, 0, 0), mesh, pitch_um=9.362)
+    assert a_good["air_gap_rejected"] is False
+    assert a_good["peak_offset_um"] == 0
+
+    ct_air = np.full((32, 32, 32), 20, dtype=np.uint8)
+    ct_air[:, :, 20:25] = 150  # bright sheet shifted +5 vx (~+47 um) away from x=16
+    a_air = ds.audit_crop_normal_profile(ct_air, (0, 0, 0), mesh, pitch_um=9.362)
+    assert a_air["air_gap_rejected"] is True
+
+    # Random subcropping from 24^3 -> 16^3 preserves surface intersection
+    blk = pilot.generate_synthetic_scroll_crop(24, seed=77, has_ink=True)
+    sub = pilot.sample_random_subcrop(blk, 16, np.random.default_rng(12), prefer_ink=True)
+    assert sub["ct"].shape == (16, 16, 16)
+    assert sub["normal_xyz"].shape == (3, 16, 16, 16)
+    assert float(sub["ink_mask"].sum()) > 0.0
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_v1_1_calibrated_loss_overfits_both_arms_above_half_prob() -> None:
+    import torch
+
+    sample = pilot.generate_synthetic_scroll_crop(24, seed=303, has_ink=True)
+    for geom in (False, True):
+        torch.manual_seed(20261201)
+        model = m3d.build_crop_ink_3d(geometry=geom, lateral_mode="cubic", in_channels=1)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
+        batch = pilot._sample_to_torch_batch(sample, use_physics_channels=False, device="cpu")
+        for _ in range(45):
+            opt.zero_grad(set_to_none=True)
+            out = model(batch["ct"])
+            loss, _ = m3d.compute_ink3d_loss(out, batch, geometry=geom, use_teacher=False)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        p = out["ink"].detach().numpy()[0, 0]
+        m = sample["ink_mask"] > 0.05
+        ap = fw.weighted_average_precision_tied(p[m], sample["ink"][m] > 0.5)
+        assert float(p[m].max()) > 0.70  # crosses 0.50 cleanly (no V1 probability ceiling!)
+        assert ap is not None and ap > 0.90
