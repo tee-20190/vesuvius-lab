@@ -29,7 +29,7 @@ def test_ink3d_modules_do_not_eagerly_import_torch() -> None:
 
 def test_holdout_firewall_loads_audited_manifest_and_74_hf_corrections() -> None:
     firewall = fw.HoldoutFirewall()
-    assert firewall.manifest_sha256.startswith("5ba6f0d537d8")
+    assert firewall.manifest_sha256 == fw.EXPECTED_HOLDOUT_MANIFEST_SHA256
     assert len(firewall.gp_volumes) == 13
     assert len(firewall.hf_misfiled_parent_overrides) == 74
     # Spot-check known misfiled PHerc1667 -> PHercParis4 row from manifest
@@ -56,8 +56,16 @@ def test_holdout_firewall_enforces_pherc1447_seal_and_top_third_reserve() -> Non
         firewall.assert_training_box_allowed("PHerc0211", 0, 128, allow_gp_lower=False)
 
     # Post-pilot lower region strictly below z_holdout_min (12944 for PHerc0211) is allowed
-    ok = firewall.assert_training_box_allowed("PHerc0211", 0, 12944, allow_gp_lower=True)
+    ok = firewall.assert_training_box_allowed(
+        "PHerc0211", 0, 12944, volume_id="20250821151803", allow_gp_lower=True
+    )
     assert ok["allowed"] is True and ok["margin_slices"] == 0
+
+    # Non-canonical GP rescan volume (PHerc1203 2.4um 20260319130212) MUST be rejected directly
+    with pytest.raises(fw.HoldoutViolationError, match="NON-CANONICAL GP VOLUME"):
+        firewall.assert_training_box_allowed(
+            "PHerc1203", 0, 128, volume_id="20260319130212", allow_gp_lower=True
+        )
 
     # Crossing into highest third by even 1 slice MUST raise
     with pytest.raises(fw.HoldoutViolationError, match="TOP-THIRD RESERVE"):

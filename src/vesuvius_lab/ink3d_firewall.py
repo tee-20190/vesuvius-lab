@@ -26,9 +26,8 @@ from typing import Any
 import numpy as np
 
 EXPECTED_HOLDOUT_MANIFEST_SHA256 = (
-    "5ba6f0d537d82f5391cccd7d5b5b2c5c63a5f7a0b6c7a1f73b4f4e45bb0f17bb"
+    "5ba6f0d537d8350fec6427261aab3e48bfa7266d66e529fef3427a512f370f50"
 )
-EXPECTED_HOLDOUT_MANIFEST_SHA256_PREFIX = "5ba6f0d537d8"
 
 SEALED_SCROLLS: frozenset[str] = frozenset({"PHerc1447"})
 FINAL_EVAL_RESERVED_SCROLLS: frozenset[str] = frozenset({"PHerc0841"})
@@ -36,7 +35,7 @@ FINAL_EVAL_RESERVED_SCROLLS: frozenset[str] = frozenset({"PHerc0841"})
 # Official teacher parent ancestry from audited gp_top_third_holdout.json
 TEACHER_ANCESTRY_PARENTS: dict[str, frozenset[str]] = {
     "scrollprize/ink_3d_dino_guided": frozenset(
-        {"PHerc0139", "PHerc0814", "PHerc0841", "PHerc1667", "PHercParis4", "PHerc0500P2", "MAN5", "PHerc0009B"}
+        {"PHerc0139", "PHerc0814", "PHerc0841", "PHerc1667", "PHercParis4", "PHerc0500P2", "PHercMAN5", "PHerc0009B"}
     ),
     "scrollprize/ink_paris4_3d_4.8um_gambiarra": frozenset({"PHercParis4", "PHerc0139"}),
 }
@@ -77,14 +76,14 @@ def sha256_file(path: Path) -> str:
 class HoldoutFirewall:
     """Immutable zero-leak holdout & identity-crosswalk enforcer for 3D Ink V1."""
 
-    def __init__(self, manifest_path: Path | None = None, *, verify_sha_prefix: bool = True) -> None:
+    def __init__(self, manifest_path: Path | None = None, *, verify_sha: bool = True) -> None:
         self.manifest_path = (manifest_path or default_holdout_manifest_path()).resolve()
         if not self.manifest_path.is_file():
             raise FileNotFoundError(f"Missing holdout manifest: {self.manifest_path}")
         self.manifest_sha256 = sha256_file(self.manifest_path)
-        if verify_sha_prefix and not self.manifest_sha256.startswith(EXPECTED_HOLDOUT_MANIFEST_SHA256_PREFIX):
+        if verify_sha and self.manifest_sha256 != EXPECTED_HOLDOUT_MANIFEST_SHA256:
             raise HoldoutViolationError(
-                f"Holdout manifest SHA mismatch: {self.manifest_sha256[:16]} != {EXPECTED_HOLDOUT_MANIFEST_SHA256_PREFIX}"
+                f"Holdout manifest SHA mismatch: {self.manifest_sha256} != {EXPECTED_HOLDOUT_MANIFEST_SHA256}"
             )
         raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         self.raw_manifest: dict[str, Any] = raw
@@ -214,6 +213,11 @@ class HoldoutFirewall:
             if not allow_gp_lower:
                 raise HoldoutViolationError(
                     f"PILOT FIREWALL: GP parent {parent} is excluded from V1 pilot training (allow_gp_lower=False)"
+                )
+            if volume_id is not None and str(volume_id) != spec.listed_volume_id:
+                raise HoldoutViolationError(
+                    f"NON-CANONICAL GP VOLUME VIOLATION on {parent}: volume_id={volume_id!r} != canonical "
+                    f"listed_volume_id={spec.listed_volume_id!r} (must map through verified canonical-L0 transform)"
                 )
             if z_hi > spec.z_holdout_min:
                 raise HoldoutViolationError(
