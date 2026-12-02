@@ -387,9 +387,97 @@ def test_job_ink3d_pilot_end_to_end_dry_test(tmp_path: Path) -> None:
     assert summary["roundtrip_geometry_check"]["passed"] is True
     assert summary["registry_audit"]["valid"] is True
     assert summary["paired_bootstrap_b_minus_a"] is not None
+    assert summary["head_supervision_audit"]["unexpected_unchanged_tensors_arm_a"] == []
+    assert summary["head_supervision_audit"]["unexpected_unchanged_tensors_arm_b"] == []
     for arm_key in ("eval_arm_a", "eval_arm_b"):
         ev = summary[arm_key]
+        assert ev["eval_geometry_mode"] == "3d_synthetic_halo_excluded"
         assert "primary" in ev
         assert "displaced_48um_null" in ev
         assert "z_shuffled_null" in ev
         assert "per_segment" in ev and len(ev["per_segment"]) == 2
+
+
+def test_rasterize_rejects_off_edge_tangential_voxels() -> None:
+    from vesuvius_lab import tifxyz
+
+    # Finite planar mesh at x=16 spanning only y in [8, 24], z in [8, 24] inside a 32^3 crop
+    gh, gw = 5, 5
+    stride = 4.0
+    gi, gj = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    xyz = np.stack([np.full_like(gi, 16.0), 8.0 + gj * stride, 8.0 + gi * stride], axis=0)
+    mesh = tifxyz.Tifxyz(
+        xyz=xyz, valid=np.ones((gh, gw), dtype=bool), stride=stride, meta={"scale": [1.0 / stride, 1.0 / stride]}
+    )
+    pix_h, pix_w = mesh.pixel_shape
+    ink_2d = np.zeros((pix_h, pix_w), dtype=np.uint8)
+    sup_2d = np.ones((pix_h, pix_w), dtype=np.uint8)
+    targs = ds.rasterize_mesh_crop_targets(mesh, ink_2d, sup_2d, (0, 0, 0), crop_size=32, pitch_um=9.362)
+
+    # Interior point (z=16, y=16, x=16) projects onto sheet -> recto == 1.0
+    assert targs["recto"][16, 16, 16] > 0.99
+    # Off-edge point in same plane (z=16, y=4, x=16): abs_d_um == 0, tangential dist = 4 vx > 0.85 vx -> recto == 0.0!
+    assert targs["recto"][16, 4, 16] == 0.0
+    assert targs["ink_mask"][16, 4, 16] == 0.0
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available in default non-torch env")
+def test_steady_state_metering_and_2d_mesh_slab_eval(tmp_path: Path) -> None:
+    from vesuvius_lab import tifxyz
+
+    mod = _load_job_ink3d_pilot_module()
+    samples = [pilot.generate_synthetic_scroll_crop(16, seed=900 + i, has_ink=(i % 2 == 0)) for i in range(2)]
+    hp = pilot.PilotHyperparams(crop_size_train=16, crop_size_infer=16, stride_infer=8, grad_accum_steps=1)
+    sec_per_upd = mod.meter_steady_state_sec_per_update(
+        hp=hp, samples=samples, device="cpu", use_bf16=False, n_warmup=1, n_timed=2
+    )
+    assert 0.0 < sec_per_upd < 30.0
+
+    # Stage a real Tifxyz mesh + 2D ink/supervision arrays on disk and verify 2d_mesh_slab evaluation mode
+    cache_root = tmp_path / "bank"
+    seg_dir = cache_root / "eval" / "planar_seg"
+    gh, gw = 5, 5
+    stride = 4.0
+    gi, gj = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    xyz = np.stack([np.full_like(gi, 8.0), gj * stride, gi * stride], axis=0)
+    mesh = tifxyz.Tifxyz(
+        xyz=xyz,
+        valid=np.ones((gh, gw), dtype=bool),
+        stride=stride,
+        meta={"format": "tifxyz", "scale": [1.0 / stride, 1.0 / stride]},
+    )
+    tifxyz.write_tifxyz(seg_dir / "mesh", mesh)
+    pix_h, pix_w = mesh.pixel_shape
+    ink_2d = np.zeros((pix_h, pix_w), dtype=np.uint8)
+    sup_2d = np.ones((pix_h, pix_w), dtype=np.uint8)
+    ink_2d[5:11, 5:11] = 255
+    np.save(seg_dir / "ink_2d.npy", ink_2d, allow_pickle=False)
+    np.save(seg_dir / "sup_2d.npy", sup_2d, allow_pickle=False)
+
+    model = m3d.build_crop_ink_3d(geometry=False, lateral_mode="cubic", in_channels=1)
+    eval_rec = {
+        "segment_id": "planar_seg",
+        "scroll": "PHerc0139",
+        "pitch_um": 9.362,
+        "crop_origin_zyx": [0, 0, 0],
+        "mesh_dir": "eval/planar_seg/mesh",
+        "ink_2d_path": "eval/planar_seg/ink_2d.npy",
+        "sup_2d_path": "eval/planar_seg/sup_2d.npy",
+    }
+    ev, wins = mod.evaluate_arm_on_eval_cubes(
+        model,
+        [samples[0]],
+        [eval_rec],
+        crop_size=16,
+        stride=8,
+        device="cpu",
+        use_bf16=False,
+        cache_root=cache_root,
+    )
+    assert ev["eval_geometry_mode"] == "2d_mesh_slab"
+    assert len(wins) == 1
+    # Exact 2D surface pixel count <= pix_h * pix_w (289), never inflated 3D slab voxel count!
+    assert ev["primary"]["n_pixels"] <= pix_h * pix_w
+    assert ev["primary"]["n_positive"] == int((ink_2d > 0).sum())
+    assert ev["displaced_48um_null"] is not None
+    assert ev["z_shuffled_null"] is not None

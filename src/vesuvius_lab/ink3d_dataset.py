@@ -349,8 +349,11 @@ def rasterize_mesh_crop_targets(
     d_norm_um = np.sum(delta_xyz * n_nn, axis=1) * float(pitch_um)
     abs_d_um = np.abs(d_norm_um)
 
-    in_recto_band = dists_um <= recto_trunc_um
-    in_ink_band = (dists_um <= ink_trunc_um) & (sup_f[nn_idx] > 0.5)
+    # Bound tangential distance so voxels floating past mesh borders/holes don't get recto=1.0
+    tang_sq = np.maximum(dists_um**2 - abs_d_um**2, 0.0)
+    in_proj = tang_sq <= (0.85 * float(pitch_um)) ** 2
+    in_recto_band = in_proj & (dists_um <= recto_trunc_um)
+    in_ink_band = in_proj & (dists_um <= ink_trunc_um) & (sup_f[nn_idx] > 0.5)
 
     recto = np.where(in_recto_band, np.exp(-0.5 * (abs_d_um / recto_sigma_um) ** 2), 0.0).astype(np.float32)
     recto_mask = (in_recto_band | (dists_um >= void_margin_um)).astype(np.float32)
@@ -422,6 +425,83 @@ def sample_3d_predictions_on_mesh_slab(
 
     best = np.where(any_in, best, 0.0).astype(np.float32)
     return best, any_in
+
+
+def evaluate_3d_volume_on_mesh_crop(
+    pred_zyx: np.ndarray,
+    crop_origin_zyx: tuple[int, int, int],
+    mesh: tifxyz.Tifxyz,
+    ink_2d: np.ndarray,
+    sup_2d: np.ndarray,
+    *,
+    pitch_um: float = 9.362,
+    slab_offsets_um: tuple[float, ...] = (-16.0, -8.0, 0.0, 8.0, 16.0),
+    normal_shift_um: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Sample a 3D prediction cube onto the 2D UV surface mesh slab per DESIGN_3D_INK_V1.md §6.
+
+    Restricts evaluation to supervised 2D UV label pixels `(sup_2d > 0)` whose mesh points fall
+    inside the 3D crop bounding box. Returns `(scores_1d, labels_1d, effective_label_pixel_um)`.
+    """
+    z0, y0, x0 = (int(v) for v in crop_origin_zyx)
+    d, h, w = pred_zyx.shape
+    halo_vx = max(4.0, (max(abs(v) for v in slab_offsets_um) + abs(normal_shift_um) + 16.0) / float(pitch_um))
+
+    mx, my, mz = mesh.xyz[0], mesh.xyz[1], mesh.xyz[2]
+    near = (
+        mesh.valid
+        & (mx >= x0 - halo_vx)
+        & (mx <= x0 + w + halo_vx)
+        & (my >= y0 - halo_vx)
+        & (my <= y0 + h + halo_vx)
+        & (mz >= z0 - halo_vx)
+        & (mz <= z0 + d + halo_vx)
+    )
+    rs, cs_idx = np.nonzero(near)
+    lh, lw = ink_2d.shape
+    pix_h, pix_w = mesh.pixel_shape
+    eff_pixel_um = float(pitch_um) * math.sqrt((pix_h / max(1.0, float(lh))) * (pix_w / max(1.0, float(lw))))
+    if rs.size == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.uint8), eff_pixel_um
+
+    stride = float(mesh.stride)
+    scale_r = lh / max(1.0, float(pix_h))
+    scale_c = lw / max(1.0, float(pix_w))
+
+    gr_min = max(0, int(rs.min()) - 1)
+    gr_max = min(mesh.grid_shape[0] - 1, int(rs.max()) + 1)
+    gc_min = max(0, int(cs_idx.min()) - 1)
+    gc_max = min(mesh.grid_shape[1] - 1, int(cs_idx.max()) + 1)
+
+    lr_lo = max(0, math.floor(gr_min * stride * scale_r))
+    lr_hi = min(lh - 1, math.ceil(gr_max * stride * scale_r))
+    lc_lo = max(0, math.floor(gc_min * stride * scale_c))
+    lc_hi = min(lw - 1, math.ceil(gc_max * stride * scale_c))
+
+    l_rows = np.arange(lr_lo, lr_hi + 1, dtype=np.int64)
+    l_cols = np.arange(lc_lo, lc_hi + 1, dtype=np.int64)
+    lr_g, lc_g = np.meshgrid(l_rows, l_cols, indexing="ij")
+
+    # Map each 2D label pixel directly to render pixel coords on the mesh
+    inv_sr = float(pix_h) / max(1.0, float(lh))
+    inv_sc = float(pix_w) / max(1.0, float(lw))
+    rr_px = lr_g.astype(np.float64) * inv_sr
+    cc_px = lc_g.astype(np.float64) * inv_sc
+
+    scores_2d, valid_2d = sample_3d_predictions_on_mesh_slab(
+        pred_zyx,
+        crop_origin_zyx,
+        mesh,
+        rr_px,
+        cc_px,
+        pitch_um=pitch_um,
+        slab_offsets_um=slab_offsets_um,
+        normal_shift_um=normal_shift_um,
+    )
+    sup_sub = sup_2d[lr_lo : lr_hi + 1, lc_lo : lc_hi + 1] > 0
+    ink_sub = ink_2d[lr_lo : lr_hi + 1, lc_lo : lc_hi + 1] > 0
+    keep = valid_2d & sup_sub
+    return scores_2d[keep].astype(np.float64), ink_sub[keep].astype(np.uint8), eff_pixel_um
 
 
 def verify_uv_xyz_uv_roundtrip(*, crop_size: int = 32, pitch_um: float = 9.362) -> dict[str, Any]:
@@ -629,6 +709,18 @@ def build_s3_crop_bank(
         if ink_2d.shape != sup_2d.shape:
             raise ValueError(f"{seg.segment_id}: inklabels shape {ink_2d.shape} != supervision shape {sup_2d.shape}")
 
+        eval_surface_refs: dict[str, str] = {}
+        if seg.split == "eval":
+            ink_npy = seg_dir / "ink_2d.npy"
+            sup_npy = seg_dir / "sup_2d.npy"
+            np.save(ink_npy, ink_2d, allow_pickle=False)
+            np.save(sup_npy, sup_2d, allow_pickle=False)
+            eval_surface_refs = {
+                "mesh_dir": str((seg_dir / "mesh").relative_to(cache_root).as_posix()),
+                "ink_2d_path": str(ink_npy.relative_to(cache_root).as_posix()),
+                "sup_2d_path": str(sup_npy.relative_to(cache_root).as_posix()),
+            }
+
         lh, lw = ink_2d.shape
         pix_h, pix_w = mesh.pixel_shape
         inv_sr = pix_h / max(1.0, float(lh))
@@ -693,22 +785,23 @@ def build_s3_crop_bank(
                     np.savez_compressed(out_npz, ct=ct_u8, **targets)
                     digest = fw.sha256_file(out_npz)
                     manifest_hasher.update(digest.encode("ascii"))
-                    records.append(
-                        {
-                            "split": seg.split,
-                            "scroll": seg.scroll,
-                            "segment_id": seg.segment_id,
-                            "volume_id": seg.volume_id,
-                            "pitch_um": seg.pitch_um,
-                            "kind": kind,
-                            "crop_origin_zyx": [z0, y0, x0],
-                            "crop_size": csize,
-                            "ink_voxels_pos": int((targets["ink"] > 0.35).sum()),
-                            "ink_mask_voxels": int((targets["ink_mask"] > 0.5).sum()),
-                            "path": str(out_npz.relative_to(cache_root).as_posix()),
-                            "sha256": digest,
-                        }
-                    )
+                    rec_entry: dict[str, Any] = {
+                        "split": seg.split,
+                        "scroll": seg.scroll,
+                        "segment_id": seg.segment_id,
+                        "volume_id": seg.volume_id,
+                        "pitch_um": seg.pitch_um,
+                        "kind": kind,
+                        "crop_origin_zyx": [z0, y0, x0],
+                        "crop_size": csize,
+                        "ink_voxels_pos": int((targets["ink"] > 0.35).sum()),
+                        "ink_mask_voxels": int((targets["ink_mask"] > 0.5).sum()),
+                        "path": str(out_npz.relative_to(cache_root).as_posix()),
+                        "sha256": digest,
+                    }
+                    if eval_surface_refs:
+                        rec_entry.update(eval_surface_refs)
+                    records.append(rec_entry)
                     c_idx += 1
                     collected += 1
         finally:

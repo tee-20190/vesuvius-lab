@@ -7,14 +7,16 @@ cubic lateral sampling, no Z-flip) falsification pilot strictly within <=30 CU:
    PHerc0841 untouched in scratch arms, 0 GP-13 parents in training).
 2. Streams & caches balanced 96^3 real S3/HTTPS donor crops (PHerc0814, PHerc0009B, PHercParis4,
    PHerc1667) and held-out 128^3 eval cubes (PHerc0139/w040 & w044) directly on Colab NVMe.
-3. Meters one real BF16 forward/backward update and locks matched update budget
+3. Runs 1 untimed CUDA warmup update + 3 torch.cuda.synchronize()-bracketed steady-state BF16
+   updates on Arm B (excluding init & checkpoint save) to lock matched update budget
    K = min(800, floor(0.9 * arm_cu * 3600 / (cu_per_hour * sec_per_update))).
 4. Trains shared-init Arm A & Arm B on the exact same crop/augmentation stream (xy_rot90 only,
    NO Z-flip) and writes full AGENTS.md §4 anti-silent-drift training receipts.
-5. Evaluates BOTH arms with Hann-windowed 128^3 raw-cube inference on held-out PHerc0139
-   (weighted AP, lift over constant AP, F0.5, FP/mm^2, uncensored per-segment metrics,
-   2000-resample paired stratified bootstrap 95% CI, +48 um displaced-sheet alignment null,
-   Z-shuffled depth null, and locality <=1e-6 proof).
+5. Evaluates BOTH arms with Hann-windowed 128^3 raw-cube inference sampled onto the 2D UV surface
+   mesh slab (-16, -8, 0, +8, +16 um) on held-out PHerc0139 (weighted AP, lift over constant AP,
+   F0.5, exact 2D FP/mm^2, uncensored per-segment metrics, 2000-resample paired stratified
+   bootstrap 95% CI, +48 um displaced-sheet alignment null, Z-shuffled depth null, and locality
+   <=1e-6 proof).
 6. Packs SHA-256 verified /content/ink3d_pilot_v1_results.tar.gz + /content/ALL_INK3D_PILOT_DONE.
 """
 
@@ -39,6 +41,7 @@ from vesuvius_lab import ink3d_dataset as ds
 from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import ink3d_model as m3d
 from vesuvius_lab import ink3d_pilot as pilot
+from vesuvius_lab import tifxyz
 
 # Conservative Colab Ultra CU burn rates for matched-update budgeting (never exceed 30 CU cap)
 DEFAULT_CU_PER_HOUR = {
@@ -89,6 +92,55 @@ def _load_crop_bank_samples(cache_root: Path, split: str) -> tuple[list[dict[str
     return samples, recs
 
 
+def meter_steady_state_sec_per_update(
+    *,
+    hp: pilot.PilotHyperparams,
+    samples: list[dict[str, np.ndarray]],
+    device: str,
+    use_bf16: bool,
+    n_warmup: int = 1,
+    n_timed: int = 3,
+) -> float:
+    """Measure true steady-state seconds/update on Arm B excluding init, cuDNN warmup, and checkpoint I/O."""
+    import torch
+
+    in_ch = 4 if hp.use_physics_channels else 1
+    model = m3d.build_crop_ink_3d(geometry=True, lateral_mode=hp.lateral_mode, in_channels=in_ch).to(device)
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=hp.lr, weight_decay=hp.weight_decay)
+    rng = np.random.default_rng(hp.seed + 777)
+
+    def _run_one_update() -> None:
+        opt.zero_grad(set_to_none=True)
+        for _ in range(hp.grad_accum_steps):
+            raw_s = samples[int(rng.integers(0, len(samples)))]
+            aug_s = pilot.augment_crop_no_zflip(raw_s, rng)
+            batch = pilot._sample_to_torch_batch(aug_s, use_physics_channels=hp.use_physics_channels, device=device)
+            if use_bf16 and "cuda" in str(device):
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    out = model(batch["ct"])
+            else:
+                out = model(batch["ct"])
+            loss, _ = m3d.compute_ink3d_loss(out, batch, geometry=True, use_teacher=False)
+            (loss / float(hp.grad_accum_steps)).backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=hp.grad_clip_norm)
+        opt.step()
+
+    for _ in range(max(1, int(n_warmup))):
+        _run_one_update()
+
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    t0 = time.monotonic()
+    n_t = max(1, int(n_timed))
+    for _ in range(n_t):
+        _run_one_update()
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elapsed = max(1e-4, time.monotonic() - t0)
+    return elapsed / float(n_t)
+
+
 def evaluate_arm_on_eval_cubes(
     model,
     eval_samples: list[dict[str, np.ndarray]],
@@ -98,10 +150,17 @@ def evaluate_arm_on_eval_cubes(
     stride: int,
     device: str,
     use_bf16: bool,
+    cache_root: Path | None = None,
     displaced_shift_um: float = 48.0,
     seed: int = 20261201,
 ) -> tuple[dict[str, Any], list[tuple[np.ndarray, np.ndarray, float, int]]]:
-    """Score Hann-windowed predictions + +48 um displaced-sheet null + Z-shuffled null + per-segment breakdown."""
+    """Score Hann-windowed 3D predictions on held-out cubes + +48 um displaced null + Z-shuffled null.
+
+    When real eval meshes & 2D UV ground truth are present (`mesh_dir`, `ink_2d_path`, `sup_2d_path`),
+    samples immutable 3D predictions onto the 2D UV surface mesh slab `(-16, -8, 0, +8, +16) um` per
+    DESIGN_3D_INK_V1.md §6 so binary labels and mm^2 blank area are exact with zero stroke-halo mislabeling.
+    In synthetic dry-test mode (no mesh on disk), excludes the soft halo transition zone `(0 < ink <= 0.35)`.
+    """
     all_scores: list[np.ndarray] = []
     all_labels: list[np.ndarray] = []
     null_z_scores: list[np.ndarray] = []
@@ -109,60 +168,131 @@ def evaluate_arm_on_eval_cubes(
     win_tuples: list[tuple[np.ndarray, np.ndarray, float, int]] = []
     seg_buckets: dict[str, dict[str, list[np.ndarray]]] = {}
     seg_pitch: dict[str, float] = {}
+    mesh_cache: dict[str, tuple[tifxyz.Tifxyz, np.ndarray, np.ndarray]] = {}
+    eval_modes: set[str] = set()
     rng = np.random.default_rng(seed)
 
     for sample, rec in zip(eval_samples, eval_recs, strict=True):
         pitch_um = float(rec.get("pitch_um", 9.362))
         seg_id = str(rec.get("segment_id", "unknown"))
-        seg_pitch[seg_id] = pitch_um
 
         pred = m3d.predict_volume_roi_3d(
             model, sample["ct"], crop_size=crop_size, stride=stride, device=device, use_bf16=use_bf16
         )
-        mask = sample["ink_mask"] > 0.5
-        if not np.any(mask):
-            continue
-        s_vec = pred[mask].astype(np.float64)
-        y_vec = (sample["ink"][mask] > 0.35).astype(np.uint8)
-        all_scores.append(s_vec)
-        all_labels.append(y_vec)
+        z_perm = rng.permutation(sample["ct"].shape[0])
+        ct_shuf = sample["ct"][z_perm]
+        pred_shuf = m3d.predict_volume_roi_3d(
+            model, ct_shuf, crop_size=crop_size, stride=stride, device=device, use_bf16=use_bf16
+        )
+
+        has_mesh_surface = (
+            cache_root is not None
+            and "mesh_dir" in rec
+            and "ink_2d_path" in rec
+            and "sup_2d_path" in rec
+            and "crop_origin_zyx" in rec
+        )
+        if has_mesh_surface:
+            assert cache_root is not None
+            eval_modes.add("2d_mesh_slab")
+            m_key = str(rec["mesh_dir"])
+            if m_key not in mesh_cache:
+                mesh = tifxyz.read_tifxyz(cache_root / rec["mesh_dir"])
+                ink_2d = np.load(cache_root / rec["ink_2d_path"], allow_pickle=False)
+                sup_2d = np.load(cache_root / rec["sup_2d_path"], allow_pickle=False)
+                mesh_cache[m_key] = (mesh, ink_2d, sup_2d)
+            mesh, ink_2d, sup_2d = mesh_cache[m_key]
+            origin = tuple(int(v) for v in rec["crop_origin_zyx"])
+
+            s_vec, y_vec, eff_um = ds.evaluate_3d_volume_on_mesh_crop(
+                pred,
+                origin,
+                mesh,
+                ink_2d,
+                sup_2d,
+                pitch_um=pitch_um,
+                slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
+                normal_shift_um=0.0,
+            )
+            if s_vec.size == 0:
+                continue
+            disp_vec, y_disp, _ = ds.evaluate_3d_volume_on_mesh_crop(
+                pred,
+                origin,
+                mesh,
+                ink_2d,
+                sup_2d,
+                pitch_um=pitch_um,
+                slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
+                normal_shift_um=displaced_shift_um,
+            )
+            shuf_vec, _, _ = ds.evaluate_3d_volume_on_mesh_crop(
+                pred_shuf,
+                origin,
+                mesh,
+                ink_2d,
+                sup_2d,
+                pitch_um=pitch_um,
+                slab_offsets_um=(-16.0, -8.0, 0.0, 8.0, 16.0),
+                normal_shift_um=0.0,
+            )
+            seg_pitch[seg_id] = eff_um
+            all_scores.append(s_vec)
+            all_labels.append(y_vec)
+            if disp_vec.size > 0:
+                null_disp_scores.append((disp_vec, y_disp))
+            null_z_scores.append((shuf_vec, y_vec))
+        else:
+            eval_modes.add("3d_synthetic_halo_excluded")
+            mask = sample["ink_mask"] > 0.5
+            # Exclude soft outer stroke halo transition zone (0 < ink <= 0.35) so it is never scored as y=0
+            eval_mask = mask & ((sample["ink"] == 0.0) | (sample["ink"] > 0.35))
+            if not np.any(eval_mask):
+                continue
+            s_vec = pred[eval_mask].astype(np.float64)
+            y_vec = (sample["ink"][eval_mask] > 0.35).astype(np.uint8)
+            seg_pitch[seg_id] = pitch_um
+            all_scores.append(s_vec)
+            all_labels.append(y_vec)
+
+            d_vol, h_vol, w_vol = pred.shape
+            mz, my, mx = np.nonzero(eval_mask)
+            nrm = sample["normal_xyz"]
+            shift_vx = float(displaced_shift_um) / pitch_um
+            qz = np.clip(mz.astype(np.float32) + shift_vx * nrm[2, mz, my, mx], 0.0, float(d_vol - 1))
+            qy = np.clip(my.astype(np.float32) + shift_vx * nrm[1, mz, my, mx], 0.0, float(h_vol - 1))
+            qx = np.clip(mx.astype(np.float32) + shift_vx * nrm[0, mz, my, mx], 0.0, float(w_vol - 1))
+            disp_vec = ndimage.map_coordinates(
+                pred.astype(np.float32), np.stack([qz, qy, qx], axis=0), order=1, mode="nearest"
+            ).astype(np.float64)
+            null_disp_scores.append((disp_vec, y_vec))
+            null_z_scores.append((pred_shuf[eval_mask].astype(np.float64), y_vec))
+
         stratum = 1 if np.any(y_vec > 0) else 0
         win_tuples.append((s_vec, y_vec, 1.0, stratum))
         b = seg_buckets.setdefault(seg_id, {"scores": [], "labels": []})
         b["scores"].append(s_vec)
         b["labels"].append(y_vec)
 
-        # +48 um displaced-sheet alignment sensitivity null along local unit normal_xyz (x, y, z)
-        d_vol, h_vol, w_vol = pred.shape
-        mz, my, mx = np.nonzero(mask)
-        nrm = sample["normal_xyz"]  # [3, D, H, W] in (nx, ny, nz)
-        shift_vx = float(displaced_shift_um) / pitch_um
-        qz = np.clip(mz.astype(np.float32) + shift_vx * nrm[2, mz, my, mx], 0.0, float(d_vol - 1))
-        qy = np.clip(my.astype(np.float32) + shift_vx * nrm[1, mz, my, mx], 0.0, float(h_vol - 1))
-        qx = np.clip(mx.astype(np.float32) + shift_vx * nrm[0, mz, my, mx], 0.0, float(w_vol - 1))
-        disp_vec = ndimage.map_coordinates(
-            pred.astype(np.float32), np.stack([qz, qy, qx], axis=0), order=1, mode="nearest"
-        )
-        null_disp_scores.append(disp_vec.astype(np.float64))
-
-        # Texture depth null: permute Z planes of input cube, score against unpermuted ground truth
-        z_perm = rng.permutation(sample["ct"].shape[0])
-        ct_shuf = sample["ct"][z_perm]
-        pred_shuf = m3d.predict_volume_roi_3d(
-            model, ct_shuf, crop_size=crop_size, stride=stride, device=device, use_bf16=use_bf16
-        )
-        null_z_scores.append(pred_shuf[mask].astype(np.float64))
-
     if not all_scores:
         return {"error": "no_valid_eval_voxels"}, []
 
+    primary_um = float(np.mean(list(seg_pitch.values()))) if seg_pitch else 9.362
     cat_s = np.concatenate(all_scores)
     cat_y = np.concatenate(all_labels)
-    cat_disp = np.concatenate(null_disp_scores)
-    cat_z = np.concatenate(null_z_scores)
-    primary_sc = fw.score_3d_ink_predictions(cat_s, cat_y, pixel_um=9.362)
-    disp_null_sc = fw.score_3d_ink_predictions(cat_disp, cat_y, pixel_um=9.362)
-    z_null_sc = fw.score_3d_ink_predictions(cat_z, cat_y, pixel_um=9.362)
+    primary_sc = fw.score_3d_ink_predictions(cat_s, cat_y, pixel_um=primary_um)
+
+    if null_disp_scores:
+        disp_s = np.concatenate([p[0] for p in null_disp_scores])
+        disp_y = np.concatenate([p[1] for p in null_disp_scores])
+        disp_null_sc = fw.score_3d_ink_predictions(disp_s, disp_y, pixel_um=primary_um)
+    else:
+        disp_null_sc = None
+
+    z_s = np.concatenate([p[0] for p in null_z_scores])
+    z_y = np.concatenate([p[1] for p in null_z_scores])
+    z_null_sc = fw.score_3d_ink_predictions(z_s, z_y, pixel_um=primary_um)
+
     per_segment = {
         sid: fw.score_3d_ink_predictions(
             np.concatenate(b["scores"]), np.concatenate(b["labels"]), pixel_um=seg_pitch[sid]
@@ -170,6 +300,8 @@ def evaluate_arm_on_eval_cubes(
         for sid, b in sorted(seg_buckets.items())
     }
     return {
+        "eval_geometry_mode": next(iter(eval_modes)) if len(eval_modes) == 1 else sorted(eval_modes),
+        "effective_pixel_um": round(primary_um, 4),
         "primary": primary_sc,
         "displaced_48um_null": disp_null_sc,
         "z_shuffled_null": z_null_sc,
@@ -232,6 +364,7 @@ def run_pilot_pipeline(
             "train_crops": len(train_samples),
             "eval_crops": len(eval_samples),
         }
+        eval_cache_root: Path | None = None
     else:
         bank_meta = ds.build_s3_crop_bank(
             cache_root,
@@ -245,6 +378,7 @@ def run_pilot_pipeline(
         ds_sha = bank_meta["dataset_sha256"]
         train_samples, _ = _load_crop_bank_samples(cache_root, "train")
         eval_samples, eval_recs = _load_crop_bank_samples(cache_root, "eval")
+        eval_cache_root = cache_root
 
     hp = pilot.PilotHyperparams(
         crop_size_train=crop_size_train,
@@ -266,22 +400,14 @@ def run_pilot_pipeline(
         n_updates = int(force_updates)
         meter_s = 0.0
     else:
-        t_m0 = time.monotonic()
-        pilot.run_pilot_training_arm(
-            arm_name="_meter",
-            geometry=True,
-            use_teacher=False,
+        meter_s = meter_steady_state_sec_per_update(
             hp=hp,
-            shared_init_state=copy.deepcopy(shared_init),
             samples=train_samples,
-            n_updates=1,
-            out_dir=work_dir / "_meter",
-            firewall=firewall,
             device=device,
             use_bf16=use_bf16,
-            dataset_sha256=ds_sha,
+            n_warmup=1,
+            n_timed=3,
         )
-        meter_s = max(0.05, time.monotonic() - t_m0)
         n_updates = pilot.compute_matched_updates_for_cu_budget(
             arm_cu_budget=arm_cu_budget,
             cu_per_hour=cu_rate,
@@ -318,6 +444,16 @@ def run_pilot_pipeline(
         dataset_sha256=ds_sha,
     )
 
+    # Explicitly document heads with zero training supervision in V1 (e.g. `ir` when ir_mask.sum()==0)
+    has_ir_sup = any(float(s["ir_mask"].sum()) > 0.0 for s in train_samples)
+    expected_unused_b = [] if has_ir_sup else ["ir"]
+    unexpected_unchanged_a = list(rec_a["unchanged_trainable_tensors"])
+    unexpected_unchanged_b = [
+        name
+        for name in rec_b["unchanged_trainable_tensors"]
+        if not any(name == h or name.startswith(f"{h}.") for h in expected_unused_b)
+    ]
+
     model_a = m3d.build_crop_ink_3d(geometry=False, lateral_mode=hp.lateral_mode, in_channels=in_ch).to(device)
     model_a.load_state_dict(torch.load(rec_a["checkpoint_path"], map_location=device)["state_dict"])
     model_b = m3d.build_crop_ink_3d(geometry=True, lateral_mode=hp.lateral_mode, in_channels=in_ch).to(device)
@@ -331,6 +467,7 @@ def run_pilot_pipeline(
         stride=hp.stride_infer,
         device=device,
         use_bf16=use_bf16,
+        cache_root=eval_cache_root,
     )
     eval_b, wins_b = evaluate_arm_on_eval_cubes(
         model_b,
@@ -340,6 +477,7 @@ def run_pilot_pipeline(
         stride=hp.stride_infer,
         device=device,
         use_bf16=use_bf16,
+        cache_root=eval_cache_root,
     )
 
     n_boot = 200 if synthetic_dry_test else 2000
@@ -356,7 +494,7 @@ def run_pilot_pipeline(
     est_cu = round(wall_s * cu_rate / 3600.0, 3)
 
     summary = {
-        "schema": "vesuvius_ink3d_v1_pilot_results/v1",
+        "schema": "vesuvius_ink3d_v1_pilot_results/v2",
         "created_utc": datetime.now(UTC).isoformat(),
         "gpu_name": gpu_name,
         "top_tier_gpu": is_top_tier_gpu(gpu_name),
@@ -364,13 +502,19 @@ def run_pilot_pipeline(
         "cu_per_hour_assumed": cu_rate,
         "total_wall_seconds": wall_s,
         "estimated_cu_burned": est_cu,
-        "meter_sec_per_update": round(meter_s, 3),
+        "meter_steady_state_sec_per_update": round(meter_s, 4),
         "matched_updates_per_arm": n_updates,
         "registry_audit": reg_audit,
         "roundtrip_geometry_check": rt_check,
         "crop_bank": bank_meta,
         "arm_a_receipt": rec_a,
         "arm_b_receipt": rec_b,
+        "head_supervision_audit": {
+            "expected_unused_heads_arm_a": [],
+            "expected_unused_heads_arm_b": expected_unused_b,
+            "unexpected_unchanged_tensors_arm_a": unexpected_unchanged_a,
+            "unexpected_unchanged_tensors_arm_b": unexpected_unchanged_b,
+        },
         "eval_arm_a": eval_a,
         "eval_arm_b": eval_b,
         "paired_bootstrap_b_minus_a": paired_ci,
