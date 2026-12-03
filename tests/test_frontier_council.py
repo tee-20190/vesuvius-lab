@@ -42,11 +42,19 @@ def test_allowed_medium_cli_models_pass(allowed: str) -> None:
 
 def test_scrub_vendor_markers_and_stage_anonymized_round(tmp_path: Path) -> None:
     cleaned = scrub_vendor_markers(
-        "Claude Fable 5.2, Opus, gpt-6.2-astra, and gemini-4-carbon are hidden."
+        "Claude Fable 5.2, Opus, gpt-6.2-astra, Gemini-2.5-pro, and gemini-4-carbon are hidden."
     )
-    for leaked in ("Fable", "Opus", "astra", "carbon", "gpt-6.2", "gemini-4"):
+    for leaked in ("Fable", "Opus", "astra", "carbon", "gpt-6.2", "gemini", "2.5-pro"):
         assert leaked.lower() not in cleaned.lower()
     assert "[REDACTED_MODEL]" in cleaned
+
+    chem = scrub_vendor_markers(
+        "Detect carbon ink, amorphous carbon pigment, carbon-based relief, and NEON SIMD."
+    )
+    for preserved in ("carbon ink", "amorphous carbon", "carbon-based", "NEON SIMD"):
+        assert preserved in chem
+    assert "[REDACTED_MODEL]" not in chem
+    assert "[REDACTED_MODEL]" in scrub_vendor_markers("carbon inkjet is not preserved.")
 
     council_dir = tmp_path / "council"
     readers_root = tmp_path / "readers"
@@ -81,11 +89,15 @@ def test_automated_council_requires_both_claude_and_codex_go(tmp_path: Path) -> 
     brief.write_text("# Problem\nSolve 3D ink.", encoding="utf-8")
     council_dir = tmp_path / "out"
     calls = {"claude": 0, "codex": 0}
+    seen_round2_prompts: list[str] = []
 
     def fake_claude(prompt: str, clean_dir: Path) -> dict:
         calls["claude"] += 1
         if calls["claude"] == 1:
+            assert "Solve 3D ink." in prompt
             return {"ok": True, "text": "Proposal from reviewer 1"}
+        if calls["claude"] == 2:
+            seen_round2_prompts.append(prompt)
         return {
             "ok": True,
             "text": json.dumps(
@@ -104,6 +116,7 @@ def test_automated_council_requires_both_claude_and_codex_go(tmp_path: Path) -> 
     def fake_codex(prompt: str, clean_dir: Path) -> dict:
         calls["codex"] += 1
         if calls["codex"] == 1:
+            assert "Solve 3D ink." in prompt
             return {"ok": True, "text": "Proposal from reviewer 2"}
         # Iterate in round 2, converge in round 3
         verdict = "ITERATE" if calls["codex"] == 2 else "CONVERGED_GO"
@@ -129,10 +142,26 @@ def test_automated_council_requires_both_claude_and_codex_go(tmp_path: Path) -> 
         council_slug="unit_test",
         config=cfg,
         runners={"claude": fake_claude, "codex": fake_codex},
+        seed_proposals={"gemini": "Gemini seeded multi-scale carbon ink proposal"},
     )
     assert res["converged"] is True
     assert res["rounds_completed"] == 3
     assert (council_dir / "COUNCIL_SUMMARY.json").is_file()
+    assert (council_dir / "round1_gemini.md").is_file()
+    assert seen_round2_prompts
+    assert "Proposal Gamma" in seen_round2_prompts[0]
+    assert "carbon ink" in seen_round2_prompts[0]
+    assert "Gemini" not in seen_round2_prompts[0]
+
+    with pytest.raises(ValueError, match="collides with active reviewer"):
+        run_automated_council(
+            council_dir=council_dir,
+            brief_path=brief,
+            council_slug="unit_test_collide",
+            config=cfg,
+            runners={"claude": fake_claude, "codex": fake_codex},
+            seed_proposals={"Claude": "Colliding seed"},
+        )
 
     manual = build_manual_apex_prompt(brief.read_text(encoding="utf-8"))
     assert "Do NOT mention your model name" in manual

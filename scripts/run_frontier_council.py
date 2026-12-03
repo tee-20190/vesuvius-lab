@@ -23,6 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pre.add_argument("--claude-model", default="opus")
     p_pre.add_argument("--codex-model", default="gpt-6.2-sol")
     p_pre.add_argument("--gemini-model", default="gemini-4-neon")
+    p_pre.add_argument("--include-gemini-cli", action="store_true")
     p_pre.add_argument(
         "--owner-approved-apex",
         action="store_true",
@@ -31,12 +32,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser(
         "run-cli",
-        help="Run automated multi-round blind council (default: Opus 5.5 + GPT-6.2 Sol + Gemini 4 Neon medium).",
+        help="Run automated multi-round blind council (default: Opus 5.5 + GPT-6.2 Sol medium + native Gemini seed).",
     )
     p_run.add_argument("--council-dir", type=Path, required=True)
     p_run.add_argument("--brief", type=Path, required=True)
     p_run.add_argument("--slug", default="phase_b")
     p_run.add_argument("--max-rounds", type=int, default=3)
+    p_run.add_argument("--timeout-seconds", type=int, default=600)
     p_run.add_argument("--claude-model", default="opus")
     p_run.add_argument("--claude-effort", default="medium")
     p_run.add_argument("--codex-model", default="gpt-6.2-sol")
@@ -48,7 +50,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="ONLY pass when owner explicitly authorized Fable/Astra/Carbon CLI use for this run.",
     )
-    p_run.add_argument("--no-gemini", action="store_true")
+    g_group = p_run.add_mutually_exclusive_group()
+    g_group.add_argument("--include-gemini-cli", action="store_true")
+    g_group.add_argument(
+        "--no-gemini",
+        action="store_true",
+        help="Default behavior (kept for CLI compatibility); disables standalone gemini CLI.",
+    )
+    p_run.add_argument(
+        "--seed-proposal",
+        action="append",
+        default=[],
+        help="Seed a Round-1 proposal from a file using NAME=PATH (e.g. gemini=round1_gemini.md).",
+    )
 
     p_man = sub.add_parser(
         "emit-manual",
@@ -65,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
             codex_model=args.codex_model,
             gemini_model=args.gemini_model,
             allow_apex_cli=bool(args.owner_approved_apex),
+            include_gemini=bool(args.include_gemini_cli),
         )
         res = preflight_cli_council(cfg)
         print(json.dumps(res, indent=2))
@@ -72,9 +87,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "run-cli":
         allow_apex = bool(args.owner_approved_apex)
+        include_gemini = bool(args.include_gemini_cli)
         assert_cli_model_allowed(args.claude_model, allow_apex_cli=allow_apex)
         assert_cli_model_allowed(args.codex_model, allow_apex_cli=allow_apex)
-        assert_cli_model_allowed(args.gemini_model, allow_apex_cli=allow_apex)
+        if include_gemini:
+            assert_cli_model_allowed(args.gemini_model, allow_apex_cli=allow_apex)
+        seed_proposals: dict[str, str] = {}
+        for spec in args.seed_proposal:
+            if "=" not in spec:
+                raise ValueError(f"--seed-proposal must use NAME=PATH format, got: {spec!r}")
+            name, path_str = spec.split("=", 1)
+            name = name.strip()
+            if not name:
+                raise ValueError(f"--seed-proposal missing author name: {spec!r}")
+            seed_proposals[name] = Path(path_str).read_text(encoding="utf-8")
         cfg = CouncilConfig(
             claude_model=args.claude_model,
             claude_effort=args.claude_effort,
@@ -84,13 +110,15 @@ def main(argv: list[str] | None = None) -> int:
             gemini_effort=args.gemini_effort,
             allow_apex_cli=allow_apex,
             max_rounds=args.max_rounds,
-            include_gemini=not args.no_gemini,
+            timeout_seconds=args.timeout_seconds,
+            include_gemini=include_gemini,
         )
         res = run_automated_council(
             council_dir=args.council_dir,
             brief_path=args.brief,
             council_slug=args.slug,
             config=cfg,
+            seed_proposals=seed_proposals or None,
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("converged") else 2

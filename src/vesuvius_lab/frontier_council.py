@@ -25,6 +25,8 @@ APEX_CLI_MODEL_TOKENS: tuple[str, ...] = ("fable", "astra", "carbon")
 BANNED_CLI_MODEL_TOKENS: tuple[str, ...] = APEX_CLI_MODEL_TOKENS
 DISALLOWED_IMPLICIT_ALIASES: frozenset[str] = frozenset({"auto", "default"})
 DEFAULT_CLAUDE_EXE = r"C:\Users\15516\.local\bin\claude.exe"
+DEFAULT_NODE_EXE = r"C:\Program Files\nodejs\node.exe"
+DEFAULT_CODEX_JS = r"C:\Users\15516\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js"
 DEFAULT_CODEX_PS1 = r"C:\Users\15516\AppData\Roaming\npm\codex.ps1"
 DEFAULT_GEMINI_PS1 = r"C:\Users\15516\AppData\Roaming\npm\gemini.ps1"
 DEFAULT_READERS_ROOT = Path(r"C:\vesuvius_readers")
@@ -38,15 +40,19 @@ _PROPOSAL_LABELS: tuple[str, ...] = (
 )
 _VENDOR_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(anthropic|claude(?:-[a-z0-9.-]+)?|opus(?:\s*5\.5)?|fable(?:\s*5\.\d)?|sonnet)\b",
+        r"\b(?:anthropic|claude(?:-[a-z0-9.-]+)?|opus(?:\s*5\.5)?|fable(?:\s*5\.\d)?|sonnet)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(openai|codex|chatgpt|gpt-[0-9a-z.-]+|gpt\s*6(?:\.\d)?(?:\s*(?:astra|sol|pro))?|astra|sol)\b",
+        r"\b(?:openai|codex|chatgpt|gpt-[0-9a-z.-]+|gpt\s*6(?:\.\d)?(?:\s*(?:astra|sol|pro))?|astra|sol)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(google\s+deepmind|antigravity|gemini-[0-9a-z.-]+|gemini(?:\s*4)?(?:\s*(?:carbon|neon|flash))?|carbon|neon)\b",
+        r"\b(?:google\s+deepmind|antigravity|gemini-[0-9a-z.-]+|"
+        r"gemini(?:[-\s]*4)?(?:[-\s]*(?:carbon|neon|flash))?)\b"
+        r"|(?<!amorphous\s)(?<!elemental\s)(?<!pure\s)\b(?:carbon|neon)\b"
+        r"(?!\s*(?:ink|black|pigment|layer|particles?|density|contrast|signal|trace|deposit|"
+        r"soot|coat|film|based|atom|fiber|papyrus|simd|intrinsics|-based)\b)",
         re.IGNORECASE,
     ),
 )
@@ -62,8 +68,8 @@ class CouncilConfig:
     gemini_effort: str = "medium"
     allow_apex_cli: bool = False
     max_rounds: int = 3
-    timeout_seconds: int = 300
-    include_gemini: bool = True
+    timeout_seconds: int = 600
+    include_gemini: bool = False
     readers_root: Path = DEFAULT_READERS_ROOT
 
 
@@ -150,6 +156,7 @@ def stage_anonymized_round(
     author_keys = sorted(proposals_by_author.keys())
     staged_dirs: dict[str, Path] = {}
     author_map: dict[str, dict[str, str]] = {}
+    anonymized_texts: dict[str, str] = {}
 
     for reviewer in reviewers:
         clean_dir = readers_root / f"council_{council_slug}" / f"round_{round_num}" / reviewer
@@ -183,13 +190,19 @@ def stage_anonymized_round(
                 mapping[label] = author
                 body = scrub_vendor_markers(proposals_by_author[author])
                 sections.append(f"## {label}\n\n{body}\n")
-            _atomic_write_text(clean_dir / "ANONYMIZED_PROPOSALS.md", "\n".join(sections))
+            anon_doc = "\n".join(sections)
+            _atomic_write_text(clean_dir / "ANONYMIZED_PROPOSALS.md", anon_doc)
             author_map[reviewer] = mapping
+            anonymized_texts[reviewer] = anon_doc
 
         staged_dirs[reviewer] = clean_dir
 
     _atomic_write_json(council_dir / f"author_map_round_{round_num}.json", author_map)
-    return {"staged_dirs": staged_dirs, "author_map": author_map}
+    return {
+        "staged_dirs": staged_dirs,
+        "author_map": author_map,
+        "anonymized_texts": anonymized_texts,
+    }
 
 
 def run_claude_cli(
@@ -199,7 +212,7 @@ def run_claude_cli(
     model: str = "opus",
     effort: str = "medium",
     allow_apex_cli: bool = False,
-    timeout_seconds: int = 300,
+    timeout_seconds: int = 600,
     claude_exe: str = DEFAULT_CLAUDE_EXE,
 ) -> dict[str, Any]:
     assert_cli_model_allowed(model, allow_apex_cli=allow_apex_cli)
@@ -214,9 +227,7 @@ def run_claude_cli(
         "--restricted",
         "--no-session-persistence",
         "--tools",
-        "Read,Glob,Grep",
-        "--add-dir",
-        str(clean_dir),
+        "",
         "--output-format",
         "json",
     ]
@@ -242,6 +253,13 @@ def run_claude_cli(
             "text": "",
         }
     outer = _extract_json_block(proc.stdout)
+    if outer.get("is_error"):
+        return {
+            "ok": False,
+            "returncode": proc.returncode,
+            "error": str(outer.get("result") or proc.stdout)[-800:],
+            "text": "",
+        }
     result_text = str(outer.get("result") or proc.stdout)
     return {
         "ok": True,
@@ -258,20 +276,18 @@ def run_codex_cli(
     model: str = "gpt-6.2-sol",
     effort: str = "medium",
     allow_apex_cli: bool = False,
-    timeout_seconds: int = 300,
-    codex_ps1: str = DEFAULT_CODEX_PS1,
+    timeout_seconds: int = 600,
+    node_exe: str = DEFAULT_NODE_EXE,
+    codex_js: str = DEFAULT_CODEX_JS,
 ) -> dict[str, Any]:
     assert_cli_model_allowed(model, allow_apex_cli=allow_apex_cli)
+    clean_dir = Path(clean_dir).resolve()
     out_file = clean_dir / "_codex_last_msg.txt"
     if out_file.exists():
         out_file.unlink()
     cmd = [
-        "powershell.exe",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        codex_ps1,
+        node_exe,
+        codex_js,
         "exec",
         "-m",
         model,
@@ -280,6 +296,7 @@ def run_codex_cli(
         "-s",
         "read-only",
         "--ignore-user-config",
+        "--ignore-rules",
         "--ephemeral",
         "--skip-git-repo-check",
         "-C",
@@ -296,6 +313,7 @@ def run_codex_cli(
             text=True,
             encoding="utf-8",
             errors="replace",
+            cwd=str(clean_dir),
             timeout=timeout_seconds,
             check=False,
         )
@@ -381,13 +399,15 @@ def preflight_cli_council(
     config: CouncilConfig | None = None,
     *,
     claude_exe: str = DEFAULT_CLAUDE_EXE,
-    codex_ps1: str = DEFAULT_CODEX_PS1,
+    node_exe: str = DEFAULT_NODE_EXE,
+    codex_js: str = DEFAULT_CODEX_JS,
     gemini_ps1: str = DEFAULT_GEMINI_PS1,
 ) -> dict[str, Any]:
     cfg = config or CouncilConfig()
     assert_cli_model_allowed(cfg.claude_model, allow_apex_cli=cfg.allow_apex_cli)
     assert_cli_model_allowed(cfg.codex_model, allow_apex_cli=cfg.allow_apex_cli)
-    assert_cli_model_allowed(cfg.gemini_model, allow_apex_cli=cfg.allow_apex_cli)
+    if cfg.include_gemini:
+        assert_cli_model_allowed(cfg.gemini_model, allow_apex_cli=cfg.allow_apex_cli)
 
     status: dict[str, Any] = {
         "checked_at_utc": datetime.now(UTC).isoformat(),
@@ -395,7 +415,11 @@ def preflight_cli_council(
             "cli_allowed": {
                 "claude": f"{cfg.claude_model} ({cfg.claude_effort})",
                 "codex": f"{cfg.codex_model} ({cfg.codex_effort})",
-                "gemini": f"{cfg.gemini_model} ({cfg.gemini_effort})",
+                "gemini": (
+                    f"{cfg.gemini_model} ({cfg.gemini_effort})"
+                    if cfg.include_gemini
+                    else "antigravity_native_subagent"
+                ),
             },
             "apex_cli_tokens_requiring_owner_permission": list(APEX_CLI_MODEL_TOKENS),
             "allow_apex_cli": cfg.allow_apex_cli,
@@ -424,10 +448,10 @@ def preflight_cli_council(
     except (OSError, subprocess.SubprocessError) as exc:
         status["clis"]["claude"] = {"ready": False, "error": str(exc)}
 
-    # Codex version check
+    # Codex version check via direct node.exe codex.js
     try:
         x_proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", codex_ps1, "--version"],
+            [node_exe, codex_js, "--version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -445,41 +469,51 @@ def preflight_cli_council(
     except (OSError, subprocess.SubprocessError) as exc:
         status["clis"]["codex"] = {"ready": False, "error": str(exc)}
 
-    # Gemini auth/model check (explicit -m to prevent implicit Carbon/default fallback)
-    try:
-        g_proc = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                gemini_ps1,
-                "-m",
-                cfg.gemini_model,
-                "-p",
-                "Reply OK",
-                "--approval-mode",
-                "plan",
-                "-o",
-                "json",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            check=False,
-        )
-        g_ok = g_proc.returncode == 0
+    # Gemini: native Antigravity subagent by default; optional CLI check only if requested
+    if not cfg.include_gemini:
         status["clis"]["gemini"] = {
-            "ready": g_ok,
-            "returncode": g_proc.returncode,
-            "fix_hint": "" if g_ok else "Run: gemini (complete Google OAuth login)",
+            "ready": True,
+            "mode": "antigravity_native_subagent",
+            "note": (
+                "No standalone gemini CLI required; use Antigravity native Gemini subagent "
+                "+ --seed-proposal"
+            ),
         }
-    except (OSError, subprocess.SubprocessError) as exc:
-        status["clis"]["gemini"] = {"ready": False, "error": str(exc)}
+    else:
+        try:
+            g_proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    gemini_ps1,
+                    "-m",
+                    cfg.gemini_model,
+                    "-p",
+                    "Reply OK",
+                    "--approval-mode",
+                    "plan",
+                    "-o",
+                    "json",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            g_ok = g_proc.returncode == 0
+            status["clis"]["gemini"] = {
+                "ready": g_ok,
+                "returncode": g_proc.returncode,
+                "fix_hint": "" if g_ok else "Run: gemini (complete Google OAuth login)",
+            }
+        except (OSError, subprocess.SubprocessError) as exc:
+            status["clis"]["gemini"] = {"ready": False, "error": str(exc)}
 
     status["all_required_ready"] = bool(
         status["clis"]["claude"].get("ready") and status["clis"]["codex"].get("ready")
@@ -487,11 +521,11 @@ def preflight_cli_council(
     return status
 
 
-def _round1_prompt() -> str:
+def _round1_prompt(brief_text: str) -> str:
     return (
-        "Read BRIEF.md in your current directory carefully. You are an independent first-principles "
-        "scientific architect. Do NOT reference any AI vendor or model name. Produce a concrete, "
-        "quantitative, high-EV proposal covering:\n"
+        "All required materials are provided inline below (no external file reads needed). "
+        "You are an independent first-principles scientific architect. Do NOT reference any AI "
+        "vendor or model name. Produce a concrete, quantitative, high-EV proposal covering:\n"
         "1. #1 $150,000 3D Ink Detection Prize (Jan 10, 2027) — exact architecture, tensor "
         "geometry within <=2.5mm crops, supervision/data plan, and how to eliminate verso/adjacent-"
         "sheet bleed while producing crisp readable Greek strokes (not 40px blobs).\n"
@@ -499,17 +533,21 @@ def _round1_prompt() -> str:
         "released early in December.\n"
         "3. Staged Compute & Falsification Schedule (0 CU -> <=30 CU -> 100-800 CU scale-up) "
         "with hard visual + quantitative kill/go gates on PHerc0846B and PHerc0211.\n"
-        "4. Top 3 Failure Modes that could still sink your proposal and how to falsify them first."
+        "4. Top 3 Failure Modes that could still sink your proposal and how to falsify them first.\n\n"
+        "=== BEGIN BRIEF.md ===\n"
+        f"{brief_text.strip()}\n"
+        "=== END BRIEF.md ===\n"
     )
 
 
-def _round_n_prompt(round_num: int) -> str:
+def _round_n_prompt(round_num: int, brief_text: str, anonymized_proposals_text: str) -> str:
     return (
-        f"Read BRIEF.md and ANONYMIZED_PROPOSALS.md in your current directory (Round {round_num}). "
-        "You are a blind, adversarial scientific reviewer. Tear apart every math, physics, "
-        "prize-compliance, data-leakage, or compute flaw across all anonymized proposals, merge "
-        "the strongest elements into ONE decisive unified specification, and vote.\n\n"
-        "Respond with a single valid JSON object ONLY containing keys:\n"
+        f"All required materials for Round {round_num} are provided inline below (no external "
+        "file reads needed). You are a blind, adversarial scientific reviewer. Tear apart every "
+        "math, physics, prize-compliance, data-leakage, or compute flaw across all anonymized "
+        "proposals, merge the strongest elements into ONE decisive unified specification, and "
+        "vote.\n\n"
+        "Respond with a single valid JSON object ONLY (no surrounding prose) containing keys:\n"
         '  "verdict": "CONVERGED_GO" or "ITERATE",\n'
         '  "rationale": string,\n'
         '  "fatal_flaws_found": [string, ...],\n'
@@ -518,7 +556,13 @@ def _round_n_prompt(round_num: int) -> str:
         '  "falsification_gates": [string, ...],\n'
         '  "estimated_cu": number\n'
         'Vote "CONVERGED_GO" ONLY if the synthesized plan has zero unresolved prize-rule or '
-        "physics blockers and clear, reachable kill/go gates."
+        "physics blockers and clear, reachable kill/go gates.\n\n"
+        "=== BEGIN BRIEF.md ===\n"
+        f"{brief_text.strip()}\n"
+        "=== END BRIEF.md ===\n\n"
+        "=== BEGIN ANONYMIZED_PROPOSALS.md ===\n"
+        f"{anonymized_proposals_text.strip()}\n"
+        "=== END ANONYMIZED_PROPOSALS.md ===\n"
     )
 
 
@@ -529,12 +573,14 @@ def run_automated_council(
     council_slug: str,
     config: CouncilConfig | None = None,
     runners: dict[str, Callable[[str, Path], dict[str, Any]]] | None = None,
+    seed_proposals: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run multi-round anonymized blind convergence across Opus 5.5 + GPT-6.2 Sol (+ Neon)."""
+    """Run multi-round anonymized blind convergence across Opus 5.5 + GPT-6.2 Sol (+ seeded Gemini)."""
     cfg = config or CouncilConfig()
     assert_cli_model_allowed(cfg.claude_model, allow_apex_cli=cfg.allow_apex_cli)
     assert_cli_model_allowed(cfg.codex_model, allow_apex_cli=cfg.allow_apex_cli)
-    assert_cli_model_allowed(cfg.gemini_model, allow_apex_cli=cfg.allow_apex_cli)
+    if cfg.include_gemini:
+        assert_cli_model_allowed(cfg.gemini_model, allow_apex_cli=cfg.allow_apex_cli)
 
     council_dir = Path(council_dir)
     council_dir.mkdir(parents=True, exist_ok=True)
@@ -576,7 +622,7 @@ def run_automated_council(
     history: list[dict[str, Any]] = []
     converged = False
 
-    # Round 1: Independent divergent proposals
+    # Round 1: Independent divergent proposals (+ optional pre-seeded proposals e.g. native Gemini)
     r1_stage = stage_anonymized_round(
         council_slug=council_slug,
         round_num=1,
@@ -587,9 +633,22 @@ def run_automated_council(
         readers_root=cfg.readers_root,
     )
     proposals: dict[str, str] = {}
+    if seed_proposals:
+        reviewer_lowers = {r.lower() for r in reviewers}
+        for author, text in seed_proposals.items():
+            if author.strip().lower() in reviewer_lowers:
+                raise ValueError(
+                    f"Seed proposal author {author!r} collides with active reviewer {reviewers}."
+                )
+            cleaned_seed = (text or "").strip()
+            if cleaned_seed:
+                proposals[author] = cleaned_seed
+                _atomic_write_text(council_dir / f"round1_{author}.md", cleaned_seed)
+
     r1_results: dict[str, Any] = {}
+    r1_prompt = _round1_prompt(brief_text)
     for rev in reviewers:
-        res = active_runners[rev](_round1_prompt(), r1_stage["staged_dirs"][rev])
+        res = active_runners[rev](r1_prompt, r1_stage["staged_dirs"][rev])
         r1_results[rev] = res
         if res.get("ok") and str(res.get("text") or "").strip():
             proposals[rev] = str(res["text"])
@@ -621,7 +680,8 @@ def run_automated_council(
         verdicts: dict[str, dict[str, Any]] = {}
         next_proposals: dict[str, str] = {}
         for rev in reviewers:
-            res = active_runners[rev](_round_n_prompt(rnum), stage["staged_dirs"][rev])
+            rn_prompt = _round_n_prompt(rnum, brief_text, stage["anonymized_texts"][rev])
+            res = active_runners[rev](rn_prompt, stage["staged_dirs"][rev])
             if res.get("ok"):
                 parsed = _extract_json_block(str(res.get("text") or ""))
                 verdicts[rev] = parsed

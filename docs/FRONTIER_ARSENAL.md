@@ -5,7 +5,7 @@
 > **Locked Dual Campaign Focus:** **#1 `$150,000` 3D Ink Detection Prize (`2027-01-10 23:59 PT`)** & **#2 `$20,000` Monthly Open-Source Progress Prizes**
 > **Owner Operational Locks (`2026-12-03`):**
 > 1. **STRICT Two-Tier Model Routing Law:**
->    - **Default Automated CLI Tier (No Extra Approval Needed):** `claude.exe` -> **`Opus 5.5` (`--model opus --effort medium`)**; `codex.ps1` -> **`GPT-6.2 Sol` (`-m gpt-6.2-sol -c 'model_reasoning_effort="medium"'`)** (ALWAYS pass explicitly since `~/.codex/config.toml` defaults to `astra`); `gemini.ps1` -> **`Gemini 4 Neon` (`medium`)**.
+>    - **Default Automated CLI Tier (No Extra Approval Needed):** `claude.exe` -> **`Opus 5.5` (`--model opus --effort medium --tools ""`)**; `node.exe codex.js` -> **`GPT-6.2 Sol` (`-m gpt-6.2-sol -c 'model_reasoning_effort="medium"'`)** (ALWAYS pass explicitly since `~/.codex/config.toml` defaults to `astra`); **`Gemini 4 Neon`** runs natively via Antigravity subagents (`--seed-proposal`, no standalone `gemini` CLI required).
 >    - **Permission-Gated Apex Tier (`Claude Fable`, `GPT-6.2 Astra`, `Gemini 4 Carbon`):** Blocked on CLI by default (`assert_cli_model_allowed(..., allow_apex_cli=False)`); **may be invoked in CLI ONLY with explicit prior owner permission for that specific task (`--owner-approved-apex`)**, or run manually via copy-paste prompts (`scripts/run_frontier_council.py emit-manual`).
 > 2. **OAuth CLIs ONLY** — hold off on separate API credit keys for now.
 > 3. **`teevalorant@gmail.com` CONFIRMED** across `30 TB` Google Drive, `3,272.73 CU` Colab Ultra, and `gdrive` CLI.
@@ -22,7 +22,7 @@ This document is the authoritative capacity reference for all future sessions (`
 | **Machine / CPU** | Windows (`Gigabyte B560 DS3H`), `12` logical threads | Orchestrator & lightweight verification only |
 | **RAM / GPU** | `15.9 GB` RAM, **no local discrete GPU** (CPU-only) | Never run heavy multi-GB data prep or training locally |
 | **Storage** | `C:` ~20 GB free (`>= 15 GB` hard floor); `D:` ~1.29 TB free (`D:\vesuvius_data`) | Zero data/weights/wheels on `C:`; local CPU PyTorch via `uv run vesuvius-lab torch-env` |
-| **Installed CLIs (Updated `2026-12-03`)** | `claude.exe` (`2.1.335`), `codex.ps1` (`0.173.0`), `gemini.ps1` (`0.72.0`), `gh`, WSL `colab` (`0.8.0`) | Programmatically orchestrate `Opus 5.5` + `GPT-6.2 Sol` + `Gemini 4 Neon` (`medium` ONLY) |
+| **Installed CLIs (Updated `2026-12-03`)** | `claude.exe` (`2.1.335`), `node.exe codex.js` (`0.173.0`), `gh`, WSL `colab` (`0.8.0`) | Programmatically orchestrate `Opus 5.5` + `GPT-6.2 Sol` (`medium`) + native Antigravity `Gemini 4 Neon` (no standalone `gemini` CLI) |
 
 **Offloading Mandate:** Treat this workstation strictly as the **Air-Traffic Control Tower**. Offload heavy RAM/CPU/disk/GPU workloads to:
 1. **Colab `CPU-hm` (`0.26 CU/hr`, `53.5 GB` RAM, `8 vCPU`):** `10 CU` buys `~38 hours` of cloud Linux RAM right next to AWS S3 (`us-east-1`) and Google Drive.
@@ -46,9 +46,7 @@ This document is the authoritative capacity reference for all future sessions (`
 - **Models & Metering:** Dual-clock compute budget (5-hour rolling refresh + weekly ceiling). Heavy reasoning (`Deep Think`, `Deep Research`, huge contexts) consumes budget faster than `Flash`/`Flash-Lite`. Unlocks **Gemini 4 Carbon** (Ultra-exclusive planning/reasoning) alongside **Gemini 4 Neon** (coding/execution).
 - **Developer & Agent Surfaces:**
   - **Google Antigravity:** Priority traffic, Plan/Execute split, `run_workflow` (Python multi-agent fan-out/pipelines), authenticated `browser` subagent (`Flash`), connected Google Workspace CLIs (`gdrive`, `gdocs`, `gmail`, `gcalendar` as `teevalorant@gmail.com`). Standalone *Jules* has been folded into Antigravity.
-  - **Gemini CLI (`gemini.ps1 v0.72.0`):** `~2,000 requests/day` under Google Account OAuth login (`gemini --list-models` once authenticated).
-    - Automated CLI model policy: **`Gemini 4 Neon` (`medium`) ONLY** (NEVER `Carbon` via CLI).
-    - Headless read-only invocation: `gemini -p "<prompt>" -m <verified_neon_slug> --approval-mode plan -o json`
+  - **Antigravity Native Gemini Surface (No Standalone `gemini` CLI):** `Gemini 4 Neon` runs natively via Antigravity subagents (`--seed-proposal` into `run_frontier_council.py`); no separate `gemini` CLI authentication is required.
 - **Colab Ultra Compute & Storage:**
   - **`2,000` Colab Compute Units / month** with **90-day rollover** (currently **`3,272.73 CU` banked**). Accesses **`G4` Blackwell (96 GB VRAM)**, **`H100` (80 GB)**, **`A100` (40/80 GB)**, **`TPU v6e1/v5e1`**, and **`0.26 CU/hr` `CPU-hm` (53.5 GB RAM)**.
   - **`30 TB` Google One / Drive:** Mount inside Colab via `colab drivemount` for zero-S3-wait persistent shard banks across runs.
@@ -101,7 +99,7 @@ This document is the authoritative capacity reference for all future sessions (`
 
 ### Engine 2 — Two-Tier Multi-Round Anonymized Blind Convergence Council (`scripts/run_frontier_council.py`)
 - **Hard Gate:** No major Colab GPU campaign (`>= 25 CU`) or `$20K` Monthly Progress Prize build starts until **both** isolated blind `Claude` and isolated blind `Codex` independently vote **`CONVERGED_GO`** on the same specification and falsification criteria.
-- **Automated CLI Tier (`run-cli`):** Defaults to **`Opus 5.5 medium`** + **`GPT-6.2 Sol medium`** + **`Gemini 4 Neon medium`** (`assert_cli_model_allowed` blocks `fable`/`astra`/`carbon` unless `--owner-approved-apex` is passed after explicit owner permission).
+- **Automated CLI Tier (`run-cli`):** Defaults to **`Opus 5.5 medium`** (`claude.exe --tools ""`) + **`GPT-6.2 Sol medium`** (`node.exe codex.js --ignore-user-config --ignore-rules`) + optional native Antigravity **`Gemini 4 Neon`** (`--seed-proposal gemini=...`); `assert_cli_model_allowed` blocks `fable`/`astra`/`carbon` unless `--owner-approved-apex` is passed after explicit owner permission.
 - **Apex Tier (`--owner-approved-apex` OR `emit-manual`):** Run `Claude Fable`, `GPT-6.2 Astra`, and `Gemini 4 Carbon` via CLI **only when explicitly authorized by the owner for that run**, or generate copy-paste prompts (`MANUAL_APEX_ROUND1_PROMPT.md`) via `emit-manual`.
 - **Multi-Round Protocol:**
   - **Round 0 — Unanchored Problem Packet (`D:\vesuvius_data\outputs\council_<slug>\BRIEF.md`):** Official prize rules + CT physics + Discord Intel Boards + raw empirical ledger, **stripped of any favored pet roadmap**.
