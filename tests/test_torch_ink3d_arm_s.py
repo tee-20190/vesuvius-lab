@@ -209,6 +209,11 @@ def test_arm_s_frag1_mtf_nps_degradation_and_ir_rasterization():
     ink_2d = np.zeros((h_tile, w_tile), dtype=np.uint8)
     ink_2d[10:25, 10:25] = 255
 
+    # Inject a dense 200-pixel fold/crease pileup into a single voxel to verify `ink_mask` never collapses flat regions
+    ppm[0:10, 0:20, 0] = 108.0
+    ppm[0:10, 0:20, 1] = 208.0
+    ppm[0:10, 0:20, 2] = 326.0
+
     sample = arm_s.build_frag1_degraded_ir_block_from_arrays(
         hi_ct,
         ppm,
@@ -227,6 +232,12 @@ def test_arm_s_frag1_mtf_nps_degradation_and_ir_rasterization():
     assert float(sample["ir"][sample["ir_mask"] > 0.5].max()) > 0.5
     assert float(sample["ink"].sum()) > 5.0
     assert float(sample["normal_signed_mask"].sum()) > 10.0
+    # Flat surface core=1.0 and ±1 vx halos=0.5 MUST never collapse below 0.05 despite a 200x crease pileup
+    core_ink_mask = sample["ink_mask"][sample["ink"] > 0.5]
+    assert core_ink_mask.size > 0
+    assert float(np.min(core_ink_mask)) >= 0.49
+    assert float(np.max(core_ink_mask)) >= 0.99
+    assert int((core_ink_mask >= 0.99).sum()) > 5
 
 
 def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp_path: Path):
@@ -363,3 +374,142 @@ def test_arm_s_prebuilt_bank_end_to_end_and_cli_dry_tests(tmp_path: Path):
     assert full_res["arm_b_receipt"]["hyperparams"]["use_paired_brightness_loss"] is True
     assert "l_pair" in full_res["arm_b_receipt"]["loss_last_update"]
     assert "l_teacher" in full_res["arm_b_receipt"]["loss_last_update"]
+
+
+def test_arm_s_build_blank_scroll_blocks_live_codepath_and_firewall(tmp_path: Path):
+    """Regression test for #163 blocker #2: real `tifxyz` + `ds.rasterize_mesh_crop_targets` + preserved `ct`."""
+    import tifffile
+
+    # Write a real synthetic tifxyz mesh straddling PHerc0257 z_holdout_min=12,581 (z in [12000..12800])
+    mesh_dir = tmp_path / "ca03_syn"
+    mesh_dir.mkdir()
+    gh, gw = 16, 16
+    rr, cc = np.indices((gh, gw), dtype=np.float32)
+    x_grid = 200.0 + cc * 4.0
+    y_grid = np.full((gh, gw), 300.0, dtype=np.float32)
+    z_grid = 12000.0 + rr * 50.0  # spans 12000..12750 (crosses z_holdout_min=12581!)
+    tifffile.imwrite(mesh_dir / "x.tif", x_grid)
+    tifffile.imwrite(mesh_dir / "y.tif", y_grid)
+    tifffile.imwrite(mesh_dir / "z.tif", z_grid)
+    (mesh_dir / "meta.json").write_text(
+        json.dumps({"format": "tifxyz", "scale": [0.25, 0.25]}),
+        encoding="utf-8",
+    )
+
+    class _FakeZarrReader:
+        def read(self, start, stop):
+            shape = tuple(int(b - a) for a, b in zip(start, stop, strict=True))
+            arr = np.full(shape, 25.0, dtype=np.uint8)
+            # Place bright papyrus sheet around y=300 in world coordinates
+            y_local = 300 - int(start[1])
+            if 0 <= y_local < shape[1]:
+                lo = max(0, y_local - 2)
+                hi = min(shape[1], y_local + 3)
+                arr[:, lo:hi, :] = 155
+            return arr
+
+    firewall = fw.HoldoutFirewall()
+    recs = arm_s.build_blank_scroll_blocks(
+        [mesh_dir],
+        tmp_path / "blank_shards",
+        tmp_path / "cache",
+        firewall,
+        scroll="PHerc0257",
+        volume_id="20250821151750",
+        n_blocks=2,
+        block_size=32,
+        seed=20261202,
+        allow_gp_lower=True,
+        ct_reader=_FakeZarrReader(),
+    )
+    assert len(recs) == 2
+    for rec in recs:
+        assert rec["z_interval"][1] <= 12581
+        assert rec["kind"] == "window_scale_blank"
+        reloaded = arm_s.load_compact_crop_shard(Path(rec["path"]))
+        assert reloaded["ct"].shape == (32, 32, 32)
+        assert float(reloaded["ct"].max()) >= 150.0
+        assert float(reloaded["ink"].max()) == 0.0
+        assert float((reloaded["ink_mask"] > 0.05).sum()) > 10.0
+        assert float((reloaded["recto_mask"] > 0.5).sum()) > 10.0
+
+
+def test_arm_s_build_bank_live_donor_record_schema_and_eval_bundling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression test for #163 blocker #1 & #4: `ds.build_s3_crop_bank` uses key `'path'` + bundles eval 2D assets."""
+    import tarfile
+
+    build_mod = _load_script_module("scripts/colab_pipeline/job_ka3d_build_bank.py", "job_ka3d_build_bank")
+    cache_dir = tmp_path / "cache"
+    tr_rel = "train/segA/crop_000.npz"
+    ev_rel = "eval/segE/crop_000.npz"
+    (cache_dir / tr_rel).parent.mkdir(parents=True, exist_ok=True)
+    (cache_dir / ev_rel).parent.mkdir(parents=True, exist_ok=True)
+
+    s_tr = pilot.generate_synthetic_scroll_crop(24, seed=11, has_ink=True)
+    s_ev = pilot.generate_synthetic_scroll_crop(24, seed=12, has_ink=True)
+    np.savez_compressed(cache_dir / tr_rel, **s_tr)
+    np.savez_compressed(cache_dir / ev_rel, **s_ev)
+
+    # Create mock eval 2D mesh & label assets referenced by eval record
+    mesh_rel = "eval/segE/mesh"
+    ink2d_rel = "eval/segE/ink_2d.npy"
+    sup2d_rel = "eval/segE/sup_2d.npy"
+    (cache_dir / mesh_rel).mkdir(parents=True, exist_ok=True)
+    (cache_dir / mesh_rel / "meta.json").write_text('{"format":"tifxyz"}', encoding="utf-8")
+    np.save(cache_dir / ink2d_rel, np.zeros((4, 4), dtype=np.uint8))
+    np.save(cache_dir / sup2d_rel, np.ones((4, 4), dtype=np.uint8))
+
+    captured_kwargs: dict[str, object] = {}
+
+    def _fake_build_s3_crop_bank(croot: Path, **kwargs):
+        captured_kwargs.update(kwargs)
+        return {
+            "records": [
+                {
+                    "split": "train",
+                    "scroll": "PHerc0846B",
+                    "segment_id": "segA",
+                    "kind": "ink",
+                    "path": tr_rel,  # Exact key written by ink3d_dataset.py:1211 (NOT 'npz_path'!)
+                },
+                {
+                    "split": "eval",
+                    "scroll": "PHerc0139",
+                    "segment_id": "segE",
+                    "kind": "eval",
+                    "path": ev_rel,
+                    "mesh_dir": mesh_rel,
+                    "ink_2d_path": ink2d_rel,
+                    "sup_2d_path": sup2d_rel,
+                },
+            ]
+        }
+
+    monkeypatch.setattr(build_mod.ds, "build_s3_crop_bank", _fake_build_s3_crop_bank)
+
+    out_dir = tmp_path / "out_bank"
+    out_tar = tmp_path / "out_bank.tar.gz"
+    res = build_mod.build_arm_s_compact_bank(
+        out_dir=out_dir,
+        cache_dir=cache_dir,
+        out_tar=out_tar,
+        done_sentinel=tmp_path / "DONE",
+        crops_per_train_seg=8,
+        crops_per_eval_seg=6,
+        frag1_blocks=0,
+        blank_0257_blocks=0,
+        synthetic_dry_test=False,
+    )
+    assert res["n_shards"] == 2
+    assert captured_kwargs["crops_per_train_segment"] == 8
+    assert captured_kwargs["crops_per_eval_segment"] == 6
+    assert (out_dir / mesh_rel / "meta.json").is_file()
+    assert (out_dir / ink2d_rel).is_file()
+    assert (out_dir / sup2d_rel).is_file()
+    with tarfile.open(out_tar, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "arm_s_bank_manifest.json" in names
+    assert f"{mesh_rel}/meta.json" in names
+    assert ink2d_rel in names
+    assert sup2d_rel in names
+

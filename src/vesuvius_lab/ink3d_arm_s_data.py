@@ -286,6 +286,7 @@ def build_frag1_degraded_ir_block_from_arrays(
     ir_sum = np.zeros((c, c, c), dtype=np.float32)
     nrm_sum = np.zeros((3, c, c, c), dtype=np.float32)
     w_sum = np.zeros((c, c, c), dtype=np.float32)
+    w_max = np.zeros((c, c, c), dtype=np.float32)
 
     # Splat surface ink + continuous optical IR onto ±1.5 vx Gaussian sheet core
     for off_vx, gw in ((-1.0, 0.5), (0.0, 1.0), (1.0, 0.5)):
@@ -301,11 +302,13 @@ def build_frag1_degraded_ir_block_from_arrays(
         for ch in range(3):
             np.add.at(nrm_sum[ch], (z_k, y_k, x_k), nrm_xyz[..., ch][ok] * gw)
         np.add.at(w_sum, (z_k, y_k, x_k), gw)
+        np.maximum.at(w_max, (z_k, y_k, x_k), gw)
 
     has_surf = w_sum > 1e-4
     ink_vol = np.where(has_surf, (ink_sum / np.maximum(w_sum, 1e-4)) >= 0.5, 0.0).astype(np.float32)
     ir_vol = np.where(has_surf, np.clip(ir_sum / np.maximum(w_sum, 1e-4), 0.0, 1.0), 0.0).astype(np.float32)
-    ink_mask = np.clip(w_sum / max(float(w_sum.max()), 1.0), 0.0, 1.0).astype(np.float32)
+    # Track per-voxel max Gaussian kernel weight (core=1.0, ±1 vx halo=0.5) independent of fold/crease hit density
+    ink_mask = np.clip(w_max, 0.0, 1.0).astype(np.float32)
     ir_mask = has_surf.astype(np.float32)
 
     nrm_vol = np.zeros((3, c, c, c), dtype=np.float32)
@@ -440,6 +443,7 @@ def build_blank_scroll_blocks(
     block_size: int = 192,
     seed: int = 20261202,
     allow_gp_lower: bool = True,
+    ct_reader: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Sample real window-scale blank scroll cubes strictly below GP `z_holdout_min` (zero ink positives).
 
@@ -449,7 +453,7 @@ def build_blank_scroll_blocks(
     if not allow_gp_lower and scroll in firewall.gp_volumes:
         raise fw.HoldoutViolationError(f"Blank scroll {scroll} requires allow_gp_lower=True")
     out_dir.mkdir(parents=True, exist_ok=True)
-    zr = sg.HttpZarrReader(ct_http_base, cache_dir=cache_dir / f"zarr_blank_{scroll}")
+    zr = ct_reader if ct_reader is not None else sg.HttpZarrReader(ct_http_base, cache_dir=cache_dir / f"zarr_blank_{scroll}")
     rng = np.random.default_rng(seed)
 
     z_cut = firewall.gp_volumes[scroll].z_holdout_min if scroll in firewall.gp_volumes else 10**9
@@ -500,15 +504,17 @@ def build_blank_scroll_blocks(
         ink_zero = np.zeros((c, c, c), dtype=np.float32)
         blank_2d = np.zeros((mesh.pixel_shape[0], mesh.pixel_shape[1]), dtype=np.uint8)
         sup_2d = np.ones((mesh.pixel_shape[0], mesh.pixel_shape[1]), dtype=np.uint8)
-        sample = ds.rasterize_surface_labels_into_crop(
-            ct_cube,
-            (z0, y0, x0),
+        sample = ds.rasterize_mesh_crop_targets(
             mesh,
             blank_2d,
             sup_2d,
+            (z0, y0, x0),
+            crop_size=c,
             pitch_um=pitch_um,
+            ct_zyx=ct_cube,
             air_only_recto_void=True,
         )
+        sample["ct"] = ct_cube.astype(np.float32)
         sample["ink"] = ink_zero
         shard_path = out_dir / f"blank_{scroll}_{len(records):03d}.npz"
         meta = save_compact_crop_shard(sample, shard_path)

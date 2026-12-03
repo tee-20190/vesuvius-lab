@@ -42,6 +42,8 @@ def build_arm_s_compact_bank(
     cache_dir: Path,
     out_tar: Path | None = None,
     done_sentinel: Path | None = None,
+    crops_per_train_seg: int = 8,
+    crops_per_eval_seg: int = 8,
     block_size_train: int = 192,
     crop_size_eval: int = 160,
     frag1_blocks: int = 4,
@@ -100,6 +102,8 @@ def build_arm_s_compact_bank(
         raw_bank = ds.build_s3_crop_bank(
             cache_dir,
             segments=ds.PILOT_V2_0_SEGMENTS,
+            crops_per_train_segment=int(crops_per_train_seg),
+            crops_per_eval_segment=int(crops_per_eval_seg),
             crop_size_train=block_size_train,
             crop_size_eval=crop_size_eval,
             seed=seed,
@@ -110,7 +114,8 @@ def build_arm_s_compact_bank(
         )
         copied_eval_assets: set[str] = set()
         for idx, rec in enumerate(raw_bank["records"]):
-            src_npz = cache_dir / rec["npz_path"]
+            src_rel = rec.get("path") or rec["npz_path"]
+            src_npz = cache_dir / src_rel
             sample = arm_s.load_compact_crop_shard(src_npz)
             sp = shards_dir / f"donor_{rec['split']}_{idx:04d}.npz"
             m = arm_s.save_compact_crop_shard(sample, sp)
@@ -218,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache-dir", type=Path, default=Path("/content/arm_s_cache"))
     ap.add_argument("--out-tar", type=Path, default=Path("/content/arm_s_compact_bank.tar.gz"))
     ap.add_argument("--done-sentinel", type=Path, default=Path("/content/ALL_ARM_S_BANK_DONE"))
+    ap.add_argument("--crops-per-train-seg", type=int, default=8)
+    ap.add_argument("--crops-per-eval-seg", type=int, default=8)
     ap.add_argument("--block-size-train", type=int, default=192)
     ap.add_argument("--crop-size-eval", type=int, default=160)
     ap.add_argument("--frag1-blocks", type=int, default=4)
@@ -248,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
         cache_dir=args.cache_dir,
         out_tar=args.out_tar,
         done_sentinel=args.done_sentinel,
+        crops_per_train_seg=args.crops_per_train_seg,
+        crops_per_eval_seg=args.crops_per_eval_seg,
         block_size_train=args.block_size_train,
         crop_size_eval=args.crop_size_eval,
         frag1_blocks=args.frag1_blocks,
