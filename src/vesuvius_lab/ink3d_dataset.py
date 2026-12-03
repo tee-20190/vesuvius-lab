@@ -508,8 +508,7 @@ def rasterize_mesh_crop_targets(
         & (mz >= z0 - halo_vx)
         & (mz <= z0 + d + halo_vx)
     )
-    rs, cs_idx = np.nonzero(near)
-    if rs.size == 0:
+    if not np.any(near):
         return _empty_targets()
 
     stride = float(mesh.stride)
@@ -518,64 +517,105 @@ def rasterize_mesh_crop_targets(
     scale_r = lh / max(1.0, float(pix_h))
     scale_c = lw / max(1.0, float(pix_w))
 
-    gr_min = max(0, int(rs.min()) - 1)
-    gr_max = min(mesh.grid_shape[0] - 1, int(rs.max()) + 1)
-    gc_min = max(0, int(cs_idx.min()) - 1)
-    gc_max = min(mesh.grid_shape[1] - 1, int(cs_idx.max()) + 1)
+    # Dilate coarse grid hit mask by 1 cell and interpolate per connected component so multi-wrap
+    # curved meshes never allocate giant empty UV bounding boxes spanning unrelated scroll turns.
+    near_dil = ndimage.binary_dilation(near, structure=np.ones((3, 3), dtype=bool))
+    comp_lbl, n_comp = ndimage.label(near_dil, structure=np.ones((3, 3), dtype=bool))
+    pts_parts: list[np.ndarray] = []
+    nrm_parts: list[np.ndarray] = []
+    rr_parts: list[np.ndarray] = []
+    cc_parts: list[np.ndarray] = []
+    for cid in range(1, n_comp + 1):
+        crs, ccs = np.nonzero(comp_lbl == cid)
+        r_px_lo = max(0, math.floor(int(crs.min()) * stride))
+        r_px_hi = min(pix_h - 1, math.ceil(int(crs.max()) * stride))
+        c_px_lo = max(0, math.floor(int(ccs.min()) * stride))
+        c_px_hi = min(pix_w - 1, math.ceil(int(ccs.max()) * stride))
+        rr = np.arange(r_px_lo, r_px_hi + 1, 1, dtype=np.float64)
+        cc = np.arange(c_px_lo, c_px_hi + 1, 1, dtype=np.float64)
+        rr_g, cc_g = np.meshgrid(rr, cc, indexing="ij")
+        pts_xyz, nrm_xyz, valid_uv = _interp_mesh_and_normals(mesh, rr_g, cc_g)
+        in_halo = (
+            valid_uv
+            & (pts_xyz[..., 0] >= x0 - halo_vx)
+            & (pts_xyz[..., 0] <= x0 + w + halo_vx)
+            & (pts_xyz[..., 1] >= y0 - halo_vx)
+            & (pts_xyz[..., 1] <= y0 + h + halo_vx)
+            & (pts_xyz[..., 2] >= z0 - halo_vx)
+            & (pts_xyz[..., 2] <= z0 + d + halo_vx)
+        )
+        if np.any(in_halo):
+            pts_parts.append(pts_xyz[in_halo])
+            nrm_parts.append(nrm_xyz[in_halo])
+            rr_parts.append(rr_g[in_halo])
+            cc_parts.append(cc_g[in_halo])
 
-    r_px_lo = max(0, math.floor(gr_min * stride))
-    r_px_hi = min(pix_h - 1, math.ceil(gr_max * stride))
-    c_px_lo = max(0, math.floor(gc_min * stride))
-    c_px_hi = min(pix_w - 1, math.ceil(gc_max * stride))
-
-    rr = np.arange(r_px_lo, r_px_hi + 1, 1, dtype=np.float64)
-    cc = np.arange(c_px_lo, c_px_hi + 1, 1, dtype=np.float64)
-    rr_g, cc_g = np.meshgrid(rr, cc, indexing="ij")
-    pts_xyz, nrm_xyz, valid_uv = _interp_mesh_and_normals(mesh, rr_g, cc_g)
-
-    in_halo = (
-        valid_uv
-        & (pts_xyz[..., 0] >= x0 - halo_vx)
-        & (pts_xyz[..., 0] <= x0 + w + halo_vx)
-        & (pts_xyz[..., 1] >= y0 - halo_vx)
-        & (pts_xyz[..., 1] <= y0 + h + halo_vx)
-        & (pts_xyz[..., 2] >= z0 - halo_vx)
-        & (pts_xyz[..., 2] <= z0 + d + halo_vx)
-    )
-    if not np.any(in_halo):
+    if not pts_parts:
         return _empty_targets()
 
-    pts_f = pts_xyz[in_halo]
-    nrm_f = nrm_xyz[in_halo]
+    pts_f = np.concatenate(pts_parts, axis=0)
+    nrm_f = np.concatenate(nrm_parts, axis=0)
+    rr_f = np.concatenate(rr_parts, axis=0)
+    cc_f = np.concatenate(cc_parts, axis=0)
     if abs(float(normal_offset_um)) > 1e-6:
         pts_f = pts_f + (float(normal_offset_um) / float(pitch_um)) * nrm_f
-    lr_idx = np.clip(np.round(rr_g[in_halo] * scale_r).astype(np.int64), 0, lh - 1)
-    lc_idx = np.clip(np.round(cc_g[in_halo] * scale_c).astype(np.int64), 0, lw - 1)
+    lr_idx = np.clip(np.round(rr_f * scale_r).astype(np.int64), 0, lh - 1)
+    lc_idx = np.clip(np.round(cc_f * scale_c).astype(np.int64), 0, lw - 1)
     ink_f = (ink_2d[lr_idx, lc_idx] > 0).astype(np.float32)
     sup_f = (sup_2d[lr_idx, lc_idx] > 0).astype(np.float32)
 
     tree = cKDTree(pts_f)
-    zz, yy, xx = np.meshgrid(
-        np.arange(z0, z0 + d, dtype=np.float32),
-        np.arange(y0, y0 + h, dtype=np.float32),
-        np.arange(x0, x0 + w, dtype=np.float32),
-        indexing="ij",
-    )
-    q_xyz = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
-    dists_vx, nn_idx = tree.query(q_xyz, k=1, workers=-1)
-    dists_um = dists_vx * float(pitch_um)
+    # Bounded 3D sub-box + exact distance_upper_bound skips empty air outside every supervision band!
+    max_cutoff_um = max(float(recto_trunc_um), float(ink_trunc_um), float(void_margin_um), 45.0)
+    max_cutoff_vx = max_cutoff_um / float(pitch_um) + 1.0
+    pad_vx = math.ceil(max_cutoff_vx)
+    bx0 = max(0, math.floor(float(pts_f[:, 0].min()) - x0) - pad_vx)
+    bx1 = min(w, math.ceil(float(pts_f[:, 0].max()) - x0) + pad_vx + 1)
+    by0 = max(0, math.floor(float(pts_f[:, 1].min()) - y0) - pad_vx)
+    by1 = min(h, math.ceil(float(pts_f[:, 1].max()) - y0) + pad_vx + 1)
+    bz0 = max(0, math.floor(float(pts_f[:, 2].min()) - z0) - pad_vx)
+    bz1 = min(d, math.ceil(float(pts_f[:, 2].max()) - z0) + pad_vx + 1)
 
-    delta_xyz = q_xyz - pts_f[nn_idx]
-    n_nn = nrm_f[nn_idx]
-    d_norm_um = np.sum(delta_xyz * n_nn, axis=1) * float(pitch_um)
-    abs_d_um = np.abs(d_norm_um)
+    n_tot = d * h * w
+    dists_um = np.full(n_tot, np.inf, dtype=np.float32)
+    abs_d_um = np.full(n_tot, np.inf, dtype=np.float32)
+    in_proj = np.zeros(n_tot, dtype=bool)
+    nn_ink = np.zeros(n_tot, dtype=np.float32)
+    nn_sup = np.zeros(n_tot, dtype=np.float32)
+    n_nn = np.zeros((n_tot, 3), dtype=np.float32)
+
+    if bz1 > bz0 and by1 > by0 and bx1 > bx0:
+        zz, yy, xx = np.meshgrid(
+            np.arange(z0 + bz0, z0 + bz1, dtype=np.float32),
+            np.arange(y0 + by0, y0 + by1, dtype=np.float32),
+            np.arange(x0 + bx0, x0 + bx1, dtype=np.float32),
+            indexing="ij",
+        )
+        q_sub = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+        dists_vx_sub, nn_idx_sub = tree.query(q_sub, k=1, distance_upper_bound=max_cutoff_vx, workers=-1)
+        hit = np.isfinite(dists_vx_sub) & (nn_idx_sub < len(pts_f))
+        if np.any(hit):
+            lz = (zz.ravel()[hit] - z0).astype(np.int64)
+            ly = (yy.ravel()[hit] - y0).astype(np.int64)
+            lx = (xx.ravel()[hit] - x0).astype(np.int64)
+            flat_idx = lz * (h * w) + ly * w + lx
+            h_idx = nn_idx_sub[hit]
+            h_dists_um = (dists_vx_sub[hit] * float(pitch_um)).astype(np.float32)
+            h_delta = q_sub[hit] - pts_f[h_idx]
+            h_nrm = nrm_f[h_idx]
+            h_abs_d_um = np.abs(np.sum(h_delta * h_nrm, axis=1) * float(pitch_um)).astype(np.float32)
+            h_tang_sq = np.maximum(h_dists_um**2 - h_abs_d_um**2, 0.0)
+            dists_um[flat_idx] = h_dists_um
+            abs_d_um[flat_idx] = h_abs_d_um
+            in_proj[flat_idx] = h_tang_sq <= (0.85 * float(pitch_um)) ** 2
+            nn_ink[flat_idx] = ink_f[h_idx]
+            nn_sup[flat_idx] = sup_f[h_idx]
+            n_nn[flat_idx] = h_nrm
 
     # Bound tangential distance so voxels floating past mesh borders/holes don't get recto=1.0
-    tang_sq = np.maximum(dists_um**2 - abs_d_um**2, 0.0)
-    in_proj = tang_sq <= (0.85 * float(pitch_um)) ** 2
     in_recto_band = in_proj & (dists_um <= recto_trunc_um)
     in_recto_core = in_proj & (dists_um <= 18.0)
-    in_ink_band = in_proj & (dists_um <= ink_trunc_um) & (sup_f[nn_idx] > 0.5)
+    in_ink_band = in_proj & (dists_um <= ink_trunc_um) & (nn_sup > 0.5)
 
     recto = np.where(in_recto_core, 1.0, 0.0).astype(np.float32)
     if air_only_recto_void and ct_zyx is not None:
@@ -590,9 +630,10 @@ def rasterize_mesh_crop_targets(
     else:
         recto_mask = (in_recto_core | (dists_um >= void_margin_um)).astype(np.float32)
 
-    ink_val = np.where(in_ink_band, ink_f[nn_idx], 0.0).astype(np.float32)
+    ink_val = np.where(in_ink_band, nn_ink, 0.0).astype(np.float32)
+    safe_d = np.where(in_ink_band, abs_d_um, 0.0)
     ink_mask = np.where(
-        in_ink_band, np.exp(-0.5 * (abs_d_um / max(1.0, ink_sigma_um + 2.0)) ** 2), 0.0
+        in_ink_band, np.exp(-0.5 * (safe_d / max(1.0, ink_sigma_um + 2.0)) ** 2), 0.0
     ).astype(np.float32)
 
     n_grid = np.moveaxis(n_nn.reshape(d, h, w, 3), -1, 0).astype(np.float32)
@@ -1025,6 +1066,7 @@ def build_s3_crop_bank(
     air_only_recto_void: bool = False,
     max_attempts_per_kind: int | None = None,
     require_post_snap_aligned_frac: float = 0.90,
+    save_compact_u8: bool = False,
 ) -> dict[str, Any]:
     """Stream and cache balanced firewall-verified real 3D CT + target crops/blocks over HTTPS/S3."""
     fwall = firewall or fw.HoldoutFirewall()
@@ -1186,8 +1228,16 @@ def build_s3_crop_bank(
 
                     out_npz = seg_dir / f"crop_{c_idx:03d}_{kind}.npz"
                     out_npz.parent.mkdir(parents=True, exist_ok=True)
-                    np.savez_compressed(out_npz, ct=ct_u8, **targets)
-                    digest = fw.sha256_file(out_npz)
+                    if save_compact_u8:
+                        from vesuvius_lab import ink3d_arm_s_data as _arm_s
+
+                        c_meta = _arm_s.save_compact_crop_shard(
+                            {"ct": ct_u8, **targets}, out_npz, handedness_det=None
+                        )
+                        digest = str(c_meta["sha256"])
+                    else:
+                        np.savez_compressed(out_npz, ct=ct_u8, **targets)
+                        digest = fw.sha256_file(out_npz)
                     manifest_hasher.update(digest.encode("ascii"))
                     rec_entry: dict[str, Any] = {
                         "split": seg.split,
@@ -1220,6 +1270,8 @@ def build_s3_crop_bank(
                     collected += 1
         finally:
             ct_fetcher.close()
+
+        print(f"[build_s3_crop_bank] {seg.split}:{seg.segment_id} -> {c_idx}/{n_want} crops", flush=True)
 
         segment_normal_audits[f"{seg.split}:{seg.segment_id}"] = {
             "collected_crops": c_idx,

@@ -116,19 +116,40 @@ def build_arm_s_compact_bank(
             snap_to_ct_peak=True,
             max_snap_um=35.0,
             air_only_recto_void=True,
+            save_compact_u8=True,
         )
+        import numpy as np
+
         copied_eval_assets: set[str] = set()
         for idx, rec in enumerate(raw_bank["records"]):
             src_rel = rec.get("path") or rec["npz_path"]
             src_npz = cache_dir / src_rel
-            sample = arm_s.load_compact_crop_shard(src_npz)
             sp = shards_dir / f"donor_{rec['split']}_{idx:04d}.npz"
-            has_signed_nrm = "normal_signed_mask" in sample and bool((sample["normal_signed_mask"] > 0.5).any())
-            m = arm_s.save_compact_crop_shard(sample, sp, handedness_det=(1.0 if has_signed_nrm else None))
+            with np.load(src_npz, allow_pickle=False) as z_chk:
+                already_compact = "shard_format" in z_chk.files and str(z_chk["shard_format"]) == "compact_u8_v1"
+                compact_shape = [int(v) for v in z_chk["ct_u8"].shape] if already_compact else []
+                compact_det = float(z_chk["handedness_det"]) if "handedness_det" in z_chk.files else None
+            if already_compact:
+                shutil.copy2(src_npz, sp)
+                m = {
+                    "path": str(sp),
+                    "bytes": int(sp.stat().st_size),
+                    "sha256": _sha256_file(sp),
+                    "shape_zyx": compact_shape,
+                    "shard_format": "compact_u8_v1",
+                    "handedness_det": compact_det,
+                    "canonicalized_det1": bool(compact_det is not None),
+                }
+                ink_pos = int(rec.get("ink_voxels_pos", 0))
+            else:
+                sample = arm_s.load_compact_crop_shard(src_npz)
+                has_signed_nrm = "normal_signed_mask" in sample and bool((sample["normal_signed_mask"] > 0.5).any())
+                m = arm_s.save_compact_crop_shard(sample, sp, handedness_det=(1.0 if has_signed_nrm else None))
+                ink_pos = int((sample["ink"] > 0.5).sum())
             rec_copy = dict(rec)
             rec_copy.update(m)
             rec_copy["rel_shard"] = f"shards/{sp.name}"
-            rec_copy["ink_positive_vox"] = int((sample["ink"] > 0.5).sum())
+            rec_copy["ink_positive_vox"] = ink_pos
             # Bundle eval/val 2D mesh & ground-truth label assets so GPU VMs run 100% offline 2D slab eval
             if rec.get("split") in ("val_same_scroll", "eval"):
                 for asset_key in ("mesh_dir", "ink_2d_path", "sup_2d_path"):

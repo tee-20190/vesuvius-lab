@@ -325,3 +325,91 @@ def test_audit_regressions_firewall_preflight_checkpoint_sha_bimodal_and_polarit
     assert tie_res["n_ties"] == 100
     assert tie_res["acc_fixed_sign"] == 0.0
     assert tie_res["uncalibrated_best_sign_acc"] == 0.0
+
+
+def test_fast_rasterizer_multi_wrap_parity_and_256_speed() -> None:
+    import time
+
+    from scipy.spatial import cKDTree
+
+    # 1. Multi-wrap parity test on 48^3 cube with two disjoint turns separated by a wide empty UV gap
+    gh, gw = 10, 40
+    stride = 4.0
+    rr, cc = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    # Columns 0..9 sit at x=12, cols 10..29 loop far outside cube (x=500!), cols 30..39 return at x=34
+    x_g = np.where(cc < 10, 12.0, np.where(cc >= 30, 34.0, 500.0))
+    y_g = np.where(cc < 10, 4.0 + cc * stride, np.where(cc >= 30, 4.0 + (cc - 30) * stride, 500.0))
+    z_g = 4.0 + rr * stride
+    mesh = tifxyz.Tifxyz(
+        xyz=np.stack([x_g, y_g, z_g], axis=0),
+        valid=np.ones((gh, gw), dtype=bool),
+        stride=stride,
+        meta={},
+    )
+    pix_h, pix_w = mesh.pixel_shape
+    ink_2d = np.zeros((pix_h, pix_w), dtype=np.uint8)
+    ink_2d[8:24, 6:18] = 255
+    ink_2d[10:22, 126:138] = 255
+    sup_2d = np.ones((pix_h, pix_w), dtype=np.uint8)
+    ct = np.full((48, 48, 48), 110.0, dtype=np.float32)
+    ct[:, :, :6] = 20.0
+    ct[:, :, 20:28] = 20.0
+
+    fast = ds.rasterize_mesh_crop_targets(
+        mesh, ink_2d, sup_2d, (0, 0, 0), crop_size=48, pitch_um=9.362, ct_zyx=ct, air_only_recto_void=True
+    )
+
+    # Brute-force reference over the full mesh & full 48^3 voxel grid (distance_upper_bound=inf)
+    rr_all = np.arange(0, pix_h, dtype=np.float64)
+    cc_all = np.arange(0, pix_w, dtype=np.float64)
+    rg, cg = np.meshgrid(rr_all, cc_all, indexing="ij")
+    pts_all, nrm_all, val_all = ds._interp_mesh_and_normals(mesh, rg, cg)
+    halo = max(4.0, (55.0 + 10.0) / 9.362)
+    in_h = (
+        val_all
+        & (pts_all[..., 0] >= -halo) & (pts_all[..., 0] <= 48 + halo)
+        & (pts_all[..., 1] >= -halo) & (pts_all[..., 1] <= 48 + halo)
+        & (pts_all[..., 2] >= -halo) & (pts_all[..., 2] <= 48 + halo)
+    )
+    pf, nf = pts_all[in_h], nrm_all[in_h]
+    ik = (ink_2d[np.round(rg[in_h]).astype(int), np.round(cg[in_h]).astype(int)] > 0).astype(np.float32)
+    tree = cKDTree(pf)
+    zz, yy, xx = np.meshgrid(np.arange(48, dtype=np.float32), np.arange(48, dtype=np.float32), np.arange(48, dtype=np.float32), indexing="ij")
+    q = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+    dv, ni = tree.query(q, k=1)
+    du = dv * 9.362
+    ad = np.abs(np.sum((q - pf[ni]) * nf[ni], axis=1) * 9.362)
+    ip = np.maximum(du**2 - ad**2, 0.0) <= (0.85 * 9.362) ** 2
+    ref_ink = np.where(ip & (du <= 18.0), ik[ni], 0.0).reshape(48, 48, 48).astype(np.float32)
+    ref_recto = np.where(ip & (du <= 18.0), 1.0, 0.0).reshape(48, 48, 48).astype(np.float32)
+    ref_nband = (ip & (du <= 30.0)).reshape(48, 48, 48).astype(np.float32)
+    ref_nrm = np.moveaxis(nf[ni].reshape(48, 48, 48, 3), -1, 0).astype(np.float32)
+
+    assert np.allclose(fast["ink"], ref_ink, atol=1e-6)
+    assert np.allclose(fast["recto"], ref_recto, atol=1e-6)
+    assert np.allclose(fast["normal_unsigned_mask"], ref_nband, atol=1e-6)
+    band = ref_nband > 0.5
+    assert float(band.sum()) > 100.0
+    assert np.allclose(fast["normal_xyz"][:, band], ref_nrm[:, band], atol=1e-5)
+
+    # 2. 256^3 speed gate: must complete well under 5.0 seconds on local CPU!
+    gh2, gw2 = 64, 64
+    r2, c2 = np.meshgrid(np.arange(gh2, dtype=np.float32), np.arange(gw2, dtype=np.float32), indexing="ij")
+    mesh_256 = tifxyz.Tifxyz(
+        xyz=np.stack([np.full_like(r2, 128.0), c2 * 4.0, r2 * 4.0], axis=0),
+        valid=np.ones((gh2, gw2), dtype=bool),
+        stride=4.0,
+        meta={},
+    )
+    ph2, pw2 = mesh_256.pixel_shape
+    ink2 = np.zeros((ph2, pw2), dtype=np.uint8)
+    ink2[40:120, 40:120] = 255
+    sup2 = np.ones((ph2, pw2), dtype=np.uint8)
+    ct2 = np.full((256, 256, 256), 110.0, dtype=np.uint8)
+    t0 = time.monotonic()
+    out_256 = ds.rasterize_mesh_crop_targets(
+        mesh_256, ink2, sup2, (0, 0, 0), crop_size=256, pitch_um=9.362, ct_zyx=ct2, air_only_recto_void=True
+    )
+    elapsed = time.monotonic() - t0
+    assert float(out_256["ink"].sum()) > 500.0
+    assert elapsed < 5.0, f"256^3 rasterize_mesh_crop_targets too slow: {elapsed:.2f}s"
