@@ -1,8 +1,9 @@
 # Frontier Arsenal, Subscription Capacities & Unified Synthesis Operating System
 
 > **Scope:** `PRIVATE_INTERNAL` (NEVER copy into public open-source submission repositories or external web chats)
-> **Last Verified:** `2026-12-03` (web research + local CLI binary/auth verification)
+> **Last Verified:** `2026-12-03` (web research + local CLI binary/auth verification + Round-2 owner lock)
 > **Locked Dual Campaign Focus:** **#1 `$150,000` 3D Ink Detection Prize (`2027-01-10 23:59 PT`)** & **#2 `$20,000` Monthly Open-Source Progress Prizes**
+> **Owner Operational Locks (`2026-12-03`):** (1) **OAuth CLIs ONLY** — hold off on separate API credit keys for now (`claude.exe`, `codex.ps1`, `gemini.ps1`, Antigravity built-in tools); (2) **`teevalorant@gmail.com` CONFIRMED** as unified account across `30 TB` Google Drive, `3,272.73 CU` Colab Ultra, and `gdrive` CLI; (3) **Pure first-principles Vesuvius CT focus** (zero crossover from prior 2D LiDAR projects).
 
 This document is the authoritative capacity reference for all future sessions (`Antigravity` / `Gemini`, `Codex`, `Claude`). Never leave bundled quotas, cloud storage, or monthly API credits unused, and never bottleneck experiments on local workstation RAM or bandwidth.
 
@@ -84,10 +85,12 @@ This document is the authoritative capacity reference for all future sessions (`
 - **Two Sanctioned Ingestion Paths:**
   1. **Antigravity Authenticated `browser` Subagent (`Flash`):** Incrementally reads logged-in Vesuvius Discord channels (`#announcements`, `#3d-ink-detection` / `#ink-detection`, `#segmentation`, `#vc3d` / `#villa`, `#progress-prizes`, `#general`) plus targeted native searches (`from:paul`, `from:sean`, `from:stephen`, `from:giorgio`, `from:jordi`), appending deduplicated timestamped records to `D:\vesuvius_data\discord_intel\messages.jsonl`.
   2. **Official GitHub Sync (`github-mcp-server` / `gh`):** Daily sync of `ScrollPrize/villa` open issues, PR review comments, and commits cross-linked with Discord discussions.
-- **Indexing & Consumption:** Index everything into `D:\vesuvius_data\discord_intel\vesuvius_intel.sqlite` (SQLite FTS5) and distill into 3 live intelligence boards (plus optional sync into a **600-source Gemini Notebook Ultra** vault):
-  - `RULES_AND_RULINGS.md` — exact organizer clarifications with author, date, and channel.
-  - `PROGRESS_PRIZE_DEMAND_BOARD.md` — concrete maintainer/user pain points & explicit feature requests driving `$20K` Monthly Progress Prizes.
-  - `3D_INK_INTEL.md` — live baselines, dataset quirks, failure modes, and physics insights from `#3d-ink-detection` / `#ink-detection`.
+- **Indexing & Consumption:** Index everything into `D:\vesuvius_data\discord_intel\vesuvius_intel.sqlite` (SQLite FTS5) and distill into live intelligence boards (`CHANNEL_DIRECTORY_AND_GOLDMINES.md`, `RULES_AND_RULINGS.md`, `PROGRESS_PRIZE_DEMAND_BOARD.md`, `3D_INK_COMMUNITY_AND_PHYSICS_INTEL.md`) + optional sync into a **600-source Gemini Notebook Ultra** vault.
+  - **CLI Commands (`scripts/sync_vesuvius_intel.py`):**
+    - `uv run --no-sync python scripts/sync_vesuvius_intel.py sync-github` — refresh `ScrollPrize/villa` official docs, open issues, and recent PRs.
+    - `uv run --no-sync python scripts/sync_vesuvius_intel.py ingest-json <browser_sandbox_json...>` — deduplicate & ingest harvested Discord channels/messages and rebuild FTS5 index.
+    - `uv run --no-sync python scripts/sync_vesuvius_intel.py search "<query>" [--source all|discord|github] [--organizer-only] [--limit 25]` — sub-millisecond full-text lookup across Discord + GitHub.
+    - `uv run --no-sync python scripts/sync_vesuvius_intel.py stats` — inspect indexed counts and channel watermarks.
 
 ### Engine 2 — Multi-Round Anonymized Blind Convergence Council (`Claude Fable 5.2` + `Codex GPT-6.2 Astra` + `Gemini 4 Carbon`)
 - **Hard Gate:** No major Colab GPU campaign (`>= 25 CU`) or `$20K` Monthly Progress Prize build starts until **both** isolated blind `Claude` and isolated blind `Codex` independently vote **`CONVERGED_GO`** on the same specification and falsification criteria.
