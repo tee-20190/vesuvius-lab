@@ -3,7 +3,13 @@
 > **Scope:** `PRIVATE_INTERNAL` (NEVER copy into public open-source submission repositories or external web chats)
 > **Last Verified:** `2026-12-03` (web research + local CLI binary/auth verification + Round-2 owner lock)
 > **Locked Dual Campaign Focus:** **#1 `$150,000` 3D Ink Detection Prize (`2027-01-10 23:59 PT`)** & **#2 `$20,000` Monthly Open-Source Progress Prizes**
-> **Owner Operational Locks (`2026-12-03`):** (1) **OAuth CLIs ONLY** — hold off on separate API credit keys for now (`claude.exe`, `codex.ps1`, `gemini.ps1`, Antigravity built-in tools); (2) **`teevalorant@gmail.com` CONFIRMED** as unified account across `30 TB` Google Drive, `3,272.73 CU` Colab Ultra, and `gdrive` CLI; (3) **Pure first-principles Vesuvius CT focus** (zero crossover from prior 2D LiDAR projects).
+> **Owner Operational Locks (`2026-12-03`):**
+> 1. **STRICT Two-Tier Model Routing Law:**
+>    - **Default Automated CLI Tier (No Extra Approval Needed):** `claude.exe` -> **`Opus 5.5` (`--model opus --effort medium`)**; `codex.ps1` -> **`GPT-6.2 Sol` (`-m gpt-6.2-sol -c 'model_reasoning_effort="medium"'`)** (ALWAYS pass explicitly since `~/.codex/config.toml` defaults to `astra`); `gemini.ps1` -> **`Gemini 4 Neon` (`medium`)**.
+>    - **Permission-Gated Apex Tier (`Claude Fable`, `GPT-6.2 Astra`, `Gemini 4 Carbon`):** Blocked on CLI by default (`assert_cli_model_allowed(..., allow_apex_cli=False)`); **may be invoked in CLI ONLY with explicit prior owner permission for that specific task (`--owner-approved-apex`)**, or run manually via copy-paste prompts (`scripts/run_frontier_council.py emit-manual`).
+> 2. **OAuth CLIs ONLY** — hold off on separate API credit keys for now.
+> 3. **`teevalorant@gmail.com` CONFIRMED** across `30 TB` Google Drive, `3,272.73 CU` Colab Ultra, and `gdrive` CLI.
+> 4. **Pure first-principles Vesuvius CT focus** (zero crossover from prior 2D LiDAR projects).
 
 This document is the authoritative capacity reference for all future sessions (`Antigravity` / `Gemini`, `Codex`, `Claude`). Never leave bundled quotas, cloud storage, or monthly API credits unused, and never bottleneck experiments on local workstation RAM or bandwidth.
 
@@ -16,7 +22,7 @@ This document is the authoritative capacity reference for all future sessions (`
 | **Machine / CPU** | Windows (`Gigabyte B560 DS3H`), `12` logical threads | Orchestrator & lightweight verification only |
 | **RAM / GPU** | `15.9 GB` RAM, **no local discrete GPU** (CPU-only) | Never run heavy multi-GB data prep or training locally |
 | **Storage** | `C:` ~20 GB free (`>= 15 GB` hard floor); `D:` ~1.29 TB free (`D:\vesuvius_data`) | Zero data/weights/wheels on `C:`; local CPU PyTorch via `uv run vesuvius-lab torch-env` |
-| **Installed CLIs** | `claude.exe` (`2.1.317`), `codex.ps1` (`0.166.0`), `gemini.ps1` (`0.55.1`), `gh`, WSL `colab` (`0.7.4`) | Programmatically orchestrate all 3 frontier model families from local Python |
+| **Installed CLIs (Updated `2026-12-03`)** | `claude.exe` (`2.1.335`), `codex.ps1` (`0.173.0`), `gemini.ps1` (`0.72.0`), `gh`, WSL `colab` (`0.8.0`) | Programmatically orchestrate `Opus 5.5` + `GPT-6.2 Sol` + `Gemini 4 Neon` (`medium` ONLY) |
 
 **Offloading Mandate:** Treat this workstation strictly as the **Air-Traffic Control Tower**. Offload heavy RAM/CPU/disk/GPU workloads to:
 1. **Colab `CPU-hm` (`0.26 CU/hr`, `53.5 GB` RAM, `8 vCPU`):** `10 CU` buys `~38 hours` of cloud Linux RAM right next to AWS S3 (`us-east-1`) and Google Drive.
@@ -40,8 +46,9 @@ This document is the authoritative capacity reference for all future sessions (`
 - **Models & Metering:** Dual-clock compute budget (5-hour rolling refresh + weekly ceiling). Heavy reasoning (`Deep Think`, `Deep Research`, huge contexts) consumes budget faster than `Flash`/`Flash-Lite`. Unlocks **Gemini 4 Carbon** (Ultra-exclusive planning/reasoning) alongside **Gemini 4 Neon** (coding/execution).
 - **Developer & Agent Surfaces:**
   - **Google Antigravity:** Priority traffic, Plan/Execute split, `run_workflow` (Python multi-agent fan-out/pipelines), authenticated `browser` subagent (`Flash`), connected Google Workspace CLIs (`gdrive`, `gdocs`, `gmail`, `gcalendar` as `teevalorant@gmail.com`). Standalone *Jules* has been folded into Antigravity.
-  - **Gemini CLI (`gemini.ps1 v0.55.1`):** `~2,000 requests/day` under Google Account login.
-    - Headless read-only invocation: `gemini -p "<prompt>" -m <model> --approval-mode plan -o json`
+  - **Gemini CLI (`gemini.ps1 v0.72.0`):** `~2,000 requests/day` under Google Account OAuth login (`gemini --list-models` once authenticated).
+    - Automated CLI model policy: **`Gemini 4 Neon` (`medium`) ONLY** (NEVER `Carbon` via CLI).
+    - Headless read-only invocation: `gemini -p "<prompt>" -m <verified_neon_slug> --approval-mode plan -o json`
 - **Colab Ultra Compute & Storage:**
   - **`2,000` Colab Compute Units / month** with **90-day rollover** (currently **`3,272.73 CU` banked**). Accesses **`G4` Blackwell (96 GB VRAM)**, **`H100` (80 GB)**, **`A100` (40/80 GB)**, **`TPU v6e1/v5e1`**, and **`0.26 CU/hr` `CPU-hm` (53.5 GB RAM)**.
   - **`30 TB` Google One / Drive:** Mount inside Colab via `colab drivemount` for zero-S3-wait persistent shard banks across runs.
@@ -49,12 +56,12 @@ This document is the authoritative capacity reference for all future sessions (`
   - **`$100/mo` AI Studio API Credits:** Claim monthly in Google AI Studio (12-month validity) to fund bulk programmatic `google-genai` / `gemini-api` batch classification without burning interactive Antigravity quota.
 
 ### 2.2 Anthropic Claude Ultra (`$200/mo`, formerly Max 20x) Details
-- **Models & Metering:** Authenticated locally via `claude.exe v2.1.317` (`claude.ai` OAuth, `teevalorant@gmail.com`). `10x` Pro weekly pool shared across web, Desktop, **Claude Cowork**, and **Claude Code CLI** — **zero 5-hour session lockout on verified Ultra accounts**. Explicit weekly Ultra allowance for **`Claude Fable` (`5.1`/`5.2`)** plus full **`Claude Opus 5.5`** and **`Sonnet`**.
-- **Tested Hermetic Clean-Room Blind CLI Invocation:**
+- **Models & Metering:** Installed locally as `claude.exe v2.1.335` (`claude.ai` OAuth). `10x` Pro weekly pool shared across web, Desktop, **Claude Cowork**, and **Claude Code CLI** — **zero 5-hour session lockout on verified Ultra accounts**. Automated CLI strictly uses **`Opus 5.5` (`--model opus --effort medium`)**; **`Fable`** is reserved exclusively for manual owner pasting.
+- **Approved Automated Clean-Room CLI Invocation (`Opus 5.5 medium` ONLY — NEVER `fable`):**
   ```powershell
-  claude -p --model fable --effort max --safe-mode --restricted --no-session-persistence `
+  claude -p --model opus --effort medium --safe-mode --restricted --no-session-persistence `
     --tools "Read,Glob,Grep" --add-dir "<clean_dir>" `
-    --json-schema '<schema_json>' --output-format json "<prompt>"
+    --output-format json "<prompt>"
   ```
   - `--safe-mode` disables all `CLAUDE.md`, plugins, hooks, MCP servers, and auto-memory.
   - `--restricted` confines file tools to the clean-room directory and removes shell/code execution.
@@ -64,12 +71,12 @@ This document is the authoritative capacity reference for all future sessions (`
   - **`$200/mo` Anthropic Console API Credits** are **platform API only, expire monthly with NO rollover**, and do **not** bypass consumer CLI quotas — route bulk automated scripts through `claude --bare` + `ANTHROPIC_API_KEY` (or Anthropic SDK) so zero credits expire unused.
 
 ### 2.3 OpenAI ChatGPT Pro 100 (`$100/mo`) Details
-- **Models & Metering:** Installed locally as `codex-cli v0.166.0` (configured in `~/.codex/config.toml` with `model = "gpt-6.2-astra"`, `model_reasoning_effort = "max"`, `enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]`, `web_search = "live"`). **`10x` Plus Work/Codex token allowance** with **NO 5-hour rolling lockout** (weekly pool; excludes Pro-500 Ultrafast speed tier). Includes **OpenAI Deep Research**.
-- **Tested Hermetic Clean-Room Blind CLI Invocation:**
+- **Models & Metering:** Installed locally as `codex-cli v0.173.0` (`10x` Plus Work/Codex token allowance, **NO 5-hour rolling lockout**, includes OpenAI Deep Research). Automated CLI strictly uses **`GPT-6.2 Sol` (`medium`)** — ALWAYS pass `-m gpt-6.2-sol -c 'model_reasoning_effort="medium"'` explicitly (since `~/.codex/config.toml` defaults to `astra`); **`Astra`** is reserved exclusively for manual owner pasting.
+- **Verified Live Hermetic Clean-Room CLI Invocation (`GPT-6.2 Sol medium` ONLY — NEVER `astra`):**
   ```powershell
-  codex exec -m gpt-6.2-astra -c 'model_reasoning_effort="max"' -s read-only `
+  $prompt | codex exec -m gpt-6.2-sol -c 'model_reasoning_effort="medium"' -s read-only `
     --ignore-user-config --ephemeral --skip-git-repo-check `
-    -C "<clean_dir>" --output-schema "<schema.json>" -o "<out.json>" -
+    -C "<clean_dir>" -o "<out.txt>" -
   ```
   - `-s read-only --ignore-user-config --ephemeral --skip-git-repo-check` guarantees zero repo, memory, or config leakage.
 - **Cloud Offload & API Credits:**
@@ -92,12 +99,14 @@ This document is the authoritative capacity reference for all future sessions (`
     - `uv run --no-sync python scripts/sync_vesuvius_intel.py search "<query>" [--source all|discord|github] [--organizer-only] [--limit 25]` — sub-millisecond full-text lookup across Discord + GitHub.
     - `uv run --no-sync python scripts/sync_vesuvius_intel.py stats` — inspect indexed counts and channel watermarks.
 
-### Engine 2 — Multi-Round Anonymized Blind Convergence Council (`Claude Fable 5.2` + `Codex GPT-6.2 Astra` + `Gemini 4 Carbon`)
+### Engine 2 — Two-Tier Multi-Round Anonymized Blind Convergence Council (`scripts/run_frontier_council.py`)
 - **Hard Gate:** No major Colab GPU campaign (`>= 25 CU`) or `$20K` Monthly Progress Prize build starts until **both** isolated blind `Claude` and isolated blind `Codex` independently vote **`CONVERGED_GO`** on the same specification and falsification criteria.
-- **Multi-Round Protocol (Automated via Local CLI Clean Rooms):**
-  - **Round 0 — Unanchored Problem Packet (`D:\vesuvius_data\council\<topic>\brief.md`):** Official prize rules + CT physics (`9.362`/`8.64 um`, `113-116 keV`) + Discord Intel Boards + raw `RESEARCH_INDEX.md` empirical ledger (proven signals & falsified dead ends), **stripped of any favored pet roadmap**.
-  - **Round 1 — Independent Divergent Invention:** Isolated `Claude Fable 5.2 (max)`, isolated `Codex GPT-6.2 Astra (max)`, and `Gemini 4 Carbon (high)` independently propose their highest-EV architecture & decisive experiment.
-  - **Rounds 2..N — Anonymized Adversarial Cross-Examination:** Strip model authorship (`Proposal Alpha / Beta / Gamma`), shuffle order per reviewer, have fresh stateless `Claude` + `Codex` sessions attack physics/math/rules/compute flaws and synthesize upgrades, iterating until **both blind `Claude` and blind `Codex` vote `CONVERGED_GO`** (or escalate a crisp unresolved disagreement to the owner).
+- **Automated CLI Tier (`run-cli`):** Defaults to **`Opus 5.5 medium`** + **`GPT-6.2 Sol medium`** + **`Gemini 4 Neon medium`** (`assert_cli_model_allowed` blocks `fable`/`astra`/`carbon` unless `--owner-approved-apex` is passed after explicit owner permission).
+- **Apex Tier (`--owner-approved-apex` OR `emit-manual`):** Run `Claude Fable`, `GPT-6.2 Astra`, and `Gemini 4 Carbon` via CLI **only when explicitly authorized by the owner for that run**, or generate copy-paste prompts (`MANUAL_APEX_ROUND1_PROMPT.md`) via `emit-manual`.
+- **Multi-Round Protocol:**
+  - **Round 0 — Unanchored Problem Packet (`D:\vesuvius_data\outputs\council_<slug>\BRIEF.md`):** Official prize rules + CT physics + Discord Intel Boards + raw empirical ledger, **stripped of any favored pet roadmap**.
+  - **Round 1 — Independent Divergent Invention:** Each independent family proposes its highest-EV architecture & decisive experiment.
+  - **Rounds 2..N — Anonymized Adversarial Cross-Examination:** Strip model authorship (`Proposal Alpha / Beta / Gamma`), shuffle order per reviewer, attack physics/math/rules/compute flaws, and iterate until **both blind `Claude` and blind `Codex` vote `CONVERGED_GO`**.
 
 ### Engine 3 — Cloud-Scale Compute & `30 TB` Drive Backbone
 - Pre-build reusable compact 3D CT shard banks once on `0.26 CU/hr` `CPU-hm` (`53.5 GB` RAM) directly onto **`30 TB` Google Drive** (`colab drivemount`).
