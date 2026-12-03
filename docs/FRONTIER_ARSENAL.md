@@ -1,0 +1,105 @@
+# Frontier Arsenal, Subscription Capacities & Unified Synthesis Operating System
+
+> **Scope:** `PRIVATE_INTERNAL` (NEVER copy into public open-source submission repositories or external web chats)
+> **Last Verified:** `2026-12-03` (web research + local CLI binary/auth verification)
+> **Locked Dual Campaign Focus:** **#1 `$150,000` 3D Ink Detection Prize (`2027-01-10 23:59 PT`)** & **#2 `$20,000` Monthly Open-Source Progress Prizes**
+
+This document is the authoritative capacity reference for all future sessions (`Antigravity` / `Gemini`, `Codex`, `Claude`). Never leave bundled quotas, cloud storage, or monthly API credits unused, and never bottleneck experiments on local workstation RAM or bandwidth.
+
+---
+
+## 1. Local Workstation Constraints ("Air-Traffic Control Tower Only")
+
+| Resource | Verified Local Spec | Operational Rule |
+|---|---|---|
+| **Machine / CPU** | Windows (`Gigabyte B560 DS3H`), `12` logical threads | Orchestrator & lightweight verification only |
+| **RAM / GPU** | `15.9 GB` RAM, **no local discrete GPU** (CPU-only) | Never run heavy multi-GB data prep or training locally |
+| **Storage** | `C:` ~20 GB free (`>= 15 GB` hard floor); `D:` ~1.29 TB free (`D:\vesuvius_data`) | Zero data/weights/wheels on `C:`; local CPU PyTorch via `uv run vesuvius-lab torch-env` |
+| **Installed CLIs** | `claude.exe` (`2.1.317`), `codex.ps1` (`0.166.0`), `gemini.ps1` (`0.55.1`), `gh`, WSL `colab` (`0.7.4`) | Programmatically orchestrate all 3 frontier model families from local Python |
+
+**Offloading Mandate:** Treat this workstation strictly as the **Air-Traffic Control Tower**. Offload heavy RAM/CPU/disk/GPU workloads to:
+1. **Colab `CPU-hm` (`0.26 CU/hr`, `53.5 GB` RAM, `8 vCPU`):** `10 CU` buys `~38 hours` of cloud Linux RAM right next to AWS S3 (`us-east-1`) and Google Drive.
+2. **`30 TB` Google Drive (`colab drivemount`):** Persistent terabyte-scale shard cache mounted across Colab VMs over Google's internal network (zero home upload/download bottleneck, zero S3 re-caching).
+3. **`codex cloud` & `claude --cloud`:** Off-box Linux containers for parallel prototyping, heavy test suites, and standalone `$20K` repo verification.
+4. **Top-Tier Colab Ultra GPUs (`G4` 96 GB Blackwell / `H100` 80 GB / `A100`):** Up to 3 concurrent slots for pure `>= 85%` GPU compute.
+
+---
+
+## 2. Complete Frontier Subscription Matrix (`$500/mo` Combined Stack)
+
+| Plan | Cost | Flagship Models | Quota / Window Mechanics | Bundled Cloud / Compute / Storage | Bundled API Credits |
+|---|---:|---|---|---|---|
+| **Google AI Ultra (Ultra 20x)** | `$199.99/mo` | **Gemini 4 Carbon** (Ultra-exclusive), **Gemini 4 Neon**, Hydrogen / Flash, Deep Think, Deep Research | `20x` Google AI Pro compute allowance; **5-hr rolling refresh + weekly cap**; Gemini CLI `~2,000 req/day` | **`2,000 CU/mo` Colab (90-day rollover, up to `6,000 CU`)**; **`30 TB` Google Drive**; **Gemini Notebook Ultra (`600` sources)**; Antigravity priority; Google Flow | **`$100/mo`** claimable Google Cloud / Gemini API credits in AI Studio (12-mo validity) |
+| **Anthropic Claude Ultra** *(formerly Max 20x)* | `$200/mo` | **Claude Fable (`5.1`/`5.2`)**, **Claude Opus (`5.5`)**, Sonnet (`--effort` up to `max`) | **`10x` Pro weekly capacity** shared across web, Desktop, Cowork, CLI; **NO 5-hr lockout on verified Ultra accounts**; `200K` std ctx (`--autocompact` up to `1M`) | **`claude --cloud`** remote sessions; **`claude ultrareview`** cloud multi-agent PR review; Claude Research | **`$200/mo`** Anthropic Console API credits (**NO rollover — expires monthly**, separate from CLI/web pool) |
+| **OpenAI ChatGPT Pro 100** | `$100/mo` | **GPT-6.2 Astra** (`low..ultra` reasoning effort), Deep Research, native live `web_search` | **`10x` Plus Work/Codex token pool**; **NO 5-hr lockout** on Work & Codex (weekly cap; excludes Pro-500 Ultrafast) | **`codex cloud`** asynchronous isolated Linux sandboxes | **`$100/mo`** matching OpenAI API credit perk (eligible Pro subs, separate from Codex/web pool) |
+
+> **Combined Monthly Firepower:** Up to **`$400/mo` in separate programmatic API credits** (`$200` Anthropic + `$100` Google AI Studio + `$100` OpenAI) ON TOP OF **no-5-hour-lockout** `Claude Ultra` + `Pro 100` pools, `20x` `Google AI Ultra`, **`3,272.73 CU` banked + `2,000 CU/mo` Colab GPU compute**, and **`30 TB` Google Drive**.
+
+### 2.1 Google AI Ultra (`Ultra 20x` — `$199.99/mo`) Details
+- **Models & Metering:** Dual-clock compute budget (5-hour rolling refresh + weekly ceiling). Heavy reasoning (`Deep Think`, `Deep Research`, huge contexts) consumes budget faster than `Flash`/`Flash-Lite`. Unlocks **Gemini 4 Carbon** (Ultra-exclusive planning/reasoning) alongside **Gemini 4 Neon** (coding/execution).
+- **Developer & Agent Surfaces:**
+  - **Google Antigravity:** Priority traffic, Plan/Execute split, `run_workflow` (Python multi-agent fan-out/pipelines), authenticated `browser` subagent (`Flash`), connected Google Workspace CLIs (`gdrive`, `gdocs`, `gmail`, `gcalendar` as `teevalorant@gmail.com`). Standalone *Jules* has been folded into Antigravity.
+  - **Gemini CLI (`gemini.ps1 v0.55.1`):** `~2,000 requests/day` under Google Account login.
+    - Headless read-only invocation: `gemini -p "<prompt>" -m <model> --approval-mode plan -o json`
+- **Colab Ultra Compute & Storage:**
+  - **`2,000` Colab Compute Units / month** with **90-day rollover** (currently **`3,272.73 CU` banked**). Accesses **`G4` Blackwell (96 GB VRAM)**, **`H100` (80 GB)**, **`A100` (40/80 GB)**, **`TPU v6e1/v5e1`**, and **`0.26 CU/hr` `CPU-hm` (53.5 GB RAM)**.
+  - **`30 TB` Google One / Drive:** Mount inside Colab via `colab drivemount` for zero-S3-wait persistent shard banks across runs.
+  - **Gemini Notebook (formerly NotebookLM, Ultra Tier):** Up to **`600` sources per notebook** with priority grounded synthesis (ideal for Discord + `ScrollPrize/villa` + physics literature vaults).
+  - **`$100/mo` AI Studio API Credits:** Claim monthly in Google AI Studio (12-month validity) to fund bulk programmatic `google-genai` / `gemini-api` batch classification without burning interactive Antigravity quota.
+
+### 2.2 Anthropic Claude Ultra (`$200/mo`, formerly Max 20x) Details
+- **Models & Metering:** Authenticated locally via `claude.exe v2.1.317` (`claude.ai` OAuth, `teevalorant@gmail.com`). `10x` Pro weekly pool shared across web, Desktop, **Claude Cowork**, and **Claude Code CLI** — **zero 5-hour session lockout on verified Ultra accounts**. Explicit weekly Ultra allowance for **`Claude Fable` (`5.1`/`5.2`)** plus full **`Claude Opus 5.5`** and **`Sonnet`**.
+- **Tested Hermetic Clean-Room Blind CLI Invocation:**
+  ```powershell
+  claude -p --model fable --effort max --safe-mode --restricted --no-session-persistence `
+    --tools "Read,Glob,Grep" --add-dir "<clean_dir>" `
+    --json-schema '<schema_json>' --output-format json "<prompt>"
+  ```
+  - `--safe-mode` disables all `CLAUDE.md`, plugins, hooks, MCP servers, and auto-memory.
+  - `--restricted` confines file tools to the clean-room directory and removes shell/code execution.
+  - `--no-session-persistence` leaves zero conversation residue; `--json-schema` enforces machine-validated structured output.
+- **Cloud Offload & API Credits:**
+  - `claude --cloud "<description>"` offloads sessions to cloud compute; `claude ultrareview [target]` runs cloud-hosted multi-agent branch/PR review.
+  - **`$200/mo` Anthropic Console API Credits** are **platform API only, expire monthly with NO rollover**, and do **not** bypass consumer CLI quotas — route bulk automated scripts through `claude --bare` + `ANTHROPIC_API_KEY` (or Anthropic SDK) so zero credits expire unused.
+
+### 2.3 OpenAI ChatGPT Pro 100 (`$100/mo`) Details
+- **Models & Metering:** Installed locally as `codex-cli v0.166.0` (configured in `~/.codex/config.toml` with `model = "gpt-6.2-astra"`, `model_reasoning_effort = "max"`, `enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]`, `web_search = "live"`). **`10x` Plus Work/Codex token allowance** with **NO 5-hour rolling lockout** (weekly pool; excludes Pro-500 Ultrafast speed tier). Includes **OpenAI Deep Research**.
+- **Tested Hermetic Clean-Room Blind CLI Invocation:**
+  ```powershell
+  codex exec -m gpt-6.2-astra -c 'model_reasoning_effort="max"' -s read-only `
+    --ignore-user-config --ephemeral --skip-git-repo-check `
+    -C "<clean_dir>" --output-schema "<schema.json>" -o "<out.json>" -
+  ```
+  - `-s read-only --ignore-user-config --ephemeral --skip-git-repo-check` guarantees zero repo, memory, or config leakage.
+- **Cloud Offload & API Credits:**
+  - **`codex cloud`:** Asynchronous OpenAI-hosted isolated Linux containers for parallel prototyping, heavy `pytest` verification, and standalone `$20K` repo audits off local Windows RAM.
+  - **`$100/mo` Matching OpenAI API Credit Perk:** Separate from subscription quota for eligible Pro subscribers.
+
+---
+
+## 3. The 4-Engine Unified Synthesis Architecture (`$150K` 3D Ink + `$20K` Monthly Progress)
+
+### Engine 1 — Sanctioned Vesuvius Discord & `ScrollPrize/villa` Intelligence Pipeline (`D:\vesuvius_data\discord_intel\`)
+- **Strict Compliance Rule:** **NEVER** extract Discord user tokens or run ToS-violating self-bot REST scrapers.
+- **Two Sanctioned Ingestion Paths:**
+  1. **Antigravity Authenticated `browser` Subagent (`Flash`):** Incrementally reads logged-in Vesuvius Discord channels (`#announcements`, `#3d-ink-detection` / `#ink-detection`, `#segmentation`, `#vc3d` / `#villa`, `#progress-prizes`, `#general`) plus targeted native searches (`from:paul`, `from:sean`, `from:stephen`, `from:giorgio`, `from:jordi`), appending deduplicated timestamped records to `D:\vesuvius_data\discord_intel\messages.jsonl`.
+  2. **Official GitHub Sync (`github-mcp-server` / `gh`):** Daily sync of `ScrollPrize/villa` open issues, PR review comments, and commits cross-linked with Discord discussions.
+- **Indexing & Consumption:** Index everything into `D:\vesuvius_data\discord_intel\vesuvius_intel.sqlite` (SQLite FTS5) and distill into 3 live intelligence boards (plus optional sync into a **600-source Gemini Notebook Ultra** vault):
+  - `RULES_AND_RULINGS.md` — exact organizer clarifications with author, date, and channel.
+  - `PROGRESS_PRIZE_DEMAND_BOARD.md` — concrete maintainer/user pain points & explicit feature requests driving `$20K` Monthly Progress Prizes.
+  - `3D_INK_INTEL.md` — live baselines, dataset quirks, failure modes, and physics insights from `#3d-ink-detection` / `#ink-detection`.
+
+### Engine 2 — Multi-Round Anonymized Blind Convergence Council (`Claude Fable 5.2` + `Codex GPT-6.2 Astra` + `Gemini 4 Carbon`)
+- **Hard Gate:** No major Colab GPU campaign (`>= 25 CU`) or `$20K` Monthly Progress Prize build starts until **both** isolated blind `Claude` and isolated blind `Codex` independently vote **`CONVERGED_GO`** on the same specification and falsification criteria.
+- **Multi-Round Protocol (Automated via Local CLI Clean Rooms):**
+  - **Round 0 — Unanchored Problem Packet (`D:\vesuvius_data\council\<topic>\brief.md`):** Official prize rules + CT physics (`9.362`/`8.64 um`, `113-116 keV`) + Discord Intel Boards + raw `RESEARCH_INDEX.md` empirical ledger (proven signals & falsified dead ends), **stripped of any favored pet roadmap**.
+  - **Round 1 — Independent Divergent Invention:** Isolated `Claude Fable 5.2 (max)`, isolated `Codex GPT-6.2 Astra (max)`, and `Gemini 4 Carbon (high)` independently propose their highest-EV architecture & decisive experiment.
+  - **Rounds 2..N — Anonymized Adversarial Cross-Examination:** Strip model authorship (`Proposal Alpha / Beta / Gamma`), shuffle order per reviewer, have fresh stateless `Claude` + `Codex` sessions attack physics/math/rules/compute flaws and synthesize upgrades, iterating until **both blind `Claude` and blind `Codex` vote `CONVERGED_GO`** (or escalate a crisp unresolved disagreement to the owner).
+
+### Engine 3 — Cloud-Scale Compute & `30 TB` Drive Backbone
+- Pre-build reusable compact 3D CT shard banks once on `0.26 CU/hr` `CPU-hm` (`53.5 GB` RAM) directly onto **`30 TB` Google Drive** (`colab drivemount`).
+- Deploy converged high-conviction runs (`100–800+ CU` when justified by `Claude + Codex` convergence, fueled by `3,272.73 CU` banked + `+2,000 CU/mo` replenishment) across up to 3 concurrent **`G4` 96 GB Blackwell / `H100` / `A100`** slots.
+
+### Engine 4 — Synergistic Dual-Track Execution
+1. **Track #1 — `$150,000` 3D Ink Detection Prize (Due `2027-01-10 23:59 PT`):** Converge on a paradigm-level segmentation-free raw-CT (`<= 2.5 mm`) ink engine proven on **crisp, visually readable Greek strokes** (`PHerc0846B` + `PHerc0211`) before sweeping GP-13 reserved highest-z thirds (`>= 10` consecutive letters in `>= 5/13` GP scrolls; strict holdout firewall `configs/gp_top_third_holdout.json` `5ba6f0d5`).
+2. **Track #2 — `$20,000` Monthly Open-Source Progress Prizes:** Select ONLY high-impact tools, benchmarks, or upstream fixes proven in `PROGRESS_PRIZE_DEMAND_BOARD.md`, passing a **2-Family Blind Maintainer Convergence Gate** both *before coding* and *before any public PR/release*.
