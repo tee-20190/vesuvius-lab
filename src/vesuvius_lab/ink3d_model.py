@@ -235,8 +235,15 @@ def build_crop_ink_3d(
     in_channels: int = 1,
     base_channels: tuple[int, ...] = V1_BASE_CHANNELS,
     use_grad_checkpoint: bool = False,
+    use_surface_product: bool = False,
 ):
-    """Build CropInk3D module (3-stage V1/V1.1 or 4-stage ~15.5M-param V2.0 GroupNorm 3D ResUNet)."""
+    """Build CropInk3D module (3-stage V1/V1.1 or 4-stage ~15.8M-param V2.0/Arm S GroupNorm 3D ResUNet).
+
+    Arm S (`use_surface_product=False`, default) retires `h*k` multiplication (`MAIN-024`: `k.sigmoid()`
+    beat `h*k` by +0.0688 CI [+0.014, +0.129]) and emits `k.sigmoid()` directly as `out['ink']`, keeping
+    `surface_logit` (`h`) strictly as an auxiliary geometric supervision head. Legacy callers replaying
+    V1/V2.0 checkpoints may pass `use_surface_product=True`.
+    """
     torch, nn, F = _require_torch()
     if lateral_mode not in ("cubic", "trilinear"):
         raise ValueError(f"Unsupported lateral_mode={lateral_mode!r}; choose 'cubic' or 'trilinear'")
@@ -315,6 +322,7 @@ def build_crop_ink_3d(
             self.in_channels = in_channels
             self.base_channels = chs
             self.use_grad_checkpoint = bool(use_grad_checkpoint)
+            self.use_surface_product = bool(use_surface_product)
             self.enc = nn.ModuleList(
                 [Residual3D(in_channels if i == 0 else chs[i - 1], chs[i]) for i in range(len(chs))]
             )
@@ -349,10 +357,13 @@ def build_crop_ink_3d(
             n = F.normalize(self.normal(f).float(), dim=1, eps=1e-6)
             sides = lateral_features(self.texture(f), n, mode=self.lateral_mode)
             k = self.ink(torch.cat([f, *sides], dim=1)).float()
+            k_prob = k.sigmoid()
+            joint_prob = h.sigmoid() * k_prob
             return {
-                "ink": h.sigmoid() * k.sigmoid(),
+                "ink": joint_prob if self.use_surface_product else k_prob,
                 "ink_logit": k,
-                "ink_cond": k.sigmoid(),
+                "ink_cond": k_prob,
+                "ink_joint_legacy": joint_prob,
                 "surface_logit": h,
                 "normal_xyz": n,
                 "ir": self.ir(f).float().sigmoid(),
@@ -361,25 +372,88 @@ def build_crop_ink_3d(
     return CropInk3D()
 
 
+def compute_matched_brightness_paired_loss(
+    ink_logit,
+    ink_target,
+    ink_mask,
+    ct_raw,
+    *,
+    n_bins: int = 8,
+    max_pairs_per_bin: int = 64,
+):
+    """Matched-brightness paired ranking loss: `mean[w * softplus(1 - (k_ink - k_blank))]`.
+
+    Pairs supervised positive-ink voxels with blank-papyrus voxels of identical local CT brightness
+    (within `n_bins` quantile bins) inside each cube, blocking raw-intensity shortcuts while remaining
+    100% zero-safe on pure-blank or pure-ink cubes.
+    """
+    torch, _, F = _require_torch()
+    k = ink_logit.float()
+    zero = k.sum() * 0.0
+    b = int(k.shape[0])
+    pair_losses = []
+    pair_weights = []
+
+    for bi in range(b):
+        m = ink_mask[bi, 0].float() > 0.05
+        if not bool(m.any()):
+            continue
+        y_m = ink_target[bi, 0].float()[m]
+        pos_sel = y_m > 0.5
+        neg_sel = y_m < 0.5
+        if not (bool(pos_sel.any()) and bool(neg_sel.any())):
+            continue
+
+        k_m = k[bi, 0][m]
+        w_m = ink_mask[bi, 0].float()[m]
+        ct_m = ct_raw[bi, 0].float()[m]
+        lo = torch.quantile(ct_m, 0.01)
+        hi = torch.quantile(ct_m, 0.99)
+        span = (hi - lo).clamp_min(1e-6)
+        ct_n = ((ct_m - lo) / span).clamp(0.0, 1.0)
+        bins = torch.clamp((ct_n * float(n_bins)).long(), 0, n_bins - 1)
+
+        for bin_i in range(n_bins):
+            in_bin = bins == bin_i
+            p_idx = torch.nonzero(in_bin & pos_sel, as_tuple=False).squeeze(-1)
+            n_idx = torch.nonzero(in_bin & neg_sel, as_tuple=False).squeeze(-1)
+            m_cnt = min(int(p_idx.numel()), int(n_idx.numel()), int(max_pairs_per_bin))
+            if m_cnt == 0:
+                continue
+            # Sort both by CT intensity and stride evenly to pick exact brightness-matched pairs
+            p_ord = p_idx[torch.argsort(ct_m[p_idx])]
+            n_ord = n_idx[torch.argsort(ct_m[n_idx])]
+            p_pick = p_ord[torch.linspace(0, int(p_ord.numel()) - 1, steps=m_cnt, device=k.device).long()]
+            n_pick = n_ord[torch.linspace(0, int(n_ord.numel()) - 1, steps=m_cnt, device=k.device).long()]
+            w_pair = torch.minimum(w_m[p_pick], w_m[n_pick])
+            margin_loss = F.softplus(1.0 - (k_m[p_pick] - k_m[n_pick]))
+            pair_losses.append(margin_loss * w_pair)
+            pair_weights.append(w_pair)
+
+    if not pair_losses:
+        return zero
+    w_tot = torch.cat(pair_weights).sum()
+    if float(w_tot.detach().item()) <= 1e-8:
+        return zero
+    return torch.cat(pair_losses).sum() / w_tot
+
+
 def compute_ink3d_loss(
     out: dict[str, Any],
     batch: dict[str, Any],
     *,
     geometry: bool = True,
     use_teacher: bool = False,
+    use_paired_brightness_loss: bool = False,
+    paired_loss_weight: float = 0.25,
 ) -> tuple[Any, dict[str, float]]:
-    """Exact masked FP32 composite objective with calibrated binary BCE + non-degenerate soft Dice.
+    """Exact masked FP32 composite objective with calibrated BCE, soft Dice, and optional paired brightness loss.
 
-    Total: L_ink + 0.5*L_s + 0.15*L_n + 0.2*L_ir + 0.15*L_adj + L_teacher.
-    V1.1 fixes:
-    - Supervises `ink_logit` directly on `ink_mask` (eliminating Arm B's `h*k` BCE probability ceiling).
-    - Supports both binary masks and Gaussian spatial weights in `ink_mask` with crisp binary `ink` targets.
-    - Computes soft Dice only when the supervised mask contains positive ink (avoiding degenerate `l_dice=1.0`
-      spikes on pure-blank crops).
+    Total: L_ink + 0.25*L_pair + 0.5*L_s + 0.15*L_n + 0.2*L_ir + 0.15*L_adj + L_teacher.
     """
     _torch, _, F = _require_torch()
-    ink_prob_joint = out["ink"].float().clamp(1e-6, 1.0 - 1e-6)
-    zero = ink_prob_joint.sum() * 0.0
+    ink_prob_out = out["ink"].float().clamp(1e-6, 1.0 - 1e-6)
+    zero = ink_prob_out.sum() * 0.0
 
     # 1. Ink loss: weighted BCE-with-logits on `ink_logit` (+ 0.5 soft Dice when positives exist)
     ink_target = batch["ink"].float()
@@ -391,8 +465,8 @@ def compute_ink3d_loss(
             bce_map = F.binary_cross_entropy_with_logits(ink_logit, ink_target, reduction="none")
             ink_prob_sup = ink_logit.sigmoid()
         else:
-            bce_map = F.binary_cross_entropy(ink_prob_joint, ink_target, reduction="none")
-            ink_prob_sup = ink_prob_joint
+            bce_map = F.binary_cross_entropy(ink_prob_out, ink_target, reduction="none")
+            ink_prob_sup = ink_prob_out
         l_bce = (bce_map * ink_mask).sum() / ink_cnt
         pos_w = (ink_target * ink_mask).sum()
         if pos_w > 0:
@@ -408,8 +482,16 @@ def compute_ink3d_loss(
     losses: dict[str, float] = {"l_ink": float(l_ink.detach().item())}
     total = l_ink
 
+    # 1b. Matched-brightness paired ranking loss (Arm S: blocks raw-brightness shortcuts)
+    if use_paired_brightness_loss and "ink_logit" in out and "ct" in batch:
+        l_pair = compute_matched_brightness_paired_loss(
+            out["ink_logit"], ink_target, ink_mask, batch["ct"]
+        )
+        total = total + float(paired_loss_weight) * l_pair
+        losses["l_pair"] = float(l_pair.detach().item())
+
     if geometry:
-        # 2. Surface recto location BCE-with-logits
+        # 2. Surface recto location BCE-with-logits (auxiliary head — NOT multiplied into Arm S `ink`)
         s_mask = batch["recto_mask"].float()
         s_cnt = s_mask.sum()
         if s_cnt > 0:
@@ -450,7 +532,7 @@ def compute_ink3d_loss(
         # 5. Adjacent blank winding bleed penalty
         adj_mask = batch["adj_blank_mask"].float()
         adj_cnt = adj_mask.sum()
-        l_adj = (ink_prob_joint * adj_mask).sum() / adj_cnt if adj_cnt > 0 else zero
+        l_adj = (ink_prob_out * adj_mask).sum() / adj_cnt if adj_cnt > 0 else zero
         total = total + 0.15 * l_adj
         losses["l_adj"] = float(l_adj.detach().item())
 
@@ -459,8 +541,11 @@ def compute_ink3d_loss(
         t_cnt = t_mask.sum()
         if t_cnt > 0:
             q_t = batch["q_teacher"].float().clamp(1e-6, 1.0 - 1e-6)
-            w_t = batch["teacher_weight"].float()  # 0.2 * (1 - |q1 - q2|)
-            t_bce = F.binary_cross_entropy(ink_prob_joint, q_t, reduction="none")
+            w_t = batch["teacher_weight"].float()
+            if "ink_logit" in out:
+                t_bce = F.binary_cross_entropy_with_logits(out["ink_logit"].float(), q_t, reduction="none")
+            else:
+                t_bce = F.binary_cross_entropy(ink_prob_out, q_t, reduction="none")
             l_teacher = (t_bce * w_t * t_mask).sum() / t_cnt
         else:
             l_teacher = zero
@@ -486,6 +571,30 @@ def _tile_starts(length: int, crop: int, stride: int) -> list[int]:
     return starts
 
 
+PHYSICS_CHANNEL_KWARGS: dict[str, Any] = {
+    "sigma_f": 1.0,
+    "rho_n": 4.0,
+    "sigma_o": 2.5,
+    "half_mass_ray": 5,
+}
+
+
+def _prepare_crop_input_tensor(crop_ct_zyx: np.ndarray, *, in_channels: int, device: str):
+    """Build exact 1ch raw-CT or 4ch cube-local physics input tensor `[1, C, D, H, W]` from raw CT crop."""
+    torch, _, _ = _require_torch()
+    c_in = int(in_channels)
+    arr = np.asarray(crop_ct_zyx, dtype=np.float32)
+    if c_in == 1:
+        return torch.from_numpy(arr[None, None, ...]).to(device=device, dtype=torch.float32)
+    if c_in == 4:
+        from . import ink3d_physics as phys
+
+        ch = phys.compute_deterministic_physics_channels(arr, **PHYSICS_CHANNEL_KWARGS)
+        stacked = np.stack([arr, ch["planarity"], ch["areal_mass"], ch["subsurface_odd_q"]], axis=0)
+        return torch.from_numpy(stacked[None, ...]).to(device=device, dtype=torch.float32)
+    raise ValueError(f"Unsupported model in_channels={c_in}; expected 1 or 4")
+
+
 def predict_volume_roi_3d_multi(
     model,
     raw_ct_zyx: np.ndarray,
@@ -496,12 +605,17 @@ def predict_volume_roi_3d_multi(
     device: str = "cpu",
     use_bf16: bool = False,
 ) -> dict[str, np.ndarray]:
-    """Raw-cube sliding-window 3D inference returning Hann-blended outputs for all requested keys in one pass."""
+    """Raw-cube sliding-window 3D inference returning Hann-blended outputs for all requested keys in one pass.
+
+    Automatically handles both `in_channels=1` (raw CT) and `in_channels=4` (strictly cube-local physics
+    channels computed inside each crop, preserving exact `verify_crop_locality() <= 1e-6` parity).
+    """
     torch, _, _ = _require_torch()
     arr = np.asarray(raw_ct_zyx, dtype=np.float32)
     if arr.ndim != 3:
         raise ValueError(f"Expected 3D CT array [D, H, W], got {arr.shape}")
     d, h, w = arr.shape
+    in_ch = int(getattr(model, "in_channels", 1))
 
     # Pad strictly from inside the requested ROI (edge replicate, NEVER external voxels or reflect!)
     pd = max(0, crop_size - d)
@@ -532,7 +646,7 @@ def predict_volume_roi_3d_multi(
             for y0 in ys:
                 for x0 in xs:
                     crop = work[z0 : z0 + crop_size, y0 : y0 + crop_size, x0 : x0 + crop_size]
-                    t = torch.from_numpy(crop[None, None, ...]).to(device=device, dtype=torch.float32)
+                    t = _prepare_crop_input_tensor(crop, in_channels=in_ch, device=device)
                     with amp_ctx:
                         out_d = model(t)
                     for k in output_keys:
@@ -571,7 +685,7 @@ def verify_crop_locality(model, *, crop_size: int = 32, seed: int = 20261201) ->
     """Verify strict cube-local forward(raw_ct) contract (DESIGN_3D_INK_V1.md §5 target <= 1e-6).
 
     Embeds an identical raw cube in two unrelated parent arrays and compares its pre-blend
-    prediction against the direct cube forward pass.
+    prediction against the direct cube forward pass (supports both 1ch raw CT and 4ch cube-local physics).
     """
     torch, _, _ = _require_torch()
     rng = np.random.default_rng(seed)
@@ -583,17 +697,19 @@ def verify_crop_locality(model, *, crop_size: int = 32, seed: int = 20261201) ->
     parent_b = rng.integers(0, 256, size=(crop_size + 24, crop_size + 24, crop_size + 24), dtype=np.uint8)
     parent_b[12 : 12 + crop_size, 4 : 4 + crop_size, 16 : 16 + crop_size] = cube
 
+    in_ch = int(getattr(model, "in_channels", 1))
+    dev = str(next(model.parameters()).device)
     model.eval()
     with torch.no_grad():
-        p_direct = model(torch.from_numpy(cube[None, None, ...].astype(np.float32)))["ink"].float().cpu().numpy()
+        p_direct = model(_prepare_crop_input_tensor(cube, in_channels=in_ch, device=dev))["ink"].float().cpu().numpy()
         p_a = model(
-            torch.from_numpy(
-                parent_a[4 : 4 + crop_size, 8 : 8 + crop_size, 2 : 2 + crop_size][None, None, ...].astype(np.float32)
+            _prepare_crop_input_tensor(
+                parent_a[4 : 4 + crop_size, 8 : 8 + crop_size, 2 : 2 + crop_size], in_channels=in_ch, device=dev
             )
         )["ink"].float().cpu().numpy()
         p_b = model(
-            torch.from_numpy(
-                parent_b[12 : 12 + crop_size, 4 : 4 + crop_size, 16 : 16 + crop_size][None, None, ...].astype(np.float32)
+            _prepare_crop_input_tensor(
+                parent_b[12 : 12 + crop_size, 4 : 4 + crop_size, 16 : 16 + crop_size], in_channels=in_ch, device=dev
             )
         )["ink"].float().cpu().numpy()
 
@@ -601,6 +717,7 @@ def verify_crop_locality(model, *, crop_size: int = 32, seed: int = 20261201) ->
     diff_b = float(np.max(np.abs(p_direct - p_b)))
     max_diff = max(diff_a, diff_b)
     return {
+        "in_channels": in_ch,
         "max_abs_diff_direct_vs_parent_a": diff_a,
         "max_abs_diff_direct_vs_parent_b": diff_b,
         "max_abs_diff": max_diff,

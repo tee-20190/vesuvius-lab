@@ -52,6 +52,8 @@ class PilotHyperparams:
     use_physics_channels: bool = False
     base_channels: tuple[int, ...] = m3d.V1_BASE_CHANNELS
     use_grad_checkpoint: bool = False
+    use_surface_product: bool = False
+    use_paired_brightness_loss: bool = False
     augmentation_policy: str = "xy_rot90_only_no_zflip"
     allow_z_flip: bool = False
 
@@ -294,10 +296,10 @@ def generate_synthetic_scroll_crop(
 
 
 def _pack_input_tensor(ct_zyx: np.ndarray, *, use_physics_channels: bool) -> np.ndarray:
-    """Build [C, D, H, W] input tensor strictly local to the crop."""
+    """Build [C, D, H, W] input tensor strictly local to the crop (shared params with inference)."""
     if not use_physics_channels:
         return ct_zyx[None, ...].astype(np.float32)
-    ch = phys.compute_deterministic_physics_channels(ct_zyx, sigma_f=1.0, rho_n=4.0, sigma_o=2.5, half_mass_ray=5)
+    ch = phys.compute_deterministic_physics_channels(ct_zyx, **m3d.PHYSICS_CHANNEL_KWARGS)
     return np.stack([ct_zyx.astype(np.float32), ch["planarity"], ch["areal_mass"], ch["subsurface_odd_q"]], axis=0)
 
 
@@ -355,6 +357,7 @@ def run_pilot_training_arm(
         in_channels=in_ch,
         base_channels=tuple(hp.base_channels),
         use_grad_checkpoint=bool(hp.use_grad_checkpoint),
+        use_surface_product=bool(hp.use_surface_product),
     ).to(device)
 
     # Copy exact shared encoder/decoder initialization so Arms A/B/C start identically
@@ -378,10 +381,22 @@ def run_pilot_training_arm(
         return hp.lr_min + 0.5 * (hp.lr - hp.lr_min) * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     # Stratified pools so every optimizer update mixes ink-rich & blank/mixed crops across scrolls
-    pos_indices = [i for i, s in enumerate(samples) if bool((s["ink"] > 0.5).any())]
-    neg_indices = [
-        i for i, s in enumerate(samples) if bool(((s["ink_mask"] > 0.05) & (s["ink"] < 0.5)).any())
-    ]
+    # Uses metadata records directly when `samples` is a LazyShardCropBank (zero upfront RAM blowup!)
+    bank_recs = getattr(samples, "records", None)
+    if bank_recs is not None and len(bank_recs) == len(samples) and any("kind" in r or "ink_positive_vox" in r for r in bank_recs):
+        pos_indices = [
+            i for i, r in enumerate(bank_recs)
+            if str(r.get("kind", "")) != "window_scale_blank" and int(r.get("ink_positive_vox", 1)) > 0
+        ]
+        neg_indices = [
+            i for i, r in enumerate(bank_recs)
+            if str(r.get("kind", "")) in ("window_scale_blank", "blank", "mixed") or int(r.get("ink_positive_vox", 0)) == 0
+        ]
+    else:
+        pos_indices = [i for i, s in enumerate(samples) if bool((s["ink"] > 0.5).any())]
+        neg_indices = [
+            i for i, s in enumerate(samples) if bool(((s["ink_mask"] > 0.05) & (s["ink"] < 0.5)).any())
+        ]
     if not pos_indices:
         pos_indices = list(range(len(samples)))
     if not neg_indices:
@@ -417,7 +432,13 @@ def run_pilot_training_arm(
             else:
                 out = model(batch["ct"])
 
-            loss, ldict = m3d.compute_ink3d_loss(out, batch, geometry=geometry, use_teacher=use_teacher)
+            loss, ldict = m3d.compute_ink3d_loss(
+                out,
+                batch,
+                geometry=geometry,
+                use_teacher=use_teacher,
+                use_paired_brightness_loss=bool(hp.use_paired_brightness_loss),
+            )
             (loss / float(hp.grad_accum_steps)).backward()
             for lk, lv in ldict.items():
                 step_losses[lk] = step_losses.get(lk, 0.0) + lv / float(hp.grad_accum_steps)

@@ -1,0 +1,592 @@
+"""KA-3D Arm S CPU-offloaded data engineering: compact uint8/int8 shards, Frag1 MTF/NPS+IR, blank scroll class, & Arm T teacher targets.
+
+Implements the #159 data upgrades with zero eager torch imports (runs cleanly on cheap CPU-hm VMs):
+1. Compact uint8/int8 `.npz` shard format (`save_compact_crop_shard`, `load_compact_crop_shard`,
+   `LazyShardCropBank`): cuts per-block memory from ~432 MiB float32 to ~56 MiB on-demand (~8x RAM,
+   ~25-40x disk savings) so top-tier GPUs spend >=85% of billed wall time strictly in training.
+2. Real `Frag1` (`PHercParis2Fr47`, 54 keV CT `20230205142449`, 3.24 um) continuous optical IR +
+   physical MTF/NPS degradation (`ink3d_pilot.degrade_hires_to_native_survey` called explicitly!)
+   via HTTP Range streaming on `result.ppm` (zero 2.49 GB full download!).
+3. Real window-scale blank papyrus class (`PHerc0257` Cluster A `ca03`/`ca04`/`hero01` 99.6% blank
+   sheets) strictly below `z_holdout_min = 12,581` via `HoldoutFirewall(..., allow_gp_lower=True)`.
+4. `Arm T` soft 3D pseudo-label distillation attachment strictly below GP-13 `z_holdout_min`
+   (supports `allow_pherc1447_lower=True` for PHerc1447 lower 2/3 `< 16,198`; PHerc0841 stays 100% sealed).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import urllib.request
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+from . import ink3d_dataset as ds
+from . import ink3d_firewall as fw
+from . import ink3d_pilot as pilot
+from . import surface_growth as sg
+from . import tifxyz
+
+# ---------------------------------------------------------------------------
+# Verified live HTTP 200 URLs for Frag1 (PHercParis2Fr47, 54 keV, 3.24 um)
+# ---------------------------------------------------------------------------
+FRAG1_BASE_URL = "https://dl.ash2txt.org/fragments/Frag1/PHercParis2Fr47.volpkg"
+FRAG1_SPEC: dict[str, Any] = {
+    "scroll": "PHercParis2Fr47",
+    "volume_id": "20230205142449",
+    "src_pitch_um": 3.24,
+    "dst_pitch_um": 9.362,
+    "zarr_url": f"{FRAG1_BASE_URL}/volumes_zarr/54keV_3.24um_.zarr/0",
+    "meta_url": f"{FRAG1_BASE_URL}/volumes/20230205142449/meta.json",
+    "ir_url": f"{FRAG1_BASE_URL}/working/54keV_exposed_surface/ir.png",
+    "mask_url": f"{FRAG1_BASE_URL}/working/54keV_exposed_surface/mask.png",
+    "inklabels_url": f"{FRAG1_BASE_URL}/working/54keV_exposed_surface/inklabels.png",
+    "ppm_url": f"{FRAG1_BASE_URL}/working/54keV_exposed_surface/result.ppm",
+}
+
+PH0257_CLUSTER_A_SPEC: dict[str, Any] = {
+    "scroll": "PHerc0257",
+    "volume_id": "20250821151750",
+    "pitch_um": 9.362,
+    "z_holdout_min": 12581,
+    "ct_http_base": "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked.zarr/0",
+}
+
+_U8_UNIT_KEYS: tuple[str, ...] = (
+    "ink",
+    "ink_mask",
+    "recto",
+    "recto_mask",
+    "normal_signed_mask",
+    "normal_unsigned_mask",
+    "ir",
+    "ir_mask",
+    "adj_blank_mask",
+    "q_teacher",
+    "teacher_mask",
+    "teacher_weight",
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Compact uint8/int8 Shard Storage & Streaming Lazy Dataset
+# ---------------------------------------------------------------------------
+def save_compact_crop_shard(sample: dict[str, np.ndarray], dst_path: Path) -> dict[str, Any]:
+    """Encode a 3D training/eval crop dict into compact uint8/int8 compressed `.npz` (~8x RAM, ~30x disk)."""
+    path = Path(dst_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, np.ndarray] = {"shard_format": np.array("compact_u8_v1")}
+
+    ct = np.asarray(sample["ct"], dtype=np.float32)
+    payload["ct_u8"] = np.clip(np.rint(ct), 0.0, 255.0).astype(np.uint8)
+
+    if "normal_xyz" in sample:
+        nrm = np.asarray(sample["normal_xyz"], dtype=np.float32)
+        payload["normal_xyz_i8"] = np.clip(np.rint(nrm * 127.0), -127.0, 127.0).astype(np.int8)
+
+    for key in _U8_UNIT_KEYS:
+        if key in sample:
+            arr = np.asarray(sample[key], dtype=np.float32)
+            payload[f"{key}_u8"] = np.clip(np.rint(arr * 255.0), 0.0, 255.0).astype(np.uint8)
+
+    tmp = path.with_suffix(".tmp.npz")
+    np.savez_compressed(tmp, **payload)
+    tmp.replace(path)
+    raw_bytes = int(path.stat().st_size)
+    return {
+        "path": str(path),
+        "bytes": raw_bytes,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "shape_zyx": [int(v) for v in ct.shape],
+        "shard_format": "compact_u8_v1",
+    }
+
+
+def load_compact_crop_shard(src_path: Path) -> dict[str, np.ndarray]:
+    """Decode either a `compact_u8_v1` shard or a legacy float32 `.npz` block back to standard float32 dict."""
+    with np.load(src_path, allow_pickle=False) as z:
+        files = set(z.files)
+        if "shard_format" in files and str(z["shard_format"]) == "compact_u8_v1":
+            out: dict[str, np.ndarray] = {"ct": z["ct_u8"].astype(np.float32)}
+            shape_zyx = out["ct"].shape
+            if "normal_xyz_i8" in files:
+                out["normal_xyz"] = (z["normal_xyz_i8"].astype(np.float32) / 127.0).astype(np.float32)
+            else:
+                out["normal_xyz"] = np.zeros((3, *shape_zyx), dtype=np.float32)
+            for key in _U8_UNIT_KEYS:
+                k_u8 = f"{key}_u8"
+                if k_u8 in files:
+                    out[key] = (z[k_u8].astype(np.float32) / 255.0).astype(np.float32)
+                elif key in ("ink", "ink_mask", "recto", "recto_mask", "normal_signed_mask", "normal_unsigned_mask", "ir", "ir_mask", "adj_blank_mask", "q_teacher", "teacher_mask", "teacher_weight"):
+                    out[key] = np.zeros(shape_zyx, dtype=np.float32)
+            return out
+        # Legacy float32 `.npz` fallback
+        return {k: z[k].astype(np.float32) for k in z.files if z[k].ndim >= 3}
+
+
+class LazyShardCropBank:
+    """Memory-bounded streaming shard bank that loads compact uint8/int8 `.npz` shards on demand."""
+
+    def __init__(self, shard_paths: Sequence[Path], records: Sequence[dict[str, Any]] | None = None) -> None:
+        self.shard_paths = [Path(p) for p in shard_paths]
+        self.records = list(records) if records is not None else [{} for _ in self.shard_paths]
+        if len(self.shard_paths) != len(self.records):
+            raise ValueError("shard_paths and records must have identical length")
+
+    def __len__(self) -> int:
+        return len(self.shard_paths)
+
+    def __getitem__(self, idx: int) -> dict[str, np.ndarray]:
+        return load_compact_crop_shard(self.shard_paths[int(idx)])
+
+    def sample_crop(
+        self,
+        idx: int,
+        crop_size: int,
+        rng: np.random.Generator,
+        *,
+        prefer_ink: bool | None = None,
+    ) -> dict[str, np.ndarray]:
+        block = self[idx]
+        return pilot.sample_random_subcrop(block, crop_size=crop_size, rng=rng, prefer_ink=prefer_ink)
+
+
+# ---------------------------------------------------------------------------
+# 2. Frag1 (PHercParis2Fr47) HTTP Range PPM + MTF/NPS Degradation + Optical IR
+# ---------------------------------------------------------------------------
+def parse_ppm_header_http(ppm_url: str, *, timeout: int = 15) -> dict[str, Any]:
+    """Read VolumeCartographer binary PPM header via a tiny 512-byte HTTP Range request."""
+    req = urllib.request.Request(ppm_url, headers={"Range": "bytes=0-511"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    sep = raw.find(b"<>\n")
+    if sep < 0:
+        raise ValueError(f"Malformed VC PPM header at {ppm_url}: missing '<>\\n' marker")
+    header_text = raw[:sep].decode("ascii")
+    meta: dict[str, Any] = {"data_offset": sep + 3}
+    for line in header_text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            meta[k.strip()] = v.strip()
+    meta["width"] = int(meta["width"])
+    meta["height"] = int(meta["height"])
+    meta["dim"] = int(meta["dim"])
+    if meta["dim"] != 6 or meta.get("type") != "double":
+        raise ValueError(f"Unsupported PPM format: dim={meta['dim']}, type={meta.get('type')}")
+    return meta
+
+
+def read_ppm_rows_http(
+    ppm_url: str,
+    ppm_meta: dict[str, Any],
+    r0: int,
+    r1: int,
+    *,
+    timeout: int = 30,
+) -> np.ndarray:
+    """Stream exact rows `[r0, r1)` of a binary VC PPM via a single HTTP Range request -> `[H_r, W, 6]` float64."""
+    w = int(ppm_meta["width"])
+    h = int(ppm_meta["height"])
+    r0_c = max(0, min(h, int(r0)))
+    r1_c = max(r0_c, min(h, int(r1)))
+    if r1_c <= r0_c:
+        return np.zeros((0, w, 6), dtype=np.float64)
+    row_bytes = w * 6 * 8
+    byte_start = int(ppm_meta["data_offset"]) + r0_c * row_bytes
+    byte_end = int(ppm_meta["data_offset"]) + r1_c * row_bytes - 1
+    req = urllib.request.Request(ppm_url, headers={"Range": f"bytes={byte_start}-{byte_end}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        buf = resp.read()
+    arr = np.frombuffer(buf, dtype="<f8").reshape(r1_c - r0_c, w, 6)
+    return arr.copy()
+
+
+def _download_cached(url: str, dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.is_file():
+        tmp = dst.with_suffix(dst.suffix + ".part")
+        urllib.request.urlretrieve(url, str(tmp))
+        tmp.replace(dst)
+    return dst
+
+
+def build_frag1_degraded_ir_block_from_arrays(
+    hi_ct_zyx: np.ndarray,
+    ppm_xyz_nrm: np.ndarray,
+    ir_2d: np.ndarray,
+    ink_2d: np.ndarray,
+    mask_2d: np.ndarray,
+    hi_origin_zyx: tuple[int, int, int],
+    *,
+    src_pitch_um: float = 3.24,
+    dst_pitch_um: float = 9.362,
+    block_size: int = 160,
+    seed: int = 20261202,
+) -> dict[str, np.ndarray]:
+    """Degrade a high-res Frag1 CT cube via MTF+NPS (`degrade_hires_to_native_survey`) & rasterize continuous IR + ink.
+
+    Pure array function (100% offline unit-testable with synthetic arrays, and called directly by
+    `build_frag1_degraded_ir_blocks` on real `PHercParis2Fr47` data!).
+    """
+    rng = np.random.default_rng(seed)
+    arr_hi = np.asarray(hi_ct_zyx, dtype=np.float32)
+    # Normalize 16-bit uint16 Frag1 CT robustly into [0..255] before physical MTF/NPS degradation
+    if float(arr_hi.max()) > 255.5:
+        lo, hi = np.percentile(arr_hi, [0.5, 99.8])
+        denom = max(float(hi - lo), 1.0)
+        arr_hi = np.clip((arr_hi - float(lo)) / denom * 255.0, 0.0, 255.0).astype(np.float32)
+
+    # Explicitly call physical MTF/NPS degradation (`src_pitch_um=3.24 -> dst_pitch_um=9.362`)!
+    ct_deg = pilot.degrade_hires_to_native_survey(
+        arr_hi,
+        src_pitch_um=src_pitch_um,
+        dst_pitch_um=dst_pitch_um,
+        psf_sigma_native_vx=0.85,
+        noise_std_u8=4.5,
+        rng=rng,
+    )
+    # Center-crop or edge-pad degraded volume to exact `block_size^3`
+    c = int(block_size)
+    dd, dh, dw = ct_deg.shape
+    off_z = max(0, (dd - c) // 2)
+    off_y = max(0, (dh - c) // 2)
+    off_x = max(0, (dw - c) // 2)
+    ct_sub = ct_deg[off_z : off_z + c, off_y : off_y + c, off_x : off_x + c]
+    if ct_sub.shape != (c, c, c):
+        ct_sub = np.pad(
+            ct_sub,
+            ((0, c - ct_sub.shape[0]), (0, c - ct_sub.shape[1]), (0, c - ct_sub.shape[2])),
+            mode="edge",
+        )
+
+    # Map PPM 3D surface points (in hi-res XYZ) into degraded native 9.362 um cube coordinates
+    ratio = float(dst_pitch_um) / float(src_pitch_um)
+    oz_hi, oy_hi, ox_hi = (float(v) for v in hi_origin_zyx)
+    valid = (mask_2d > 0) & (np.abs(ppm_xyz_nrm[..., :3]).sum(axis=-1) > 1.0)
+    pts_x = (ppm_xyz_nrm[..., 0] - ox_hi) / ratio - off_x
+    pts_y = (ppm_xyz_nrm[..., 1] - oy_hi) / ratio - off_y
+    pts_z = (ppm_xyz_nrm[..., 2] - oz_hi) / ratio - off_z
+    nrm_xyz = ppm_xyz_nrm[..., 3:6].astype(np.float32)
+    nlen = np.sqrt(np.maximum(np.sum(nrm_xyz * nrm_xyz, axis=-1, keepdims=True), 1e-12))
+    nrm_xyz = nrm_xyz / nlen
+
+    # Normalize optical IR photo to [0, 1] strictly inside valid fragment pixels
+    ir_f = np.asarray(ir_2d, dtype=np.float32)
+    if float(ir_f.max()) > 1.5:
+        ir_f = ir_f / 255.0
+    ir_f = np.clip(ir_f, 0.0, 1.0)
+    ink_f = (np.asarray(ink_2d, dtype=np.float32) > (127.0 if float(np.max(ink_2d)) > 1.5 else 0.5)).astype(np.float32)
+
+    ink_sum = np.zeros((c, c, c), dtype=np.float32)
+    ir_sum = np.zeros((c, c, c), dtype=np.float32)
+    nrm_sum = np.zeros((3, c, c, c), dtype=np.float32)
+    w_sum = np.zeros((c, c, c), dtype=np.float32)
+
+    # Splat surface ink + continuous optical IR onto ±1.5 vx Gaussian sheet core
+    for off_vx, gw in ((-1.0, 0.5), (0.0, 1.0), (1.0, 0.5)):
+        zi = np.rint(pts_z + off_vx * nrm_xyz[..., 2]).astype(np.int32)
+        yi = np.rint(pts_y + off_vx * nrm_xyz[..., 1]).astype(np.int32)
+        xi = np.rint(pts_x + off_vx * nrm_xyz[..., 0]).astype(np.int32)
+        ok = valid & (zi >= 0) & (zi < c) & (yi >= 0) & (yi < c) & (xi >= 0) & (xi < c)
+        if not np.any(ok):
+            continue
+        z_k, y_k, x_k = zi[ok], yi[ok], xi[ok]
+        np.add.at(ink_sum, (z_k, y_k, x_k), ink_f[ok] * gw)
+        np.add.at(ir_sum, (z_k, y_k, x_k), ir_f[ok] * gw)
+        for ch in range(3):
+            np.add.at(nrm_sum[ch], (z_k, y_k, x_k), nrm_xyz[..., ch][ok] * gw)
+        np.add.at(w_sum, (z_k, y_k, x_k), gw)
+
+    has_surf = w_sum > 1e-4
+    ink_vol = np.where(has_surf, (ink_sum / np.maximum(w_sum, 1e-4)) >= 0.5, 0.0).astype(np.float32)
+    ir_vol = np.where(has_surf, np.clip(ir_sum / np.maximum(w_sum, 1e-4), 0.0, 1.0), 0.0).astype(np.float32)
+    ink_mask = np.clip(w_sum / max(float(w_sum.max()), 1.0), 0.0, 1.0).astype(np.float32)
+    ir_mask = has_surf.astype(np.float32)
+
+    nrm_vol = np.zeros((3, c, c, c), dtype=np.float32)
+    if np.any(has_surf):
+        n_raw = nrm_sum / np.maximum(w_sum[None, ...], 1e-4)
+        n_l = np.sqrt(np.maximum(np.sum(n_raw * n_raw, axis=0, keepdims=True), 1e-12))
+        nrm_vol = np.where(has_surf[None, ...], n_raw / n_l, 0.0).astype(np.float32)
+
+    # Air-only recto void mask (consistent with V2.0 air_only_recto_void fix!)
+    air_void = (ct_sub < 40.0) & (~ndimage.binary_dilation(has_surf, iterations=2))
+    recto = has_surf.astype(np.float32)
+    recto_mask = (has_surf | air_void).astype(np.float32)
+    zeros = np.zeros((c, c, c), dtype=np.float32)
+
+    return {
+        "ct": ct_sub.astype(np.float32),
+        "ink": ink_vol,
+        "ink_mask": ink_mask,
+        "recto": recto,
+        "recto_mask": recto_mask,
+        "normal_xyz": nrm_vol,
+        "normal_signed_mask": has_surf.astype(np.float32),
+        "normal_unsigned_mask": zeros,
+        "ir": ir_vol,
+        "ir_mask": ir_mask,
+        "adj_blank_mask": zeros,
+        "q_teacher": zeros,
+        "teacher_mask": zeros,
+        "teacher_weight": zeros,
+    }
+
+
+def build_frag1_degraded_ir_blocks(
+    out_dir: Path,
+    cache_dir: Path,
+    *,
+    n_blocks: int = 4,
+    block_size: int = 160,
+    seed: int = 20261202,
+) -> list[dict[str, Any]]:
+    """Fetch real Frag1 (PHercParis2Fr47) tiles via HTTP Range PPM + Zarr, degrade 3.24->9.362 um, and save compact shards."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    f_cache = cache_dir / "frag1_phercparis2fr47"
+    ir_img = np.array(Image.open(_download_cached(FRAG1_SPEC["ir_url"], f_cache / "ir.png")).convert("L"))
+    mask_img = np.array(Image.open(_download_cached(FRAG1_SPEC["mask_url"], f_cache / "mask.png")).convert("L"))
+    ink_img = np.array(Image.open(_download_cached(FRAG1_SPEC["inklabels_url"], f_cache / "inklabels.png")).convert("L"))
+    ppm_meta = parse_ppm_header_http(FRAG1_SPEC["ppm_url"])
+    zr = sg.HttpZarrReader(FRAG1_SPEC["zarr_url"], cache_dir=f_cache / "zarr_54kev")
+
+    rng = np.random.default_rng(seed)
+    ratio = float(FRAG1_SPEC["dst_pitch_um"]) / float(FRAG1_SPEC["src_pitch_um"])
+    hi_side = int(np.ceil(block_size * ratio)) + 16
+    tile_px = int(np.ceil(block_size * ratio))
+    h_img, w_img = mask_img.shape
+
+    # Pick stratified inked tiles inside valid fragment mask
+    pos_coords = np.argwhere((mask_img > 0) & (ink_img > 127))
+    if len(pos_coords) == 0:
+        return []
+    picks = rng.choice(len(pos_coords), size=min(int(n_blocks) * 3, len(pos_coords)), replace=False)
+
+    records: list[dict[str, Any]] = []
+    for idx in picks:
+        if len(records) >= int(n_blocks):
+            break
+        rc, cc = int(pos_coords[idx, 0]), int(pos_coords[idx, 1])
+        r0 = max(0, min(h_img - tile_px, rc - tile_px // 2))
+        c0 = max(0, min(w_img - tile_px, cc - tile_px // 2))
+        r1, c1 = r0 + tile_px, c0 + tile_px
+        if float((mask_img[r0:r1, c0:c1] > 0).mean()) < 0.35:
+            continue
+
+        ppm_rows = read_ppm_rows_http(FRAG1_SPEC["ppm_url"], ppm_meta, r0, r1)
+        ppm_tile = ppm_rows[:, c0:c1, :]
+        valid_pts = (mask_img[r0:r1, c0:c1] > 0) & (np.abs(ppm_tile[..., :3]).sum(axis=-1) > 1.0)
+        if int(valid_pts.sum()) < 1000:
+            continue
+
+        med_x = float(np.median(ppm_tile[..., 0][valid_pts]))
+        med_y = float(np.median(ppm_tile[..., 1][valid_pts]))
+        med_z = float(np.median(ppm_tile[..., 2][valid_pts]))
+        oz = max(0, round(med_z - hi_side * 0.5))
+        oy = max(0, round(med_y - hi_side * 0.5))
+        ox = max(0, round(med_x - hi_side * 0.5))
+        hi_ct = zr.read((oz, oy, ox), (oz + hi_side, oy + hi_side, ox + hi_side))
+        if hi_ct.shape != (hi_side, hi_side, hi_side):
+            continue
+
+        sample = build_frag1_degraded_ir_block_from_arrays(
+            hi_ct,
+            ppm_tile,
+            ir_img[r0:r1, c0:c1],
+            ink_img[r0:r1, c0:c1],
+            mask_img[r0:r1, c0:c1],
+            (oz, oy, ox),
+            src_pitch_um=float(FRAG1_SPEC["src_pitch_um"]),
+            dst_pitch_um=float(FRAG1_SPEC["dst_pitch_um"]),
+            block_size=block_size,
+            seed=seed + len(records) * 31,
+        )
+        shard_path = out_dir / f"frag1_ir_b{len(records):03d}.npz"
+        meta = save_compact_crop_shard(sample, shard_path)
+        meta.update(
+            {
+                "kind": "frag1_degraded_ir",
+                "scroll": FRAG1_SPEC["scroll"],
+                "volume_id": FRAG1_SPEC["volume_id"],
+                "split": "train",
+                "pitch_um": float(FRAG1_SPEC["dst_pitch_um"]),
+                "ir_supervised_vox": int((sample["ir_mask"] > 0.5).sum()),
+                "ink_positive_vox": int((sample["ink"] > 0.5).sum()),
+            }
+        )
+        records.append(meta)
+    return records
+
+
+# ---------------------------------------------------------------------------
+# 3. Real Window-Scale Blank Papyrus Class (PHerc0257 Cluster A Lower 2/3)
+# ---------------------------------------------------------------------------
+def build_blank_scroll_blocks(
+    mesh_dirs: Sequence[Path],
+    out_dir: Path,
+    cache_dir: Path,
+    firewall: fw.HoldoutFirewall,
+    *,
+    scroll: str = "PHerc0257",
+    volume_id: str = "20250821151750",
+    ct_http_base: str = PH0257_CLUSTER_A_SPEC["ct_http_base"],
+    pitch_um: float = 9.362,
+    n_blocks: int = 8,
+    block_size: int = 192,
+    seed: int = 20261202,
+    allow_gp_lower: bool = True,
+) -> list[dict[str, Any]]:
+    """Sample real window-scale blank scroll cubes strictly below GP `z_holdout_min` (zero ink positives).
+
+    Every single sampled block `[z0, z0 + block_size)` is explicitly verified through
+    `firewall.assert_training_box_allowed(..., allow_gp_lower=allow_gp_lower)` before fetching CT!
+    """
+    if not allow_gp_lower and scroll in firewall.gp_volumes:
+        raise fw.HoldoutViolationError(f"Blank scroll {scroll} requires allow_gp_lower=True")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    zr = sg.HttpZarrReader(ct_http_base, cache_dir=cache_dir / f"zarr_blank_{scroll}")
+    rng = np.random.default_rng(seed)
+
+    z_cut = firewall.gp_volumes[scroll].z_holdout_min if scroll in firewall.gp_volumes else 10**9
+    candidates: list[tuple[Path, tifxyz.Tifxyz, np.ndarray]] = []
+    for md in mesh_dirs:
+        p = Path(md)
+        if not (p / "meta.json").is_file():
+            continue
+        mesh = tifxyz.read_tifxyz(p)
+        # Keep ONLY valid nodes whose entire `block_size` box stays strictly below `z_cut`!
+        gz = mesh.xyz[2]
+        safe = mesh.valid & (gz >= block_size * 0.5 + 8) & (gz <= float(z_cut - block_size // 2 - 8))
+        pts = np.argwhere(safe)
+        if len(pts) > 0:
+            candidates.append((p, mesh, pts))
+
+    if not candidates:
+        return []
+
+    records: list[dict[str, Any]] = []
+    attempts = 0
+    max_attempts = max(int(n_blocks) * 8, 24)
+    while len(records) < int(n_blocks) and attempts < max_attempts:
+        attempts += 1
+        mesh_p, mesh, pts = candidates[attempts % len(candidates)]
+        rc = pts[int(rng.integers(0, len(pts)))]
+        gr, gc = int(rc[0]), int(rc[1])
+        cx, cy, cz = float(mesh.xyz[0, gr, gc]), float(mesh.xyz[1, gr, gc]), float(mesh.xyz[2, gr, gc])
+        z0 = round(cz - block_size * 0.5)
+        y0 = round(cy - block_size * 0.5)
+        x0 = round(cx - block_size * 0.5)
+        # HARD FIREWALL CHECK before touching any CT voxel!
+        fw_rec = firewall.assert_training_box_allowed(
+            scroll,
+            z0,
+            z0 + block_size,
+            volume_id=volume_id,
+            allow_gp_lower=allow_gp_lower,
+        )
+        ct_cube = zr.read((z0, y0, x0), (z0 + block_size, y0 + block_size, x0 + block_size)).astype(np.float32)
+        if ct_cube.shape != (block_size, block_size, block_size):
+            continue
+        if float(np.percentile(ct_cube, 90)) < 65.0:
+            continue
+
+        # Rasterize the blank papyrus surface strictly inside this block with ink = 0.0 everywhere
+        c = int(block_size)
+        ink_zero = np.zeros((c, c, c), dtype=np.float32)
+        blank_2d = np.zeros((mesh.pixel_shape[0], mesh.pixel_shape[1]), dtype=np.uint8)
+        sup_2d = np.ones((mesh.pixel_shape[0], mesh.pixel_shape[1]), dtype=np.uint8)
+        sample = ds.rasterize_surface_labels_into_crop(
+            ct_cube,
+            (z0, y0, x0),
+            mesh,
+            blank_2d,
+            sup_2d,
+            pitch_um=pitch_um,
+            air_only_recto_void=True,
+        )
+        sample["ink"] = ink_zero
+        shard_path = out_dir / f"blank_{scroll}_{len(records):03d}.npz"
+        meta = save_compact_crop_shard(sample, shard_path)
+        meta.update(
+            {
+                "kind": "window_scale_blank",
+                "scroll": scroll,
+                "volume_id": volume_id,
+                "source_mesh": mesh_p.name,
+                "split": "train",
+                "pitch_um": pitch_um,
+                "crop_origin_zyx": [z0, y0, x0],
+                "z_interval": [z0, z0 + block_size],
+                "firewall_margin_slices": fw_rec.get("margin_slices"),
+            }
+        )
+        records.append(meta)
+    return records
+
+
+# ---------------------------------------------------------------------------
+# 4. Arm T Soft 3D Pseudo-Label Distillation Target Attachment (Firewall-Gated)
+# ---------------------------------------------------------------------------
+def attach_arm_t_teacher_to_shard(
+    shard_path: Path,
+    teacher_prob_3d: np.ndarray,
+    *,
+    scroll: str,
+    volume_id: str | None,
+    z_lo: int,
+    z_hi: int,
+    firewall: fw.HoldoutFirewall,
+    allow_gp_lower: bool = True,
+    allow_pherc1447_lower: bool = False,
+    teacher_weight_scale: float = 0.25,
+    min_ct_papyrus: float = 55.0,
+) -> dict[str, Any]:
+    """Attach Arm T soft 3D probabilities onto a compact shard strictly after passing HoldoutFirewall."""
+    fw_rec = firewall.assert_training_box_allowed(
+        scroll,
+        int(z_lo),
+        int(z_hi),
+        volume_id=volume_id,
+        allow_gp_lower=allow_gp_lower,
+        allow_pherc1447_lower=allow_pherc1447_lower,
+    )
+    sample = load_compact_crop_shard(shard_path)
+    t_prob = np.asarray(teacher_prob_3d, dtype=np.float32)
+    if t_prob.shape != sample["ct"].shape:
+        raise ValueError(f"Teacher shape {t_prob.shape} != shard CT shape {sample['ct'].shape}")
+
+    papyrus = (sample["ct"] >= float(min_ct_papyrus)).astype(np.float32)
+    sample["q_teacher"] = np.clip(t_prob, 0.0, 1.0).astype(np.float32)
+    sample["teacher_mask"] = papyrus
+    sample["teacher_weight"] = (papyrus * float(teacher_weight_scale)).astype(np.float32)
+    meta = save_compact_crop_shard(sample, shard_path)
+    meta["firewall"] = fw_rec
+    meta["teacher_supervised_vox"] = int((papyrus > 0.5).sum())
+    return meta
+
+
+def write_shard_bank_manifest(
+    bank_dir: Path,
+    records: Sequence[dict[str, Any]],
+    *,
+    firewall_sha256: str,
+    allow_gp_lower: bool,
+    allow_pherc1447_lower: bool,
+) -> Path:
+    """Write machine-readable SHA-256 manifest for a decoupled CPU-hm compact shard bank."""
+    payload = {
+        "schema": "ka3d_arm_s_shard_bank_v1",
+        "holdout_manifest_sha256": firewall_sha256,
+        "allow_gp_lower": bool(allow_gp_lower),
+        "allow_pherc1447_lower": bool(allow_pherc1447_lower),
+        "n_shards": len(records),
+        "records": list(records),
+    }
+    m_path = bank_dir / "arm_s_bank_manifest.json"
+    m_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return m_path

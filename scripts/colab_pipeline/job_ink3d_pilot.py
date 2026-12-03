@@ -37,6 +37,7 @@ from typing import Any
 import numpy as np
 from scipy import ndimage
 
+from vesuvius_lab import ink3d_arm_s_data as arm_s
 from vesuvius_lab import ink3d_dataset as ds
 from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import ink3d_model as m3d
@@ -476,20 +477,23 @@ def run_pilot_pipeline(
     require_top_tier_gpu: bool = False,
     eval_only: bool = False,
     synthetic_dry_test: bool = False,
+    prebuilt_bank_dir: Path | None = None,
+    use_teacher: bool = False,
 ) -> dict[str, Any]:
     import torch
 
     t_pipeline_start = time.monotonic()
     firewall = fw.HoldoutFirewall()
-    is_v2 = pilot_version == "v2.0"
+    is_arm_s = pilot_version == "arm_s"
+    is_v2 = pilot_version in ("v2.0", "arm_s")
     if is_v2:
         segments = ds.PILOT_V2_0_SEGMENTS
         resolved_train_crop = int(crop_size_train if crop_size_train is not None else 160)
         resolved_eval_crop = int(crop_size_eval if crop_size_eval is not None else 160)
         resolved_channels = tuple(base_channels) if base_channels is not None else m3d.V2_BASE_CHANNELS
         resolved_grad_ckpt = bool(True if use_grad_checkpoint is None else use_grad_checkpoint)
-        resolved_arm_cu = float(3.5 if arm_cu_budget is None else arm_cu_budget)
-        total_cu_cap = 8.0
+        resolved_arm_cu = float((6.0 if is_arm_s else 3.5) if arm_cu_budget is None else arm_cu_budget)
+        total_cu_cap = 15.0 if is_arm_s else 8.0
     else:
         segments = ds.PILOT_V1_1_SEGMENTS if pilot_version == "v1.1" else ds.PILOT_V1_SEGMENTS
         resolved_train_crop = int(crop_size_train if crop_size_train is not None else 96)
@@ -498,6 +502,8 @@ def run_pilot_pipeline(
         resolved_grad_ckpt = bool(False if use_grad_checkpoint is None else use_grad_checkpoint)
         resolved_arm_cu = float(6.0 if arm_cu_budget is None else arm_cu_budget)
         total_cu_cap = 25.0 if pilot_version == "v1.1" else 30.0
+    resolved_surface_product = not is_arm_s  # Arm S permanently retires h*k multiplication (MAIN-024)
+    resolved_paired_loss = is_arm_s  # Arm S enables matched-brightness paired ranking loss (0.25*L_pair)
     crop_size_train = resolved_train_crop
     crop_size_eval = resolved_eval_crop
 
@@ -621,6 +627,33 @@ def run_pilot_pipeline(
                 "eval_crops": len(eval_samples),
             }
             eval_cache_root = None
+        elif prebuilt_bank_dir is not None:
+            bdir = Path(prebuilt_bank_dir)
+            m_path = bdir / "arm_s_bank_manifest.json"
+            if not m_path.is_file():
+                raise FileNotFoundError(f"Missing arm_s_bank_manifest.json in --prebuilt-bank-dir: {m_path}")
+            b_man = json.loads(m_path.read_text(encoding="utf-8"))
+            if b_man.get("holdout_manifest_sha256") != firewall.manifest_sha256:
+                raise RuntimeError("Prebuilt bank holdout_manifest_sha256 mismatch vs firewall!")
+            recs = list(b_man.get("records") or [])
+            tr_recs = [r for r in recs if r.get("split") == "train"]
+            val_recs = [r for r in recs if r.get("split") == "val_same_scroll"]
+            ev_recs = [r for r in recs if r.get("split") == "eval"]
+            train_samples = arm_s.LazyShardCropBank([bdir / r["rel_shard"] for r in tr_recs], tr_recs)
+            val_same_samples = [arm_s.load_compact_crop_shard(bdir / r["rel_shard"]) for r in val_recs]
+            val_same_recs = val_recs
+            eval_samples = [arm_s.load_compact_crop_shard(bdir / r["rel_shard"]) for r in ev_recs]
+            eval_recs = ev_recs
+            ds_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
+            bank_meta = {
+                "mode": "prebuilt_compact_shard_bank",
+                "prebuilt_bank_dir": str(bdir),
+                "dataset_sha256": ds_sha,
+                "train_crops": len(tr_recs),
+                "val_same_scroll_crops": len(val_recs),
+                "eval_crops": len(ev_recs),
+            }
+            eval_cache_root = bdir if any("mesh_dir" in r for r in ev_recs) else None
         else:
             bank_meta = ds.build_s3_crop_bank(
                 cache_root,
@@ -653,6 +686,8 @@ def run_pilot_pipeline(
             use_physics_channels=use_physics_channels,
             base_channels=resolved_channels,
             use_grad_checkpoint=resolved_grad_ckpt,
+            use_surface_product=resolved_surface_product,
+            use_paired_brightness_loss=resolved_paired_loss,
         )
 
         torch.manual_seed(hp.seed)
@@ -702,7 +737,7 @@ def run_pilot_pipeline(
         rec_b = pilot.run_pilot_training_arm(
             arm_name="arm_b_joint_cubic",
             geometry=True,
-            use_teacher=False,
+            use_teacher=bool(use_teacher),
             hp=hp,
             shared_init_state=copy.deepcopy(shared_init),
             samples=train_samples,
@@ -717,7 +752,10 @@ def run_pilot_pipeline(
         ckpt_b_path = Path(rec_b["checkpoint_path"])
 
     # Explicitly document heads with zero training supervision in V1/V1.1 (e.g. `ir` when ir_mask.sum()==0)
-    has_ir_sup = any(float(s["ir_mask"].sum()) > 0.0 for s in train_samples)
+    if isinstance(train_samples, arm_s.LazyShardCropBank):
+        has_ir_sup = any(int(r.get("ir_supervised_vox", 0)) > 0 for r in train_samples.records)
+    else:
+        has_ir_sup = any(float(s["ir_mask"].sum()) > 0.0 for s in train_samples)
     expected_unused_b = [] if has_ir_sup else ["ir"]
     unexpected_unchanged_a = list(rec_a["unchanged_trainable_tensors"])
     unexpected_unchanged_b = [
@@ -740,6 +778,7 @@ def run_pilot_pipeline(
         in_channels=in_ch,
         base_channels=tuple(hp.base_channels),
         use_grad_checkpoint=False,
+        use_surface_product=bool(hp.use_surface_product),
     ).to(device)
     model_b.load_state_dict(torch.load(ckpt_b_path, map_location=device)["state_dict"])
 
@@ -909,10 +948,12 @@ def run_pilot_pipeline(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-test", action="store_true", help="Zero-CU local synthetic end-to-end pipeline dry-test.")
-    ap.add_argument("--pilot-version", choices=("v2.0", "v1.1", "v1.0"), default="v2.0")
+    ap.add_argument("--pilot-version", choices=("arm_s", "v2.0", "v1.1", "v1.0"), default="v2.0")
     ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v2_0"))
     ap.add_argument("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v2_0_results.tar.gz"))
     ap.add_argument("--done-sentinel", type=Path, default=Path("/content/ALL_INK3D_PILOT_DONE"))
+    ap.add_argument("--prebuilt-bank-dir", type=Path, default=None, help="Prebuilt CPU-hm compact shard bank dir.")
+    ap.add_argument("--use-teacher", action="store_true", help="Enable Arm T soft 3D teacher distillation loss.")
     ap.add_argument("--crops-per-train-seg", type=int, default=8)
     ap.add_argument("--crops-per-eval-seg", type=int, default=8)
     ap.add_argument("--block-size-train", type=int, default=192)
@@ -933,7 +974,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_test:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            dry_chs = (8, 8, 16, 16, 24) if args.pilot_version == "v2.0" else m3d.V1_BASE_CHANNELS
+            dry_chs = (8, 8, 16, 16, 24) if args.pilot_version in ("v2.0", "arm_s") else m3d.V1_BASE_CHANNELS
             res = run_pilot_pipeline(
                 work_dir=tmp / "work",
                 out_tar=tmp / "ink3d_pilot_results.tar.gz",
@@ -945,6 +986,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_channels=dry_chs,
                 force_updates=2,
                 use_physics_channels=args.use_physics_channels,
+                use_teacher=args.use_teacher,
                 synthetic_dry_test=True,
             )
             assert res["locality_passed"] is True
@@ -968,6 +1010,8 @@ def main(argv: list[str] | None = None) -> int:
         require_top_tier_gpu=args.require_top_tier_gpu,
         eval_only=args.eval_only,
         synthetic_dry_test=False,
+        prebuilt_bank_dir=args.prebuilt_bank_dir,
+        use_teacher=args.use_teacher,
     )
     print(json.dumps(res, indent=2))
     return 0

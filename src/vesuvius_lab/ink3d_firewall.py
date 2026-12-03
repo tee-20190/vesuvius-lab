@@ -177,6 +177,7 @@ class HoldoutFirewall:
         volume_id: str | None = None,
         hf_row_path: str | None = None,
         allow_gp_lower: bool = False,
+        allow_pherc1447_lower: bool = False,
         eval_parents: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         """Validate that a training/teacher/normalization L0 z-interval [z_lo, z_hi) has zero holdout leak.
@@ -188,15 +189,19 @@ class HoldoutFirewall:
             volume_id: Optional volume ID cross-checked against GP roster.
             hf_row_path: Optional immutable HF row path to catch misfiled PHerc1667->Paris4 rows.
             allow_gp_lower: If False (pilot default), rejects ALL 13 GP parents from training.
-                If True (post-pilot scaling), allows strictly `0 <= z_lo < z_hi <= z_holdout_min`
+                If True (post-pilot $150K 3D Ink mode), allows strictly `0 <= z_lo < z_hi <= z_holdout_min`
                 on non-sealed GP scrolls.
+            allow_pherc1447_lower: Explicit opt-in (requires `allow_gp_lower=True`) allowing PHerc1447
+                lower 2/3 (`z_hi <= 16,198`, canonical volume `20250521151220`) under $150K 3D Ink prize law.
+                PHerc0841 remains 100% SEALED unconditionally as our internal quantitative holdout.
             eval_parents: Physical parent scrolls reserved for evaluation in the current split.
         """
         parent = self.resolve_physical_parent(scroll_id, hf_row_path=hf_row_path)
         if volume_id and volume_id in self.volume_id_to_scroll:
             parent = self.volume_id_to_scroll[volume_id]
 
-        self.assert_not_sealed(parent, context=f"training box [{z_lo}, {z_hi})")
+        if not (allow_gp_lower and allow_pherc1447_lower and parent == "PHerc1447"):
+            self.assert_not_sealed(parent, context=f"training box [{z_lo}, {z_hi})")
         if parent in FINAL_EVAL_RESERVED_SCROLLS:
             raise HoldoutViolationError(
                 f"FIREWALL VIOLATION: {parent} is reserved for final quantitative evaluation (AGENTS.md §3)"
