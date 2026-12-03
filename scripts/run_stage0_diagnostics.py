@@ -100,6 +100,19 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _read_tif_f32(path: Path) -> np.ndarray:
+    """Read a 2D reference TIFF into float32, falling back to Pillow for LZW/Deflate without imagecodecs."""
+    try:
+        arr = tifffile.imread(path).astype(np.float32)
+    except ValueError:
+        Image.MAX_IMAGE_PIXELS = None
+        with Image.open(path) as im:
+            arr = np.asarray(im, dtype=np.float32)
+    if arr.max() > 1.5:
+        arr /= 255.0
+    return arr
+
+
 def _download_with_sha(url: str, dst: Path, expected_sha: str | None = None) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.is_file() and (expected_sha is None or _sha256_file(dst).lower() == expected_sha.lower()):
@@ -390,6 +403,7 @@ def run_s0_renderer_on_target(
     out_dir: Path,
     *,
     pitch_um: float = 9.362,
+    s_stride_base: int = 4,
     run_s1_narrow: bool = False,
 ) -> dict[str, Any]:
     """Run strictly blind, CT-only crop-legal <=256^3 S0-RENDERER ablation using cleared reader-v3 & reader-v4 ONLY.
@@ -408,7 +422,7 @@ def run_s0_renderer_on_target(
     r0, r1, c0, c1 = uv_bbox_rc
     ref_crop = ref_img_full[r0:r1, c0:c1]
 
-    s_step_base = 1 if run_s1_narrow else 2
+    s_step_base = 1 if run_s1_narrow else max(1, int(s_stride_base))
     shape_svu = (cube_size, cube_size, cube_size)
 
     def _infer_all_sheets_blind(ct_vol: np.ndarray) -> tuple[Any, np.ndarray, list[Any], float, list[np.ndarray], np.ndarray]:
@@ -595,10 +609,11 @@ def run_s0_renderer_on_target(
 
     stride_4_mult = max(1, 4 // s_step_base)
     stride_2_mult = max(1, 2 // s_step_base)
+    s_tag = f"s{s_step_base * stride_2_mult}"
     arms = [
         _eval_arm("legacy_max4_s4_r3", "mean", "max4", stride_4_mult, 1.6, 3, True),
-        _eval_arm("branch_b_pol_contrast_gmean_s2_r2", "gmean", "polarity_contrast", stride_2_mult, 1.0, 2, True),
-        _eval_arm("branch_b_sheet_dom_gmean_s2_r2", "gmean", "sheet_dominant_polarity", stride_2_mult, 1.0, 2, True),
+        _eval_arm(f"branch_b_pol_contrast_gmean_{s_tag}_r2", "gmean", "polarity_contrast", stride_2_mult, 1.0, 2, True),
+        _eval_arm(f"branch_b_sheet_dom_gmean_{s_tag}_r2", "gmean", "sheet_dominant_polarity", stride_2_mult, 1.0, 2, True),
     ]
     if s_step_base == 1:
         arms.append(_eval_arm("branch_b_pol_contrast_gmean_s1_r2", "gmean", "polarity_contrast", 1, 1.0, 2, True))
@@ -867,6 +882,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     ap.add_argument("--skip-download-r4", action="store_true")
+    ap.add_argument("--s-stride-base", type=int, default=4, help="Base blind foliation sheet stride (default: 4)")
     ap.add_argument("--include-s1", action="store_true", help="Include full-cube s_stride=1 narrow pass (slower on CPU)")
     ap.add_argument("--force-refreeze", action="store_true", help="Overwrite an existing frozen control-panels manifest")
     args = ap.parse_args(argv)
@@ -884,8 +900,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Load Paul-cleared stock teachers ONLY (reader-v3 + reader-v4)
-    r3_path = DATA_ROOT / "checkpoints" / vr.READER_V3_RELPATH
-    r4_path = DATA_ROOT / "checkpoints" / vr.READER_V4_RELPATH
+    r3_path = DATA_ROOT / vr.READER_V3_RELPATH
+    r4_path = DATA_ROOT / vr.READER_V4_RELPATH
     if not args.skip_download_r4 and not r4_path.is_file():
         print(f"[Stage-0] Fetching Paul-cleared reader-v4.pth into {r4_path} (~138 MB on D:)...", flush=True)
         _download_with_sha(vr.READER_V4_URL, r4_path, expected_sha=vr.READER_V4_SHA256)
@@ -909,9 +925,7 @@ def main(argv: list[str] | None = None) -> int:
     mesh_0846_dir = next((PHERC0846B_SPEC["award_root"] / "input").iterdir())
     mesh_0846 = tifxyz.read_tifxyz(mesh_0846_dir)
     ref_0846_path = min((PHERC0846B_SPEC["award_root"] / "output").glob("*.tif*"))
-    ref_0846 = tifffile.imread(ref_0846_path).astype(np.float32)
-    if ref_0846.max() > 1.5:
-        ref_0846 /= 255.0
+    ref_0846 = _read_tif_f32(ref_0846_path)
 
     s0_rend_0846 = run_s0_renderer_on_target(
         "PHerc0846B_apanta",
@@ -923,6 +937,7 @@ def main(argv: list[str] | None = None) -> int:
         teachers,
         args.out_dir,
         pitch_um=9.362,
+        s_stride_base=args.s_stride_base,
         run_s1_narrow=args.include_s1,
     )
     # Calibrate fixed physical sign convention strictly on PHerc0846B anchor, then reuse identically on 0211 & 0257!
@@ -938,9 +953,7 @@ def main(argv: list[str] | None = None) -> int:
     zr_0211 = sg.HttpZarrReader(PHERC0211_SPEC["ct_http_base"], cache_dir=args.cache_dir / "zarr_0211")
     ct_0211 = zr_0211.read(o211, tuple(v + 256 for v in o211)).astype(np.float32)
     ref_0211_path = _download_with_sha(PHERC0211_SPEC["ref_ink_url"], args.cache_dir / "ref_0211_reader_v3.tif")
-    ref_0211 = tifffile.imread(ref_0211_path).astype(np.float32)
-    if ref_0211.max() > 1.5:
-        ref_0211 /= 255.0
+    ref_0211 = _read_tif_f32(ref_0211_path)
     uv_0211 = _find_uv_bbox_for_cube(mesh_0211, o211, 256)
 
     s0_rend_0211 = run_s0_renderer_on_target(
@@ -953,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
         teachers,
         args.out_dir,
         pitch_um=9.362,
+        s_stride_base=args.s_stride_base,
         run_s1_narrow=False,
     )
     s0_pol_0211 = run_s0_polarity_on_cube(
