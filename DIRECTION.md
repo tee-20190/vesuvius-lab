@@ -10,11 +10,35 @@
 
 **Uncover real, papyrologist-verified ancient Greek/Latin text inside unopened 79 AD Herculaneum scrolls — and solve the cross-scroll generalization & automated 3D unwrapping bottlenecks at prize-winning open-source quality.**
 
-This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DISCOVERYBREAKTHROUGH`) into **3D volumetric synchrotron micro-CT unwrapping and micro-topography ("crackle") ink detection** — running cloud-first on AWS Open Data OME-Zarr (`s3://vesuvius-challenge-open-data`) and Google Colab Pro+ GPUs (**NVIDIA L4 24 GB** for daily validation/hunting and **Blackwell 95 GB** when allocated), with zero local `C:` disk sprawl.
+This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DISCOVERYBREAKTHROUGH`) into **3D volumetric synchrotron micro-CT unwrapping and micro-topography ("crackle") ink detection** — running cloud-first on AWS Open Data OME-Zarr (`s3://vesuvius-challenge-open-data`) and Google Colab Ultra top-tier GPUs (**`G4` Blackwell 96GB / `H100` / `A100`** ONLY, with CPU S3 staging offloaded to `0.26 CU/hr` `CPU-hm` VMs), with zero local `C:` disk sprawl.
 
 ---
 
-## Active 2026–2027 Prize Tracks (`scrollprize.org`)
+## Current Campaign State & Strategy (Updated `2026-12-02` — READ FIRST)
+
+> **Fresh-Session Startup Contract:** Read ONLY (1) `AGENTS.md` (+ auto-loaded `GEMINI.md`), (2) `D:\vesuvius_data\outputs\RESEARCH_INDEX.md`, and (3) `D:\vesuvius_data\outputs\CURRENT_STATE.md`. Everything below this section (`2026-11-21` through `2026-11-29`) is historical archive.
+
+1. **PRIMARY #1 SPRINT — `$150,000` 3D Ink Detection Prize (Deadline `2027-01-10 23:59 PT`):**
+   - **Goal:** Detect ink directly in raw `<= 2.5 mm` 3D CT cubes with **zero external mesh/segmentation**, revealing `>= 10` consecutive legible letters across `>= 5` of the 13 Grand Prize scrolls.
+   - **Official Organizer Rulings Verified on Discord (`2026-12-01..02`, `Paul` & `sean`, `MAIN-019`):**
+     - Pretrained community surface/ink model components outside reserved regions are allowed **without retraining**; **`reader-v3` (`ea405417`) & `reader-v4` (`d3bf96b9`) explicitly cleared (`"yes"`)**.
+     - Reserved third = highest-z coordinates in the zarr, matching `configs/gp_top_third_holdout.json` (`5ba6f0d537d8`, `floor(2*Z/3)`) **13/13 exact**. Any model or prediction touching a GP-13 top third is strictly disallowed.
+   - **Teacher Provenance Firewall (`TEACHER_PROVENANCE_AUDIT.json`, `51e3e5ab`, `MAIN-020`):**
+     - **BANNED for `$150K 3D Ink`:** All 5 fine-tuned HN checkpoints (`argus_v2_step800`, `r3_v2_step600`, `argus_q4_v2_s500`, `r3_q4_v1_s500`, `v8in_q4_s500`) touched forbidden top-thirds on `PHerc0813`/`PHerc0358`.
+     - **100% CLEAN & CLEARED:** Stock `reader-v3` (`ea405417`), `reader-v4` (`d3bf96b9`), `argus-v3-ik-clean` (`6d1d0ebe`), `ink-8um-v8in` (`d89166b4`), official-exempt `DINOVOL v3`, and freshly trained `< z_holdout_min` models (`allow_gp_lower=True`, `PHerc1447` lower 2/3 `z < 16,198` open; `PHerc0841` stays 100% sealed internal holdout).
+   - **Current Technical State (`main@36a8552+`):**
+     - **V2.0 (`15.8M` `160^3` GroupNorm ResUNet + analytic custom-autograd Catmull-Rom, `MAIN-024`):** First real cross-scroll raw-3D signal on unseen `PHerc0139-w040` (`AP=0.6765`, `+0.213` lift, `15.3/40.9 GB` VRAM, `locality=0.0`); `h*k` multiplicative product permanently retired (`use_surface_product=False`).
+     - **`KA-3D Arm T` ("Teacher-in-the-Crop", `src/vesuvius_lab/ink3d_arm_t.py`, `MAIN-025`/`MAIN-027`):** Zero training, zero external mesh, `256^3` (`2.40 mm`), Paul-cleared stock teachers ONLY (`~12.1 CU` A100, `6ee18ba0`, `locality=0.0`): **`PHerc0846B_apanta` `AP=0.7359` (`+0.525` lift, `r=+0.678`, `Dice=0.659`)** and GP scroll **`PHerc0211_crop1711` `AP=0.3262` (`4.12x` prev, `r=+0.303`, `+48 um` halved to `0.166`)**. Honest visual check: localization is dead-on, but raw `max_4` orientation pooling + `s_stride=4` + `256px` context creates blurry blobs over a `~0.34` grey floor -> sharpening via polarity contrast / `s_stride=2` / `384` reflect padding AND training `1:1`-voxel native 3D **`KA-3D Arm S`**.
+     - **`KA-3D Arm S` Decoupled Native 3D Engine (`ink3d_arm_s_data.py`, `job_ka3d_build_bank.py`, `job_ink3d_pilot.py`):** Pre-builds compact `uint8/int8` `.npz` shard bank off-GPU on `CPU-hm` (`Frag1` continuous optical IR degraded `3.24 -> 9.362 um` + `PHerc0257` lower-2/3 real blank sheets `z <= 11,669 < 12,581` + real scroll blocks + matched-brightness paired ranking loss), then trains on top-tier `G4`/`H100`/`A100` at `>= 85%` pure GPU utilization.
+2. **CLOSED / PARKED TRACKS (DO NOT REPEAT):**
+   - **First Letters Waves 1–15 = CLOSED (`MAIN-026`):** `0/15` waves promoted (`0/184` negative controls across `Claude + Codex`); `PHerc0483B` Wave-15 clean hard kill (`0/5` `2+2`); `PHerc1545` Wave-14 stopped (`20` pending in Nov 26 FLP queue; only 5 `$50K` FLP prizes remain). Zero Wave-16 chases until a genuinely crisp 3D detector proves readable letters on known passages.
+   - **Dec `$20K` Progress Prize Entries A & B = CLEAN DROP (`MAIN-011`, `MAIN-018`):** Both caught pre-release by isolated 2-Family Blind Review (`0` public pushes, `0` reputation damage). Keep the **2-Family Blind Release Firewall** permanent.
+   - **Title Prize (`PHerc. Paris. 4`) = CLEAN-PARK (`MAIN-007`, `020`).**
+   - **Scratch `732K` `96^3` 3D U-Nets (`V1`/`V1.1`) = FALSIFIED (`MAIN-021`).**
+
+---
+
+## Historical Archive: Original 2026–2027 Prize Tracks & Nov 21–29 Logs (`scrollprize.org`)
 
 1. **Track 1 — First Letters Prizes (`$50,000` per scroll; `$250,000` remaining across up to 5 scrolls since `2026-11-24`):**
    - **Target:** First team to programmatically uncover **>= 10 legible letters within a single 4 cm^2 area** of an eligible unread scroll, open-sourcing code, data, weights, and results.
