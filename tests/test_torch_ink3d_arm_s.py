@@ -31,6 +31,7 @@ from vesuvius_lab import ink3d_arm_s_data as arm_s
 from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import ink3d_model as m3d
 from vesuvius_lab import ink3d_pilot as pilot
+from vesuvius_lab import villa_reader as vr
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 
@@ -247,36 +248,37 @@ def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp
     with pytest.raises(fw.HoldoutViolationError):
         firewall.assert_training_box_allowed("PHerc1447", 0, 1000, allow_gp_lower=True)
 
-    # 2. PHerc1447 lower 2/3 (< 16,198) allowed ONLY with explicit double opt-in
+    # 2. PHerc1447 lower 2/3 (<= 16,198 - 32 = 16,166) allowed ONLY with explicit double opt-in
     rec_1447 = firewall.assert_training_box_allowed(
         "PHerc1447",
         1000,
-        16198,
+        16166,
         volume_id="20250521151220",
         allow_gp_lower=True,
         allow_pherc1447_lower=True,
     )
     assert rec_1447["allowed"] is True
     assert rec_1447["gp_volume"] is True
-    assert rec_1447["margin_slices"] == 0
+    assert rec_1447["moat_margin_slices"] == 0
+    assert rec_1447["margin_slices"] == 32
 
-    # 3. PHerc1447 top third (>= 16,198) is ALWAYS blocked!
+    # 3. PHerc1447 inside 32-vx moat or top third (> 16,166) is ALWAYS blocked!
     with pytest.raises(fw.HoldoutViolationError):
         firewall.assert_training_box_allowed(
             "PHerc1447",
             1000,
-            16199,
+            16167,
             volume_id="20250521151220",
             allow_gp_lower=True,
             allow_pherc1447_lower=True,
         )
 
-    # 4. PHerc0257 lower 2/3 (< 12,581) allowed under allow_gp_lower=True; top third blocked!
-    rec_0257 = firewall.assert_training_box_allowed("PHerc0257", 9800, 12581, allow_gp_lower=True)
+    # 4. PHerc0257 lower 2/3 (<= 12,581 - 32 = 12,549) allowed under allow_gp_lower=True; moat/top blocked!
+    rec_0257 = firewall.assert_training_box_allowed("PHerc0257", 9800, 12549, allow_gp_lower=True)
     assert rec_0257["allowed"] is True
     assert rec_0257["gp_volume"] is True
     with pytest.raises(fw.HoldoutViolationError):
-        firewall.assert_training_box_allowed("PHerc0257", 9800, 12582, allow_gp_lower=True)
+        firewall.assert_training_box_allowed("PHerc0257", 9800, 12550, allow_gp_lower=True)
 
     # 5. PHerc0841 is UNCONDITIONALLY SEALED under ALL flags!
     for flag_a in (False, True):
@@ -294,7 +296,15 @@ def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp
 
     with pytest.raises(fw.HoldoutViolationError):
         arm_s.attach_arm_t_teacher_to_shard(
-            sp, t_prob, scroll="PHerc0841", volume_id=None, z_lo=0, z_hi=16, firewall=firewall
+            sp,
+            t_prob,
+            scroll="PHerc0841",
+            volume_id=None,
+            z_lo=0,
+            z_hi=16,
+            firewall=firewall,
+            teacher_name_or_path="reader-v3",
+            teacher_sha256=vr.READER_V3_SHA256,
         )
 
     att = arm_s.attach_arm_t_teacher_to_shard(
@@ -305,6 +315,8 @@ def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp
         z_lo=5000,
         z_hi=5016,
         firewall=firewall,
+        teacher_name_or_path="reader-v3",
+        teacher_sha256=vr.READER_V3_SHA256,
         allow_gp_lower=True,
         allow_pherc1447_lower=True,
     )
@@ -339,11 +351,13 @@ def test_arm_s_prebuilt_bank_end_to_end_and_cli_dry_tests(tmp_path: Path):
     arm_s.attach_arm_t_teacher_to_shard(
         first_shard,
         np.full((32, 32, 32), 0.65, dtype=np.float32),
-        scroll="PHerc0846B",
-        volume_id="20250804142305",
+        scroll="PHerc0139",
+        volume_id="20250728140407",
         z_lo=100,
         z_hi=132,
         firewall=firewall,
+        teacher_name_or_path="reader-v3",
+        teacher_sha256=vr.READER_V3_SHA256,
     )
 
     # 2. Run Arm S training directly from `--prebuilt-bank-dir` with 4ch physics + Arm T teacher

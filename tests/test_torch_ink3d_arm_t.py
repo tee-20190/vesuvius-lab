@@ -59,7 +59,8 @@ def test_arm_t_provenance_firewall_blocks_tainted_and_unknown_ckpts(tmp_path: Pa
     # All 5 GP-tainted hard-neg SHAs must be explicitly in BANNED_GP_TAINTED_SHAS and disjoint from allowed
     assert len(arm_t.BANNED_GP_TAINTED_SHAS) == 5
     assert arm_t.BANNED_GP_TAINTED_SHAS.isdisjoint(arm_t.ALLOWED_ARM_T_SHAS)
-    assert len(arm_t.ALLOWED_ARM_T_SHAS) == 3
+    assert len(arm_t.ALLOWED_ARM_T_SHAS) == 2
+    assert len(arm_t.UNVERIFIED_THIRD_PARTY_SHAS) == 1
 
     # Missing file raises FileNotFoundError
     with pytest.raises(FileNotFoundError):

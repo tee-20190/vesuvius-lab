@@ -51,10 +51,15 @@ def build_arm_s_compact_bank(
     blank_mesh_dirs: list[Path] | None = None,
     allow_gp_lower: bool = True,
     allow_pherc1447_lower: bool = False,
+    drive_mirror_dir: Path | None = None,
     seed: int = 20261202,
     synthetic_dry_test: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    if int(block_size_train) > fw.MAX_PRIZE_CROP_VOXELS:
+        raise fw.HoldoutViolationError(
+            f"block_size_train={block_size_train} exceeds MAX_PRIZE_CROP_VOXELS={fw.MAX_PRIZE_CROP_VOXELS}"
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     shards_dir = out_dir / "shards"
     shards_dir.mkdir(parents=True, exist_ok=True)
@@ -118,7 +123,8 @@ def build_arm_s_compact_bank(
             src_npz = cache_dir / src_rel
             sample = arm_s.load_compact_crop_shard(src_npz)
             sp = shards_dir / f"donor_{rec['split']}_{idx:04d}.npz"
-            m = arm_s.save_compact_crop_shard(sample, sp)
+            has_signed_nrm = "normal_signed_mask" in sample and bool((sample["normal_signed_mask"] > 0.5).any())
+            m = arm_s.save_compact_crop_shard(sample, sp, handedness_det=(1.0 if has_signed_nrm else None))
             rec_copy = dict(rec)
             rec_copy.update(m)
             rec_copy["rel_shard"] = f"shards/{sp.name}"
@@ -177,8 +183,15 @@ def build_arm_s_compact_bank(
         firewall_sha256=firewall.manifest_sha256,
         allow_gp_lower=allow_gp_lower,
         allow_pherc1447_lower=allow_pherc1447_lower,
+        firewall=firewall,
     )
     manifest_sha = _sha256_file(manifest_path)
+
+    mirrored_to = None
+    if drive_mirror_dir is not None:
+        drive_mirror_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(out_dir, drive_mirror_dir, dirs_exist_ok=True)
+        mirrored_to = str(drive_mirror_dir)
 
     tar_sha = None
     tar_bytes = 0
@@ -209,6 +222,7 @@ def build_arm_s_compact_bank(
         "tar_path": str(out_tar) if out_tar is not None else None,
         "tar_sha256": tar_sha,
         "tar_bytes": tar_bytes,
+        "drive_mirror_dir": mirrored_to,
         "wall_seconds": round(time.monotonic() - t0, 2),
     }
     if done_sentinel is not None:
@@ -232,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--blank-mesh-dirs", type=str, default="")
     ap.add_argument("--allow-gp-lower", action="store_true", default=True)
     ap.add_argument("--allow-pherc1447-lower", action="store_true", default=False)
+    ap.add_argument("--drive-mirror-dir", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=20261202)
     ap.add_argument("--dry-test", action="store_true")
     args = ap.parse_args(argv)
@@ -264,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         blank_mesh_dirs=mesh_dirs,
         allow_gp_lower=args.allow_gp_lower,
         allow_pherc1447_lower=args.allow_pherc1447_lower,
+        drive_mirror_dir=args.drive_mirror_dir,
         seed=args.seed,
     )
     print(json.dumps(res, indent=2))

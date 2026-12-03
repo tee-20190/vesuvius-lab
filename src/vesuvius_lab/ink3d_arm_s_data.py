@@ -73,14 +73,147 @@ _U8_UNIT_KEYS: tuple[str, ...] = (
 )
 
 
+def canonicalize_mesh_labels_det1(
+    mesh: tifxyz.Tifxyz,
+    ink_2d: np.ndarray,
+    sup_2d: np.ndarray,
+    *,
+    recto_normal_sign: int = 1,
+) -> tuple[tifxyz.Tifxyz, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Canonicalize a VC3D `tifxyz` mesh + 2D label rasters to right-handed `det=+1` recto orientation.
+
+    When `recto_normal_sign == -1` (meaning raw `t_row x t_col` points into verso rather than out of
+    recto), flips the column axis on `mesh.xyz`, `mesh.valid`, `ink_2d`, and `sup_2d`. Every physical
+    3D point `(x, y, z)` preserves its exact `ink`/`sup` label while the new `(t_row x t_col)` points
+    strictly out of the recto ink face (`handedness_det == +1.0`).
+    """
+    sign = int(recto_normal_sign)
+    if sign not in (-1, 1):
+        raise ValueError(f"recto_normal_sign must be -1 or +1, got {recto_normal_sign!r}")
+
+    t_row_0, t_col_0, valid_0 = tifxyz.node_tangents(mesh.xyz, mesh.valid)
+    raw_n_0 = np.cross(t_row_0, t_col_0, axis=0)
+    raw_norm_0 = np.linalg.norm(raw_n_0, axis=0)
+    good_0 = valid_0 & np.isfinite(raw_norm_0) & (raw_norm_0 > 1e-12)
+    if not bool(np.any(good_0)):
+        raise ValueError("Cannot canonicalize mesh with zero valid non-degenerate tangent nodes")
+    n_recto_target = (float(sign) * raw_n_0) / np.maximum(raw_norm_0[None, ...], 1e-12)
+
+    flipped = sign == -1
+    if flipped:
+        new_mesh = tifxyz.Tifxyz(
+            xyz=np.ascontiguousarray(mesh.xyz[:, :, ::-1]),
+            valid=np.ascontiguousarray(mesh.valid[:, ::-1]),
+            stride=float(mesh.stride),
+            meta={**dict(mesh.meta or {}), "canonicalized_det1": True, "flipped_cols": True},
+        )
+        new_ink = np.ascontiguousarray(ink_2d[:, ::-1])
+        new_sup = np.ascontiguousarray(sup_2d[:, ::-1])
+        n_target_aligned = n_recto_target[:, :, ::-1]
+        good_aligned = good_0[:, ::-1]
+    else:
+        new_mesh = tifxyz.Tifxyz(
+            xyz=np.ascontiguousarray(mesh.xyz),
+            valid=np.ascontiguousarray(mesh.valid),
+            stride=float(mesh.stride),
+            meta={**dict(mesh.meta or {}), "canonicalized_det1": True, "flipped_cols": False},
+        )
+        new_ink = np.ascontiguousarray(ink_2d)
+        new_sup = np.ascontiguousarray(sup_2d)
+        n_target_aligned = n_recto_target
+        good_aligned = good_0
+
+    t_row_1, t_col_1, valid_1 = tifxyz.node_tangents(new_mesh.xyz, new_mesh.valid)
+    raw_n_1 = np.cross(t_row_1, t_col_1, axis=0)
+    raw_norm_1 = np.linalg.norm(raw_n_1, axis=0)
+    good_1 = good_aligned & valid_1 & np.isfinite(raw_norm_1) & (raw_norm_1 > 1e-12)
+    n_hat_1 = raw_n_1[:, good_1] / raw_norm_1[good_1]
+    dots = np.einsum("ij,ij->j", n_hat_1, n_target_aligned[:, good_1])
+    det_med = float(np.median(dots))
+    if det_med <= 0.99:
+        raise RuntimeError(f"Post-canonicalization det=+1 verification failed: median dot={det_med:.6f}")
+
+    return (
+        new_mesh,
+        new_ink,
+        new_sup,
+        {
+            "handedness_det": 1.0,
+            "verified_normal_dot": round(det_med, 6),
+            "canonicalized_det1": True,
+            "flipped_cols": flipped,
+        },
+    )
+
+
+def augment_crop_det1(
+    sample: dict[str, np.ndarray],
+    rng: np.random.Generator,
+    *,
+    k90_z: int | None = None,
+    blank_surround_core: int | None = None,
+) -> dict[str, np.ndarray]:
+    """Apply proper `det=+1` SO(3) rotation around Z (no Z-flips, no reflections) + optional protected-core blanking."""
+    k = int(k90_z) % 4 if k90_z is not None else int(rng.integers(0, 4))
+    # Proper 90*k deg rotation in (Y, X) plane around +Z axis (matches np.rot90(..., k=k, axes=(1, 2)))
+    # Under np.rot90(arr, k=1, axes=(1, 2)): out[y, x] = in[x, W-1-y] -> x_out = y_in, y_out = -x_in (det = +1)
+    rot_xy = np.array(
+        [
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+            [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        ][k],
+        dtype=np.float32,
+    )
+    det_r = float(np.linalg.det(rot_xy))
+    if abs(det_r - 1.0) > 1e-5:
+        raise RuntimeError(f"Non-SO(3) augmentation matrix det={det_r}")
+
+    out: dict[str, np.ndarray] = {}
+    for key, val in sample.items():
+        arr = np.asarray(val)
+        if arr.ndim == 3:
+            out[key] = np.ascontiguousarray(np.rot90(arr, k=k, axes=(1, 2))) if k else arr.copy()
+        elif arr.ndim == 4 and arr.shape[0] == 3 and key == "normal_xyz":
+            rot_spatial = np.rot90(arr, k=k, axes=(2, 3)) if k else arr.copy()
+            # Rotate (nx, ny, nz) vector channels by exact det=+1 matrix
+            out[key] = np.ascontiguousarray(np.einsum("ij,jdhw->idhw", rot_xy, rot_spatial.astype(np.float32)))
+        else:
+            out[key] = arr.copy()
+
+    if blank_surround_core is not None and "ct" in out:
+        ct = out["ct"]
+        d, h, w = ct.shape
+        c = min(int(blank_surround_core), d, h, w)
+        z0, y0, x0 = (d - c) // 2, (h - c) // 2, (w - c) // 2
+        keep = np.zeros((d, h, w), dtype=bool)
+        keep[z0 : z0 + c, y0 : y0 + c, x0 : x0 + c] = True
+        fill_val = float(np.percentile(ct, 15.0))
+        ct_masked = np.where(keep, ct, fill_val).astype(np.float32)
+        out["ct"] = ct_masked
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 1. Compact uint8/int8 Shard Storage & Streaming Lazy Dataset
 # ---------------------------------------------------------------------------
-def save_compact_crop_shard(sample: dict[str, np.ndarray], dst_path: Path) -> dict[str, Any]:
+def save_compact_crop_shard(
+    sample: dict[str, np.ndarray],
+    dst_path: Path,
+    *,
+    handedness_det: float | None = 1.0,
+) -> dict[str, Any]:
     """Encode a 3D training/eval crop dict into compact uint8/int8 compressed `.npz` (~8x RAM, ~30x disk)."""
+    if handedness_det is not None and abs(float(handedness_det) - 1.0) > 1e-4:
+        raise ValueError(f"Compact shards must be canonicalized to det=+1.0, got handedness_det={handedness_det}")
     path = Path(dst_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, np.ndarray] = {"shard_format": np.array("compact_u8_v1")}
+    payload: dict[str, np.ndarray] = {
+        "shard_format": np.array("compact_u8_v1"),
+    }
+    if handedness_det is not None:
+        payload["handedness_det"] = np.float32(1.0)
 
     ct = np.asarray(sample["ct"], dtype=np.float32)
     payload["ct_u8"] = np.clip(np.rint(ct), 0.0, 255.0).astype(np.uint8)
@@ -104,6 +237,8 @@ def save_compact_crop_shard(sample: dict[str, np.ndarray], dst_path: Path) -> di
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "shape_zyx": [int(v) for v in ct.shape],
         "shard_format": "compact_u8_v1",
+        "handedness_det": (1.0 if handedness_det is not None else None),
+        "canonicalized_det1": bool(handedness_det is not None),
     }
 
 
@@ -114,6 +249,10 @@ def load_compact_crop_shard(src_path: Path) -> dict[str, np.ndarray]:
         if "shard_format" in files and str(z["shard_format"]) == "compact_u8_v1":
             out: dict[str, np.ndarray] = {"ct": z["ct_u8"].astype(np.float32)}
             shape_zyx = out["ct"].shape
+            if "handedness_det" in files:
+                det_val = float(z["handedness_det"])
+                if abs(det_val - 1.0) > 1e-4:
+                    raise ValueError(f"Shard {src_path} has non-canonical handedness_det={det_val}")
             if "normal_xyz_i8" in files:
                 out["normal_xyz"] = (z["normal_xyz_i8"].astype(np.float32) / 127.0).astype(np.float32)
             else:
@@ -151,7 +290,16 @@ class LazyShardCropBank:
         rng: np.random.Generator,
         *,
         prefer_ink: bool | None = None,
+        pitch_um: float | None = None,
     ) -> dict[str, np.ndarray]:
+        if int(crop_size) > fw.MAX_PRIZE_CROP_VOXELS:
+            raise fw.HoldoutViolationError(
+                f"LazyShardCropBank crop_size={crop_size} exceeds MAX_PRIZE_CROP_VOXELS={fw.MAX_PRIZE_CROP_VOXELS}"
+            )
+        if pitch_um is not None and float(crop_size) * float(pitch_um) > fw.MAX_PRIZE_CROP_UM + 1e-6:
+            raise fw.HoldoutViolationError(
+                f"LazyShardCropBank crop_size={crop_size} * {pitch_um} um > {fw.MAX_PRIZE_CROP_UM} um"
+            )
         block = self[idx]
         return pilot.sample_random_subcrop(block, crop_size=crop_size, rng=rng, prefer_ink=prefer_ink)
 
@@ -233,6 +381,14 @@ def build_frag1_degraded_ir_block_from_arrays(
     Pure array function (100% offline unit-testable with synthetic arrays, and called directly by
     `build_frag1_degraded_ir_blocks` on real `PHercParis2Fr47` data!).
     """
+    if int(block_size) > fw.MAX_PRIZE_CROP_VOXELS:
+        raise fw.HoldoutViolationError(
+            f"Frag1 block_size={block_size} exceeds MAX_PRIZE_CROP_VOXELS={fw.MAX_PRIZE_CROP_VOXELS}"
+        )
+    if float(block_size) * float(dst_pitch_um) > fw.MAX_PRIZE_CROP_UM + 1e-6:
+        raise fw.HoldoutViolationError(
+            f"Frag1 block_size={block_size} * {dst_pitch_um} um exceeds {fw.MAX_PRIZE_CROP_UM} um"
+        )
     rng = np.random.default_rng(seed)
     arr_hi = np.asarray(hi_ct_zyx, dtype=np.float32)
     # Normalize 16-bit uint16 Frag1 CT robustly into [0..255] before physical MTF/NPS degradation
@@ -358,6 +514,14 @@ def build_frag1_degraded_ir_blocks(
     ppm_meta = parse_ppm_header_http(FRAG1_SPEC["ppm_url"])
     zr = sg.HttpZarrReader(FRAG1_SPEC["zarr_url"], cache_dir=f_cache / "zarr_54kev")
 
+    if int(block_size) > fw.MAX_PRIZE_CROP_VOXELS:
+        raise fw.HoldoutViolationError(
+            f"Frag1 block_size={block_size} exceeds MAX_PRIZE_CROP_VOXELS={fw.MAX_PRIZE_CROP_VOXELS}"
+        )
+    if float(block_size) * float(FRAG1_SPEC["dst_pitch_um"]) > fw.MAX_PRIZE_CROP_UM + 1e-6:
+        raise fw.HoldoutViolationError(
+            f"Frag1 block_size={block_size} * {FRAG1_SPEC['dst_pitch_um']} um exceeds {fw.MAX_PRIZE_CROP_UM} um"
+        )
     rng = np.random.default_rng(seed)
     ratio = float(FRAG1_SPEC["dst_pitch_um"]) / float(FRAG1_SPEC["src_pitch_um"])
     hi_side = int(np.ceil(block_size * ratio)) + 16
@@ -443,29 +607,43 @@ def build_blank_scroll_blocks(
     block_size: int = 192,
     seed: int = 20261202,
     allow_gp_lower: bool = True,
+    hf_row_path: str | None = None,
+    recto_normal_sign: int = 1,
+    safety_moat_voxels: int = fw.SAFETY_MOAT_VOXELS,
     ct_reader: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Sample real window-scale blank scroll cubes strictly below GP `z_holdout_min` (zero ink positives).
+    """Sample real window-scale blank scroll cubes strictly below GP `z_holdout_min - moat` (zero ink positives).
 
     Every single sampled block `[z0, z0 + block_size)` is explicitly verified through
     `firewall.assert_training_box_allowed(..., allow_gp_lower=allow_gp_lower)` before fetching CT!
     """
-    if not allow_gp_lower and scroll in firewall.gp_volumes:
-        raise fw.HoldoutViolationError(f"Blank scroll {scroll} requires allow_gp_lower=True")
+    firewall.assert_inference_crop_legal(int(block_size), float(pitch_um))
+    moat = int(safety_moat_voxels)
+    # Pre-flight firewall check BEFORE constructing ct_reader or opening any mesh on disk/network!
+    preflight_rec = firewall.assert_training_box_allowed(
+        scroll,
+        0,
+        int(block_size),
+        volume_id=volume_id,
+        hf_row_path=hf_row_path,
+        allow_gp_lower=allow_gp_lower,
+        safety_moat_voxels=moat,
+    )
+    physical_parent = str(preflight_rec["physical_parent"])
     out_dir.mkdir(parents=True, exist_ok=True)
     zr = ct_reader if ct_reader is not None else sg.HttpZarrReader(ct_http_base, cache_dir=cache_dir / f"zarr_blank_{scroll}")
     rng = np.random.default_rng(seed)
 
-    z_cut = firewall.gp_volumes[scroll].z_holdout_min if scroll in firewall.gp_volumes else 10**9
+    z_cut = firewall.gp_volumes[physical_parent].z_holdout_min if physical_parent in firewall.gp_volumes else 10**9
     candidates: list[tuple[Path, tifxyz.Tifxyz, np.ndarray]] = []
     for md in mesh_dirs:
         p = Path(md)
         if not (p / "meta.json").is_file():
             continue
         mesh = tifxyz.read_tifxyz(p)
-        # Keep ONLY valid nodes whose entire `block_size` box stays strictly below `z_cut`!
+        # Keep ONLY valid nodes whose entire `block_size` box stays strictly below `z_cut - moat`!
         gz = mesh.xyz[2]
-        safe = mesh.valid & (gz >= block_size * 0.5 + 8) & (gz <= float(z_cut - block_size // 2 - 8))
+        safe = mesh.valid & (gz >= block_size * 0.5 + 8) & (gz <= float(z_cut - block_size // 2 - moat - 1))
         pts = np.argwhere(safe)
         if len(pts) > 0:
             candidates.append((p, mesh, pts))
@@ -485,13 +663,15 @@ def build_blank_scroll_blocks(
         z0 = round(cz - block_size * 0.5)
         y0 = round(cy - block_size * 0.5)
         x0 = round(cx - block_size * 0.5)
-        # HARD FIREWALL CHECK before touching any CT voxel!
+        # HARD FIREWALL CHECK (with 32-vx safety moat) before touching any CT voxel!
         fw_rec = firewall.assert_training_box_allowed(
             scroll,
             z0,
             z0 + block_size,
             volume_id=volume_id,
+            hf_row_path=hf_row_path,
             allow_gp_lower=allow_gp_lower,
+            safety_moat_voxels=moat,
         )
         ct_cube = zr.read((z0, y0, x0), (z0 + block_size, y0 + block_size, x0 + block_size)).astype(np.float32)
         if ct_cube.shape != (block_size, block_size, block_size):
@@ -499,15 +679,18 @@ def build_blank_scroll_blocks(
         if float(np.percentile(ct_cube, 90)) < 65.0:
             continue
 
-        # Rasterize the blank papyrus surface strictly inside this block with ink = 0.0 everywhere
+        # Canonicalize VC3D mesh to det=+1 recto handedness before rasterizing blank targets
         c = int(block_size)
         ink_zero = np.zeros((c, c, c), dtype=np.float32)
         blank_2d = np.zeros((mesh.pixel_shape[0], mesh.pixel_shape[1]), dtype=np.uint8)
         sup_2d = np.ones((mesh.pixel_shape[0], mesh.pixel_shape[1]), dtype=np.uint8)
+        mesh_c, blank_c, sup_c, det_meta = canonicalize_mesh_labels_det1(
+            mesh, blank_2d, sup_2d, recto_normal_sign=recto_normal_sign
+        )
         sample = ds.rasterize_mesh_crop_targets(
-            mesh,
-            blank_2d,
-            sup_2d,
+            mesh_c,
+            blank_c,
+            sup_c,
             (z0, y0, x0),
             crop_size=c,
             pitch_um=pitch_um,
@@ -517,11 +700,13 @@ def build_blank_scroll_blocks(
         sample["ct"] = ct_cube.astype(np.float32)
         sample["ink"] = ink_zero
         shard_path = out_dir / f"blank_{scroll}_{len(records):03d}.npz"
-        meta = save_compact_crop_shard(sample, shard_path)
+        meta = save_compact_crop_shard(sample, shard_path, handedness_det=float(det_meta["handedness_det"]))
         meta.update(
             {
                 "kind": "window_scale_blank",
                 "scroll": scroll,
+                "physical_parent": fw_rec["physical_parent"],
+                "hf_row_path": hf_row_path,
                 "volume_id": volume_id,
                 "source_mesh": mesh_p.name,
                 "split": "train",
@@ -529,6 +714,8 @@ def build_blank_scroll_blocks(
                 "crop_origin_zyx": [z0, y0, x0],
                 "z_interval": [z0, z0 + block_size],
                 "firewall_margin_slices": fw_rec.get("margin_slices"),
+                "firewall_moat_margin_slices": fw_rec.get("moat_margin_slices"),
+                "det1_meta": det_meta,
             }
         )
         records.append(meta)
@@ -547,20 +734,28 @@ def attach_arm_t_teacher_to_shard(
     z_lo: int,
     z_hi: int,
     firewall: fw.HoldoutFirewall,
+    teacher_name_or_path: str | Path,
+    teacher_sha256: str | None = None,
+    hf_row_path: str | None = None,
     allow_gp_lower: bool = True,
     allow_pherc1447_lower: bool = False,
     teacher_weight_scale: float = 0.25,
     min_ct_papyrus: float = 55.0,
 ) -> dict[str, Any]:
-    """Attach Arm T soft 3D probabilities onto a compact shard strictly after passing HoldoutFirewall."""
+    """Attach Arm T soft 3D probabilities onto a compact shard strictly after passing HoldoutFirewall + teacher SHA check."""
+    teacher_prov = firewall.assert_checkpoint_allowed_150k(teacher_name_or_path, sha256=teacher_sha256)
     fw_rec = firewall.assert_training_box_allowed(
         scroll,
         int(z_lo),
         int(z_hi),
         volume_id=volume_id,
+        hf_row_path=hf_row_path,
         allow_gp_lower=allow_gp_lower,
         allow_pherc1447_lower=allow_pherc1447_lower,
     )
+    # Preserve existing shard orientation provenance honestly (never upgrade unknown legacy shards to det1=True)
+    with np.load(shard_path, allow_pickle=False) as existing_z:
+        existing_det = float(existing_z["handedness_det"]) if "handedness_det" in existing_z.files else None
     sample = load_compact_crop_shard(shard_path)
     t_prob = np.asarray(teacher_prob_3d, dtype=np.float32)
     if t_prob.shape != sample["ct"].shape:
@@ -570,8 +765,11 @@ def attach_arm_t_teacher_to_shard(
     sample["q_teacher"] = np.clip(t_prob, 0.0, 1.0).astype(np.float32)
     sample["teacher_mask"] = papyrus
     sample["teacher_weight"] = (papyrus * float(teacher_weight_scale)).astype(np.float32)
-    meta = save_compact_crop_shard(sample, shard_path)
+    meta = save_compact_crop_shard(sample, shard_path, handedness_det=existing_det)
     meta["firewall"] = fw_rec
+    meta["physical_parent"] = fw_rec["physical_parent"]
+    meta["teacher_provenance"] = teacher_prov
+    meta["teacher_sha256"] = teacher_prov["sha256"]
     meta["teacher_supervised_vox"] = int((papyrus > 0.5).sum())
     return meta
 
@@ -583,15 +781,39 @@ def write_shard_bank_manifest(
     firewall_sha256: str,
     allow_gp_lower: bool,
     allow_pherc1447_lower: bool,
+    firewall: fw.HoldoutFirewall | None = None,
 ) -> Path:
-    """Write machine-readable SHA-256 manifest for a decoupled CPU-hm compact shard bank."""
+    """Write machine-readable SHA-256 manifest with physical-parent grouping & teacher SHA provenance."""
+    fw_inst = firewall
+    enriched: list[dict[str, Any]] = []
+    parent_counts: dict[str, int] = {}
+    teacher_shas: set[str] = set()
+    for rec in records:
+        row = dict(rec)
+        scroll = str(row.get("scroll") or "")
+        hf_row = row.get("hf_row_path")
+        if "physical_parent" not in row or not row["physical_parent"]:
+            if fw_inst is not None and scroll:
+                row["physical_parent"] = fw_inst.resolve_physical_parent(scroll, hf_row_path=hf_row)
+            else:
+                row["physical_parent"] = fw.PARENT_SCROLL_ALIASES.get(scroll, scroll)
+        parent = str(row["physical_parent"])
+        if parent:
+            parent_counts[parent] = parent_counts.get(parent, 0) + 1
+        if row.get("teacher_sha256"):
+            teacher_shas.add(str(row["teacher_sha256"]))
+        enriched.append(row)
+
     payload = {
-        "schema": "ka3d_arm_s_shard_bank_v1",
+        "schema": "ka3d_arm_s_shard_bank_v2",
         "holdout_manifest_sha256": firewall_sha256,
+        "safety_moat_voxels": fw.SAFETY_MOAT_VOXELS,
         "allow_gp_lower": bool(allow_gp_lower),
         "allow_pherc1447_lower": bool(allow_pherc1447_lower),
-        "n_shards": len(records),
-        "records": list(records),
+        "n_shards": len(enriched),
+        "parent_counts": dict(sorted(parent_counts.items())),
+        "teacher_sha256s": sorted(teacher_shas),
+        "records": enriched,
     }
     m_path = bank_dir / "arm_s_bank_manifest.json"
     m_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

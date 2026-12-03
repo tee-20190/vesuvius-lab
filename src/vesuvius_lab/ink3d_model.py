@@ -604,12 +604,23 @@ def predict_volume_roi_3d_multi(
     stride: int = 96,
     device: str = "cpu",
     use_bf16: bool = False,
+    pitch_um: float | None = None,
 ) -> dict[str, np.ndarray]:
     """Raw-cube sliding-window 3D inference returning Hann-blended outputs for all requested keys in one pass.
 
     Automatically handles both `in_channels=1` (raw CT) and `in_channels=4` (strictly cube-local physics
     channels computed inside each crop, preserving exact `verify_crop_locality() <= 1e-6` parity).
     """
+    from . import ink3d_firewall as fw
+
+    if int(crop_size) > fw.MAX_PRIZE_CROP_VOXELS:
+        raise fw.HoldoutViolationError(
+            f"PRIZE CROP LIMIT VIOLATION: crop_size={crop_size} > MAX_PRIZE_CROP_VOXELS={fw.MAX_PRIZE_CROP_VOXELS}"
+        )
+    if pitch_um is not None and float(crop_size) * float(pitch_um) > fw.MAX_PRIZE_CROP_UM + 1e-6:
+        raise fw.HoldoutViolationError(
+            f"PRIZE CROP LIMIT VIOLATION: {crop_size} vx * {pitch_um} um > {fw.MAX_PRIZE_CROP_UM} um"
+        )
     torch, _, _ = _require_torch()
     arr = np.asarray(raw_ct_zyx, dtype=np.float32)
     if arr.ndim != 3:
@@ -668,6 +679,7 @@ def predict_volume_roi_3d(
     device: str = "cpu",
     use_bf16: bool = False,
     output_key: str = "ink",
+    pitch_um: float | None = None,
 ) -> np.ndarray:
     """Raw-cube sliding-window 3D inference with Hann blending (zero cross-crop context)."""
     return predict_volume_roi_3d_multi(
@@ -678,6 +690,7 @@ def predict_volume_roi_3d(
         stride=stride,
         device=device,
         use_bf16=use_bf16,
+        pitch_um=pitch_um,
     )[output_key]
 
 

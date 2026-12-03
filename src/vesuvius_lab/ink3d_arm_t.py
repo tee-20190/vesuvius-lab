@@ -45,6 +45,7 @@ from . import villa_reader as vr
 # Strict GP-13 Provenance Firewall (#145 TEACHER_PROVENANCE_AUDIT.json)
 # ---------------------------------------------------------------------------
 MAX_CROP_PHYSICAL_MM: float = 2.5
+MAX_CROP_VOXELS: int = 256
 
 ALLOWED_ARM_T_MODELS: dict[str, dict[str, str]] = {
     "reader-v3": {
@@ -59,6 +60,9 @@ ALLOWED_ARM_T_MODELS: dict[str, dict[str, str]] = {
         "url": vr.READER_V4_URL,
         "default_rel": str(vr.READER_V4_RELPATH),
     },
+}
+
+UNVERIFIED_THIRD_PARTY_ARM_T_MODELS: dict[str, dict[str, str]] = {
     "argus-v3-ik-clean": {
         "repo": "l1t-w1n/argus-v3-ik-clean",
         "sha256": vr.ARGUS_V3_IK_CLEAN_SHA256,
@@ -68,6 +72,9 @@ ALLOWED_ARM_T_MODELS: dict[str, dict[str, str]] = {
 }
 
 ALLOWED_ARM_T_SHAS: frozenset[str] = frozenset(v["sha256"].lower() for v in ALLOWED_ARM_T_MODELS.values())
+UNVERIFIED_THIRD_PARTY_SHAS: frozenset[str] = frozenset(
+    v["sha256"].lower() for v in UNVERIFIED_THIRD_PARTY_ARM_T_MODELS.values()
+)
 
 # Explicitly blocked GP-13-tainted hard-negative checkpoints (#145)
 BANNED_GP_TAINTED_SHAS: frozenset[str] = frozenset(
@@ -81,8 +88,12 @@ BANNED_GP_TAINTED_SHAS: frozenset[str] = frozenset(
 )
 
 
-def assert_arm_t_checkpoint_provenance(checkpoint_path: Path) -> tuple[str, str]:
-    """Verify a checkpoint's SHA-256 is in the GP-13-free stock whitelist; refuse any tainted weights."""
+def assert_arm_t_checkpoint_provenance(
+    checkpoint_path: Path,
+    *,
+    allow_unverified_third_party: bool = False,
+) -> tuple[str, str]:
+    """Verify a checkpoint's SHA-256 is in Paul's cleared $150K stock whitelist (`reader-v3`/`reader-v4`)."""
     path = Path(checkpoint_path)
     if not path.is_file():
         raise FileNotFoundError(f"Arm T checkpoint not found: {path}")
@@ -92,24 +103,115 @@ def assert_arm_t_checkpoint_provenance(checkpoint_path: Path) -> tuple[str, str]
             f"PROVENANCE VIOLATION: checkpoint {path.name} ({sha[:12]}) is in BANNED_GP_TAINTED_SHAS "
             "(trained on GP-13 highest-z third hard negatives; #145). Banned for $150K 3D Ink!"
         )
-    if sha not in ALLOWED_ARM_T_SHAS:
-        raise ValueError(
-            f"PROVENANCE VIOLATION: checkpoint {path.name} ({sha[:12]}) is not in ALLOWED_ARM_T_SHAS "
-            f"({sorted(s[:12] for s in ALLOWED_ARM_T_SHAS)}). Only verified GP-13-free stock teachers allowed."
-        )
-    model_name = next(k for k, v in ALLOWED_ARM_T_MODELS.items() if v["sha256"].lower() == sha)
-    return model_name, sha
+    if sha in ALLOWED_ARM_T_SHAS:
+        model_name = next(k for k, v in ALLOWED_ARM_T_MODELS.items() if v["sha256"].lower() == sha)
+        return model_name, sha
+    if sha in UNVERIFIED_THIRD_PARTY_SHAS:
+        if not allow_unverified_third_party:
+            raise ValueError(
+                f"PROVENANCE VIOLATION: checkpoint {path.name} ({sha[:12]}) is excluded by default "
+                "under Phase B S0-FIREWALL (not on Paul's written $150K cleared list). "
+                "Use cleared reader-v3 / reader-v4 only."
+            )
+        model_name = next(k for k, v in UNVERIFIED_THIRD_PARTY_ARM_T_MODELS.items() if v["sha256"].lower() == sha)
+        return model_name, sha
+    raise ValueError(
+        f"PROVENANCE VIOLATION: checkpoint {path.name} ({sha[:12]}) is not in ALLOWED_ARM_T_SHAS "
+        f"({sorted(s[:12] for s in ALLOWED_ARM_T_SHAS)}). Only verified GP-13-free stock teachers allowed."
+    )
 
 
 def validate_crop_physical_budget(shape_zyx: tuple[int, int, int], pitch_um: float) -> float:
-    """Enforce the strict <= 2.5 mm per-crop inference locality contract."""
-    max_side_mm = max(int(s) for s in shape_zyx) * float(pitch_um) / 1000.0
+    """Enforce BOTH max_dim <= 256 voxels AND <= 2.5 mm per-crop inference locality contract."""
+    max_dim = max(int(s) for s in shape_zyx)
+    if max_dim > MAX_CROP_VOXELS:
+        raise ValueError(
+            f"Crop shape {shape_zyx} has max_dim={max_dim} > {MAX_CROP_VOXELS} vx Stage-0 cap "
+            "(<= 2.50 mm / <= 256^3 strict inference crop limit)!"
+        )
+    max_side_mm = max_dim * float(pitch_um) / 1000.0
     if max_side_mm > MAX_CROP_PHYSICAL_MM + 1e-6:
         raise ValueError(
             f"Crop shape {shape_zyx} at {pitch_um:.3f} um/vx = {max_side_mm:.3f} mm exceeds "
             f"strict 3D Ink Prize <= {MAX_CROP_PHYSICAL_MM:.2f} mm inference crop limit!"
         )
     return max_side_mm
+
+
+def select_mesh_covered_subroi_origin(
+    roi_origin_zyx: tuple[int, int, int],
+    roi_shape_zyx: tuple[int, int, int],
+    sub_shape_zyx: tuple[int, int, int],
+    mesh: Any,
+    *,
+    min_valid_nodes: int = 16,
+) -> tuple[int, int, int]:
+    """Select an in-ROI `(cz0, cy0, cx0)` sub-box origin centered on valid mesh nodes (fixes empty-gap z_shuffled bug)."""
+    z0, y0, x0 = (int(v) for v in roi_origin_zyx)
+    dz, dy, dx = (int(v) for v in roi_shape_zyx)
+    sz, sy, sx = (min(int(sub_shape_zyx[0]), dz), min(int(sub_shape_zyx[1]), dy), min(int(sub_shape_zyx[2]), dx))
+
+    mx, my, mz = mesh.xyz[0], mesh.xyz[1], mesh.xyz[2]
+    in_roi = (
+        mesh.valid
+        & (mz >= z0)
+        & (mz < z0 + dz)
+        & (my >= y0)
+        & (my < y0 + dy)
+        & (mx >= x0)
+        & (mx < x0 + dx)
+    )
+    n_nodes = int(in_roi.sum())
+    if n_nodes < int(min_valid_nodes):
+        raise ValueError(
+            f"Too few valid mesh nodes ({n_nodes} < {min_valid_nodes}) inside ROI "
+            f"origin={roi_origin_zyx} shape={roi_shape_zyx} to anchor a mesh-covered sub-ROI."
+        )
+
+    rz_nodes = mz[in_roi] - float(z0)
+    ry_nodes = my[in_roi] - float(y0)
+    rx_nodes = mx[in_roi] - float(x0)
+
+    def _count_in_box(cz: int, cy: int, cx: int) -> int:
+        return int(
+            np.sum(
+                (rz_nodes >= cz)
+                & (rz_nodes < cz + sz)
+                & (ry_nodes >= cy)
+                & (ry_nodes < cy + sy)
+                & (rx_nodes >= cx)
+                & (rx_nodes < cx + sx)
+            )
+        )
+
+    med_z = float(np.median(rz_nodes))
+    med_y = float(np.median(ry_nodes))
+    med_x = float(np.median(rx_nodes))
+
+    cz0 = max(0, min(dz - sz, round(med_z - 0.5 * sz)))
+    cy0 = max(0, min(dy - sy, round(med_y - 0.5 * sy)))
+    cx0 = max(0, min(dx - sx, round(med_x - 0.5 * sx)))
+
+    if _count_in_box(cz0, cy0, cx0) < int(min_valid_nodes):
+        # Median split bimodal clusters into an empty gap -> snap to the densest node-centered sub-box
+        step = max(1, n_nodes // 256)
+        best_cnt = -1
+        best_origin = (cz0, cy0, cx0)
+        for idx in range(0, n_nodes, step):
+            cand_z = max(0, min(dz - sz, round(float(rz_nodes[idx]) - 0.5 * sz)))
+            cand_y = max(0, min(dy - sy, round(float(ry_nodes[idx]) - 0.5 * sy)))
+            cand_x = max(0, min(dx - sx, round(float(rx_nodes[idx]) - 0.5 * sx)))
+            cnt = _count_in_box(cand_z, cand_y, cand_x)
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_origin = (cand_z, cand_y, cand_x)
+        if best_cnt < int(min_valid_nodes):
+            raise ValueError(
+                f"No sub-ROI of shape {sub_shape_zyx} covers >= {min_valid_nodes} valid mesh nodes "
+                f"(best={best_cnt}) inside ROI origin={roi_origin_zyx} shape={roi_shape_zyx}."
+            )
+        cz0, cy0, cx0 = best_origin
+    return int(cz0), int(cy0), int(cx0)
 
 
 # ---------------------------------------------------------------------------
@@ -677,7 +779,10 @@ class ArmTPredictor:
         pitch_um: float = 9.362,
         four_way: bool = True,
         ensemble_mode: str = "mean",
+        orientation_mode: str = "max",
         pad_to_384: bool = False,
+        allow_legacy_384_pad: bool = False,
+        allow_unverified_third_party: bool = False,
         s_stride: int = 4,
         min_sheet_area: int = 1200,
         splat_sigma_vx: float = 1.6,
@@ -690,11 +795,21 @@ class ArmTPredictor:
             raise ValueError("ArmTPredictor requires at least one GP-13-free stock checkpoint path.")
         if ensemble_mode not in ("mean", "gmean", "max"):
             raise ValueError(f"Unsupported ensemble_mode={ensemble_mode!r}; choose 'mean', 'gmean', or 'max'.")
+        if orientation_mode not in ("max", "polarity_contrast", "sheet_dominant_polarity"):
+            raise ValueError(
+                f"Unsupported orientation_mode={orientation_mode!r}; choose 'max', 'polarity_contrast', or 'sheet_dominant_polarity'."
+            )
+        if pad_to_384 and not allow_legacy_384_pad:
+            raise ValueError(
+                "pad_to_384=True is forbidden under Phase B Stage-0 rules (fabricates 128px border smear > 2.5 mm). "
+                "Use native <=256^3 tiling with stride-160/192."
+            )
 
         self.device = str(device)
         self.pitch_um = float(pitch_um)
         self.four_way = bool(four_way)
         self.ensemble_mode = str(ensemble_mode)
+        self.orientation_mode = str(orientation_mode)
         self.pad_to_384 = bool(pad_to_384)
         self.s_stride = max(1, int(s_stride))
         self.min_sheet_area = int(min_sheet_area)
@@ -708,7 +823,9 @@ class ArmTPredictor:
         self.provenance: list[dict[str, str]] = []
         for ckpt in checkpoint_paths:
             p = Path(ckpt)
-            model_name, sha = assert_arm_t_checkpoint_provenance(p)
+            model_name, sha = assert_arm_t_checkpoint_provenance(
+                p, allow_unverified_third_party=allow_unverified_third_party
+            )
             loaded = vr.load_flat_model(p, expected_sha256=sha, device=self.device)
             self.teachers.append(loaded)
             self.provenance.append({"model_name": model_name, "sha256": sha, "path": str(p)})
@@ -768,7 +885,7 @@ class ArmTPredictor:
                         s_idx, o_idx, unflip = meta[k]
                         per_model_out[m_idx, s_idx, o_idx] = unflip(probs[j])
 
-        # Combine teachers per orientation first (suppresses single-model FP), then max over upright det=+1 orientations
+        # Combine teachers per orientation first (suppresses single-model FP), then aggregate orientations
         if self.ensemble_mode == "mean":
             ens = per_model_out.mean(axis=0)  # [S, O, H, W]
         elif self.ensemble_mode == "gmean":
@@ -776,7 +893,27 @@ class ArmTPredictor:
         else:
             ens = per_model_out.max(axis=0)
 
-        best = ens.max(axis=1).astype(np.float32)  # [S, H, W]
+        if self.orientation_mode == "max":
+            best = ens.max(axis=1).astype(np.float32)
+        elif self.orientation_mode == "polarity_contrast":
+            # Signed polarity contrast cancels symmetric fiber/background floor across opposite normals
+            c_pos = np.abs(ens[:, 0] - ens[:, 1])
+            if ens.shape[1] >= 4:
+                c_neg = np.abs(ens[:, 2] - ens[:, 3])
+                best = np.maximum(c_pos, c_neg).astype(np.float32)
+            else:
+                best = c_pos.astype(np.float32)
+        else:
+            # sheet_dominant_polarity: pick single winning upright orientation per sheet and subtract its opposite polarity
+            opp_map = {0: 1, 1: 0, 2: 3, 3: 2}
+            best = np.zeros((n_sheets, h_orig, w_orig), dtype=np.float32)
+            for s_i in range(n_sheets):
+                v_m = valids[s_i]
+                means = [float(ens[s_i, o][v_m].mean()) if np.any(v_m) else 0.0 for o in range(ens.shape[1])]
+                o_best = int(np.argmax(means))
+                o_opp = opp_map[o_best]
+                best[s_i] = np.maximum(0.0, ens[s_i, o_best] - ens[s_i, o_opp]).astype(np.float32)
+
         return [np.where(valids[i], best[i], 0.0).astype(np.float32) for i in range(n_sheets)]
 
     def predict_crop_3d(

@@ -54,15 +54,19 @@ def test_holdout_firewall_enforces_pherc1447_seal_and_top_third_reserve() -> Non
     with pytest.raises(fw.HoldoutViolationError, match="reserved"):
         firewall.assert_training_box_allowed("PHerc0841", 0, 128, allow_gp_lower=True)
 
-    # Pilot default excludes all GP-13 volumes
-    with pytest.raises(fw.HoldoutViolationError, match="PILOT FIREWALL"):
-        firewall.assert_training_box_allowed("PHerc0211", 0, 128, allow_gp_lower=False)
+    # Whole-scroll control PHerc0211 is unconditionally excluded from all training/pseudo-labels
+    with pytest.raises(fw.HoldoutViolationError, match="WHOLE-SCROLL CONTROL EXCLUSION"):
+        firewall.assert_training_box_allowed("PHerc0211", 0, 128, allow_gp_lower=True)
 
-    # Post-pilot lower region strictly below z_holdout_min (12944 for PHerc0211) is allowed
+    # Pilot default excludes all GP-13 volumes (e.g. PHerc0257)
+    with pytest.raises(fw.HoldoutViolationError, match="PILOT FIREWALL"):
+        firewall.assert_training_box_allowed("PHerc0257", 0, 128, allow_gp_lower=False)
+
+    # Post-pilot lower region enforces 32-vx safety moat by default (12581 - 32 = 12549 for PHerc0257)
     ok = firewall.assert_training_box_allowed(
-        "PHerc0211", 0, 12944, volume_id="20250821151803", allow_gp_lower=True
+        "PHerc0257", 0, 12549, volume_id="20250821151750", allow_gp_lower=True
     )
-    assert ok["allowed"] is True and ok["margin_slices"] == 0
+    assert ok["allowed"] is True and ok["moat_margin_slices"] == 0 and ok["margin_slices"] == 32
 
     # Non-canonical GP rescan volume (PHerc1203 2.4um 20260319130212) MUST be rejected directly
     with pytest.raises(fw.HoldoutViolationError, match="NON-CANONICAL GP VOLUME"):
@@ -70,9 +74,9 @@ def test_holdout_firewall_enforces_pherc1447_seal_and_top_third_reserve() -> Non
             "PHerc1203", 0, 128, volume_id="20260319130212", allow_gp_lower=True
         )
 
-    # Crossing into highest third by even 1 slice MUST raise
+    # Crossing into the 32-vx safety moat or highest third by even 1 slice MUST raise
     with pytest.raises(fw.HoldoutViolationError, match="TOP-THIRD RESERVE"):
-        firewall.assert_training_box_allowed("PHerc0211", 12800, 12945, allow_gp_lower=True)
+        firewall.assert_training_box_allowed("PHerc0257", 12000, 12550, allow_gp_lower=True)
 
     # Misfiled PHerc1667 row belonging to PHercParis4 must be caught when Paris4 is in eval_parents
     with pytest.raises(fw.HoldoutViolationError, match="SPLIT LEAK"):
@@ -88,9 +92,11 @@ def test_holdout_firewall_enforces_pherc1447_seal_and_top_third_reserve() -> Non
 def test_holdout_firewall_crop_limit_and_teacher_ancestry() -> None:
     firewall = fw.HoldoutFirewall()
     firewall.assert_inference_crop_legal(128, 9.362)
-    firewall.assert_inference_crop_legal(267, 9.362)
+    firewall.assert_inference_crop_legal(256, 9.362)
     with pytest.raises(fw.HoldoutViolationError, match="CROP LIMIT"):
-        firewall.assert_inference_crop_legal(268, 9.362)
+        firewall.assert_inference_crop_legal(257, 9.362)
+    with pytest.raises(fw.HoldoutViolationError, match="CROP LIMIT"):
+        firewall.assert_inference_crop_legal(268, 9.362, max_voxels=300)
 
     # PHerc0841 & PHerc0139 flagged as teacher-exposed under ink_3d_dino_guided
     t_0841 = firewall.check_teacher_ancestry(["scrollprize/ink_3d_dino_guided"], "PHerc0841")
@@ -262,8 +268,23 @@ def test_segment_registry_enforces_firewall_and_disjoint_splits() -> None:
             label_level="0",
         ),
     )
-    with pytest.raises(fw.HoldoutViolationError, match="PILOT FIREWALL"):
+    with pytest.raises(fw.HoldoutViolationError, match="WHOLE-SCROLL CONTROL EXCLUSION"):
         ds.validate_segment_registry(bad_gp)
+    bad_gp_other = (
+        ds.DonorSegmentSpec(
+            segment_id="bad-gp-0257",
+            scroll="PHerc0257",
+            split="train",
+            volume_id="20250821151750",
+            pitch_um=9.362,
+            volume_uri="https://data.aws.ash2txt.org/x",
+            tifxyz_uri="https://data.aws.ash2txt.org/x",
+            labels_uri="https://data.aws.ash2txt.org/x",
+            label_level="0",
+        ),
+    )
+    with pytest.raises(fw.HoldoutViolationError, match="PILOT FIREWALL"):
+        ds.validate_segment_registry(bad_gp_other)
 
     bad_sealed = (
         ds.DonorSegmentSpec(

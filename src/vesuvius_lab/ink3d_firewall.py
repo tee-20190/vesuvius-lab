@@ -31,6 +31,53 @@ EXPECTED_HOLDOUT_MANIFEST_SHA256 = (
 
 SEALED_SCROLLS: frozenset[str] = frozenset({"PHerc1447"})
 FINAL_EVAL_RESERVED_SCROLLS: frozenset[str] = frozenset({"PHerc0841"})
+# Phase B CONVERGED_GO whole-scroll blind control exclusions (excluded from ALL training & pseudo-labels)
+WHOLE_SCROLL_CONTROL_EXCLUSIONS: frozenset[str] = frozenset(
+    {"PHerc0846B", "PHerc0211", "PHerc0841", "PHerc0306B"}
+)
+# Excluded until physical disjointness from PHerc0846B is formally certified
+CONDITIONAL_DISJOINT_EXCLUSIONS: frozenset[str] = frozenset({"PHerc0846A"})
+
+SAFETY_MOAT_VOXELS: int = 32
+MAX_PRIZE_CROP_VOXELS: int = 256
+MAX_PRIZE_CROP_UM = 2500.0
+
+PARENT_SCROLL_ALIASES: dict[str, str] = {
+    "PHercParis4_Scroll1": "PHercParis4",
+    "PHerc1667_retraced": "PHerc1667",
+}
+
+# Verified GP-13-free, blind-clean teacher SHA-256 whitelist for $150K 3D Ink Stage-0/1
+ALLOWED_150K_TEACHER_SHAS: dict[str, str] = {
+    "reader-v3": "ea405417450abd8ace1b8ff79ebce3adb646c5e48ab95da46844d77efe984d8a",
+    "reader-v4": "d3bf96b910916d0a9653aaaf11d6033cbc17b3db32c0130a56084917fab8fecb",
+    "dinovol_v2_ps8_with_paris4_352500": "e041ca870dd2570f8a44d1dd26db1197b3f74121f62023bc774fbc9d40e51a59",
+}
+
+BANNED_150K_CHECKPOINT_TOKENS: tuple[str, ...] = (
+    "atlas-mini-h",
+    "atlas_mini_h",
+    "argus-v3-ik-clean",
+    "argus_v3_ik_clean",
+    "ink_3d_dino_guided",
+    "argus_v2_step800",
+    "r3_v2_step600",
+    "argus_q4",
+    "r3_q4",
+    "v8in_q4",
+)
+
+BANNED_150K_CHECKPOINT_SHAS: frozenset[str] = frozenset(
+    {
+        "5ac94eaf94955df8e39e7158946565f711eb5bd523bdc21cbbabca8d9bd088e3",  # argus_v2_step800
+        "94d76a2b83944ba2abc255199ea64008b031cbbec2213c59019e5bac5df5b8a4",  # r3_v2_step600
+        "4cf97096ab2ed6854c15ed488c9b36f00c31444c6af62a47da0efccb90d8b69f",  # argus_q4_v2_s500
+        "c86bd4991b09408dc4ce486a96807bb06c0fb95f025a4eedba3cf6b10c08221b",  # r3_q4_v1_s500
+        "1728418433e5e2668fde1c02912a53af07ea37198284bdbc0eba84c40ae4ada4",  # v8in_q4_s500
+        "6d1d0ebe25a4aabad7f434adb5cdc732fd1b1673c763e07a6969229e83617c60",  # argus-v3-ik-clean (unverified)
+        "5a148c2c1bb730bfa683f2b3e3cdfc2000424003605e42300b527ff90118b303",  # ink_3d_dino_guided (saw 0841)
+    }
+)
 
 # Official teacher parent ancestry from audited gp_top_third_holdout.json
 TEACHER_ANCESTRY_PARENTS: dict[str, frozenset[str]] = {
@@ -39,8 +86,6 @@ TEACHER_ANCESTRY_PARENTS: dict[str, frozenset[str]] = {
     ),
     "scrollprize/ink_paris4_3d_4.8um_gambiarra": frozenset({"PHercParis4", "PHerc0139"}),
 }
-
-MAX_PRIZE_CROP_UM = 2500.0
 
 
 class HoldoutViolationError(RuntimeError):
@@ -122,8 +167,10 @@ class HoldoutFirewall:
         true_parent = str(hf_block.get("physical_parent") or "PHercParis4")
         misfiled: dict[str, str] = {}
         misfiled_entries: dict[str, str] = {}
+        misfiled_segments: dict[str, str] = {}
         for grp in hf_block.get("corrections") or []:
             seg = str(grp["hf_segment"])
+            misfiled_segments[seg] = true_parent
             for entry in grp.get("entries") or []:
                 ent = str(entry)
                 key = f"{declared_parent}/{seg}/{ent}"
@@ -135,6 +182,7 @@ class HoldoutFirewall:
             )
         self.hf_misfiled_parent_overrides = misfiled
         self.hf_misfiled_entry_overrides = misfiled_entries
+        self.hf_misfiled_segment_overrides = misfiled_segments
 
         # Parse checkpoint provenance & teacher ancestry directly from audited manifest
         ckpt_prov = raw.get("checkpoint_provenance") or {}
@@ -152,15 +200,26 @@ class HoldoutFirewall:
         )
 
     def resolve_physical_parent(self, scroll_id: str, hf_row_path: str | None = None) -> str:
-        """Resolve true physical parent scroll, correcting the 74 misfiled HF PHerc1667->Paris4 rows."""
+        """Resolve true physical parent scroll, normalizing aliases and correcting 74 misfiled HF rows."""
+        norm_scroll = PARENT_SCROLL_ALIASES.get(str(scroll_id).strip(), str(scroll_id).strip())
         if hf_row_path:
             norm = hf_row_path.strip().replace("\\", "/")
             if norm in self.hf_misfiled_parent_overrides:
                 return self.hf_misfiled_parent_overrides[norm]
-            leaf = norm.rsplit("/", 1)[-1]
-            if leaf in self.hf_misfiled_entry_overrides and scroll_id in ("PHerc1667", "PHerc1667_retraced"):
-                return self.hf_misfiled_entry_overrides[leaf]
-        return scroll_id
+            parts = [p for p in norm.split("/") if p]
+            leaf = parts[-1] if parts else ""
+            if norm_scroll == "PHerc1667":
+                if leaf in self.hf_misfiled_entry_overrides:
+                    return self.hf_misfiled_entry_overrides[leaf]
+                if (
+                    len(parts) == 2
+                    and PARENT_SCROLL_ALIASES.get(parts[0], parts[0]) == "PHerc1667"
+                    and parts[1] in self.hf_misfiled_segment_overrides
+                ):
+                    return self.hf_misfiled_segment_overrides[parts[1]]
+                if len(parts) == 1 and parts[0] in self.hf_misfiled_segment_overrides:
+                    return self.hf_misfiled_segment_overrides[parts[0]]
+        return norm_scroll
 
     def assert_not_sealed(self, scroll_id: str, *, context: str = "") -> None:
         if scroll_id in SEALED_SCROLLS:
@@ -178,33 +237,46 @@ class HoldoutFirewall:
         hf_row_path: str | None = None,
         allow_gp_lower: bool = False,
         allow_pherc1447_lower: bool = False,
+        allow_verified_pherc0846a: bool = False,
+        safety_moat_voxels: int = SAFETY_MOAT_VOXELS,
         eval_parents: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         """Validate that a training/teacher/normalization L0 z-interval [z_lo, z_hi) has zero holdout leak.
 
-        Args:
-            scroll_id: Declared scroll identifier.
-            z_lo: Inclusive lower L0 z-index of the FULL union footprint (input + halo + resampler + teacher).
-            z_hi: Exclusive upper L0 z-index of the FULL union footprint.
-            volume_id: Optional volume ID cross-checked against GP roster.
-            hf_row_path: Optional immutable HF row path to catch misfiled PHerc1667->Paris4 rows.
-            allow_gp_lower: If False (pilot default), rejects ALL 13 GP parents from training.
-                If True (post-pilot $150K 3D Ink mode), allows strictly `0 <= z_lo < z_hi <= z_holdout_min`
-                on non-sealed GP scrolls.
-            allow_pherc1447_lower: Explicit opt-in (requires `allow_gp_lower=True`) allowing PHerc1447
-                lower 2/3 (`z_hi <= 16,198`, canonical volume `20250521151220`) under $150K 3D Ink prize law.
-                PHerc0841 remains 100% SEALED unconditionally as our internal quantitative holdout.
-            eval_parents: Physical parent scrolls reserved for evaluation in the current split.
+        Enforces Phase B CONVERGED_GO S0-FIREWALL:
+        - Whole-scroll exclusions: PHerc0846B, PHerc0211, PHerc0841, PHerc0306B blocked unconditionally.
+        - Conditional exclusion: PHerc0846A blocked unless `allow_verified_pherc0846a=True`.
+        - Default 32-vx safety moat below `z_holdout_min = floor(2*Z/3)` on GP lower-2/3 volumes.
         """
+        moat = int(safety_moat_voxels)
+        if moat < 0:
+            raise HoldoutViolationError(f"safety_moat_voxels must be >= 0, got {moat}")
+
         parent = self.resolve_physical_parent(scroll_id, hf_row_path=hf_row_path)
         if volume_id and volume_id in self.volume_id_to_scroll:
-            parent = self.volume_id_to_scroll[volume_id]
+            vol_parent = self.volume_id_to_scroll[volume_id]
+            if str(scroll_id).strip() and parent != vol_parent:
+                raise HoldoutViolationError(
+                    f"CONFLICTING SOURCE IDENTITY: scroll_id={scroll_id!r} (resolved parent={parent!r}) "
+                    f"disagrees with volume_id={volume_id!r} (parent={vol_parent!r})"
+                )
+            parent = vol_parent
 
         if not (allow_gp_lower and allow_pherc1447_lower and parent == "PHerc1447"):
             self.assert_not_sealed(parent, context=f"training box [{z_lo}, {z_hi})")
         if parent in FINAL_EVAL_RESERVED_SCROLLS:
             raise HoldoutViolationError(
                 f"FIREWALL VIOLATION: {parent} is reserved for final quantitative evaluation (AGENTS.md §3)"
+            )
+        if parent in WHOLE_SCROLL_CONTROL_EXCLUSIONS:
+            raise HoldoutViolationError(
+                f"WHOLE-SCROLL CONTROL EXCLUSION: {parent} is excluded from ALL training and pseudo-labels "
+                f"(Phase B S0-FIREWALL; declared={scroll_id})"
+            )
+        if parent in CONDITIONAL_DISJOINT_EXCLUSIONS and not allow_verified_pherc0846a:
+            raise HoldoutViolationError(
+                f"CONDITIONAL EXCLUSION: {parent} is blocked until physical disjointness from PHerc0846B "
+                "is verified (pass allow_verified_pherc0846a=True only after certification)"
             )
         if parent in eval_parents:
             raise HoldoutViolationError(
@@ -224,10 +296,12 @@ class HoldoutFirewall:
                     f"NON-CANONICAL GP VOLUME VIOLATION on {parent}: volume_id={volume_id!r} != canonical "
                     f"listed_volume_id={spec.listed_volume_id!r} (must map through verified canonical-L0 transform)"
                 )
-            if z_hi > spec.z_holdout_min:
+            safe_z_limit = spec.z_holdout_min - moat
+            if z_hi > safe_z_limit:
                 raise HoldoutViolationError(
                     f"TOP-THIRD RESERVE VIOLATION on {parent}: training z_hi={z_hi} exceeds "
-                    f"z_holdout_min={spec.z_holdout_min} (shape_z={spec.shape_zyx_l0[0]})"
+                    f"z_holdout_min - moat = {spec.z_holdout_min} - {moat} = {safe_z_limit} "
+                    f"(shape_z={spec.shape_zyx_l0[0]})"
                 )
             return {
                 "allowed": True,
@@ -235,6 +309,8 @@ class HoldoutFirewall:
                 "gp_volume": True,
                 "z_interval": [z_lo, z_hi],
                 "z_holdout_min": spec.z_holdout_min,
+                "safety_moat_voxels": moat,
+                "moat_margin_slices": safe_z_limit - z_hi,
                 "margin_slices": spec.z_holdout_min - z_hi,
             }
 
@@ -245,13 +321,88 @@ class HoldoutFirewall:
             "z_interval": [z_lo, z_hi],
         }
 
-    def assert_inference_crop_legal(self, crop_voxels: int, pitch_um: float) -> None:
-        """Enforce the official <= 2.5 mm (2500 um) per-crop physical size limit."""
-        phys_um = float(crop_voxels) * float(pitch_um)
+    def assert_inference_crop_legal(
+        self,
+        crop_voxels: int | tuple[int, int, int],
+        pitch_um: float,
+        *,
+        max_voxels: int = MAX_PRIZE_CROP_VOXELS,
+    ) -> None:
+        """Enforce BOTH max_dim <= max_voxels (256) AND physical size <= 2.5 mm (2500 um)."""
+        if isinstance(crop_voxels, (tuple, list)):
+            dims = tuple(int(v) for v in crop_voxels)
+            if len(dims) != 3 or any(v <= 0 for v in dims):
+                raise HoldoutViolationError(f"Invalid 3D crop shape: {crop_voxels!r}")
+            max_dim = max(dims)
+        else:
+            max_dim = int(crop_voxels)
+            if max_dim <= 0:
+                raise HoldoutViolationError(f"Invalid crop_voxels={crop_voxels!r}")
+        if max_dim > int(max_voxels):
+            raise HoldoutViolationError(
+                f"PRIZE CROP LIMIT VIOLATION: crop max_dim={max_dim} vx > max_voxels={int(max_voxels)} "
+                "(<=256^3 Stage-0 guard; 384 raw-CT padding banned)"
+            )
+        phys_um = float(max_dim) * float(pitch_um)
         if phys_um > MAX_PRIZE_CROP_UM + 1e-6:
             raise HoldoutViolationError(
-                f"PRIZE CROP LIMIT VIOLATION: {crop_voxels} vx * {pitch_um} um = {phys_um:.2f} um > {MAX_PRIZE_CROP_UM} um"
+                f"PRIZE CROP LIMIT VIOLATION: {max_dim} vx * {pitch_um} um = {phys_um:.2f} um > {MAX_PRIZE_CROP_UM} um"
             )
+
+    def assert_checkpoint_allowed_150k(
+        self,
+        name_or_path: str | Path,
+        *,
+        sha256: str | None = None,
+        allow_exempt_broad_dinovol: bool = False,
+    ) -> dict[str, str]:
+        """Enforce Phase B $150K checkpoint provenance banlist & verified SHA-256 allowlist."""
+        raw_str = str(name_or_path).strip()
+        low = raw_str.lower()
+        for tok in BANNED_150K_CHECKPOINT_TOKENS:
+            if tok in low:
+                raise HoldoutViolationError(
+                    f"BANNED $150K CHECKPOINT: {raw_str!r} matches forbidden asset token {tok!r}"
+                )
+        if not allow_exempt_broad_dinovol:
+            for broad in self.broad_dinovol_models:
+                broad_leaf = broad.split("/")[-1].lower()
+                if broad.lower() in low or broad_leaf in low:
+                    raise HoldoutViolationError(
+                        f"BROAD DINOVOL BLOCKED IN BLIND PILOT: {raw_str!r} matches GP-exposed {broad!r} "
+                        "(pass allow_exempt_broad_dinovol=True only for explicitly non-blind PR #2836 arms)"
+                    )
+
+        supplied_sha = sha256.strip().lower() if sha256 else None
+        p = Path(raw_str)
+        resolved_sha: str | None = None
+        if p.is_file():
+            disk_sha = sha256_file(p).lower()
+            if supplied_sha is not None and supplied_sha != disk_sha:
+                raise HoldoutViolationError(
+                    f"CHECKPOINT SHA MISMATCH: {raw_str!r} on-disk SHA ({disk_sha[:12]}) != "
+                    f"supplied SHA ({supplied_sha[:12]})"
+                )
+            resolved_sha = disk_sha
+        elif supplied_sha is not None:
+            resolved_sha = supplied_sha
+
+        if resolved_sha is None:
+            raise HoldoutViolationError(
+                f"UNVERIFIED $150K CHECKPOINT: {raw_str!r} requires an existing checkpoint file path "
+                f"or verified sha256 in ALLOWED_150K_TEACHER_SHAS ({sorted(ALLOWED_150K_TEACHER_SHAS)})"
+            )
+        if resolved_sha in BANNED_150K_CHECKPOINT_SHAS:
+            raise HoldoutViolationError(
+                f"BANNED $150K CHECKPOINT SHA: {raw_str!r} ({resolved_sha[:12]}) is in BANNED_150K_CHECKPOINT_SHAS"
+            )
+        for canonical_name, allowed_sha in ALLOWED_150K_TEACHER_SHAS.items():
+            if resolved_sha == allowed_sha:
+                return {"name": canonical_name, "sha256": resolved_sha, "source": raw_str}
+        raise HoldoutViolationError(
+            f"UNVERIFIED $150K CHECKPOINT SHA: {raw_str!r} ({resolved_sha[:12]}) is not in "
+            f"ALLOWED_150K_TEACHER_SHAS ({sorted(ALLOWED_150K_TEACHER_SHAS)})"
+        )
 
     def check_teacher_ancestry(self, teacher_ids: list[str], eval_scroll: str) -> dict[str, Any]:
         """Report whether any teacher used in training has ancestry exposure to `eval_scroll`."""

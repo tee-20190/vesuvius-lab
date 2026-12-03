@@ -353,23 +353,37 @@ def run_ka3d_arm_t_benchmark(
             )
             inf_s = round(time.monotonic() - t_inf, 2)
 
-            # Z-shuffled null control on a central 256^3 sub-ROI (same cube-local predictor!)
+            # POST-PREDICTION ONLY: fetch awarded mesh strictly after full ROI prediction
+            mesh = _fetch_tifxyz_mesh(spec["mesh_base_url"], work_dir / "meshes" / t_name)
+
+            # Z-shuffled null control on a mesh-covered 256^3 sub-ROI (fixes empty-gap center-box bug!)
             sz = min(crop_size, dz)
             sy = min(crop_size, dy)
             sx = min(crop_size, dx)
-            cz0, cy0, cx0 = (dz - sz) // 2, (dy - sy) // 2, (dx - sx) // 2
+            cz0, cy0, cx0 = arm_t.select_mesh_covered_subroi_origin(
+                (z0, y0, x0),
+                (dz, dy, dx),
+                (sz, sy, sx),
+                mesh,
+            )
             sub_ct = ct_roi[cz0 : cz0 + sz, cy0 : cy0 + sy, cx0 : cx0 + sx]
             z_perm = rng.permutation(sz)
+            pred_sub_base = predictor.predict_crop_3d(sub_ct)
             pred_z_shuf = predictor.predict_crop_3d(sub_ct[z_perm])
-            assert isinstance(pred_z_shuf, np.ndarray)
+            assert isinstance(pred_sub_base, np.ndarray) and isinstance(pred_z_shuf, np.ndarray)
 
-            # POST-PREDICTION ONLY: project predicted 3D volume onto awarded mesh for visual + metric check
-            mesh = _fetch_tifxyz_mesh(spec["mesh_base_url"], work_dir / "meshes" / t_name)
             proj_base = _project_3d_volume_onto_mesh(
                 pred_3d, (z0, y0, x0), mesh, pitch_um=float(spec["pitch_um"]), normal_shift_um=0.0
             )
             proj_disp = _project_3d_volume_onto_mesh(
                 pred_3d, (z0, y0, x0), mesh, pitch_um=float(spec["pitch_um"]), normal_shift_um=48.0
+            )
+            proj_sub_base = _project_3d_volume_onto_mesh(
+                pred_sub_base,
+                (z0 + cz0, y0 + cy0, x0 + cx0),
+                mesh,
+                pitch_um=float(spec["pitch_um"]),
+                normal_shift_um=0.0,
             )
             proj_z_shuf = _project_3d_volume_onto_mesh(
                 pred_z_shuf,
@@ -392,14 +406,25 @@ def run_ka3d_arm_t_benchmark(
                     if proj_disp["map_2d"] is not None and proj_disp["mask_2d"] is not None
                     else np.array([], dtype=np.float32)
                 )
-                shuf_vals = (
-                    proj_z_shuf["map_2d"][proj_z_shuf["mask_2d"]]
-                    if proj_z_shuf["map_2d"] is not None and proj_z_shuf["mask_2d"] is not None
-                    else np.array([], dtype=np.float32)
-                )
+                sub_shuf_cov = int(proj_z_shuf["covered_px"])
+                sub_base_mean: float | None = None
+                shuf_mean: float | None = None
+                sub_ratio: float | None = None
+                if (
+                    sub_shuf_cov >= 10_000
+                    and proj_z_shuf["map_2d"] is not None
+                    and proj_z_shuf["mask_2d"] is not None
+                    and proj_sub_base["map_2d"] is not None
+                    and proj_sub_base["mask_2d"] is not None
+                    and proj_sub_base["map_2d"].shape == proj_z_shuf["map_2d"].shape
+                ):
+                    inter_m = proj_sub_base["mask_2d"] & proj_z_shuf["mask_2d"]
+                    if int(inter_m.sum()) >= 10_000:
+                        sub_base_mean = float(proj_sub_base["map_2d"][inter_m].mean())
+                        shuf_mean = float(proj_z_shuf["map_2d"][inter_m].mean())
+                        sub_ratio = round(sub_base_mean / max(shuf_mean, 1e-6), 3)
                 base_mean = float(base_vals.mean()) if base_vals.size else 0.0
                 disp_mean = float(disp_vals.mean()) if disp_vals.size else 0.0
-                shuf_mean = float(shuf_vals.mean()) if shuf_vals.size else 0.0
                 base_stats.update(
                     {
                         "uv_bbox_rc": proj_base["uv_bbox_rc"],
@@ -414,8 +439,11 @@ def run_ka3d_arm_t_benchmark(
                         if disp_vals.size
                         else 0.0,
                         "base_over_displaced_ratio": round(base_mean / max(disp_mean, 1e-6), 3),
-                        "z_shuffled_mean": round(shuf_mean, 6),
-                        "base_over_z_shuffled_ratio": round(base_mean / max(shuf_mean, 1e-6), 3),
+                        "z_shuffled_subroi_origin_zyx": [z0 + cz0, y0 + cy0, x0 + cx0],
+                        "z_shuffled_covered_px": sub_shuf_cov,
+                        "subroi_unshuffled_mean": round(sub_base_mean, 6) if sub_base_mean is not None else None,
+                        "z_shuffled_mean": round(shuf_mean, 6) if shuf_mean is not None else None,
+                        "base_over_z_shuffled_ratio": sub_ratio,
                     }
                 )
 
@@ -523,7 +551,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--work-dir", type=Path, default=Path("/content/ka3d_arm_t"))
     ap.add_argument("--out-tar", type=Path, default=Path("/content/ka3d_arm_t_results.tar.gz"))
     ap.add_argument("--done-sentinel", type=Path, default=Path("/content/ALL_KA3D_ARM_T_DONE"))
-    ap.add_argument("--models", type=str, default="reader-v3,reader-v4,argus-v3-ik-clean")
+    ap.add_argument("--models", type=str, default="reader-v3,reader-v4")
     ap.add_argument("--targets", type=str, default="PHerc0846B_apanta,PHerc0211_crop1711")
     ap.add_argument("--crop-size", type=int, default=256)
     ap.add_argument("--stride", type=int, default=128)
