@@ -48,3 +48,6 @@ slices/
 Thumbs.db
 .vscode/
 .idea/
+.claude/
+.codex/
+.agents/

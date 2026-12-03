@@ -12,6 +12,7 @@ from vesuvius_lab.frontier_council import (
     assert_cli_model_allowed,
     build_manual_apex_prompt,
     run_automated_council,
+    run_codex_cli,
     scrub_vendor_markers,
     stage_anonymized_round,
 )
@@ -166,3 +167,35 @@ def test_automated_council_requires_both_claude_and_codex_go(tmp_path: Path) -> 
     manual = build_manual_apex_prompt(brief.read_text(encoding="utf-8"))
     assert "Do NOT mention your model name" in manual
     assert "Solve 3D ink." in manual
+
+
+def test_run_codex_cli_disables_plugins_and_memories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured_cmd: list[str] = []
+
+    class DummyCompleted:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd: list[str], **kwargs: object) -> DummyCompleted:
+        captured_cmd.extend(cmd)
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text("cleanroom reply", encoding="utf-8")
+        return DummyCompleted()
+
+    monkeypatch.setattr("vesuvius_lab.frontier_council.subprocess.run", fake_run)
+    res = run_codex_cli("Inspect brief", tmp_path)
+    assert res["ok"] is True
+    assert res["text"] == "cleanroom reply"
+    for flag in ("--ignore-user-config", "--ignore-rules", "--ephemeral"):
+        assert flag in captured_cmd
+    disable_pairs = [
+        (captured_cmd[i], captured_cmd[i + 1])
+        for i in range(len(captured_cmd) - 1)
+        if captured_cmd[i] == "--disable"
+    ]
+    assert ("--disable", "plugins") in disable_pairs
+    assert ("--disable", "memories") in disable_pairs
+
