@@ -70,14 +70,19 @@ STAGE1_PAIRED_FACE_JOB = Path(__file__).resolve().with_name("job_stage1_paired_f
 
 
 def bank_has_det1_signed_shards(manifest: dict[str, Any]) -> bool:
-    """True if any part of a bank manifest says its shards were sign-canonicalized to det=+1.
+    """True if any part of a bank manifest says its shards' normals were signed toward the written face.
 
     Any one marker counts: the bank-level `all_shards_det1_signed` flag, a schema ending in `_det1`, or a
-    record with `canonicalized_det1` (the per-shard field the Stage 1 trainer checks). A mixed bank counts.
+    record with `recto_normal_sign_applied`, which the signing step
+    (`ink3d_orientation_audit.canonicalize_stage1_bank_tarball`) writes on every piece it signs. A mixed bank
+    counts. A record's `canonicalized_det1` alone does not: the compact shard writer sets it whenever a scan's
+    handedness is known to be +1, so the unsigned 3 December bank carries it on 36 of its pieces and synthetic
+    banks carry it on all of theirs.
     """
     if manifest.get("all_shards_det1_signed") is True or str(manifest.get("schema") or "").endswith("_det1"):
         return True
-    return any(bool(r.get("canonicalized_det1")) for r in manifest.get("records") or [] if isinstance(r, dict))
+    records = manifest.get("records") or []
+    return any(r.get("recto_normal_sign_applied") is not None for r in records if isinstance(r, dict))
 
 
 def refuse_legacy_model_on_signed_bank(bank_dir: Path, pilot_version: str, *, allow: bool = False) -> None:

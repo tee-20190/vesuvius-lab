@@ -677,13 +677,19 @@ def _write_manifest(bank: Path, manifest: dict) -> Path:
     [
         {"schema": "ka3d_arm_s_shard_bank_v2_1_det1", "records": []},
         {"schema": "ka3d_arm_s_shard_bank_v2", "all_shards_det1_signed": True, "records": []},
-        {"schema": "ka3d_arm_s_shard_bank_v2", "records": [{"canonicalized_det1": True}]},
         {
             "schema": "ka3d_arm_s_shard_bank_v2",
-            "records": [{"canonicalized_det1": False}, {"canonicalized_det1": True}],
+            "records": [{"canonicalized_det1": True, "recto_normal_sign_applied": -1}],
+        },
+        {
+            "schema": "ka3d_arm_s_shard_bank_v2",
+            "records": [
+                {"canonicalized_det1": False},
+                {"canonicalized_det1": True, "recto_normal_sign_applied": 1},
+            ],
         },
     ],
-    ids=["schema_marker", "bank_flag", "record_flag", "mixed_records"],
+    ids=["schema_marker", "bank_flag", "record_sign", "mixed_records"],
 )
 def test_pilot_job_refuses_to_train_the_old_model_on_any_signed_bank(
     tmp_path: Path, manifest: dict
@@ -727,3 +733,35 @@ def test_pilot_job_guard_stops_main_before_training_and_passes_unsigned_banks(
         {"schema": "ka3d_arm_s_shard_bank_v2", "records": [{"canonicalized_det1": False}]},
     )
     pilot_job.refuse_legacy_model_on_signed_bank(unsigned, "arm_s")
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        # The unsigned 3 December bank: handedness known (+1) on some pieces, no normal signed anywhere.
+        [
+            {"canonicalized_det1": False, "handedness_det": None},
+            {"canonicalized_det1": True, "handedness_det": 1.0},
+        ],
+        # A synthetic bank from the compact shard writer's defaults.
+        [
+            {"canonicalized_det1": True, "handedness_det": 1.0},
+            {"canonicalized_det1": True, "handedness_det": 1.0},
+        ],
+    ],
+    ids=["3dec_bank_mixed_handedness", "writer_defaults"],
+)
+def test_pilot_job_guard_lets_the_old_model_train_on_banks_whose_normals_were_never_signed(
+    tmp_path: Path, records: list[dict]
+) -> None:
+    # The compact shard writer marks canonicalized_det1 whenever the scan's handedness is +1; only the
+    # signing step marks recto_normal_sign_applied. The full suite caught the first version of this guard
+    # refusing such a bank (tests/test_torch_ink3d_arm_s.py builds one and trains the old model on it).
+    pilot_job = _load_job("job_ink3d_pilot.py", "job_ink3d_pilot_guard_unsigned")
+    bank = _write_manifest(
+        tmp_path / "bank", {"schema": "ka3d_arm_s_shard_bank_v2", "records": records}
+    )
+    assert not pilot_job.bank_has_det1_signed_shards(
+        json.loads((bank / "arm_s_bank_manifest.json").read_text(encoding="utf-8"))
+    )
+    pilot_job.refuse_legacy_model_on_signed_bank(bank, "arm_s")
