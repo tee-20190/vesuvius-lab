@@ -1,5 +1,5 @@
 """The lab entry point for z-ROI inference (`scripts/lab_predict_z_roi.py`): the lab's holdout policy around the
-public CLI, and the public CLI's refusal of command-line runs in the lab's checkout.
+public CLI, and the public CLI's refusal, in the lab's checkout, of any run without that policy.
 
 Scope: PRIVATE_INTERNAL. Lab-only, like the entry point: this file never ships in the public submission. No torch:
 every case stops at `--plan-only` or before the checkpoint loads."""
@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_ink3d_zroi_stream import _metadata_only_array, _ome_group, _rand_volume
+from test_ink3d_zroi_stream import _metadata_only_array, _ome_group, _rand_volume, stage_release_cli
 
 from vesuvius_lab import ink3d_firewall as fw
 
@@ -40,21 +40,38 @@ def test_lab_entry_point_keeps_the_internal_holdout_sealed(tmp_path: Path, capsy
     assert policy["entry_point"] == "scripts/lab_predict_z_roi.py" and policy["sealed_check"] == "passed"
     assert policy["scroll_id"] == "PHercTEST" and policy["physical_parent"] == "PHercTEST"
 
+    # the sealed scroll named by --scroll-id, by a scroll-shaped path segment (the first or a later one) or inside a
+    # path segment, in any case
     sealed_path = tmp_path / SEALED / STATED_PITCH_NAME
-    _ome_group(sealed_path, arr)
+    nested = tmp_path / "PHercTEST" / SEALED / STATED_PITCH_NAME
+    inside = tmp_path / "cubes" / f"{SEALED.lower()}_crop" / STATED_PITCH_NAME
+    for p in (sealed_path, nested, inside):
+        _ome_group(p, arr)
     for argv in (
         ["--volume", str(named), "--plan-only", "--scroll-id", SEALED],
         ["--volume", str(sealed_path), "--plan-only"],
+        ["--volume", str(nested), "--plan-only"],
+        ["--volume", str(inside), "--plan-only"],
+        ["--volume", str(inside), "--plan-only", "--scroll-id", "PHercTEST"],
     ):
         with pytest.raises(fw.HoldoutViolationError, match="SEALED"):
             lab.main(argv)
     # refused before the checkpoint loads and before anything is written
     out = tmp_path / "never"
     with pytest.raises(fw.HoldoutViolationError, match="SEALED"):
-        lab.main(["--volume", str(sealed_path), "--checkpoint", str(tmp_path / "none.pth"), "--out-dir", str(out)])
+        lab.main(["--volume", str(nested), "--checkpoint", str(tmp_path / "none.pth"), "--out-dir", str(out)])
     assert not out.exists() and not list(tmp_path.glob(".never.*"))
-    # the public CLI, as judges run it, has no lab policy
-    assert lab.load_public_cli().main(["--volume", str(sealed_path), "--plan-only"]) == 0
+    # the one locked final evaluation passes the seal
+    assert lab.main(["--volume", str(sealed_path), "--plan-only", "--locked-final-eval-0841"]) == 0
+    policy = json.loads(capsys.readouterr().out)["volume_policy"]
+    assert policy["scroll_id"] == SEALED and policy["sealed_check"] == "PHerc0841 locked final evaluation"
+
+    # in this checkout the public CLI refuses to run without the lab's policy, imported as well as from the command line
+    with pytest.raises(SystemExit, match="lab_predict_z_roi.py"):
+        lab.load_public_cli().main(["--volume", str(sealed_path), "--plan-only"])
+    # the public CLI as the release lays it out (no lab entry point beside it) applies no lab policy
+    release = stage_release_cli(tmp_path / "release")
+    assert release.main(["--volume", str(sealed_path), "--plan-only"]) == 0
     assert json.loads(capsys.readouterr().out)["volume_policy"] is None
 
 
@@ -81,10 +98,18 @@ def test_lab_entry_point_needs_the_scroll_and_runs_a_gp_copy_only_as_that_volume
     zmin = int(entry["z_holdout_min"])
     roi = ["--z-start", str(zmin - 100), "--z-end", str(zmin + 100), "--y-end", "300", "--x-end", "300"]
     pitch = ["--pitch-um", str(entry["pitch_um"])]
-    assert lab.main(["--volume", str(copy), "--plan-only", *pitch, *roi]) == 0
-    policy = json.loads(capsys.readouterr().out)["volume_policy"]
-    assert policy["scroll_id"] == entry["scroll_id"] and policy["gp_volume"]["matched_by"] == "shape"
-    assert policy["reserved_third"]["roi_slices_in_reserved_top_third"] == 100
+    # the copy runs as that volume: at its manifest pitch (no --pitch-um needed), with its reserved third reported,
+    # and the same identity at the top of the plan as in the lab's record
+    for given in ([], pitch):
+        assert lab.main(["--volume", str(copy), "--plan-only", *given, *roi]) == 0
+        out = json.loads(capsys.readouterr().out)
+        policy = out["volume_policy"]
+        assert policy["scroll_id"] == entry["scroll_id"] and policy["gp_volume"]["matched_by"] == "shape"
+        assert out["gp_volume"] == policy["gp_volume"] and out["scroll_id"] == entry["scroll_id"]
+        assert out["scroll_id_source"].startswith("Grand Prize holdout manifest (volume shape")
+        assert out["pitch_um"] == pytest.approx(float(entry["pitch_um"]))
+        assert out["pitch_source"] == "Grand Prize holdout manifest"
+        assert out["reserved_third"]["roi_slices_in_reserved_top_third"] == 100
     other = next(v["scroll_id"] for v in firewall.raw_manifest["volumes"][1:])
     with pytest.raises(SystemExit, match="runs only as that volume"):
         lab.main(["--volume", str(copy), "--plan-only", *pitch, "--scroll-id", other, *roi])

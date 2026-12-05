@@ -4,8 +4,10 @@ pitch, writer, tile plan, and the `predict_z_roi.py` CLI up to the model (`--pla
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -313,12 +315,24 @@ def test_plan_partitions_axes_and_writer_quantizes_without_overwrite(tmp_path: P
         zs.OmeZarrU8Writer(tmp_path / "out.zarr", (10, 12, 14))
 
 
-def _load_cli():
-    spec = importlib.util.spec_from_file_location("predict_z_roi_cli", REPO / "scripts" / "predict_z_roi.py")
+def stage_release_cli(root: Path, weights: dict | None = None):
+    """The public CLI as the release lays it out, loaded as a module: `scripts/predict_z_roi.py` copied under
+    `root`, with `root/WEIGHTS.json` when `weights` is given and nothing else beside it."""
+    script = root / "scripts" / "predict_z_roi.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO / "scripts" / "predict_z_roi.py", script)
+    if weights is not None:
+        (root / "WEIGHTS.json").write_text(json.dumps(weights), encoding="utf-8")
+    name = f"predict_z_roi_release_{hashlib.sha256(str(script.resolve()).encode()).hexdigest()[:16]}"
+    spec = importlib.util.spec_from_file_location(name, script)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["predict_z_roi_cli"] = mod
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_cli(tmp_path: Path):
+    return stage_release_cli(tmp_path / "release")
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -575,7 +589,7 @@ def _metadata_only_array(path: Path, shape) -> None:
 def test_cli_plan_only_reads_pitch_from_the_name_and_refuses_conflicts(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    cli = _load_cli()
+    cli = _load_cli(tmp_path)
     arr = _rand_volume((40, 40, 40), seed=21)
     named = tmp_path / "PHercTEST" / "20250101000000-9.362um-1.2m-test.zarr"
     _ome_group(named, arr)
@@ -606,7 +620,7 @@ def test_cli_plan_only_reads_pitch_from_the_name_and_refuses_conflicts(
 
 
 def test_cli_runs_an_unnamed_volume_and_only_notes_a_gp_shape(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    cli = _load_cli()
+    cli = _load_cli(tmp_path)
     entry = fw.HoldoutFirewall().raw_manifest["volumes"][0]
     copy = tmp_path / "mirror" / "volume.zarr"
     _metadata_only_array(copy, entry["shape_zyx_L0"])
@@ -627,23 +641,55 @@ def test_cli_runs_an_unnamed_volume_and_only_notes_a_gp_shape(tmp_path: Path, ca
 
 
 def test_submitted_config_check_needs_the_listed_checkpoint_and_config_hash(tmp_path: Path) -> None:
-    cli = _load_cli()
-    assert cli.default_weights_json() in (None, REPO / "WEIGHTS.json")
     w, c = "a" * 64, "b" * 64
-    weights = tmp_path / "WEIGHTS.json"
     entry = {"name": "ema", "sha256": w.upper(), "frozen_inference_config_sha256": c}
-    weights.write_text(json.dumps({"weights": [entry]}), encoding="utf-8")
-    rec = cli.check_submitted_config(weights, weights_sha256=w, frozen_config_sha256=c, allow=False)
-    assert rec["status"] == "verified" and rec["listed_as"] == ["ema"] and rec["problem"] is None
-    assert rec["submitted_frozen_config_sha256"] == [c] and rec["weights_json_sha256"] is not None
+    cli = stage_release_cli(tmp_path / "release", {"weights": [entry]})
+    repo_weights = tmp_path / "release" / "WEIGHTS.json"
+    assert cli.default_weights_json() == repo_weights.resolve()
+
+    def check(path, *, repository: bool, allow: bool = False, **kw):
+        kw = {"weights_sha256": w, "frozen_config_sha256": c, **kw}
+        return cli.check_submitted_config(cli.read_weights_json(path, repository=repository), allow=allow, **kw)
+
+    # only the repository's own WEIGHTS.json, by default or named by another spelling of its path, verifies a run
+    for given in (None, tmp_path / "release" / "scripts" / ".." / "WEIGHTS.json"):
+        path, repository = cli.weights_json_for_run(given)
+        assert path == repo_weights.resolve() and repository is True
+        rec = check(path, repository=repository)
+        assert rec["status"] == cli.VERIFIED and rec["listed_as"] == ["ema"] and rec["problem"] is None
+        assert rec["submitted_frozen_config_sha256"] == [c] and rec["checked_against"] == "the repository's WEIGHTS.json"
+    # the bytes that were checked are the bytes whose hash is recorded, whatever the file holds later
+    manifest = cli.read_weights_json(repo_weights, repository=True)
+    first = hashlib.sha256(repo_weights.read_bytes()).hexdigest()
+    repo_weights.write_text(json.dumps({"weights": []}), encoding="utf-8")
+    rec = cli.check_submitted_config(manifest, weights_sha256=w, frozen_config_sha256=c, allow=False)
+    assert rec["status"] == cli.VERIFIED and rec["weights_json_sha256"] == manifest["sha256"] == first
+    repo_weights.write_text(json.dumps({"weights": [entry]}), encoding="utf-8")
+
+    # another file never makes a run `verified`, even one that lists a config the repository's does not
+    other_config = {"name": "ema", "sha256": w, "frozen_inference_config_sha256": "d" * 64}
+    given = tmp_path / "elsewhere" / "WEIGHTS.json"
+    given.parent.mkdir()
+    given.write_text(json.dumps({"weights": [other_config]}), encoding="utf-8")
+    path, repository = cli.weights_json_for_run(given)
+    assert path == given and repository is False
+    rec = check(path, repository=False, frozen_config_sha256="d" * 64)
+    assert rec["status"] == cli.GIVEN_WEIGHTS_JSON_ONLY and rec["checked_against"] == "--weights-json"
+    with pytest.raises(SystemExit, match="hashes to"):
+        check(repo_weights, repository=True, frozen_config_sha256="d" * 64)
+
     for kw, match in (
-        ({"weights_sha256": w, "frozen_config_sha256": "d" * 64}, "hashes to"),
-        ({"weights_sha256": "e" * 64, "frozen_config_sha256": c}, "not one of the weights"),
+        ({"frozen_config_sha256": "d" * 64}, "hashes to"),
+        ({"weights_sha256": "e" * 64}, "not one of the weights"),
+        ({"weights_sha256": "e" * 64, "frozen_config_sha256": None}, "not one of the weights"),
     ):
         with pytest.raises(SystemExit, match=match):
-            cli.check_submitted_config(weights, allow=False, **kw)
-        rec = cli.check_submitted_config(weights, allow=True, **kw)
+            check(repo_weights, repository=True, **kw)
+        rec = check(repo_weights, repository=True, allow=True, **kw)
         assert rec["status"] == cli.NOT_SUBMITTED and rec["run_anyway_flag"] is True and match in rec["problem"]
+    # before the checkpoint loads, only its listing is checked
+    assert check(repo_weights, repository=True, frozen_config_sha256=None)["status"] == cli.VERIFIED
+
     placeholder = tmp_path / "placeholder.json"
     placeholder.write_text(
         json.dumps({"weights": [{"sha256": w, "frozen_inference_config_sha256": "[[PLACEHOLDER: hash]]"}]}),
@@ -651,14 +697,21 @@ def test_submitted_config_check_needs_the_listed_checkpoint_and_config_hash(tmp_
     )
     no_list = tmp_path / "no_list.json"
     no_list.write_text("{}", encoding="utf-8")
+    not_json = tmp_path / "not_json.json"
+    not_json.write_bytes(b"\xff\xfe{")
     for path, match in (
         (placeholder, "without a frozen_inference_config_sha256"),
         (no_list, "no 'weights' list"),
+        (not_json, "cannot be read as JSON"),
         (tmp_path / "missing.json", "cannot be read"),
         (None, "no WEIGHTS.json"),
     ):
-        with pytest.raises(SystemExit, match=match):
-            cli.check_submitted_config(path, weights_sha256=w, frozen_config_sha256=c, allow=False)
+        for repository in (True, False):
+            with pytest.raises(SystemExit, match=match):
+                check(path, repository=repository)
+    # a release without WEIGHTS.json verifies nothing
+    bare = stage_release_cli(tmp_path / "bare")
+    assert bare.default_weights_json() is None and bare.weights_json_for_run(None) == (None, False)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -798,7 +851,7 @@ def test_writer_carries_the_input_levels_axes_and_transforms(tmp_path: Path) -> 
 def test_cli_uses_the_pitch_the_volume_states_and_reads_only_full_resolution(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    cli = _load_cli()
+    cli = _load_cli(tmp_path)
     arr = _rand_volume((40, 40, 40), seed=23)
     g = tmp_path / "PHercTEST" / "ome.zarr"
     _ome_group(g, arr, unit="micrometer", scale0=9.77)
