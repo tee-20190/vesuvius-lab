@@ -66,9 +66,12 @@ def test_lab_entry_point_keeps_the_internal_holdout_sealed(tmp_path: Path, capsy
     policy = json.loads(capsys.readouterr().out)["volume_policy"]
     assert policy["scroll_id"] == SEALED and policy["sealed_check"] == "PHerc0841 locked final evaluation"
 
-    # in this checkout the public CLI refuses to run without the lab's policy, imported as well as from the command line
-    with pytest.raises(SystemExit, match="lab_predict_z_roi.py"):
-        lab.load_public_cli().main(["--volume", str(sealed_path), "--plan-only"])
+    # in this checkout the public CLI refuses to run without the lab's policy, imported as well as from the command
+    # line, and a volume check that does not return the policy's record is not the policy
+    cli = lab.load_public_cli()
+    for not_the_policy in (None, lambda **_: None, lambda **_: {}, lambda **_: {"entry_point": "scripts/other.py"}):
+        with pytest.raises(SystemExit, match="lab_predict_z_roi.py"):
+            cli.main(["--volume", str(sealed_path), "--plan-only"], volume_check=not_the_policy)
     # the public CLI as the release lays it out (no lab entry point beside it) applies no lab policy
     release = stage_release_cli(tmp_path / "release")
     assert release.main(["--volume", str(sealed_path), "--plan-only"]) == 0
@@ -115,6 +118,17 @@ def test_lab_entry_point_needs_the_scroll_and_runs_a_gp_copy_only_as_that_volume
         lab.main(["--volume", str(copy), "--plan-only", *pitch, "--scroll-id", other, *roi])
     with pytest.raises(SystemExit, match="disagrees with the manifest pitch"):
         lab.main(["--volume", str(copy), "--plan-only", "--pitch-um", "7.91", *roi])
+    # a copy that states a pitch must state the manifest's: 0.05% off is refused in the lab, the exact pitch runs
+    manifest_pitch = float(entry["pitch_um"])
+    for name, ok in ((f"copy-{manifest_pitch * 1.0005:.6f}um.zarr", False), (f"copy-{manifest_pitch}um.zarr", True)):
+        stated = tmp_path / "mirror_named" / name
+        _metadata_only_array(stated, entry["shape_zyx_L0"])
+        if ok:
+            assert lab.main(["--volume", str(stated), "--plan-only", *roi]) == 0
+            assert json.loads(capsys.readouterr().out)["pitch_um"] == pytest.approx(manifest_pitch)
+        else:
+            with pytest.raises(SystemExit, match="disagrees with the manifest pitch"):
+                lab.main(["--volume", str(stated), "--plan-only", *roi])
 
 
 def test_only_the_lab_entry_point_takes_the_locked_final_flag() -> None:

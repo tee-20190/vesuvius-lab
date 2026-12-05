@@ -62,6 +62,7 @@ WEIGHTS_JSON_NAME = "WEIGHTS.json"
 LAB_ENTRY_POINT_NAME = "lab_predict_z_roi.py"
 VERIFIED = "verified"
 GIVEN_WEIGHTS_JSON_ONLY = "matches --weights-json, not the repository's WEIGHTS.json"
+LISTED_ONLY = "checkpoint listed; its frozen inference config not compared yet"
 NOT_SUBMITTED = "not the submitted configuration"
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -284,10 +285,10 @@ def check_submitted_config(
     """Whether this run is a submitted configuration, and what was compared.
 
     `manifest` is a WEIGHTS.json as `read_weights_json` read it. The run matches it when its checkpoint is listed
-    there and its frozen inference config hashes to a `frozen_inference_config_sha256` listed with that checkpoint
-    (`frozen_config_sha256=None` checks the listing only, before the checkpoint loads). Only a match with the
-    repository's own WEIGHTS.json is `verified`. A run that does not match is refused (`SystemExit`) unless `allow`;
-    the returned record then says what differs."""
+    there and its frozen inference config hashes to a `frozen_inference_config_sha256` listed with that checkpoint.
+    Only a match with the repository's own WEIGHTS.json is `verified`. `frozen_config_sha256=None` checks the
+    listing only, before the checkpoint loads; its status then says so. A run that does not match is refused
+    (`SystemExit`) unless `allow`; the returned record then says what differs."""
     where = manifest["path"]
     problem: str | None = manifest["problem"]
     names: list[str] = []
@@ -316,6 +317,8 @@ def check_submitted_config(
             )
     if problem is not None:
         status = NOT_SUBMITTED
+    elif frozen_config_sha256 is None:
+        status = LISTED_ONLY
     else:
         status = VERIFIED if manifest["repository"] else GIVEN_WEIGHTS_JSON_ONLY
     record = {
@@ -377,12 +380,14 @@ def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str,
     receipt's `volume_policy`. When it names a Grand Prize volume (`gp_volume`) for a volume found by shape only, the
     run treats the volume as that one: its manifest pitch and its reserved third. The command line passes none.
 
-    In a checkout with the lab's entry point beside this script (the lab's own; the release has none), a run without
-    a `volume_check` is refused, imported or not, so that the lab's holdout policy covers every run there."""
+    In a checkout with the lab's entry point beside this script (the lab's own; the release has none), a run is
+    refused, imported or not, unless its `volume_check` is given and returns the lab policy's record (naming that
+    entry point), so that the lab's holdout policy covers every run there."""
     args = build_parser().parse_args(argv)
     lab = lab_entry_point()
+    use_lab = f"in this checkout, run {lab}: it applies the lab's holdout policy and then runs this CLI"
     if lab is not None and volume_check is None:
-        raise SystemExit(f"in this checkout, run {lab}: it applies the lab's holdout policy and then runs this CLI")
+        raise SystemExit(use_lab)
     t0 = time.time()
     if not args.plan_only and (args.checkpoint is None or args.out_dir is None):
         raise SystemExit("--checkpoint and --out-dir are required unless --plan-only")
@@ -412,6 +417,10 @@ def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str,
         policy = None
         if volume_check is not None:
             policy = volume_check(args=args, vol=vol, ident=ident, roi=(lo, hi), firewall=firewall)
+            if lab is not None and not (
+                isinstance(policy, dict) and Path(str(policy.get("entry_point", ""))).name == LAB_ENTRY_POINT_NAME
+            ):
+                raise SystemExit(f"the volume check did not return the lab policy's record; {use_lab}")
             named_gp = (policy or {}).get("gp_volume")
             if ident["gp"] is None and named_gp is not None:
                 ident = _as_gp_copy(ident, named_gp)
@@ -422,10 +431,16 @@ def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str,
         device = "cpu"
         ckpt_cfg: dict[str, Any] = {}
         if args.checkpoint is not None:
-            # an unlisted checkpoint is refused before it loads; its config hash is compared once it is loaded
-            listed_sha = _file_sha256(Path(args.checkpoint))
-            if listed_sha is not None and not args.allow_unsubmitted_config:
+            # An unlisted checkpoint is refused before it loads, and the loader must then read the very file that
+            # was checked (same SHA-256); the frozen config hash is compared once it is loaded.
+            expected_sha = args.checkpoint_sha256
+            if not args.allow_unsubmitted_config:
+                try:
+                    listed_sha = fw.sha256_file(Path(args.checkpoint))
+                except OSError as exc:
+                    raise SystemExit(f"cannot read the checkpoint {args.checkpoint} to check it ({exc})") from exc
                 check_submitted_config(manifest, weights_sha256=listed_sha, frozen_config_sha256=None, allow=False)
+                expected_sha = expected_sha or listed_sha
             import torch
 
             from vesuvius_lab import ink3d_stage1_trainer as st1
@@ -433,7 +448,7 @@ def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str,
             if not args.plan_only:
                 device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
             model, meta = st1.load_stage1_paired_face_checkpoint(
-                args.checkpoint, device=device, expected_sha256=args.checkpoint_sha256
+                args.checkpoint, device=device, expected_sha256=expected_sha
             )
             ckpt_cfg = meta.get("config") or {}
         crop = int(ckpt_cfg.get("crop_size_infer", 256))

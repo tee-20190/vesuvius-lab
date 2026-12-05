@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -283,7 +284,7 @@ def _plain_volume(path: Path, arr: np.ndarray) -> Path:
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
 def test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing_else(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import torch
     import zarr
@@ -352,6 +353,7 @@ def test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing
         ([*base, "--cosine-overlap-blend", "--stride", "12"], "hashes to"),
         ([*base, "--checkpoint", str(other)], "not one of the weights"),
         ([*base, "--checkpoint", str(junk)], "not one of the weights"),
+        ([*base, "--checkpoint", str(tmp_path / "missing.pth")], "cannot read the checkpoint"),
         ([*base, "--weights-json", str(placeholder)], "without a frozen_inference_config_sha256"),
         ([*base, "--weights-json", str(tmp_path / "missing.json")], "cannot be read"),
     )
@@ -360,6 +362,25 @@ def test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing
         with pytest.raises(SystemExit, match=match):
             cli.main([*argv, "--out-dir", str(out)])
         assert not out.exists() and not list(tmp_path.glob(f".refused{i}.*"))
+
+    # the loader must read the very file whose listing was checked: one replaced after the check is refused
+    swapped = tmp_path / "swapped.pth"
+    shutil.copyfile(ckpt, swapped)
+    real_sha256_file = fw.sha256_file
+    checked: list[str] = []
+
+    def replaced_after_the_check(path: Path) -> str:
+        digest = real_sha256_file(path)
+        if Path(path) == swapped and not checked:
+            checked.append(digest)
+            shutil.copyfile(other, swapped)
+        return digest
+
+    monkeypatch.setattr(fw, "sha256_file", replaced_after_the_check)
+    with pytest.raises(ValueError, match="expected"):
+        cli.main([*base, "--checkpoint", str(swapped), "--out-dir", str(tmp_path / "swapped_run")])
+    assert checked == [sha] and not (tmp_path / "swapped_run").exists()
+    monkeypatch.setattr(fw, "sha256_file", real_sha256_file)
 
     # another WEIGHTS.json that lists a changed config runs it, but never as the submitted configuration
     assert cli.main([*base, "--air-max-u8", "-1", "--plan-only", "--allow-unsubmitted-config"]) == 0

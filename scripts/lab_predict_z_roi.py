@@ -2,8 +2,9 @@
 """Lab entry point for z-ROI inference: `scripts/predict_z_roi.py` under the lab's holdout policy.
 
 Scope: PRIVATE_INTERNAL. Lab-only: this file never ships in the public submission. The public CLI,
-`scripts/predict_z_roi.py`, applies no lab policy, and in the lab's checkout its `main()` refuses any run without a
-volume check, from the command line or imported, and points here, so that every run of ours goes through this policy:
+`scripts/predict_z_roi.py`, applies no lab policy, and in the lab's checkout its `main()` refuses any run whose volume
+check does not return this policy's record, from the command line or imported, and points here, so that every run
+of ours goes through this policy:
 
 - PHerc0841 is the sealed internal holdout: a volume that `--scroll-id`, any scroll-shaped segment of its path, any
   path segment containing that ID, or a Grand Prize manifest match names as that scroll is refused before the
@@ -11,7 +12,8 @@ volume check, from the command line or imported, and points here, so that every 
 - The lab must know which scroll it reads (from `--scroll-id`, the Grand Prize manifest or the path), so that a
   renamed copy cannot slip past the seal; `--scroll-id` and the path must name the same physical scroll.
 - A copy of a Grand Prize volume (a volume with its level-0 shape) runs only as that volume: the public CLI then uses
-  that volume's manifest pitch (no `--pitch-um` needed; one that disagrees is refused) and reports its reserved third.
+  that volume's manifest pitch (no `--pitch-um` needed; one that disagrees is refused, and so is a pitch the copy
+  states that is not the manifest's) and reports its reserved third.
 
 Everything else, flags included, is the public CLI's; this adds only `--locked-final-eval-0841`.
 
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import math
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -108,6 +111,17 @@ def make_volume_check(*, locked_final_eval: bool) -> Callable[..., dict[str, Any
                     "copy of a Grand Prize volume runs only as that volume (pass its --scroll-id)"
                 )
             gp = mine[0]
+            # a copy that states a pitch must state the manifest's (the public CLI allows 0.1% for stated metadata)
+            try:
+                stated = zs.volume_pitch_from_metadata(vol)
+            except zs.VolumeFormatError:
+                stated = None  # metadata that cannot be used: the public CLI refuses it when it resolves the pitch
+            if stated is not None and not math.isclose(float(stated["pitch_um"]), float(gp["pitch_um"]), rel_tol=1e-6):
+                raise SystemExit(
+                    f"the voxel pitch {stated['pitch_um']} um that {args.volume} states ({stated['source']}) disagrees "
+                    f"with the manifest pitch {gp['pitch_um']} um of {gp['scroll_id']} {gp['listed_volume_id']}, whose "
+                    "copy this is"
+                )
         scroll_id = args.scroll_id or (gp["scroll_id"] if gp else path_scroll)
         if not scroll_id:
             raise SystemExit("cannot tell which scroll this volume is: pass --scroll-id (the lab's holdout policy needs it)")

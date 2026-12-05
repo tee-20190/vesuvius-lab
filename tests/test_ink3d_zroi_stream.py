@@ -687,8 +687,8 @@ def test_submitted_config_check_needs_the_listed_checkpoint_and_config_hash(tmp_
             check(repo_weights, repository=True, **kw)
         rec = check(repo_weights, repository=True, allow=True, **kw)
         assert rec["status"] == cli.NOT_SUBMITTED and rec["run_anyway_flag"] is True and match in rec["problem"]
-    # before the checkpoint loads, only its listing is checked
-    assert check(repo_weights, repository=True, frozen_config_sha256=None)["status"] == cli.VERIFIED
+    # before the checkpoint loads, only its listing is checked, and the status says so
+    assert check(repo_weights, repository=True, frozen_config_sha256=None)["status"] == cli.LISTED_ONLY
 
     placeholder = tmp_path / "placeholder.json"
     placeholder.write_text(
