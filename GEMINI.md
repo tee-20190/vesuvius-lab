@@ -15,6 +15,6 @@
 - Blind release gates exist to catch fatal flaws and prevent public embarrassment — never to paralyze shipping or trap us in infinite perfectionism.
 
 ## 3. Persistent Cross-Session Memory (Zero Lost Lessons)
-- **Automatic Turn-0 Boot:** On the first turn of every fresh session (even if the user doesn't mention it), read `D:\vesuvius_data\outputs\RESEARCH_INDEX.md` and `D:\vesuvius_data\outputs\CURRENT_STATE.md` BEFORE proposing strategy or spending GPU CU.
-- **Same-Turn Flush (Never Defer to Closeout):** Whenever a verified harvest, organizer/Discord ruling, falsified dead end, legal constraint, or major strategic pivot lands, immediately append to `D:\vesuvius_data\outputs\RESEARCH_LEDGER.jsonl` (using `"supersedes": [...]` to retire contradicted entries), run `uv run --no-sync python D:\vesuvius_data\outputs\render_research_index.py`, and overwrite `D:\vesuvius_data\outputs\CURRENT_STATE.md` (`<= 40` lines) in place.
+- **Automatic Turn-0 Boot:** On the first turn of every fresh session (even if the user doesn't mention it), read `NOW.md` and `research/FINDINGS.md` on `main` (and `PLAN.md` before planning) BEFORE proposing strategy or spending GPU CU. The old `D:\vesuvius_data\outputs\CURRENT_STATE.md` and `RESEARCH_INDEX.md` are superseded since 2026-12-04; do not write to them.
+- **Same-Turn Flush (Never Defer to Closeout):** Whenever a verified harvest, organizer/Discord ruling, falsified dead end, legal constraint, or major strategic pivot lands, immediately append to `research/ledger.jsonl` (using `"supersedes": [...]` to retire contradicted entries), run `uv run --no-sync python scripts/render_research_index.py`, and update `NOW.md` in the same change, merged to `main` per AGENTS.md section 2a.
 

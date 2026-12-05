@@ -1,48 +1,60 @@
-# AGENTS.md — Operating Contract (`vesuvius-lab`)
+# AGENTS.md: operating rules for `vesuvius-lab`
 
-Our mission is to decipher every Herculaneum scroll and share reliable readings openly, so people everywhere can study the texts and use the recovered knowledge to benefit humanity. Show the evidence for each reading and mark uncertain letters.
+Our mission is to decipher every Herculaneum scroll and share reliable readings openly, so people everywhere can study the texts. Show the evidence for each reading and mark uncertain letters. Keep things simple and fast: a clean, modular, verification-first repository, with no process for its own sake. These rules were rewritten for readability on 4 December 2026: every hard rule is kept, and the startup files now live in this repository instead of on `D:`. The previous wording is in [docs/archive/AGENTS_2026-12-03.md](docs/archive/AGENTS_2026-12-03.md); if you find a rule there that this file lost, tell tee.
 
-Simplicity and execution velocity are king. Keep this repository clean, modular, verification-first, and free of self-imposed bureaucracy.
+## 0. Start of every session
 
-## 1. Storage & Hardware Rules (Non-Negotiable)
-- **Code lives here:** `C:\dev\projects\active\vesuvius` (git-tracked, lightweight, zero data/weights).
-- **ALL data, Zarr caches, slices, outputs, and checkpoints live in `D:\vesuvius_data`** (configured via `configs/storage.toml` or `VESUVIUS_DATA_DIR`). Tiny unmarked blind-reader folders (<50 MB) may live on NTFS `C:\vesuvius_readers\` for cross-agent sandboxing, never inside the repo.
-- **Never install PyTorch / CUDA wheels or download multi-GB volumes onto `C:`.**
-- **Local CPU PyTorch is enabled from `D:` cache:** `torch 2.10.0+cpu` (cp313) lives unpacked in `D:\vesuvius_data\cache\uv_cpu_audit\archive-v0`. Wire it cleanly via `uv run vesuvius-lab torch-env` (sets `PYTHONPATH`; zero `C:` installation, zero `sys.path.insert`). Use it freely for parity checks, single-patch reads, unit verification, and fast stress-bench slices.
-- **Heavy VC3D growth, multi-patch GPU reads, and training run on Google Colab Pro+** (`scripts/colab_pipeline/colab_driver.py`), streaming directly from `s3://vesuvius-challenge-open-data` (`us-east-1`, `--no-sign-request`).
-- **Colab Ultra Top-Tier GPU & Off-GPU Staging Policy (Non-Negotiable):**
-  - **Top-Tier GPU Mandate:** Always run GPU training/inference strictly on top-tier Colab Ultra GPUs (**`G4` Blackwell 96GB / `H100` / `A100-hm` / `A100` ONLY**) — run paced retries on HTTP 503 rather than falling back to `L4` or `T4`.
-  - **Zero CPU Work on GPU VMs:** **NEVER** run CPU S3 crop-bank caching or CPU VC3D growth on GPU VMs — always pre-build compact `uint8/int8` shard banks and run VC3D growth on `0.26 CU/hr` **`CPU-hm`** VMs first, so top-tier GPUs run at `>= 85%` pure GPU utilization.
-  - **`colab-cli` (`0.8.0`) `--high-mem` guard:** **NEVER pass `--high-mem` on `G4` (95 GB Blackwell), `H100`, or `L4`** (`colab_cli/client.py:95` still omits `G4`/`H100` from `HIGH_MEM_ONLY_ACCELERATORS`, causing spurious HTTP 400); pass `--high-mem` ONLY on `A100`, `T4`, or `CPU`.
-  - Saturate up to 3 concurrent Colab Ultra slots whenever independent jobs are queued (sequential WSL `colab_driver.py` calls, `<= 7`-min heartbeats, SHA-256 verification before extract/stop, `0` idle VMs).
-- Run `uv run vesuvius-lab doctor` before any heavy job; refuse execution if `C:` drops below `15 GB` free.
+1. Read [README.md](README.md), then [NOW.md](NOW.md) (the current state and open decisions), then [research/FINDINGS.md](research/FINDINGS.md) (what we know, and what is ruled out). Read [PLAN.md](PLAN.md) before planning work, and [docs/FRONTIER_ARSENAL.md](docs/FRONTIER_ARSENAL.md) (private) before planning compute, councils, API batch jobs, Drive or CPU offloading, or Discord intelligence work.
+2. The current focus is the $150K 3D Ink Detection Prize (deadline 10 January 2027), then the $20K Monthly Progress Prizes.
+3. When you verify a result, a dead end, a blocker, a decision or a deliverable, record it in the same change: append one line to [research/ledger.jsonl](research/ledger.jsonl) (use `supersedes` to retire an entry it contradicts), run `uv run python scripts/render_research_index.py`, and update NOW.md if the state changed. Merge to `main` as in section 2a.
+4. The old state files on `D:` (`CURRENT_STATE.md`, `RESEARCH_INDEX.md`, `RESEARCH_LEDGER.jsonl`) are superseded. Do not write to them.
+5. Ledger entries and documents marked `PRIVATE_INTERNAL` never go into a public repository (such as `vesuvius-dec-open-source/`) or an external web chat.
+6. Keep this file within 60 lines and NOW.md to one screen. History belongs in the ledger, not in either.
 
-## 2. Anti-Sprawl Repo Rules
-- **Promote working pipelines immediately.** Production code lives in `src/vesuvius_lab/` (`villa_reader.py`, `surface_growth.py`, `fast_blind.py`, `stress_bench.py`) and `scripts/colab_pipeline/` — never leave recurring workflows trapped in `D:\vesuvius_data\outputs\` or `%TEMP%` scratchpads.
-- **No `sys.path.insert` hacks and no vendored third-party packages.** Manage dependencies cleanly in `pyproject.toml` via `uv`.
-- **Verify SHA-256 before stopping any Colab runtime.** Always use `scripts/colab_pipeline/colab_driver.py` for grow/pipeline fetches so every downloaded tarball is hash-verified before extraction or `colab stop`.
+## 1. Storage and hardware (non-negotiable)
 
-## 2a. Branches & GitHub Maintenance
-- **`main` is the trunk.** It always holds the current plan (`DIRECTION.md`), this contract, and current production code. Start every session on `main`.
-- **Never switch the shared checkout's branch.** Do work on a short-lived branch in a git worktree (`git worktree add -b <agent>/<topic> .git/<agent>-worktrees/<topic> main`).
-- **Smart Tiered `pytest` & `ruff` Gate (no merge commits, no history rewrites on `main`):**
-  - **Docs-only PRs** (`*.md` only, `0` `.py`/`.toml` files): `git diff --name-only` + `uv run --no-sync ruff check .` ONLY (`0` pytest runs).
-  - **Code PRs:** Author runs `uv run ruff check .` + lazy-torch `uv run pytest tests/test_stage1_runner.py -q` + targeted module tests + full `torch-env pytest -q` once on the branch tip. `auditor` verifies diff/AST + `ruff` + lazy-torch `test_stage1_runner.py` + targeted module tests, re-running the full suite ONLY when touching shared core modules (`villa_reader.py`, `ct_sampling.py`, `diverse_models.py`) or resolving real merge conflicts — NEVER for trivial file-disjoint linear rebases.
-- **Sync GitHub immediately & clean up (`0` drift at closeout):** Immediately after every audited fast-forward merge onto `main`, fast-forward `lead/v1-herculex-and-hunt` to `main` (until legacy Colab scripts referencing it are retired), push BOTH `main` and `lead/v1-herculex-and-hunt` to `origin` (`tee-20190/vesuvius-lab`), and immediately remove merged worktrees and short-lived branches.
+- Code lives in `C:\dev\projects\active\vesuvius`: git-tracked, lightweight, no data and no weights.
+- All data, Zarr caches, slices, outputs and checkpoints live in `D:\vesuvius_data` (set by `configs/storage.toml` or `VESUVIUS_DATA_DIR`). Small unmarked blind-reader folders (under 50 MB) may live in `C:\vesuvius_readers\` (NTFS, so sessions can be sandboxed), never inside the repository.
+- Never install PyTorch or CUDA wheels, or download multi-GB volumes, onto `C:`.
+- CPU PyTorch (`torch 2.10.0+cpu`, cp313) is unpacked in `D:\vesuvius_data\cache\uv_cpu_audit\archive-v0`. Wire it with `uv run vesuvius-lab torch-env` (it sets `PYTHONPATH`; nothing installed on `C:`, no `sys.path.insert`). Use it freely for parity checks, single-patch reads, unit checks and quick stress-bench slices.
+- Heavy work (VC3D growth, multi-patch GPU reads, training) runs on Google Colab through `scripts/colab_pipeline/colab_driver.py`, streaming from `s3://vesuvius-challenge-open-data` (`us-east-1`, `--no-sign-request`).
+- Colab GPUs: top tier only, `G4` (Blackwell 96 GB), `H100`, `A100-hm` or `A100`. On HTTP 503, retry at a measured pace; never fall back to `L4` or `T4`.
+- No CPU work on GPU machines. Never run S3 crop-bank caching or VC3D growth on a GPU VM. Build compact `uint8`/`int8` shard banks and run growth on `CPU-hm` VMs (0.26 CU an hour) first, so GPUs run at 85% utilization or more.
+- `colab-cli` 0.8.0: never pass `--high-mem` with `G4`, `H100` or `L4` (its `client.py:95` omits `G4` and `H100` from `HIGH_MEM_ONLY_ACCELERATORS`, which causes HTTP 400). Pass `--high-mem` only with `A100`, `T4` or `CPU`.
+- When independent jobs are queued, use up to 3 Colab slots at once: sequential WSL `colab_driver.py` calls, heartbeats every 7 minutes or less, SHA-256 checks before extracting or stopping, and no idle VMs.
+- Run `uv run vesuvius-lab doctor` before any heavy job. Refuse to run if `C:` has under 15 GB free.
 
-## 3. Multi-Model Division of Labor & Blind Convergence Council
-- **Primary Engine & ML/Detector Builders (`Antigravity` / `Gemini 4 Carbon & Neon` and `Codex` / `GPT-6.2 Astra`):** Own all engine code, Colab GPU pipelines, **all Track A PyTorch training/optimizer/hyperparameter/dataloader & benchmark gating code**, stress diagnostics, and fast blind pack generation. **Do not put Claude/Anthropic models in the loop on PyTorch training/optimizer/dataloader code** (avoids frontier-ML guardrail friction observed in repo history).
-- **Multi-Round Blind Convergence Council & Permission-Gated CLI Routing (`scripts/run_frontier_council.py`):** Before any major Colab campaign (`>= 25 CU`) or `$20K` Monthly Progress Prize build, run anonymized clean-room divergent design + cross-examination until **both** blind `Claude` and blind `Codex` independently vote **`CONVERGED_GO`**. **STRICT CLI MODEL LAW:** Default automated CLI calls MUST use **`Opus 5.5` (`medium`)** (`claude.exe --model opus --effort medium --tools ""`) and **`GPT-6.2 Sol` (`medium`)** (`node.exe codex.js exec -m gpt-6.2-sol -c 'model_reasoning_effort="medium"'`); **`Gemini 4 Neon`** runs natively via Antigravity subagents (`--seed-proposal`, no standalone `gemini` CLI required); **`Fable`, `Astra`, and `Carbon` may be used in CLI ONLY with explicit prior owner permission (`--owner-approved-apex`)** or via manual copy-paste prompts (`emit-manual`). `Claude` also contributes non-ML geometry/open-source tooling (`$20K` Progress), Discord synthesis, and isolated blind visual reading (`C:\vesuvius_readers\`, 4/4 calibrated, 0/184 FP).
-- **Adversarial Auditor (`Codex` / `GPT-6.2 Astra`):** Enforces `$150K` 3D Ink reserved-third firewall (`configs/gp_top_third_holdout.json` `5ba6f0d5`: highest-z third `>= z_holdout_min` strictly untouched across all 13 GP scrolls; `PHerc1447` lower 2/3 `z < 16,198` open; `PHerc0841` 100% sealed internal holdout; 5 GP-tainted HN checkpoints `argus_v2_step800`/`r3_v2_step600`/`*_q4_*` banned from `$150K 3D Ink`), verifies SHA-256 receipts, audits ML diffs, and enforces the 2-Family Blind Release Firewall before any public push.
+## 2. Keep the repository clean
 
-## 4. Scientific, Prize, & Anti-Bureaucracy Rules
-- **Never overclaim ink or letters.** Candidate letters must pass **blind cross-model visual review** + **cross-scroll / depth-control validation** + **prize-rule provenance** (100% programmatic from the eligible CT volume, zero manual painting, zero higher-resolution rescan data).
-- **Two-tier blind review (no keyholder deadlock):**
-  1. **Exploratory Fast Blind Triage (`scripts/fast_blind_pack.py`):** Every lead passing Gate 1 + Gate 2 goes straight into a ~22–26-panel linear grayscale pack mixing candidates, matched reversed + non-candidate tile-shuffled controls (preventing histogram pairing), and `PHerc0846B` known-answer positive anchors for immediate 2-family blind review.
-  2. **Formal Prize Verification (`reader_pack_v2.py` + `blind_review.py`):** Reserved strictly for candidates that pass Fast Blind consensus and are headed for a prize claim or formal holdout benchmark.
-- **No uncalibrated walls, silent drift, or `HOLD`-only traps:**
-  - Every gate must carry a known-answer derivation and a reachable pass condition. Never build a bench whose only possible outcomes are `HOLD` and `INCONCLUSIVE`.
-  - Never censor measured metrics behind underived sample-count floors — warn explicitly (`--report-all` / `support_warnings`) and print the real numbers.
-  - **Anti-silent-drift training receipts (applies to every model):** Every Track A training run and benchmark must log a machine-readable receipt with exact resolved hyperparameters (`lr`, optimizer, loss, batch size, augmentation, seed, trainable vs. frozen parameter counts, dataset SHA-256, and raw un-censored metrics). Cross-check training diffs before spending GPU CU.
-  - **Freeze formal prize claims and final holdout evaluations, NEVER exploratory search or model iteration.**
-- **3-File Startup Contract, Arsenal Reference & Persistent Memory (Keep `AGENTS.md <= 60` lines, `CURRENT_STATE.md <= 40` lines):** Active dual focus = **`$150K` 3D Ink (`2027-01-10`) + `$20K` Monthly Progress Prizes**. Every fresh session reads (1) `AGENTS.md`, (2) `D:\vesuvius_data\outputs\RESEARCH_INDEX.md`, and (3) `D:\vesuvius_data\outputs\CURRENT_STATE.md` at Step 0; consult **`docs/FRONTIER_ARSENAL.md`** (`PRIVATE_INTERNAL`) whenever planning compute, CLI multi-agent councils, `$400/mo` API credit batch jobs, `30 TB` Drive / `CPU-hm` offloading, or sanctioned Discord intelligence ingestion. Immediately upon verifying any experiment, falsified dead end, breakthrough, blocker, or deliverable, append to `D:\vesuvius_data\outputs\RESEARCH_LEDGER.jsonl` and re-run `uv run python D:\vesuvius_data\outputs\render_research_index.py`; overwrite `D:\vesuvius_data\outputs\CURRENT_STATE.md` in place at closeout. Entries tagged `PRIVATE_INTERNAL` must NEVER enter public repositories (`vesuvius-dec-open-source/`) or external web chats.
+- Promote working pipelines immediately: production code goes in `src/vesuvius_lab/` and `scripts/colab_pipeline/`. Never leave a recurring workflow in `D:\vesuvius_data\outputs\` or a temp folder.
+- No `sys.path.insert` hacks and no vendored third-party packages. Manage dependencies in `pyproject.toml` with `uv`.
+- Verify SHA-256 before stopping any Colab runtime. Always fetch grow and pipeline results through `colab_driver.py`, so every tarball is hash-checked before extraction or `colab stop`.
+
+## 2a. Branches and GitHub
+
+- `main` is the trunk. It always holds the current state and plan (NOW.md, PLAN.md), these rules and the current production code. Start every session on `main`.
+- Never switch the shared checkout's branch. Work on a short-lived branch in a worktree: `git worktree add -b <agent>/<topic> .git/<agent>-worktrees/<topic> main`.
+- Checks before merging (no merge commits and no history rewrites on `main`):
+  - Documents only (`*.md`, plus `research/ledger.jsonl` and the generated `research/INDEX.md` and `docs/outputs-catalog.md`): `git diff --name-only`, `uv run --no-sync ruff check .`, and `uv run python scripts/render_research_index.py --check`. No pytest.
+  - Code: the author runs `uv run ruff check .`, `uv run pytest tests/test_stage1_runner.py -q`, the targeted module tests, and the full `torch-env` `pytest -q` once on the branch tip. The auditor checks the diff, ruff, `test_stage1_runner.py` and the targeted tests, and reruns the full suite only for changes to shared core modules (`villa_reader.py`, `ct_sampling.py`, `diverse_models.py`) or real merge conflicts, never for a trivial rebase of unrelated files.
+- After every audited fast-forward merge onto `main`: fast-forward `lead/v1-herculex-and-hunt` to `main` (until the older Colab scripts that use it are retired), push both to `origin` (`tee-20190/vesuvius-lab`), and remove the merged worktree and branch.
+
+## 3. Who does what
+
+- **Gemini (Antigravity: Gemini 4 Carbon and Neon)** leads and, with **Codex (GPT-6.2 Astra)**, owns all engine code, Colab GPU pipelines, all training, optimizer, hyperparameter, data-loader and benchmark-gating code, stress diagnostics, and fast blind pack generation. Do not put Claude or other Anthropic models on PyTorch training, optimizer or data-loader code.
+- **Codex** is also the adversarial auditor. It enforces the $150K firewall: the highest-z third of all 13 Grand Prize scrolls (at or above `z_holdout_min` in `configs/gp_top_third_holdout.json`, hash `5ba6f0d5`) stays untouched; PHerc1447's lower two thirds (`z < 16,198`) are open; PHerc0841 is sealed as an internal holdout; the 5 tainted hard-negative checkpoints (`argus_v2_step800`, `r3_v2_step600`, `*_q4_*`) are banned from the $150K prize. Codex verifies SHA-256 receipts, audits ML diffs, and runs the two-family blind release review before anything goes public.
+- **Claude** builds non-ML geometry and open-source tools, synthesizes Discord intelligence, writes documents, and reads blind in isolated sessions under `C:\vesuvius_readers\`.
+- **tee** decides the gates and relays between sessions.
+- **The council** (`scripts/run_frontier_council.py`): before any Colab campaign of 25 CU or more, or any $20K Progress Prize build, run anonymized clean-room design and cross-examination until blind Claude and blind Codex each vote `CONVERGED_GO`.
+- **Models for automated CLI calls:** by default Opus 5.5 at medium effort (`claude.exe --model opus --effort medium --tools ""`) and GPT-6.2 Sol at medium (`node.exe codex.js exec -m gpt-6.2-sol -c 'model_reasoning_effort="medium"'`). Gemini 4 Neon runs inside Antigravity subagents (`--seed-proposal`; no standalone `gemini` CLI). Fable, Astra and Carbon run from the CLI only with tee's explicit permission for that run (`--owner-approved-apex`), or through manual prompts (`emit-manual`).
+
+## 4. Science and prize rules
+
+- Never overclaim ink or letters. A candidate letter needs blind review by more than one model family, a cross-scroll or depth control, and prize-rule provenance: made entirely by program from the eligible CT volume, with no manual painting and no higher-resolution rescan data.
+- Blind review has two tiers:
+  1. Fast blind triage (`scripts/fast_blind_pack.py`): every lead that passes Gates 1 and 2 goes into a pack of about 22 to 26 linear greyscale panels, mixing candidates, matched reversed controls, tile-shuffled non-candidate controls, and PHerc0846B known-answer anchors, for blind review by two model families.
+  2. Formal verification (`reader_pack_v2.py` and `blind_review.py`): only for candidates that passed fast blind consensus and are headed for a prize claim or a formal holdout benchmark.
+- Every gate needs a known-answer derivation and a pass condition that can actually be reached. Never build a bench whose only possible outcomes are `HOLD` and `INCONCLUSIVE`.
+- Never hide measured numbers behind sample-count floors nobody derived. Warn (`--report-all`, `support_warnings`) and print the real numbers.
+- Every training run and benchmark logs a machine-readable receipt: resolved hyperparameters (learning rate, optimizer, loss, batch size, augmentation, seed), trainable and frozen parameter counts, dataset SHA-256, and raw uncensored metrics. Cross-check training diffs before spending GPU units.
+- Freeze formal prize claims and final holdout evaluations. Never freeze exploratory search or model iteration.
