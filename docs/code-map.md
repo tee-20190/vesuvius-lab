@@ -73,11 +73,11 @@ Training, optimizer and data-loader code belongs to Gemini and Codex (see [AGENT
 
 ## Branches
 
-`main` is the trunk and holds everything current; `lead/v1-herculex-and-hunt` is kept equal to it for older Colab scripts. On the night of 4 December Gemini's cleanup (MAIN-037) removed every other local worktree and branch, and on 5 December it merged its own branch into `main` (`1d2ed4a`). Checked 5 December 2026, afternoon:
+`main` is the trunk and holds everything current; `lead/v1-herculex-and-hunt` mirrors it while tee keeps that mirror (no tracked script reads it); it is at `edaec25`, one commit behind since pull request 1's merge. On the night of 4 December Gemini's cleanup (MAIN-037) removed every other local worktree and branch, and on 5 December it merged its own branch into `main` (`1d2ed4a`). Checked 5 December 2026, afternoon:
 
 | Branch | State | Suggestion |
 |---|---|---|
-| `claude/project-thread-vqlr3a` | This reorganization, pull request 1, with `main` merged in up to `edaec25` | Squash and merge after tee's review, and keep the branch |
+| `claude/project-thread-vqlr3a` | This reorganization, pull request 1, squash-merged into `main` as `6a65375` on 5 December | Nothing to do; it stays, since branches are never deleted |
 | `claude/project-thread-k6gb9k` | The Stage 1 wiring checks, pull request 2, merged into `main` as `27f2309` on 5 December; its worktree and local branch were removed that day, and the branch is still on GitHub | Nothing to do; it stays, since branches are never deleted ([AGENTS.md](../AGENTS.md) section 2a) |
 | `claude/project-thread-dels4k` | Workstream C (z-ROI inference, the training-region manifest, the DINOVOL v3 gate), merged into `main` as `edaec25` on 5 December; worktree and branch removed, kept by the local tag `archive/claude-project-thread-dels4k-20261205` (MAIN-040) | Nothing to do |
 | `claude/project-thread-c1t41l` | The release scaffold, pull request 3, open; its independent review asked for fixes | Merge after the fixes, their independent review and tee's say-so |

@@ -108,4 +108,5 @@ Other prizes stay open until 25 June 2027: First Letters ($50K per scroll, 5 lef
 | 5 Dec | Workstream C merged into `main` (`edaec25`) after two Codex CLI review rounds | Claude, as tee's brief asked | MAIN-040 |
 | 5 Dec | Plan updated for tee's handoff and the Phase 1B result, after the second review round of the reorganization | Claude | pull request 1 |
 | 5 Dec | Changes reach `main` only through a pull request, never a direct push or fast-forward ([AGENTS.md](AGENTS.md) section 2a) | tee, by voice through the project coordinator | CLAUDE-009 |
+| 5 Dec | Pull request 1 (the reorganization) squash-merged into `main` (`6a65375`); its branch kept | tee (decision card) | pull request 1 |
 | | _Record tee's answers to D1 to D7 here_ | | |
