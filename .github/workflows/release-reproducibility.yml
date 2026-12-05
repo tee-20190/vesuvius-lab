@@ -1,27 +1,27 @@
 # 3D Ink submission: build the public tree, install its hashed CPU environment in a fresh virtual
-# environment, install the tree, and run the release's own tests, as a judge would on a clean
-# machine. Several minutes (CPU PyTorch), so pull requests run it only when the release files
-# change; pushes to main also run it when shipped code changes.
+# environment, install the tree, and run the release's own tests (end-to-end CPU inference on a tiny
+# synthetic volume included), as a judge would on a clean machine.
+#
+# Several minutes (CPU PyTorch), so it runs on pull requests that change a shipped file, the build or
+# this workflow, and by hand. It does not run again on the push to main: main only moves to commits
+# that already ran here. Downloads are cached by the lock file's hash and still verified by
+# --require-hashes. The CUDA lock is checked statically by the embargo check; a real CUDA install is
+# part of the release dry run on a permitted GPU (RELEASE_RUNBOOK.md).
 name: release reproducibility
 
 on:
   pull_request:
     paths:
       - "vesuvius-3d-ink-submission/**"
-      - "scripts/build_submission_package.py"
-      - ".github/workflows/release-reproducibility.yml"
-  push:
-    branches: [main]
-    paths:
-      - "vesuvius-3d-ink-submission/**"
-      - "scripts/build_submission_package.py"
-      - ".github/workflows/release-reproducibility.yml"
       - "src/vesuvius_lab/**"
       - "configs/gp_top_third_holdout.json"
+      - "scripts/build_submission_package.py"
       - "scripts/predict_z_roi.py"
       - "scripts/colab_pipeline/job_stage1_paired_face.py"
       - "tests/test_torch_ink3d_stage0.py"
       - "tests/test_ink3d_zroi_stream.py"
+      - "tests/test_torch_zroi_stream.py"
+      - ".github/workflows/release-reproducibility.yml"
   workflow_dispatch:
 
 permissions:
@@ -34,12 +34,16 @@ concurrency:
 jobs:
   reproduce:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: vesuvius-3d-ink-submission/requirements/cpu.txt
       - name: Build the public tree
         run: >-
           python scripts/build_submission_package.py
@@ -53,4 +57,4 @@ jobs:
           .venv/bin/python -m pip check
       - name: Run the release's own tests
         working-directory: ${{ runner.temp }}/release
-        run: .venv/bin/python -m pytest -q -p no:cacheprovider
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider -rs

@@ -1,5 +1,6 @@
 # Reproducibility check: install the hashed CPU environment in a fresh virtual environment, install
-# this repository, and run the test suite. Uses no secrets and no GPU.
+# this repository, and run the test suite in strict mode (every release file present, no
+# placeholder left, end-to-end CPU inference on a tiny synthetic volume). Uses no secrets and no GPU.
 name: ci
 
 on:
@@ -17,12 +18,18 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
+    env:
+      VESUVIUS_RELEASE_STRICT: "1"
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: requirements/cpu.txt
       - name: Install the pinned CPU environment
         run: |
           python -m venv .venv
@@ -30,4 +37,4 @@ jobs:
           .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
           .venv/bin/python -m pip check
       - name: Run the tests
-        run: .venv/bin/python -m pytest -q
+        run: .venv/bin/python -m pytest -q -rs

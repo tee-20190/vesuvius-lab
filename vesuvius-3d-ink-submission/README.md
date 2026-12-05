@@ -40,18 +40,21 @@ The two lock files hold every package with its SHA-256 hash. `requirements/lock.
 
 ## Run inference
 
-Download the weights listed in `WEIGHTS.json`, then:
+Download the weights listed in `WEIGHTS.json`, then run, for example (the volume, the weights path and the z-range are examples; use your own):
 
 ```bash
+VOLUME=s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr
+WEIGHTS_FILE=weights/model.pt   # the file downloaded from the URL in WEIGHTS.json
+WEIGHTS_SHA256=$(python -c "import json; print(json.load(open('WEIGHTS.json'))['weights'][0]['sha256'])")
 python scripts/predict_z_roi.py \
-  --volume <CT volume: local path, https:// URL or s3:// URI of the OME-Zarr> \
-  --checkpoint <path to the downloaded weights> \
-  --checkpoint-sha256 <sha256 from WEIGHTS.json> \
-  --z-start <first z slice> --z-end <end z slice, exclusive> \
-  --out-dir <new, empty output folder>
+  --volume "$VOLUME" \
+  --checkpoint "$WEIGHTS_FILE" \
+  --checkpoint-sha256 "$WEIGHTS_SHA256" \
+  --z-start 5600 --z-end 6100 \
+  --out-dir runs/PHerc0139_z5600-6100
 ```
 
-Leave out `--z-start` and `--z-end` to run the whole volume. `python scripts/predict_z_roi.py --help` lists every option.
+`--volume` takes a local path, an `https://` URL or an `s3://` URI of an OME-Zarr volume. Leave out `--z-start` and `--z-end` to run the whole volume; `--out-dir` must be new or empty. The script reads the voxel size from the volume. For a volume that does not state it, pass `--pitch-um`; when the path does not name the scroll, pass `--scroll-id`. These two flags describe the volume and change no model setting. `python scripts/predict_z_roi.py --help` lists every option.
 
 [[PLACEHOLDER: confirm the final command and flags in the clean-machine dry run; state the output format (data type, value range, layout, alignment with the input volume's level 0), the run receipt it writes, the GPU memory it needs and the measured time per crop on the GPUs tested]]
 
@@ -72,7 +75,7 @@ No raw CT is stored or redistributed here. Every training region is listed with 
 | Code in this repository | MIT ([`LICENSE`](LICENSE)) |
 | Model weights | [[PLACEHOLDER: weights license]] |
 | Derived labels, masks and manifests | [[PLACEHOLDER: data license]] |
-| Source CT volumes (not included) | Their own terms: CC BY-NC 4.0 for the Vesuvius Challenge open-data volumes; the EduceLab Data License for the older Diamond Light Source scans, which is why their CT is never redistributed here |
+| Source CT volumes (not included) | Their own terms: CC BY-NC 4.0 for the Vesuvius Challenge open-data volumes; the EduceLab-Scrolls data license for the 2023 Diamond Light Source scans, which forbids redistributing the data without written approval from Vesuvius Challenge, so their CT is never redistributed here |
 
 ## Acknowledgements
 

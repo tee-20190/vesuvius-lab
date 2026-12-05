@@ -6,9 +6,21 @@
 #   requirements/cuda.txt  PyTorch built for CUDA 12.6: GPU machines
 #
 # Both target Linux x86-64 and Python 3.12. Every package is pinned with its SHA-256 hashes, so
-#   pip install --require-hashes --no-deps -r requirements/<variant>.txt
+#   pip install --require-hashes --no-deps -r requirements/cpu.txt
 # installs exactly these files or fails.
+#
+# The resolver is pinned too: the locks were made with uv 0.11.32, and another version may resolve
+# differently. PyPI and the PyTorch index are both searched for the best match, because the PyTorch
+# index mirrors only some packages; every pin is exact and hashed, so a rerun cannot change a file
+# silently, only show up as a diff to review.
 set -eu
+
+UV_VERSION=0.11.32
+found=$(uv --version | cut -d' ' -f2)
+if [ "$found" != "$UV_VERSION" ]; then
+  echo "requirements/lock.sh needs uv $UV_VERSION (found $found): pip install uv==$UV_VERSION" >&2
+  exit 1
+fi
 
 lock() {
   uv pip compile pyproject.toml --extra build --extra test \

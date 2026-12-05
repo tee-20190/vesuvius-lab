@@ -75,16 +75,16 @@ No training region touches a reserved evaluation region: the highest-z third of 
 
 | Rule | How this submission meets it | Evidence |
 |---|---|---|
-| Input is a single crop of at most 2.5 mm on each side | Crop size is checked against the scan's voxel size before every forward pass | Crop guard in `src/vesuvius_lab/ink3d_firewall.py`; tests in `tests/test_torch_ink3d_stage0.py` |
+| Input is a single crop of at most 2.5 mm on each side | Crop size is checked against the scan's voxel size before every forward pass, and the inference script checks its whole tile plan before it writes anything | Crop guard in `src/vesuvius_lab/ink3d_firewall.py`; tests in `tests/test_torch_ink3d_stage0.py`, and `tests/test_torch_zroi_stream.py`, which runs the inference script end to end |
 | No segmentation, mesh or information from outside the crop; post-processing stays inside the crop | The model reads only the crop; [[PLACEHOLDER: post-processing, if any]] | [[PLACEHOLDER: locality test: changing voxels outside a crop leaves its prediction unchanged]] |
 | Only simple blending of overlapping crops | [[PLACEHOLDER: tiling mode]] | `scripts/predict_z_roi.py` |
 | One method, unchanged on every scroll | One frozen inference configuration; its hash is written into every run receipt | [[PLACEHOLDER: receipt field]] |
-| Runs on data the judges have not released | The script needs only the CT volume and the weights | [[PLACEHOLDER: anything in the script that depends on which scroll it reads must be described here, or removed]] |
-| No reserved-region data in training, in any form | Reserved z-ranges plus a margin are enforced in code; every training region is listed with coordinates | `configs/gp_top_third_holdout.json`, `TRAINING_REGIONS.md`, [[PLACEHOLDER: independent overlap audit]] |
+| Runs on data the judges have not released | The script needs the CT volume and the weights. What the volume itself does not state, its voxel size (`--pitch-um`) and its scroll (`--scroll-id`), is passed on the command line | [[PLACEHOLDER: confirm on a volume the code has never seen, in the dry run; and remove, or describe here, everything in the script that depends on which scroll it reads, including its refusal to run on PHerc0841 without --locked-final-eval-0841]] |
+| No reserved-region data in training, in any form | Reserved z-ranges plus a margin are enforced in code; every training region is listed with coordinates | `configs/gp_top_third_holdout.json`, `TRAINING_REGIONS.md`, [[PLACEHOLDER: independent overlap audit, with the evidence that no training region in another scan of a Grand Prize scroll images that scroll's reserved third]] |
 | No model trained on reserved regions, except DINOVOL | Every pretrained model is listed with its provenance | Section 4.2 |
 | Reserved regions during development | [[PLACEHOLDER: state exactly what was run on reserved regions during development, if anything, and that no result of it was used for training]] | |
 | Final model trained only on other data, reproducibly from what is submitted | Training data build and training commands are in this repository | Section 4.4, [[PLACEHOLDER: training receipt]] |
-| Code, weights and training data public under an open license by the deadline | Code MIT; weights and data licenses in the README | [[PLACEHOLDER: links]] |
+| Code, weights and training data public under an open license by the deadline | Code MIT; weights and data licenses in the README | [[PLACEHOLDER: links, and how every training scan meets this condition. A scan whose terms restrict redistribution must be settled with the organizers before release, or left out of training]] |
 | Every training volume and region listed, with coordinates | | `TRAINING_REGIONS.md` |
 
 ## 6. Hardware and run time
@@ -97,7 +97,7 @@ The prize page names no judging hardware. [[PLACEHOLDER: the GPUs tested, with m
 
 ## 8. Data and licenses
 
-No raw CT is stored in or redistributed by this repository. We publish crop coordinates, sheet-normal signs, the derived masks and labels used for training, SHA-256 manifests, and a deterministic script that downloads the source scans from the official servers and rebuilds the training set. The older Diamond Light Source scans are under the EduceLab Data License, which does not allow redistribution, so their CT is only ever downloaded from the official source. [[PLACEHOLDER: licenses of the weights and of the derived data]]
+No raw CT is stored in or redistributed by this repository. We publish crop coordinates, sheet-normal signs, the derived masks and labels used for training, SHA-256 manifests, and a deterministic script that downloads the source scans from the official servers and rebuilds the training set. The 2023 Diamond Light Source scans are under the EduceLab-Scrolls data license, which forbids redistributing the data without written approval from Vesuvius Challenge, so their CT is only ever downloaded from the official source. [[PLACEHOLDER: licenses of the weights and of the derived data]]
 
 ## 9. Acknowledgements and references
 
