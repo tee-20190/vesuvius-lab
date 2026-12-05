@@ -3,8 +3,10 @@
 Read-only on the data drive. For each top-level folder of ``<data root>/outputs`` it
 records the track (from the folder name), the date of its newest file, its size and
 file count, and which ledger entries and project documents cite it. Loose files at the
-top level are listed too. The output depends only on the folders, the ledger and the
-documents, so running it twice on the same data gives the same file.
+top level are listed too. Files and folders that cannot be read are counted and shown,
+not skipped silently. Dates are UTC, so the output depends only on the folders, the
+ledger and the documents: running it twice on the same data gives the same file, on
+any machine. The data root is ``VESUVIUS_DATA_DIR``, else ``configs/storage.toml``.
 
 Usage:
     uv run python scripts/catalog_outputs.py                # write docs/outputs-catalog.md
@@ -19,12 +21,14 @@ import argparse
 import os
 import re
 import sys
-from datetime import datetime
+import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CATALOG_PATH = REPO_ROOT / "docs" / "outputs-catalog.md"
 LEDGER_PATH = REPO_ROOT / "research" / "ledger.jsonl"
+STORAGE_CONFIG = REPO_ROOT / "configs" / "storage.toml"
 
 # Documents whose mentions of a folder are worth showing, with the short name used.
 CITING_DOCS: tuple[tuple[str, str], ...] = (
@@ -101,24 +105,37 @@ def human_size(n: int) -> str:
     raise AssertionError("unreachable")
 
 
-def scan_folder(path: Path) -> tuple[int, int, float]:
-    """Return (file count, total bytes, newest file mtime) for a folder tree.
+def scan_folder(path: Path) -> tuple[int, int, float, int]:
+    """Return (file count, total bytes, newest file mtime, unreadable count) for a folder tree.
 
     The newest time comes from files only; an empty folder falls back to its own time.
+    Files and subfolders that cannot be read are counted in the last value.
     """
     files = 0
     total = 0
     newest = 0.0
-    for root, _dirs, names in os.walk(path):
+    walk_errors: list[OSError] = []
+    stat_errors = 0
+    for root, _dirs, names in os.walk(path, onerror=walk_errors.append):
         for name in names:
             try:
                 st = os.stat(os.path.join(root, name))
             except OSError:
+                stat_errors += 1
                 continue
             files += 1
             total += st.st_size
             newest = max(newest, st.st_mtime)
-    return files, total, newest if files else path.stat().st_mtime
+    if not files:
+        try:
+            newest = path.stat().st_mtime
+        except OSError:
+            stat_errors += 1
+    return files, total, newest, stat_errors + len(walk_errors)
+
+
+def _utc_date(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, tz=UTC).strftime("%Y-%m-%d")
 
 
 def _mention_pattern(name: str) -> re.Pattern[str]:
@@ -165,30 +182,46 @@ def build_catalog(outputs: Path, ledger_path: Path, repo_root: Path) -> str:
     ledger_lines = load_ledger_lines(ledger_path)
     docs = load_docs(repo_root)
 
-    rows: dict[str, list[tuple[str, str, int, int, str, str]]] = {}
+    rows: dict[str, list[tuple[str, str, int, str, str, str]]] = {}
     loose: list[tuple[str, int, str]] = []
     total_bytes = 0
     newest_all = 0.0
+    unreadable = 0
     for entry in sorted(outputs.iterdir(), key=lambda p: p.name.lower()):
         if entry.is_dir():
-            files, size, newest = scan_folder(entry)
+            files, size, newest, errors = scan_folder(entry)
             ids, tags = citations(entry.name, ledger_lines, docs)
-            date = datetime.fromtimestamp(newest).strftime("%Y-%m-%d")
+            count = f"{files} ({errors} unreadable)" if errors else str(files)
             rows.setdefault(classify(entry.name), []).append(
-                (entry.name, date, size, files, ", ".join(ids), ", ".join(tags))
+                (entry.name, _utc_date(newest), size, count, ", ".join(ids), ", ".join(tags))
             )
             total_bytes += size
             newest_all = max(newest_all, newest)
+            unreadable += errors
         elif entry.is_file():
-            st = entry.stat()
-            date = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
-            loose.append((entry.name, st.st_size, date))
+            try:
+                st = entry.stat()
+            except OSError:
+                unreadable += 1
+                continue
+            loose.append((entry.name, st.st_size, _utc_date(st.st_mtime)))
             total_bytes += st.st_size
             newest_all = max(newest_all, st.st_mtime)
 
     folder_count = sum(len(v) for v in rows.values())
     order = [t for t, _ in TRACKS] + [OTHER]
-    newest_text = datetime.fromtimestamp(newest_all).strftime("%Y-%m-%d") if newest_all else "-"
+    newest_text = _utc_date(newest_all) if newest_all else "-"
+    warning = (
+        [
+            (
+                f"**{unreadable} files or folders could not be read**, so the sizes and counts"
+                " below are low where it says so. See [data-map.md](data-map.md#backup-and-repair)."
+            ),
+            "",
+        ]
+        if unreadable
+        else []
+    )
     lines = [
         "# Outputs catalog",
         "",
@@ -199,10 +232,11 @@ def build_catalog(outputs: Path, ledger_path: Path, repo_root: Path) -> str:
         "",
         (
             f"{folder_count} folders and {len(loose)} loose files, {human_size(total_bytes)} in"
-            f" all; newest change {newest_text}. Where things are and what to keep is explained"
-            " in [data-map.md](data-map.md)."
+            f" all; newest change {newest_text}. Dates are UTC. Where things are and what to keep"
+            " is explained in [data-map.md](data-map.md)."
         ),
         "",
+        *warning,
         (
             "**Cited by** lists the ledger entries (see [research/INDEX.md](../research/INDEX.md))"
             " and the documents that mention the folder by name: `now`, `plan`, `findings`,"
@@ -248,13 +282,28 @@ def build_catalog(outputs: Path, ledger_path: Path, repo_root: Path) -> str:
 
 
 def _slug(heading: str) -> str:
-    keep = [ch.lower() if ch.isalnum() else ("-" if ch in " -" else "") for ch in heading]
+    """GitHub-style anchor for a heading: letters, digits, '_' and '-' kept, spaces to '-'."""
+    keep = [
+        ch.lower() if ch.isalnum() or ch in "_-" else ("-" if ch == " " else "") for ch in heading
+    ]
     return "".join(keep)
 
 
-def default_outputs() -> Path:
+def default_data_root(config_path: Path = STORAGE_CONFIG) -> Path:
+    """The data drive root: VESUVIUS_DATA_DIR, else configs/storage.toml, else D:/vesuvius_data."""
     env = os.environ.get("VESUVIUS_DATA_DIR")
-    return (Path(env) if env else Path("D:/vesuvius_data")) / "outputs"
+    if env:
+        return Path(env)
+    try:
+        with config_path.open("rb") as fh:
+            root = tomllib.load(fh).get("storage", {}).get("data_root")
+    except (OSError, tomllib.TOMLDecodeError):
+        root = None
+    return Path(root) if isinstance(root, str) and root else Path("D:/vesuvius_data")
+
+
+def default_outputs() -> Path:
+    return default_data_root() / "outputs"
 
 
 def main(argv: list[str] | None = None) -> int:

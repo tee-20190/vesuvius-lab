@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -55,11 +55,11 @@ def _touch(path: Path, data: bytes, when: datetime) -> None:
 
 def test_build_catalog_is_read_only_and_deterministic(cat: ModuleType, tmp_path: Path) -> None:
     outputs = tmp_path / "outputs"
-    _touch(outputs / "prize_3d_ink_2027" / "a" / "receipt.json", b"x" * 2048, datetime(2026, 12, 2, 9))
-    _touch(outputs / "prize_3d_ink_2027" / "b.png", b"y" * 10, datetime(2026, 12, 3, 9))
-    _touch(outputs / "rp1-20261124" / "pack.json", b"{}", datetime(2026, 11, 24, 9))
-    _touch(outputs / "rp1-20261124-codex-audit" / "audit.md", b"ok", datetime(2026, 11, 25, 9))
-    _touch(outputs / "loose_notes.md", b"hello", datetime(2026, 11, 30, 9))
+    _touch(outputs / "prize_3d_ink_2027" / "a" / "receipt.json", b"x" * 2048, datetime(2026, 12, 2, 12, tzinfo=UTC))
+    _touch(outputs / "prize_3d_ink_2027" / "b.png", b"y" * 10, datetime(2026, 12, 3, 12, tzinfo=UTC))
+    _touch(outputs / "rp1-20261124" / "pack.json", b"{}", datetime(2026, 11, 24, 12, tzinfo=UTC))
+    _touch(outputs / "rp1-20261124-codex-audit" / "audit.md", b"ok", datetime(2026, 11, 25, 12, tzinfo=UTC))
+    _touch(outputs / "loose_notes.md", b"hello", datetime(2026, 11, 30, 12, tzinfo=UTC))
     ledger = tmp_path / "ledger.jsonl"
     ledger.write_text(
         json.dumps({"id": "EXP-1", "artifact_paths": ["D:\\vesuvius_data\\outputs\\rp1-20261124\\x"]})
@@ -79,6 +79,69 @@ def test_build_catalog_is_read_only_and_deterministic(cat: ModuleType, tmp_path:
     assert "| `rp1-20261124` | 2026-11-24 | 2 B | 1 | [1](../research/INDEX.md#EXP-1) |" in text
     assert "| `rp1-20261124-codex-audit` | 2026-11-25 | 2 B | 1 |  |" in text
     assert "| `loose_notes.md` | 2026-11-30 | 5 B |" in text
+
+
+def test_dates_are_utc_and_docs_and_empty_folders_count(cat: ModuleType, tmp_path: Path) -> None:
+    outputs = tmp_path / "outputs"
+    # 02:00 UTC on 3 December is still 2 December in New York: the catalog must say 3 December.
+    _touch(outputs / "stage0_late" / "r.json", b"{}", datetime(2026, 12, 3, 2, tzinfo=UTC))
+    empty = outputs / "w15_empty"
+    empty.mkdir(parents=True)
+    ts = datetime(2026, 12, 1, 12, tzinfo=UTC).timestamp()
+    os.utime(empty, (ts, ts))
+    repo = tmp_path / "repo"
+    (repo / "research").mkdir(parents=True)
+    (repo / "NOW.md").write_text("See stage0_late for the receipt.", encoding="utf-8")
+    (repo / "research" / "FINDINGS.md").write_text("stage0_late and w15_empty", encoding="utf-8")
+
+    text = cat.build_catalog(outputs, tmp_path / "no-ledger.jsonl", repo)
+
+    assert "| `stage0_late` | 2026-12-03 | 2 B | 1 | now, findings |" in text
+    assert "| `w15_empty` | 2026-12-01 | 0 B | 0 | findings |" in text
+    assert "Dates are UTC." in text
+    assert "could not be read" not in text
+
+
+def test_unreadable_files_are_counted_not_hidden(
+    cat: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outputs = tmp_path / "outputs"
+    when = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    _touch(outputs / "stage0_x" / "ok.json", b"1234", when)
+    _touch(outputs / "stage0_x" / "locked.bin", b"secret", when)
+    real_stat = os.stat
+
+    def fake_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if str(path).endswith("locked.bin"):
+            raise PermissionError(13, "Access is denied", str(path))
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cat.os, "stat", fake_stat)
+    text = cat.build_catalog(outputs, tmp_path / "no-ledger.jsonl", tmp_path)
+    assert "| `stage0_x` | 2026-12-02 | 4 B | 1 (1 unreadable) |" in text
+    assert "**1 files or folders could not be read**" in text
+
+
+def test_default_data_root_follows_env_then_storage_config(
+    cat: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "storage.toml"
+    config.write_text('[storage]\ndata_root = "E:/elsewhere"\n', encoding="utf-8")
+    monkeypatch.delenv("VESUVIUS_DATA_DIR", raising=False)
+    assert cat.default_data_root(config) == Path("E:/elsewhere")
+    monkeypatch.setenv("VESUVIUS_DATA_DIR", str(tmp_path / "data"))
+    assert cat.default_outputs() == tmp_path / "data" / "outputs"
+
+
+def test_main_writes_the_catalog(cat: ModuleType, tmp_path: Path) -> None:
+    outputs = tmp_path / "outputs"
+    _touch(outputs / "plates-x" / "a.png", b"png", datetime(2026, 11, 24, 12, tzinfo=UTC))
+    catalog = tmp_path / "docs" / "c.md"
+    args = ["--outputs", str(outputs), "--catalog", str(catalog)]
+    assert cat.main([*args, "--ledger", str(tmp_path / "none.jsonl")]) == 0
+    text = catalog.read_text(encoding="utf-8")
+    assert text.startswith("# Outputs catalog")
+    assert "| `plates-x` | 2026-11-24 | 3 B | 1 |" in text
 
 
 def test_main_reports_missing_outputs(cat: ModuleType, tmp_path: Path) -> None:
