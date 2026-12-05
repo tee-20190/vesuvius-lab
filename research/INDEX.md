@@ -2,7 +2,7 @@
 
 _Generated from [ledger.jsonl](ledger.jsonl) by `scripts/render_research_index.py`. Do not edit by hand: append to the ledger and run the script._
 
-64 entries from 2026-11-30 to 2026-12-05: 54 current and 10 superseded. 36 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
+65 entries from 2026-11-30 to 2026-12-05: 54 current and 11 superseded. 37 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
 
 For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
@@ -13,7 +13,7 @@ For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (6)
 4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (6)
 5. [Open ideas, not yet tested](#open-ideas-not-yet-tested) (1)
-6. [Superseded entries](#superseded-entries) (10)
+6. [Superseded entries](#superseded-entries) (11)
 
 ## Dead ends: do not repeat
 
@@ -685,29 +685,30 @@ Code and packages that were built and checked.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
-| [EXP-20261205-CLAUDE-003](#EXP-20261205-CLAUDE-003) | 2026-12-05 | prize_3d_ink | Stage 1 wiring checks pass on real bank pieces at full model width: a real piece feeds the ink targets, every loss term reaches its own head, and the raw, EMA and soup checkpoints reload bit for bit (pull request 2, not yet on main) |
+| [EXP-20261205-CLAUDE-005](#EXP-20261205-CLAUDE-005) | 2026-12-05 | prize_3d_ink | Stage 1 wiring checks, tightened after four review rounds, pass on real bank pieces at full model width: crops trace back to their shard voxels, the ink gradient matches the loss's own formula, each loss term's gradient lands on the voxels it supervises, checkpoints reload byte for byte, and the bank is checked against the reserved top third before it is unpacked (pull request 2, not yet on main) |
 | [EXP-20261203-MAIN-031](#EXP-20261203-MAIN-031) | 2026-12-03 | strategy_governance | All 4 CLIs Updated + Two-Tier Frontier Council Runner (main@8391ff5: Opus/Sol/Neon Medium Default + Permission-Gated Apex CLI) & Unanchored Phase B Brief |
 | [EXP-20261203-MAIN-030](#EXP-20261203-MAIN-030) | 2026-12-03 | strategy_governance | Sanctioned Vesuvius Discord + ScrollPrize/villa FTS5 Intelligence Engine (334 Discord + 149 GitHub Items) & Live Dec 2-3 Organizer Blueprints |
 | [EXP-20261203-MAIN-029](#EXP-20261203-MAIN-029) | 2026-12-03 | strategy_governance | Complete $500/mo Frontier Arsenal Audit (Google AI Ultra 20x + Claude Ultra $200 + OpenAI Pro 100) & 4-Engine Synthesis Architecture |
 | [EXP-20261130-MAIN-010](#EXP-20261130-MAIN-010) | 2026-12-01 | dec_progress_prize | Entry B live VC3D-17502fd shakedown fixes: normal-grid cache layout, Colab MPLBACKEND & CT-gated pick_seed |
 | [EXP-20261130-MAIN-006](#EXP-20261130-MAIN-006) | 2026-11-30 | infra_velocity | Colab Ultra velocity stack: --high-mem guard, wrap-seam AABB 4x S3 fix & breakeven top-tier retry |
 
-<a id="EXP-20261205-CLAUDE-003"></a>
+<a id="EXP-20261205-CLAUDE-005"></a>
 
-### EXP-20261205-CLAUDE-003: Stage 1 wiring checks pass on real bank pieces at full model width: a real piece feeds the ink targets, every loss term reaches its own head, and the raw, EMA and soup checkpoints reload bit for bit (pull request 2, not yet on main)
+### EXP-20261205-CLAUDE-005: Stage 1 wiring checks, tightened after four review rounds, pass on real bank pieces at full model width: crops trace back to their shard voxels, the ink gradient matches the loss's own formula, each loss term's gradient lands on the voxels it supervises, checkpoints reload byte for byte, and the bank is checked against the reserved top third before it is unpacked (pull request 2, not yet on main)
 
 - **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** DELIVERABLE_READY · **Scope:** PRIVATE_INTERNAL
-- **By:** Claude Code (branch claude/project-thread-k6gb9k, pull request 2; two Codex CLI second-opinion reviews)
-- **Supersedes:** [EXP-20261205-CLAUDE-001](#EXP-20261205-CLAUDE-001)
-- **Key metrics:** scripts/stage1_cpu_wiring_check.py at commit 9d01d90 (clean tree), receipt schema vesuvius_stage1_cpu_wiring_check/v3, torch 2.10.0+cpu, widths 32/48/80/128/192, 64^3 crops, seed 20261205, 11 pieces copied and SHA-verified from the signed bank stage1_bank_20261204_det1 (mini manifest 62d80536, holdout manifest 5ba6f0d5). Check 1 (targets fed): on all 7 training pieces the job draws from (PHerc0814, PHerc1667, PHercParis4 ink and blank, PHerc0009B ink and blank, the PHerc0257 window-scale blank; the Frag1 piece and the 3 eval/val pieces left out as the job leaves them out) the ink term supervises 11,985 to 84,116 voxels, none outside the ink mask and none once the mask is cleared; on the 6 pieces with ink labels every supervised voxel's face-logit gradient changes when the labels flip; the first crop sufficed on every piece. Check 2 (heads get gradients): all 9 loss terms reach their intended heads on 7 of 7 pieces, counting only supervised terms; 13 of 13 top-level modules reached; 110 of 110 tensors non-zero on every piece; 0 non-finite. Check 3 (reload): raw_final, ema and soup reload with identical state dicts (dtype, shape and value, compared as saved and after loading) and maximum output difference 0.0 (checkpoint SHA-256 9e4f0d8f, bc59daa8, c42741e2). Training gradient audit over 3 CPU updates: 110/110 trainable tensors had a finite, non-zero gradient (weight decay alone moves untrained weights, so the smoke test's 110/110 updated could not show this). 638 s wall, 0 CU. Earlier runs on e66b16e and 1fde062 also passed. tests/test_torch_stage1_wiring.py: 36 pass, each check paired with a fault it must catch (changed tensor, wrong dtype, dropped, reshaped or NaN output, head cut off, loss ignoring the labels or the mask, crop with nothing to supervise, non-finite gradient, missing checkpoint record, selector spellings, signed-bank markers, unsigned banks that must pass). The full suite on 9d01d90 failed one test: the old pilot job's guard counted canonicalized_det1, which the compact shard writer sets for any scan of known handedness (36 pieces of the unsigned 3 December bank carry it), so it refused an unsigned synthetic bank; 88a4e0c counts recto_normal_sign_applied, which only the signing step writes (checked on both real manifests). Full suite on 88a4e0c: 1,107 passed, 0 failed. Two Codex CLI reviews (merge after fixes): every finding checked against the code; all that held up fixed except the deep copy of the 1.4 MB live model, kept on purpose. Also in the pull request: job_ink3d_pilot.py --pilot-version paired_face hands over to the Stage 1 job, and the older pilot versions refuse a signed bank.
-- **Rule it set:** Merge pull request 2 before the Stage 1 baseline, so the baseline's receipt carries checkpoint_reload_passed, the gradient audit and per-piece draw counts. Treat a run whose reload check or gradient audit fails as unscored. Re-run scripts/stage1_cpu_wiring_check.py (0 CU, about 10 minutes on CPU) after any change to the Stage 1 loss, heads, sampler or checkpoint format. CLAUDE-001's blockers are closed: MAIN-037 put the paired-face trainer on main and signed the bank (det=+1), and these checks prove the wiring on CPU; its metering rule and the orientation caveat continue in CLAUDE-004.
+- **By:** Claude Code (branch claude/project-thread-k6gb9k, pull request 2; Codex CLI reviews in four rounds, the Antigravity CLI in the last two)
+- **Supersedes:** [EXP-20261205-CLAUDE-003](#EXP-20261205-CLAUDE-003)
+- **Key metrics:** scripts/stage1_cpu_wiring_check.py at commit 27f2309 (clean tree), receipt schema vesuvius_stage1_cpu_wiring_check/v5, torch 2.10.0+cpu, widths 32/48/80/128/192, 64^3 crops, seed 20261205, the same 11 pieces as CLAUDE-003 (bank manifest 62d80536, holdout manifest 5ba6f0d5); the manifest passed the job's firewall check on every record of every split before any shard was opened, and 11 shards matched their records' SHA-256. Check 1 on all 7 training pieces the job draws from: every crop voxel traced back to its shard voxel (labels, masks and turned normals exact); with the CT jitter set to identity every CT voxel of the whole crop equals its source (262144 voxels per crop), and with the real jitter the CT correlates with its source at least 0.993 at zero shift (floor 0.5), best among the 27 one-voxel shifts; the ink term supervises 11,985 to 84,116 voxels per crop, its gradient at zero logits finite, on the written face only, inside the ink mask only, and within 1.5e-07 (relative) of the loss's own cross-entropy derivative. Check 2: 9 of 9 loss terms pass (counted only where supervised, carried by the total with their declared weight, and, at neutral head outputs, with a gradient on exactly the voxels they supervise and the way their targets say); 13 of 13 top-level modules reached. Check 3: raw_final, ema and soup reload byte for byte, outputs exactly equal (max difference 0.0). Training audit over 3 CPU updates with activation checkpointing on: 110 of 110 trainable tensors had a finite, non-zero gradient, no update skipped, every loss term supervised. 539 s wall, 0 CU. Full test suite: 1,181 passed, 0 failed (tests/test_stage1_runner.py run alone), run just before the last edit to 27f2309, which changed only the CPU check's docstring.
+- **Rule it set:** Merge pull request 2 before the Stage 1 baseline, so the baseline's receipt carries checkpoint_reload_passed, the gradient audit, any skipped updates, per-piece draw counts and the bank manifest's SHA-256 with every shard verified against it. Treat a run whose reload check or gradient audit fails, or that skipped an update, as unscored. Re-run scripts/stage1_cpu_wiring_check.py (0 CU, about 10 minutes on CPU) after any change to the Stage 1 loss, heads, sampler, bank format or checkpoint format. Known limits: the trainer's own per-term supervision count comes from the support the loss reports (this check verifies that support against the gradient on real pieces, not inside the trainer's micro-steps); a process killed during the reload check (about 10 s) leaves the results file but no archive or done marker. CLAUDE-004's three open points stand.
 - **Evidence:**
   - `scripts/stage1_cpu_wiring_check.py`
   - `tests/test_torch_stage1_wiring.py`
   - `src/vesuvius_lab/ink3d_stage1_trainer.py`
+  - `src/vesuvius_lab/ink3d_firewall.py`
   - `scripts/colab_pipeline/job_stage1_paired_face.py`
   - `scripts/colab_pipeline/job_ink3d_pilot.py`
-  - `D:\vesuvius_data\outputs\stage1_wiring_check_20261205\run_v3\CPU_WIRING_CHECK_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\stage1_wiring_check_20261205\run_v5\CPU_WIRING_CHECK_RECEIPT.json`
 
 <a id="EXP-20261203-MAIN-031"></a>
 
@@ -799,6 +800,24 @@ Proposed experiments with no result yet.
 ## Superseded entries
 
 Kept for the record. Each was replaced by the entry named; read that one instead.
+
+<a id="EXP-20261205-CLAUDE-003"></a>
+
+### EXP-20261205-CLAUDE-003: Stage 1 wiring checks pass on real bank pieces at full model width: a real piece feeds the ink targets, every loss term reaches its own head, and the raw, EMA and soup checkpoints reload bit for bit (pull request 2, not yet on main)
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** DELIVERABLE_READY · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (branch claude/project-thread-k6gb9k, pull request 2; two Codex CLI second-opinion reviews)
+- **Superseded by:** [EXP-20261205-CLAUDE-005](#EXP-20261205-CLAUDE-005)
+- **Supersedes:** [EXP-20261205-CLAUDE-001](#EXP-20261205-CLAUDE-001)
+- **Key metrics:** scripts/stage1_cpu_wiring_check.py at commit 9d01d90 (clean tree), receipt schema vesuvius_stage1_cpu_wiring_check/v3, torch 2.10.0+cpu, widths 32/48/80/128/192, 64^3 crops, seed 20261205, 11 pieces copied and SHA-verified from the signed bank stage1_bank_20261204_det1 (mini manifest 62d80536, holdout manifest 5ba6f0d5). Check 1 (targets fed): on all 7 training pieces the job draws from (PHerc0814, PHerc1667, PHercParis4 ink and blank, PHerc0009B ink and blank, the PHerc0257 window-scale blank; the Frag1 piece and the 3 eval/val pieces left out as the job leaves them out) the ink term supervises 11,985 to 84,116 voxels, none outside the ink mask and none once the mask is cleared; on the 6 pieces with ink labels every supervised voxel's face-logit gradient changes when the labels flip; the first crop sufficed on every piece. Check 2 (heads get gradients): all 9 loss terms reach their intended heads on 7 of 7 pieces, counting only supervised terms; 13 of 13 top-level modules reached; 110 of 110 tensors non-zero on every piece; 0 non-finite. Check 3 (reload): raw_final, ema and soup reload with identical state dicts (dtype, shape and value, compared as saved and after loading) and maximum output difference 0.0 (checkpoint SHA-256 9e4f0d8f, bc59daa8, c42741e2). Training gradient audit over 3 CPU updates: 110/110 trainable tensors had a finite, non-zero gradient (weight decay alone moves untrained weights, so the smoke test's 110/110 updated could not show this). 638 s wall, 0 CU. Earlier runs on e66b16e and 1fde062 also passed. tests/test_torch_stage1_wiring.py: 36 pass, each check paired with a fault it must catch (changed tensor, wrong dtype, dropped, reshaped or NaN output, head cut off, loss ignoring the labels or the mask, crop with nothing to supervise, non-finite gradient, missing checkpoint record, selector spellings, signed-bank markers, unsigned banks that must pass). The full suite on 9d01d90 failed one test: the old pilot job's guard counted canonicalized_det1, which the compact shard writer sets for any scan of known handedness (36 pieces of the unsigned 3 December bank carry it), so it refused an unsigned synthetic bank; 88a4e0c counts recto_normal_sign_applied, which only the signing step writes (checked on both real manifests). Full suite on 88a4e0c: 1,107 passed, 0 failed. Two Codex CLI reviews (merge after fixes): every finding checked against the code; all that held up fixed except the deep copy of the 1.4 MB live model, kept on purpose. Also in the pull request: job_ink3d_pilot.py --pilot-version paired_face hands over to the Stage 1 job, and the older pilot versions refuse a signed bank.
+- **Rule it set:** Merge pull request 2 before the Stage 1 baseline, so the baseline's receipt carries checkpoint_reload_passed, the gradient audit and per-piece draw counts. Treat a run whose reload check or gradient audit fails as unscored. Re-run scripts/stage1_cpu_wiring_check.py (0 CU, about 10 minutes on CPU) after any change to the Stage 1 loss, heads, sampler or checkpoint format. CLAUDE-001's blockers are closed: MAIN-037 put the paired-face trainer on main and signed the bank (det=+1), and these checks prove the wiring on CPU; its metering rule and the orientation caveat continue in CLAUDE-004.
+- **Evidence:**
+  - `scripts/stage1_cpu_wiring_check.py`
+  - `tests/test_torch_stage1_wiring.py`
+  - `src/vesuvius_lab/ink3d_stage1_trainer.py`
+  - `scripts/colab_pipeline/job_stage1_paired_face.py`
+  - `scripts/colab_pipeline/job_ink3d_pilot.py`
+  - `D:\vesuvius_data\outputs\stage1_wiring_check_20261205\run_v3\CPU_WIRING_CHECK_RECEIPT.json`
 
 <a id="EXP-20261205-CLAUDE-001"></a>
 
