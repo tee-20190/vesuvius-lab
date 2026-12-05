@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vesuvius-3d-ink-submission"
+version = "0.1.0"
+description = "Direct 3D ink detection in raw Herculaneum scroll CT crops: model, training, inference and data manifests."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+# Exact pins. The hashed, fully resolved environments are requirements/cpu.txt and
+# requirements/cuda.txt; regenerate them with requirements/lock.sh after changing a pin here.
+dependencies = [
+    "httpx==0.28.1",
+    "numcodecs==0.15.2",
+    "numpy==2.5.5",
+    "pillow==13.0.0",
+    "s3fs==2026.9.0",
+    "fsspec==2026.9.0",
+    "scipy==1.18.1",
+    "torch==2.14.1",
+    "vc-delta3d==0.3.2",
+    "zarr==2.18.7",
+]
+
+[project.optional-dependencies]
+# Installed by the locks so that `pip install --no-build-isolation -e .` needs nothing unpinned.
+build = [
+    "editables==0.6",
+    "hatchling==1.33.0",
+]
+test = [
+    "pytest==9.2.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vesuvius_lab"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

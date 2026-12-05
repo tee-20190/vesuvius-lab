@@ -1,0 +1,13 @@
+{
+  "scope": "PRIVATE_INTERNAL",
+  "about": "Reviewed exceptions to the public-release embargo check. A waiver silences one rule in one file only while the file's SHA-256 matches, so any edit to the file brings the finding back for review. Hard rules (private marker, raw CT, secrets, links, shared history) cannot be waived.",
+  "waivers": [
+    {
+      "path": "configs/gp_top_third_holdout.json",
+      "rule": "transforms-ref",
+      "sha256": "5ba6f0d537d8350fec6427261aab3e48bfa7266d66e529fef3427a512f370f50",
+      "reason": "evidence text recording that the organizers' properties.transforms fields were null when the reserved regions were pinned; no code reads the field, and the firewall checks this file's SHA-256 at run time, so it ships unchanged",
+      "reviewed": "2026-12-05, Claude (submission scaffold); confirm in the release audit"
+    }
+  ]
+}

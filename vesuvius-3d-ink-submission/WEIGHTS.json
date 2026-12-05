@@ -1,0 +1,14 @@
+{
+  "about": "The submitted model weights. The files are release downloads, not part of the git tree; check each download against its SHA-256 before use (scripts/predict_z_roi.py --checkpoint-sha256).",
+  "weights": [
+    {
+      "name": "[[PLACEHOLDER: checkpoint variant used for the submitted runs]]",
+      "url": "[[PLACEHOLDER: permanent download URL]]",
+      "sha256": "[[PLACEHOLDER: SHA-256 of the weights file]]",
+      "bytes": null,
+      "license": "[[PLACEHOLDER: weights license]]",
+      "training_receipt_sha256": "[[PLACEHOLDER: SHA-256 of the training run receipt]]",
+      "frozen_inference_config_sha256": "[[PLACEHOLDER: hash written into every inference receipt]]"
+    }
+  ]
+}

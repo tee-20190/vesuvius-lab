@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Volumes, predictions and weights never live in this repository: weights are release
+# downloads (WEIGHTS.json) and CT is fetched from the official servers.
+*.zarr/
+*.tif
+*.tiff
+*.npy
+*.npz
+*.h5
+*.pt
+*.pth
+*.ckpt
+*.safetensors

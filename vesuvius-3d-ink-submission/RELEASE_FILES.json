@@ -1,0 +1,165 @@
+{
+  "scope": "PRIVATE_INTERNAL",
+  "about": "Every file of the public 3D Ink submission repository, and where it comes from. scripts/build_submission_package.py builds the public tree from this list and nothing else. source defaults to the file of the same path in this folder. An entry whose source does not exist yet must say why under pending. This file and the other lab_only files never ship; they carry the private marker so that the embargo check fails if one ever does.",
+  "template_dir": "vesuvius-3d-ink-submission",
+  "waivers": "EMBARGO_WAIVERS.json",
+  "binary_allowlist": "BINARY_ALLOWLIST.json",
+  "lab_only": [
+    "RELEASE_FILES.json",
+    "EMBARGO_WAIVERS.json",
+    "RELEASE_RUNBOOK.md"
+  ],
+  "files": [
+    {
+      "path": "README.md"
+    },
+    {
+      "path": "LICENSE"
+    },
+    {
+      "path": "pyproject.toml"
+    },
+    {
+      "path": ".python-version"
+    },
+    {
+      "path": ".gitignore"
+    },
+    {
+      "path": ".github/workflows/ci.yml"
+    },
+    {
+      "path": "requirements/cpu.txt"
+    },
+    {
+      "path": "requirements/cuda.txt"
+    },
+    {
+      "path": "requirements/lock.sh"
+    },
+    {
+      "path": "WEIGHTS.json"
+    },
+    {
+      "path": "tests/test_release_smoke.py"
+    },
+    {
+      "path": "docs/WRITEUP.md",
+      "source": "vesuvius-3d-ink-submission/docs/submission_writeup_skeleton.md",
+      "note": "filled in by the freeze; shipped under the public name docs/WRITEUP.md"
+    },
+    {
+      "path": "PUBLIC_TRAINING_DATA_MANIFEST.json",
+      "owner": "z-ROI and release workstream",
+      "pending": "written by the EduceLab-safe training-data exporter, the z-ROI inference and release workstream (branch claude/project-thread-dels4k); commit its output here"
+    },
+    {
+      "path": "TRAINING_REGIONS.md",
+      "owner": "z-ROI and release workstream",
+      "pending": "written by the same exporter, the z-ROI inference and release workstream (branch claude/project-thread-dels4k); commit its output here"
+    },
+    {
+      "path": "scripts/predict_z_roi.py",
+      "source": "scripts/predict_z_roi.py",
+      "owner": "z-ROI and release workstream",
+      "pending": "streaming whole-volume and z-ROI inference CLI, the z-ROI inference and release workstream (branch claude/project-thread-dels4k)"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_zroi_stream.py",
+      "source": "src/vesuvius_lab/ink3d_zroi_stream.py",
+      "owner": "z-ROI and release workstream",
+      "pending": "chunked volume reader and writer behind the CLI, the z-ROI inference and release workstream (branch claude/project-thread-dels4k)"
+    },
+    {
+      "path": "tests/test_ink3d_zroi_stream.py",
+      "source": "tests/test_ink3d_zroi_stream.py",
+      "owner": "z-ROI and release workstream",
+      "pending": "tests for the streaming inference, the z-ROI inference and release workstream (branch claude/project-thread-dels4k)"
+    },
+    {
+      "path": "scripts/fetch_and_build_training_data.py",
+      "source": "scripts/fetch_and_build_training_data.py",
+      "owner": "z-ROI and release workstream",
+      "pending": "deterministic fetch-and-build script for the training set, the z-ROI inference and release workstream (branch claude/project-thread-dels4k); fix the source path when it lands"
+    },
+    {
+      "path": "src/vesuvius_lab/__init__.py",
+      "source": "src/vesuvius_lab/__init__.py"
+    },
+    {
+      "path": "src/vesuvius_lab/catalog.py",
+      "source": "src/vesuvius_lab/catalog.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ct_quality.py",
+      "source": "src/vesuvius_lab/ct_quality.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ct_sampling.py",
+      "source": "src/vesuvius_lab/ct_sampling.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_arm_s_data.py",
+      "source": "src/vesuvius_lab/ink3d_arm_s_data.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_dataset.py",
+      "source": "src/vesuvius_lab/ink3d_dataset.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_firewall.py",
+      "source": "src/vesuvius_lab/ink3d_firewall.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_model.py",
+      "source": "src/vesuvius_lab/ink3d_model.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_paired_face.py",
+      "source": "src/vesuvius_lab/ink3d_paired_face.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_physics.py",
+      "source": "src/vesuvius_lab/ink3d_physics.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_pilot.py",
+      "source": "src/vesuvius_lab/ink3d_pilot.py"
+    },
+    {
+      "path": "src/vesuvius_lab/ink3d_stage1_trainer.py",
+      "source": "src/vesuvius_lab/ink3d_stage1_trainer.py"
+    },
+    {
+      "path": "src/vesuvius_lab/prizes.py",
+      "source": "src/vesuvius_lab/prizes.py"
+    },
+    {
+      "path": "src/vesuvius_lab/storage.py",
+      "source": "src/vesuvius_lab/storage.py"
+    },
+    {
+      "path": "src/vesuvius_lab/surface_growth.py",
+      "source": "src/vesuvius_lab/surface_growth.py"
+    },
+    {
+      "path": "src/vesuvius_lab/tifxyz.py",
+      "source": "src/vesuvius_lab/tifxyz.py"
+    },
+    {
+      "path": "scripts/colab_pipeline/job_stage1_paired_face.py",
+      "source": "scripts/colab_pipeline/job_stage1_paired_face.py",
+      "note": "current Stage 1 training entry point; the model owners may replace it with a cleaned training script"
+    },
+    {
+      "path": "configs/gp_top_third_holdout.json",
+      "source": "configs/gp_top_third_holdout.json",
+      "note": "reserved-region manifest; the firewall checks its SHA-256 at run time, so it ships byte for byte"
+    },
+    {
+      "path": "tests/test_torch_ink3d_stage0.py",
+      "source": "tests/test_torch_ink3d_stage0.py",
+      "note": "crop-limit and locality tests of the model and tiler"
+    }
+  ]
+}
