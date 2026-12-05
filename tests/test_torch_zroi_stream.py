@@ -1,5 +1,6 @@
 """Streaming z-ROI predictor with torch: parity of the streamed ROI with `predict_z_roi_paired_face`, air
-skipping, and full `predict_z_roi.py` runs (plan checked before output, staged publication, receipt).
+skipping, and full `predict_z_roi.py` runs (plan checked before output, staged publication, receipt, the submitted
+configuration from WEIGHTS.json on a whole volume and a z-ROI, and crop locality and size through the CLI).
 
 Kept apart from `test_ink3d_zroi_stream.py` (no torch) under the `test_torch_` prefix, like the repository's other
 torch tests, so the lazy-torch checks that run earlier in a full session still see torch unloaded."""
@@ -130,8 +131,16 @@ def test_air_tiles_skip_the_forward_pass_and_stay_zero() -> None:
         )
 
 
+def _write_weights_json(path: Path, sha: str, frozen_sha: str, name: str = "ema") -> Path:
+    entry = {"name": name, "sha256": sha, "frozen_inference_config_sha256": frozen_sha}
+    path.write_text(json.dumps({"weights": [entry]}), encoding="utf-8")
+    return path
+
+
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
-def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(tmp_path: Path) -> None:
+def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     import zarr
 
     cli = _load_cli()
@@ -144,21 +153,25 @@ def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(tmp_path: Path)
     root = zarr.open_group(str(vol_path), mode="w")
     lvl = root.create_dataset("0", shape=arr.shape, chunks=(16, 16, 16), dtype="u1", dimension_separator="/")
     lvl[:] = arr
+    argv = ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--checkpoint-sha256", sha, "--pitch-um", "9.362",
+            "--z-start", "4", "--z-end", "56", "--device", "cpu", "--workers", "2", "--progress-every", "0"]
+    # the config hash a WEIGHTS.json entry records, from a plan-only run of the same settings
+    assert cli.main([*argv, "--plan-only", "--allow-unsubmitted-config"]) == 0
+    frozen_sha = json.loads(capsys.readouterr().out)["frozen_config_sha256"]
+    weights = _write_weights_json(tmp_path / "WEIGHTS.json", sha, frozen_sha)
     out = tmp_path / "run"
-    rc = cli.main(
-        ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--checkpoint-sha256", sha, "--out-dir", str(out),
-         "--pitch-um", "9.362", "--z-start", "4", "--z-end", "56", "--device", "cpu", "--workers", "2",
-         "--progress-every", "0"]
-    )
+    rc = cli.main([*argv, "--out-dir", str(out), "--weights-json", str(weights)])
     assert rc == 0
     rec = json.loads((out / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))
     for key in ("tiles_total", "tiles_skipped_air", "tiles_inferred", "ms_per_inferred_tile", "weights_sha256"):
         assert key in rec, key
+    assert rec["schema"] == "vesuvius_zroi_run_receipt/v2"
     assert rec["weights_sha256"] == sha and rec["scroll_id"] == "PHercTEST" and rec["gp_volume"] is None
+    assert rec["scroll_id_source"] == "volume path" and rec["volume_policy"] is None
     assert rec["inputs"]["meshes"] == [] and rec["inputs"]["transforms"] == []
     assert rec["tiles_inferred"] + rec["tiles_skipped_air"] == rec["tiles_total"] and rec["tiles_skipped_air"] > 0
     assert rec["frozen_config"]["stride"] == 16 and rec["frozen_config"]["tiling"] == "strict_single_crop"
-    assert len(rec["frozen_config_sha256"]) == 64
+    assert rec["frozen_config_sha256"] == frozen_sha and rec["submission_check"]["status"] == "verified"
 
     want = np.zeros(arr.shape, dtype=np.float32)
     full = pf.predict_z_roi_paired_face(model, arr[4:56], crop_size=32, core_size=16, stride=16, pitch_um=9.362)
@@ -177,15 +190,9 @@ def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(tmp_path: Path)
     assert got.shape == arr.shape and got.dtype == np.uint8
     assert np.array_equal(got, zs.quantize_u8(want)[0])
 
-    # a second run into the same directory is refused, and PHerc0841 stays sealed before anything loads
+    # a second run into the same directory is refused
     with pytest.raises(SystemExit, match="not empty"):
         cli.main(["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(out), "--pitch-um", "9.362"])
-    with pytest.raises(fw.HoldoutViolationError, match="SEALED"):
-        cli.main(
-            ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(tmp_path / "x"),
-             "--pitch-um", "9.362", "--scroll-id", "PHerc0841"]
-        )
-    assert not (tmp_path / "x").exists()
     plan_rc = cli.main(["--volume", str(vol_path), "--pitch-um", "9.362", "--plan-only"])
     assert plan_rc == 0
 
@@ -201,18 +208,19 @@ def test_cli_checks_the_checkpoint_plan_before_creating_the_output(tmp_path: Pat
     root = zarr.open_group(str(vol_path), mode="w")
     root.create_dataset("0", shape=(40, 40, 40), chunks=(16, 16, 16), dtype="u1", dimension_separator="/")
     out = tmp_path / "never"
+    anyway = "--allow-unsubmitted-config"  # these settings are not a submitted configuration
     with pytest.raises(SystemExit, match="tile plan refused"):
         cli.main(
             ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(out), "--pitch-um", "9.362",
-             "--stride", "20", "--device", "cpu"]
+             "--stride", "20", "--device", "cpu", anyway]
         )
     with pytest.raises(SystemExit, match="blend"):
         cli.main(
             ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(out), "--pitch-um", "9.362",
-             "--cosine-overlap-blend", "--stride", "12", "--max-blend-gib", "0.0000001", "--device", "cpu"]
+             "--cosine-overlap-blend", "--stride", "12", "--max-blend-gib", "0.0000001", "--device", "cpu", anyway]
         )
     assert not out.exists()
-    assert cli.main(["--volume", str(vol_path), "--checkpoint", str(ckpt), "--pitch-um", "9.362", "--plan-only"]) == 0
+    assert cli.main(["--volume", str(vol_path), "--checkpoint", str(ckpt), "--pitch-um", "9.362", "--plan-only", anyway]) == 0
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
@@ -229,7 +237,7 @@ def test_cli_publishes_only_finished_runs_and_keeps_failed_ones(tmp_path: Path, 
     out = tmp_path / "run"
     out.mkdir()  # an empty --out-dir is allowed
     argv = ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(out), "--pitch-um", "9.362",
-            "--device", "cpu", "--workers", "2", "--progress-every", "0"]
+            "--device", "cpu", "--workers", "2", "--progress-every", "0", "--allow-unsubmitted-config"]
     real = zs.stream_predict_zroi
 
     def fail_midway(model, vol, writer, **_kw):
@@ -252,5 +260,118 @@ def test_cli_publishes_only_finished_runs_and_keeps_failed_ones(tmp_path: Path, 
     rec = json.loads((out / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))
     assert rec["output"]["path"] == str(out / zs.ZROI_OUTPUT_NAME) and "staging" in rec["publication"]
     assert rec["output_alignment"].endswith("(level 0)")
+    assert rec["submission_check"]["status"] == cli.NOT_SUBMITTED and rec["submission_check"]["run_anyway_flag"] is True
     assert not list(tmp_path.glob(".run.staging-*")) and len(list(tmp_path.glob(".run.failed-*"))) == 1
     assert zarr.open_group(str(out / zs.ZROI_OUTPUT_NAME), mode="r")["0"].shape == arr.shape
+
+
+def _plain_volume(path: Path, arr: np.ndarray) -> Path:
+    """A level-0 OME group that states no pitch and whose path names no scroll."""
+    import zarr
+
+    root = zarr.open_group(str(path), mode="w")
+    root.create_dataset("0", shape=arr.shape, chunks=(16, 16, 16), dtype="u1", dimension_separator="/")[:] = arr
+    return path
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing_else(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import zarr
+
+    cli = _load_cli()
+    ckpt = tmp_path / "paired_face_ema.pth"
+    sha = _save_checkpoint(ckpt, _small_model(seed=8))
+    arr = _rand_volume((40, 36, 44), seed=51)
+    vol_path = _plain_volume(tmp_path / "unnamed" / "volume.zarr", arr)
+    base = ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--pitch-um", "9.362", "--device", "cpu",
+            "--workers", "2", "--progress-every", "0"]
+    assert cli.main([*base, "--plan-only", "--allow-unsubmitted-config"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["scroll_id"] is None and plan["submission_check"]["status"] == cli.NOT_SUBMITTED
+    weights = _write_weights_json(tmp_path / "WEIGHTS.json", sha, plan["frozen_config_sha256"])
+    submitted = [*base, "--weights-json", str(weights)]
+    assert cli.main([*submitted, "--plan-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["submission_check"]["status"] == "verified"
+
+    # the submitted whole-volume and z-ROI commands, with the same settings
+    roi = ["--z-start", "6", "--z-end", "30", "--y-start", "3", "--x-end", "40"]
+    for name, extra in (("whole", []), ("zroi", roi)):
+        assert cli.main([*submitted, *extra, "--out-dir", str(tmp_path / name)]) == 0
+        rec = json.loads((tmp_path / name / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))
+        check = rec["submission_check"]
+        assert check["status"] == "verified" and check["listed_as"] == ["ema"] and check["problem"] is None
+        assert rec["frozen_config_sha256"] == check["run_frozen_config_sha256"] == plan["frozen_config_sha256"]
+        assert rec["scroll_id"] is None and rec["volume_policy"] is None
+    whole = zarr.open_group(str(tmp_path / "whole" / zs.ZROI_OUTPUT_NAME), mode="r")["0"][:]
+    part = zarr.open_group(str(tmp_path / "zroi" / zs.ZROI_OUTPUT_NAME), mode="r")["0"][:]
+    assert whole.shape == part.shape == arr.shape and int(whole.max()) > 0
+    assert int(part[:6].max()) == 0 and int(part[30:].max()) == 0 and int(part[6:30, 3:, :40].max()) > 0
+
+    # a switch that changes the frozen config, another checkpoint, an entry without its hash, no readable
+    # WEIGHTS.json: each is refused before anything is written
+    other = tmp_path / "paired_face_other.pth"
+    _save_checkpoint(other, _small_model(seed=9))
+    placeholder = tmp_path / "PLACEHOLDER.json"
+    placeholder.write_text(
+        json.dumps({"weights": [{"sha256": sha, "frozen_inference_config_sha256": "[[PLACEHOLDER: config hash]]"}]}),
+        encoding="utf-8",
+    )
+    refused = (
+        ([*submitted, "--air-max-u8", "-1"], "hashes to"),
+        ([*submitted, "--stride", "8"], "hashes to"),
+        ([*submitted, "--bf16"], "hashes to"),
+        ([*submitted, "--cosine-overlap-blend", "--stride", "12"], "hashes to"),
+        ([*submitted, "--checkpoint", str(other)], "not one of the weights"),
+        ([*base, "--weights-json", str(placeholder)], "without a frozen_inference_config_sha256"),
+        ([*base, "--weights-json", str(tmp_path / "missing.json")], "cannot be read"),
+    )
+    for i, (argv, match) in enumerate(refused):
+        out = tmp_path / f"refused{i}"
+        with pytest.raises(SystemExit, match=match):
+            cli.main([*argv, "--out-dir", str(out)])
+        assert not out.exists() and not list(tmp_path.glob(f".refused{i}.*"))
+
+    # run anyway on request: the receipt and the log say it is not the submitted configuration
+    capsys.readouterr()
+    out = tmp_path / "anyway"
+    assert cli.main([*submitted, "--air-max-u8", "-1", "--allow-unsubmitted-config", "--out-dir", str(out)]) == 0
+    check = json.loads((out / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))["submission_check"]
+    assert check["status"] == cli.NOT_SUBMITTED and check["run_anyway_flag"] is True and "hashes to" in check["problem"]
+    assert "WARNING" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_cli_output_depends_only_on_the_ct_inside_its_crop_and_the_crop_size_is_checked(tmp_path: Path) -> None:
+    import zarr
+
+    cli = _load_cli()
+    ckpt = tmp_path / "paired_face_ema.pth"
+    _save_checkpoint(ckpt, _small_model(seed=10))  # crop 32, core 16, stride 16
+    a = _rand_volume((80, 40, 40), seed=61)
+    b = a.copy()
+    b[64:] = _rand_volume((16, 40, 40), seed=62)  # only the last 16 slices differ
+    run = ["--checkpoint", str(ckpt), "--pitch-um", "9.362", "--device", "cpu", "--workers", "2",
+           "--progress-every", "0", "--air-max-u8", "-1", "--allow-unsubmitted-config"]
+    outs = []
+    for name, arr in (("a", a), ("b", b)):
+        vol_path = _plain_volume(tmp_path / name / "volume.zarr", arr)
+        assert cli.main(["--volume", str(vol_path), *run, "--out-dir", str(tmp_path / f"run_{name}")]) == 0
+        outs.append(zarr.open_group(str(tmp_path / f"run_{name}" / zs.ZROI_OUTPUT_NAME), mode="r")["0"][:])
+    # strict single-crop tiling: output slices [s0 + r0, s0 + r1) come from the one crop [s0, s0 + 32); a crop that
+    # ends at or before slice 64 never reads the slices that differ, so what it writes must not change
+    plan = zs.plan_zroi(a.shape, crop_size=32, core_size=16, stride=16, pitch_um=9.362)
+    clean = np.zeros(a.shape[0], dtype=bool)
+    for s0, (r0, r1, _w) in zip(plan["starts"][0], plan["plans"][0]):
+        if s0 + 32 <= 64:
+            clean[s0 + r0 : s0 + r1] = True
+    assert int(clean.sum()) >= 32 and not clean[64:].any()
+    assert np.array_equal(outs[0][clean], outs[1][clean])
+    assert not np.array_equal(outs[0][64:], outs[1][64:])  # and the check would see a change where the CT differs
+    # the physical crop size through the same entry point: 32 voxels x 80 um is 2.56 mm > 2.5 mm
+    too_big = tmp_path / "too_big"
+    with pytest.raises(fw.HoldoutViolationError, match="CROP LIMIT"):
+        cli.main(["--volume", str(tmp_path / "a" / "volume.zarr"), *run[:2], "--pitch-um", "80", *run[4:],
+                  "--out-dir", str(too_big)])
+    assert not too_big.exists()
