@@ -91,6 +91,17 @@ def _load_bank_splits(
     return manifest, tr_bank, tr_recs, val_bank, val_recs, ev_bank, ev_recs
 
 
+def _reload_probe_crop(bank: arm_s.LazyShardCropBank, size: int = 64) -> np.ndarray:
+    """Centre crop of the first training shard's CT, used only to compare reloaded checkpoints (no metrics)."""
+    ct = bank[0]["ct"]
+    side = min(int(size), int(min(ct.shape)))
+    side -= side % 16
+    if side < 32:
+        raise ValueError(f"Training shard CT {ct.shape} is too small for a checkpoint reload probe")
+    z0, y0, x0 = ((int(s) - side) // 2 for s in ct.shape)
+    return np.ascontiguousarray(ct[z0 : z0 + side, y0 : y0 + side, x0 : x0 + side], dtype=np.float32)
+
+
 def _build_synthetic_dry_bank(root: Path, seed: int = 20261204) -> Path:
     bank_dir = root / "syn_bank"
     shards_dir = bank_dir / "shards"
@@ -203,6 +214,25 @@ def run_stage1_job(
         soft_gate=cfg.soft_gate_eval,
     )
 
+    # Every saved checkpoint must reload from disk to the predictions of the weights evaluated below.
+    # A mismatch is recorded and printed rather than raised, so a finished GPU run keeps its results.
+    probe_ct = _reload_probe_crop(tr_bank, size=loc_crop)
+    reload_receipt: dict[str, Any] = {}
+    for var_name in ("raw_final", "ema", "soup"):
+        ck = train_res["receipt"]["checkpoints"][var_name]
+        reload_receipt[var_name] = st1.verify_checkpoint_round_trip(
+            model,
+            state_dicts[var_name],
+            Path(ck["path"]),
+            probe_ct,
+            device=device,
+            expected_sha256=ck["sha256"],
+            soft_gate=cfg.soft_gate_eval,
+        )
+    reload_ok = all(v["passed"] for v in reload_receipt.values())
+    if not reload_ok:
+        print(f"WARNING: a saved checkpoint does not reload to the same predictions: {reload_receipt}", flush=True)
+
     def _slice_split(bank, recs):
         if max_eval_cubes is None or len(recs) <= max_eval_cubes:
             return [bank[i] for i in range(len(recs))], list(recs)
@@ -271,6 +301,8 @@ def run_stage1_job(
         "holdout_manifest_sha256": firewall.manifest_sha256,
         "config": asdict(cfg),
         "locality_receipt": locality_receipt,
+        "checkpoint_reload_passed": reload_ok,
+        "checkpoint_reload_receipt": reload_receipt,
         "training_receipt": train_res["receipt"],
         "evaluations": eval_by_variant,
         "wall_seconds": round(time.monotonic() - t0, 2),
@@ -299,6 +331,7 @@ def run_stage1_job(
             "tar_path": str(out_tar) if out_tar is not None else None,
             "tar_bytes": tar_bytes,
             "tar_sha256": tar_sha,
+            "checkpoint_reload_passed": reload_ok,
             "wall_seconds": summary["wall_seconds"],
         }
         done_sentinel.write_text(json.dumps(done_payload, indent=2), encoding="utf-8")
@@ -375,11 +408,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             assert tr["sampling_pools"]["skipped_frag1"] == 1
             assert "eval_w045_diagnostic" in res["evaluations"]["ema"]["eval_cross_scroll"]
+            reload_rx = res["checkpoint_reload_receipt"]
+            assert res["checkpoint_reload_passed"] is True, f"Checkpoint reload mismatch: {reload_rx}"
             print(
                 json.dumps(
                     {
                         "dry_test": "PASS",
                         "updated_tensors": f"{tr['updated_trainable_tensors']}/{tr['total_trainable_tensors']}",
+                        "nonzero_grad_tensors": (
+                            f"{tr['nonzero_grad_trainable_tensors']}/{tr['total_trainable_tensors']}"
+                        ),
+                        "checkpoint_reload_max_abs_diff": max(v["max_abs_diff"] for v in reload_rx.values()),
                         "locality_max_diff": res["locality_receipt"]["max_abs_diff"],
                         "eval_clean_segments": res["evaluations"]["ema"]["eval_cross_scroll"]["eval_clean"]["segments"],
                         "w045_warning": res["evaluations"]["ema"]["eval_cross_scroll"]["eval_w045_diagnostic"]["support_warning"],

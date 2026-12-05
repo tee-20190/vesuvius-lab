@@ -45,6 +45,22 @@ from vesuvius_lab import tifxyz
 W045_SEGMENT_ID = "PHerc0139-w045"
 W045_SUPPORT_WARNING = "PHerc0139-w045_20260918_unmasked_seam_fill_eval_separated"
 
+STAGE1_CHECKPOINT_SCHEMA = "vesuvius_stage1_paired_face_checkpoint/v1"
+
+# Weights of the multi-head terms summed by `compute_paired_face_loss`; every training receipt records them.
+PAIRED_FACE_LOSS_WEIGHTS: dict[str, float] = {
+    "l_ink": 1.0,
+    "l_verso": 0.40,
+    "l_verso_rot90": 0.20,
+    "l_soft": 0.25,
+    "l_mid": 0.50,
+    "l_axis": 0.50,
+    "l_side": 0.35,
+    "l_off": 0.15,
+    "l_res": 0.20,
+    "l_lc": 0.05,
+}
+
 
 @dataclass(frozen=True)
 class Stage1PairedFaceConfig:
@@ -352,11 +368,13 @@ def compute_paired_face_loss(
     centerline_brier_nnpu: bool = False,
     use_verso_90_negatives: bool = False,
     ink_mlp: Any | None = None,
+    terms_out: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, float]]:
     """Gauge-equivariant FP32 multi-head loss for `PairedFaceStudent3D`.
 
     All geometry & ink heads receive clean supervision while remaining strictly invariant under
     simultaneous `(axis_xyz, d_plus, d_minus, recto_side_logit) -> (-axis_xyz, d_minus, d_plus, -recto_side_logit)`.
+    If `terms_out` is given, the unweighted term tensors (still attached to the graph) are stored in it.
     """
     import torch
     from torch.nn import functional as F
@@ -519,18 +537,34 @@ def compute_paired_face_loss(
     else:
         l_soft = ink_soft.sum() * 0.0
 
+    w = PAIRED_FACE_LOSS_WEIGHTS
     total = (
-        1.0 * l_ink
-        + 0.40 * l_verso
-        + 0.20 * l_verso_rot90
-        + 0.25 * l_soft
-        + 0.50 * l_mid
-        + 0.50 * l_axis
-        + 0.35 * l_side
-        + 0.15 * l_off
-        + 0.20 * l_res
-        + 0.05 * l_lc
+        w["l_ink"] * l_ink
+        + w["l_verso"] * l_verso
+        + w["l_verso_rot90"] * l_verso_rot90
+        + w["l_soft"] * l_soft
+        + w["l_mid"] * l_mid
+        + w["l_axis"] * l_axis
+        + w["l_side"] * l_side
+        + w["l_off"] * l_off
+        + w["l_res"] * l_res
+        + w["l_lc"] * l_lc
     )
+    if terms_out is not None:
+        terms_out.update(
+            {
+                "l_ink": l_ink,
+                "l_verso": l_verso,
+                "l_verso_rot90": l_verso_rot90,
+                "l_soft": l_soft,
+                "l_mid": l_mid,
+                "l_axis": l_axis,
+                "l_side": l_side,
+                "l_off": l_off,
+                "l_res": l_res,
+                "l_lc": l_lc,
+            }
+        )
     metrics = {
         "total": float(total.detach().item()),
         "l_ink": float(l_ink.detach().item()),
@@ -579,6 +613,149 @@ def average_state_dicts(state_dicts: Sequence[dict[str, Any]]) -> dict[str, Any]
         else:
             out[k] = t0.clone()
     return out
+
+
+def record_nonzero_grad_tensors(named_params: Sequence[tuple[str, Any]], seen: set[str]) -> None:
+    """Add to `seen` the name of every parameter whose current `.grad` holds at least one non-zero value.
+
+    Checking that a weight changed is not enough: AdamW's decoupled weight decay moves every parameter that
+    has a gradient tensor, even an all-zero one, so a head trained only by a `x.sum() * 0.0` fallback term
+    would still look "updated".
+    """
+    for name, p in named_params:
+        if name in seen or p.grad is None:
+            continue
+        if bool((p.grad.detach() != 0).any()):
+            seen.add(name)
+
+
+def paired_face_model_kwargs(model) -> dict[str, Any]:
+    """Constructor arguments that rebuild `model` with `pf.build_paired_face_student_3d` (stored in checkpoints)."""
+    return {
+        "widths": [int(c) for c in model.widths],
+        "separate_ink_decoder": bool(model.separate_ink_decoder),
+        "appearance_channels": int(model.appearance_channels),
+        "withhold_ink_head": bool(model.withhold_ink_head),
+    }
+
+
+def _checkpoint_model_kwargs(ckpt: dict[str, Any], path: Path) -> dict[str, Any]:
+    raw = ckpt.get("model_kwargs")
+    if isinstance(raw, dict):
+        src = raw
+    else:
+        cfg_d = ckpt.get("config")
+        if not isinstance(cfg_d, dict) or "widths" not in cfg_d:
+            raise ValueError(f"{path} has neither model_kwargs nor a config with widths: cannot rebuild the model")
+        # Checkpoints written before model_kwargs existed: train_stage1_paired_face always used these defaults.
+        src = {
+            "widths": cfg_d["widths"],
+            "separate_ink_decoder": cfg_d.get("separate_ink_decoder", False),
+            "appearance_channels": 8,
+            "withhold_ink_head": False,
+        }
+    return {
+        "widths": tuple(int(c) for c in src["widths"]),
+        "separate_ink_decoder": bool(src.get("separate_ink_decoder", False)),
+        "appearance_channels": int(src.get("appearance_channels", 8)),
+        "withhold_ink_head": bool(src.get("withhold_ink_head", False)),
+    }
+
+
+def load_stage1_paired_face_checkpoint(
+    path: Path,
+    *,
+    device: str = "cpu",
+    expected_sha256: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Rebuild `PairedFaceStudent3D` from a Stage-1 checkpoint and load its weights strictly, in eval mode.
+
+    Reads the `paired_face_{raw_final,ema,soup}.pth` and `ckpt_stepNNNN.pth` files that
+    `train_stage1_paired_face` writes. A wrong architecture or a missing or extra tensor raises.
+    """
+    import torch
+
+    p = Path(path)
+    digest = fw.sha256_file(p)
+    if expected_sha256 is not None and digest != str(expected_sha256):
+        raise ValueError(f"Checkpoint {p} has SHA-256 {digest}, expected {expected_sha256}")
+    ckpt = torch.load(p, map_location="cpu", weights_only=True)
+    if not isinstance(ckpt, dict) or not isinstance(ckpt.get("state_dict"), dict):
+        raise TypeError(f"{p} is not a Stage-1 paired-face checkpoint (no state_dict)")
+    kwargs = _checkpoint_model_kwargs(ckpt, p)
+    model = pf.build_paired_face_student_3d(use_grad_checkpoint=False, **kwargs)
+    model.load_state_dict(ckpt["state_dict"], strict=True)
+    model.to(device)
+    model.eval()
+    meta = {
+        "path": str(p),
+        "sha256": digest,
+        "schema": ckpt.get("schema"),
+        "variant": ckpt.get("variant"),
+        "step": ckpt.get("step"),
+        "model_kwargs": {**kwargs, "widths": list(kwargs["widths"])},
+        "config": ckpt.get("config"),
+    }
+    return model, meta
+
+
+_ROUND_TRIP_OUTPUT_KEYS = (
+    "ink",
+    "ink_soft",
+    "logit_plus",
+    "logit_minus",
+    "mid_sheet_logit",
+    "axis_xyz",
+    "face_offsets",
+    "recto_side_logit",
+    "resolvability_logit",
+    "layer_count_logit",
+    "appearance",
+)
+
+
+def verify_checkpoint_round_trip(
+    model,
+    state_dict: dict[str, Any],
+    checkpoint_path: Path,
+    probe_ct: np.ndarray,
+    *,
+    device: str = "cpu",
+    expected_sha256: str | None = None,
+    soft_gate: bool = False,
+    atol: float = 1e-6,
+) -> dict[str, Any]:
+    """Check that `checkpoint_path`, reloaded from disk, predicts what `state_dict` predicts in memory.
+
+    Loads `state_dict` into `model` (so the caller's model ends up holding it), rebuilds a fresh model from
+    the checkpoint with `load_stage1_paired_face_checkpoint`, runs both on `probe_ct` (raw CT, Z/Y/X, every
+    side >= 32 and divisible by 16) and compares every output head. On CPU the outputs are bit-identical.
+    """
+    import torch
+
+    model.load_state_dict(state_dict, strict=True)
+    model.to(device)
+    model.eval()
+    loaded, meta = load_stage1_paired_face_checkpoint(checkpoint_path, device=device, expected_sha256=expected_sha256)
+    x = torch.from_numpy(np.ascontiguousarray(probe_ct, dtype=np.float32)[None, None]).to(device)
+    with torch.no_grad():
+        ref = model(x, apply_narrow_writeout=True, soft_gate=soft_gate)
+        got = loaded(x, apply_narrow_writeout=True, soft_gate=soft_gate)
+    diffs: dict[str, float] = {}
+    for key in _ROUND_TRIP_OUTPUT_KEYS:
+        if key in ref and key in got:
+            diffs[key] = float((ref[key].float() - got[key].float()).abs().max().item())
+    max_diff = max(diffs.values()) if diffs else float("inf")
+    return {
+        "passed": bool(diffs) and max_diff <= float(atol),
+        "max_abs_diff": max_diff,
+        "atol": float(atol),
+        "per_output_max_abs_diff": diffs,
+        "variant": meta["variant"],
+        "checkpoint_path": meta["path"],
+        "checkpoint_sha256": meta["sha256"],
+        "probe_shape_zyx": [int(v) for v in probe_ct.shape],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -992,6 +1169,9 @@ def train_stage1_paired_face(
     initial_params = {n: p.detach().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     frozen_params = sum(p.numel() for p in model.parameters() if not p.requires_grad)
+    trainable_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    grad_seen: set[str] = set()
+    model_kwargs = paired_face_model_kwargs(model)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     warmup_steps = max(1, round(cfg.warmup_frac * n_updates))
@@ -1060,6 +1240,7 @@ def train_stage1_paired_face(
             for lk, lv in ldict.items():
                 step_losses[lk] = step_losses.get(lk, 0.0) + lv / float(cfg.grad_accum_steps)
 
+        record_nonzero_grad_tensors(trainable_named, grad_seen)
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm).item())
         optimizer.step()
         update_ema_state_dict(ema_sd, model, decay=ema_decay)
@@ -1073,7 +1254,14 @@ def train_stage1_paired_face(
             snap_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             soup_snapshots.append((step_num, snap_cpu))
             torch.save(
-                {"step": step_num, "state_dict": snap_cpu, "config": asdict(cfg)},
+                {
+                    "schema": STAGE1_CHECKPOINT_SCHEMA,
+                    "variant": "snapshot",
+                    "step": step_num,
+                    "model_kwargs": model_kwargs,
+                    "state_dict": snap_cpu,
+                    "config": asdict(cfg),
+                },
                 out_dir / f"ckpt_step{step_num:04d}.pth",
             )
 
@@ -1098,10 +1286,15 @@ def train_stage1_paired_face(
     raw_ckpt = out_dir / "paired_face_raw_final.pth"
     ema_ckpt = out_dir / "paired_face_ema.pth"
     soup_ckpt = out_dir / "paired_face_soup.pth"
-    torch.save({"variant": "raw_final", "state_dict": raw_sd, "config": asdict(cfg)}, raw_ckpt)
-    torch.save({"variant": "ema", "ema_decay": ema_decay, "state_dict": ema_sd, "config": asdict(cfg)}, ema_ckpt)
+    ckpt_common = {"schema": STAGE1_CHECKPOINT_SCHEMA, "step": n_updates, "model_kwargs": model_kwargs}
+    torch.save({**ckpt_common, "variant": "raw_final", "state_dict": raw_sd, "config": asdict(cfg)}, raw_ckpt)
+    torch.save(
+        {**ckpt_common, "variant": "ema", "ema_decay": ema_decay, "state_dict": ema_sd, "config": asdict(cfg)},
+        ema_ckpt,
+    )
     torch.save(
         {
+            **ckpt_common,
             "variant": "soup",
             "soup_steps": [s for s, _ in soup_snapshots[-4:]],
             "state_dict": soup_sd,
@@ -1120,11 +1313,30 @@ def train_stage1_paired_face(
         "soup_steps": [s for s, _ in soup_snapshots[-4:]],
         "elapsed_s": elapsed_s,
         "sec_per_update": round(elapsed_s / max(1, n_updates), 4),
+        "resolved_hyperparameters": {
+            "optimizer": "AdamW",
+            "optimizer_betas": [float(b) for b in optimizer.defaults["betas"]],
+            "optimizer_eps": float(optimizer.defaults["eps"]),
+            "weight_decay": float(cfg.weight_decay),
+            "lr_schedule": "linear_warmup_then_cosine_to_lr_min",
+            "warmup_steps": int(warmup_steps),
+            "micro_batch_size": 1,
+            "grad_accum_steps": int(cfg.grad_accum_steps),
+            "effective_batch_size": int(cfg.grad_accum_steps),
+            "ink_preferring_micro_step_share": round(
+                sum(1 for a in range(cfg.grad_accum_steps) if a % 2 == 0) / max(1, cfg.grad_accum_steps), 4
+            ),
+            "loss": "compute_paired_face_loss",
+            "loss_weights": dict(PAIRED_FACE_LOSS_WEIGHTS),
+            "model_kwargs": model_kwargs,
+        },
         "trainable_param_count": trainable_params,
         "frozen_param_count": frozen_params,
         "total_trainable_tensors": len(initial_params),
         "updated_trainable_tensors": updated_tensors,
         "unchanged_trainable_tensors": unchanged_tensors,
+        "nonzero_grad_trainable_tensors": len(grad_seen),
+        "zero_grad_trainable_tensors": sorted(n for n in initial_params if n not in grad_seen),
         "sampling_pools": {
             "n_included_shards": len(pools["included_indices"]),
             "pos_parents": pools["pos_parents"],

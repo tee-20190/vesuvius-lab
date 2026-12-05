@@ -18,6 +18,10 @@ cubic lateral sampling, no Z-flip) falsification pilot strictly within <=30 CU:
    bootstrap 95% CI, +48 um displaced-sheet alignment null, Z-shuffled depth null, and locality
    <=1e-6 proof).
 6. Packs SHA-256 verified /content/ink3d_pilot_v1_results.tar.gz + /content/ALL_INK3D_PILOT_DONE.
+
+`--pilot-version paired_face` trains the Stage 1 PairedFaceStudent3D instead: every other argument is
+handed to `job_stage1_paired_face.py` (see its --help). The older versions build CropInk3D (V1/V2) and
+refuse a det=+1 signed Stage 1 bank unless --allow-legacy-model-on-det1-bank is passed.
 """
 
 from __future__ import annotations
@@ -25,8 +29,10 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import importlib.util
 import json
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -56,6 +62,35 @@ DEFAULT_CU_PER_HOUR = {
 }
 
 TOP_TIER_GPU_TOKENS = ("h100", "g4", "rtx pro 6000", "blackwell", "a100")
+
+PAIRED_FACE_VERSION = "paired_face"
+STAGE1_PAIRED_FACE_JOB = Path(__file__).resolve().with_name("job_stage1_paired_face.py")
+
+
+def refuse_legacy_model_on_signed_bank(bank_dir: Path, pilot_version: str, *, allow: bool = False) -> None:
+    """Stop the older CropInk3D (V1/V2) trainer from silently training on the det=+1 signed Stage 1 bank."""
+    m_path = Path(bank_dir) / "arm_s_bank_manifest.json"
+    if allow or not m_path.is_file():
+        return
+    b_man = json.loads(m_path.read_text(encoding="utf-8"))
+    signed = b_man.get("all_shards_det1_signed") is True or str(b_man.get("schema") or "").endswith("_det1")
+    if signed:
+        raise ValueError(
+            f"{m_path} is the det=+1 signed Stage 1 bank, and --pilot-version {pilot_version} would train the "
+            f"older CropInk3D (V1/V2) model on it. To train the Stage 1 PairedFaceStudent3D, pass "
+            f"--pilot-version {PAIRED_FACE_VERSION} (or run job_stage1_paired_face.py). To train the old model "
+            f"on this bank on purpose, add --allow-legacy-model-on-det1-bank."
+        )
+
+
+def run_paired_face_job(forward_argv: list[str]) -> int:
+    """Hand `forward_argv` to `job_stage1_paired_face.py`, which trains the Stage 1 PairedFaceStudent3D."""
+    spec = importlib.util.spec_from_file_location("job_stage1_paired_face", STAGE1_PAIRED_FACE_JOB)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {STAGE1_PAIRED_FACE_JOB}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return int(mod.main(forward_argv))
 
 
 def is_top_tier_gpu(gpu_name: str) -> bool:
@@ -479,7 +514,13 @@ def run_pilot_pipeline(
     synthetic_dry_test: bool = False,
     prebuilt_bank_dir: Path | None = None,
     use_teacher: bool = False,
+    allow_legacy_model_on_det1_bank: bool = False,
 ) -> dict[str, Any]:
+    if pilot_version == PAIRED_FACE_VERSION:
+        raise ValueError("run_pilot_pipeline trains CropInk3D only: call run_paired_face_job for the paired-face model")
+    if prebuilt_bank_dir is not None:
+        refuse_legacy_model_on_signed_bank(Path(prebuilt_bank_dir), pilot_version, allow=allow_legacy_model_on_det1_bank)
+
     import torch
 
     t_pipeline_start = time.monotonic()
@@ -946,9 +987,27 @@ def run_pilot_pipeline(
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument("--pilot-version")
+    known, rest = pre.parse_known_args(argv_list)
+    if known.pilot_version == PAIRED_FACE_VERSION:
+        return run_paired_face_job(rest)
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-test", action="store_true", help="Zero-CU local synthetic end-to-end pipeline dry-test.")
-    ap.add_argument("--pilot-version", choices=("arm_s", "v2.0", "v1.1", "v1.0"), default="v2.0")
+    ap.add_argument(
+        "--pilot-version",
+        choices=("arm_s", "v2.0", "v1.1", "v1.0", PAIRED_FACE_VERSION),
+        default="v2.0",
+        help=f"{PAIRED_FACE_VERSION} trains the Stage 1 PairedFaceStudent3D via job_stage1_paired_face.py; "
+        "the others train the older CropInk3D.",
+    )
+    ap.add_argument(
+        "--allow-legacy-model-on-det1-bank",
+        action="store_true",
+        help="Let an older --pilot-version train CropInk3D on a det=+1 signed Stage 1 bank (refused by default).",
+    )
     ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v2_0"))
     ap.add_argument("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v2_0_results.tar.gz"))
     ap.add_argument("--done-sentinel", type=Path, default=Path("/content/ALL_INK3D_PILOT_DONE"))
@@ -1012,6 +1071,7 @@ def main(argv: list[str] | None = None) -> int:
         synthetic_dry_test=False,
         prebuilt_bank_dir=args.prebuilt_bank_dir,
         use_teacher=args.use_teacher,
+        allow_legacy_model_on_det1_bank=args.allow_legacy_model_on_det1_bank,
     )
     print(json.dumps(res, indent=2))
     return 0
