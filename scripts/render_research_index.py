@@ -2,7 +2,8 @@
 
 The ledger is the project's record of verified results, dead ends, blockers and
 decisions: one JSON object per line, appended and never rewritten. To retire an
-entry, append a new one that names it in ``supersedes``. This script checks the
+entry, append a new one that names it in ``supersedes``; to flag one point in an
+entry that otherwise stands, name it in ``corrects`` instead. This script checks the
 ledger and writes a readable index of every entry, superseded ones included.
 
 Usage:
@@ -10,8 +11,10 @@ Usage:
     uv run python scripts/render_research_index.py --check   # exit 1 if INDEX.md is stale
 
 It also compares the ledger with the old copy on the data drive
-(``<data root>/outputs/RESEARCH_LEDGER.jsonl``) when that file exists, and warns
-about entries recorded there but not here. Pure standard library.
+(``<data root>/outputs/RESEARCH_LEDGER.jsonl``, where the data root is
+``VESUVIUS_DATA_DIR`` or else ``configs/storage.toml``) when that file exists, and
+warns about entries recorded there but not here. If that copy cannot be read, it
+warns and carries on. Pure standard library.
 """
 
 from __future__ import annotations
@@ -20,12 +23,15 @@ import argparse
 import json
 import os
 import sys
+import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LEDGER_PATH = REPO_ROOT / "research" / "ledger.jsonl"
 INDEX_PATH = REPO_ROOT / "research" / "INDEX.md"
+STORAGE_CONFIG = REPO_ROOT / "configs" / "storage.toml"
 
 REQUIRED_FIELDS: tuple[str, ...] = (
     "id",
@@ -61,13 +67,17 @@ class LedgerError(ValueError):
 
 
 class Ledger:
-    """Validated ledger entries, and which entries later ones superseded."""
+    """Validated ledger entries, and which entries later ones superseded or corrected."""
 
     def __init__(
-        self, entries: list[dict[str, Any]], superseded_by: dict[str, list[str]] | None = None
+        self,
+        entries: list[dict[str, Any]],
+        superseded_by: dict[str, list[str]] | None = None,
+        corrected_by: dict[str, list[str]] | None = None,
     ) -> None:
         self.entries = entries
         self.superseded_by = superseded_by or {}
+        self.corrected_by = corrected_by or {}
 
     @property
     def ids(self) -> list[str]:
@@ -84,14 +94,49 @@ def canonical_status(status: str) -> str:
     return STATUS_ALIASES.get(status, status)
 
 
+def _is_id_list(value: Any) -> bool:
+    return value is None or (isinstance(value, list) and all(isinstance(v, str) for v in value))
+
+
+def _supersedes_cycle(entries: list[dict[str, Any]]) -> list[str]:
+    """One cycle in the supersedes links, as ids with the first repeated at the end; [] if none."""
+    graph = {
+        str(e["id"]): [s for s in (e.get("supersedes") or []) if s != e["id"]] for e in entries
+    }
+    state: dict[str, int] = {}  # 1: on the current path, 2: finished
+    for start, children in graph.items():
+        if state.get(start):
+            continue
+        state[start] = 1
+        path = [start]
+        stack: list[Iterator[str]] = [iter(children)]
+        while stack:
+            child = next(stack[-1], None)
+            if child is None:
+                stack.pop()
+                state[path.pop()] = 2
+            elif child not in graph:
+                continue  # an unknown id, reported separately
+            elif state.get(child) == 1:
+                return path[path.index(child) :] + [child]
+            elif not state.get(child):
+                state[child] = 1
+                path.append(child)
+                stack.append(iter(graph[child]))
+    return []
+
+
 def read_ledger(path: Path) -> Ledger:
     """Parse and validate a ledger file. Raises LedgerError on any problem."""
-    if not path.is_file():
-        raise LedgerError(f"ledger not found: {path}")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise LedgerError(f"ledger not found: {path}") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LedgerError(f"cannot read {path}: {exc}") from exc
     entries: list[dict[str, Any]] = []
     problems: list[str] = []
     seen: set[str] = set()
-    text = path.read_text(encoding="utf-8")
     for lineno, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
         if not line:
@@ -113,24 +158,32 @@ def read_ledger(path: Path) -> Ledger:
             problems.append(f"line {lineno}: duplicate id {entry_id}")
             continue
         seen.add(entry_id)
-        sup = entry.get("supersedes")
-        if sup is not None and not (isinstance(sup, list) and all(isinstance(s, str) for s in sup)):
-            problems.append(f"line {lineno}: supersedes must be a list of ids")
+        bad = [f for f in ("supersedes", "corrects") if not _is_id_list(entry.get(f))]
+        if bad:
+            problems.append(f"line {lineno}: {' and '.join(bad)} must be a list of ids")
             continue
         entries.append(entry)
 
     superseded_by: dict[str, list[str]] = {}
+    corrected_by: dict[str, list[str]] = {}
     for entry in entries:
-        for old in entry.get("supersedes") or []:
-            if old not in seen:
-                problems.append(f"{entry['id']}: supersedes unknown id {old}")
-            elif old == entry["id"]:
-                problems.append(f"{entry['id']}: supersedes itself")
-            else:
-                superseded_by.setdefault(old, []).append(str(entry["id"]))
+        eid = str(entry["id"])
+        for field, links in (("supersedes", superseded_by), ("corrects", corrected_by)):
+            for old in entry.get(field) or []:
+                if old not in seen:
+                    problems.append(f"{eid}: {field} unknown id {old}")
+                elif old == eid:
+                    problems.append(f"{eid}: {field} itself")
+                else:
+                    links.setdefault(old, []).append(eid)
+    cycle = _supersedes_cycle(entries)
+    if cycle:
+        problems.append(
+            "supersedes cycle " + " -> ".join(cycle) + ": these entries would retire each other"
+        )
     if problems:
         raise LedgerError("ledger problems:\n  " + "\n  ".join(problems))
-    return Ledger(entries=entries, superseded_by=superseded_by)
+    return Ledger(entries=entries, superseded_by=superseded_by, corrected_by=corrected_by)
 
 
 def _cell(value: Any) -> str:
@@ -227,8 +280,10 @@ def render_index(ledger: Ledger) -> str:
 
 
 def _slug(heading: str) -> str:
-    """GitHub-style anchor for a heading."""
-    keep = [ch.lower() if ch.isalnum() else ("-" if ch in " -" else "") for ch in heading]
+    """GitHub-style anchor for a heading: letters, digits, '_' and '-' kept, spaces to '-'."""
+    keep = [
+        ch.lower() if ch.isalnum() or ch in "_-" else ("-" if ch == " " else "") for ch in heading
+    ]
     return "".join(keep)
 
 
@@ -253,22 +308,39 @@ def _render_entry(entry: dict[str, Any], ledger: Ledger) -> list[str]:
         lines.append("- **Superseded by:** " + ", ".join(f"[{r}](#{r})" for r in replaced_by))
     if entry.get("supersedes"):
         lines.append("- **Supersedes:** " + ", ".join(f"[{s}](#{s})" for s in entry["supersedes"]))
+    corrections = ledger.corrected_by.get(eid)
+    if corrections:
+        lines.append(
+            "- **Corrected by:** "
+            + ", ".join(f"[{c}](#{c})" for c in corrections)
+            + " (read it together with this entry)"
+        )
+    if entry.get("corrects"):
+        lines.append("- **Corrects:** " + ", ".join(f"[{c}](#{c})" for c in entry["corrects"]))
     lines.append(f"- **Key metrics:** {_cell(entry['key_metrics'])}")
     lines.append(f"- **Rule it set:** {_cell(entry['operational_rule'])}")
     paths = _paths(entry["artifact_paths"])
     if paths:
         lines.append("- **Evidence:**")
         lines += [f"  - `{p}`" for p in paths]
-    extra = sorted(set(entry) - set(REQUIRED_FIELDS) - {"supersedes"})
+    extra = sorted(set(entry) - set(REQUIRED_FIELDS) - {"supersedes", "corrects"})
     for key in extra:
         lines.append(f"- **{key}:** {_cell(_text(entry[key]))}")
     lines.append("")
     return lines
 
 
-def default_data_root() -> Path:
+def default_data_root(config_path: Path = STORAGE_CONFIG) -> Path:
+    """The data drive root: VESUVIUS_DATA_DIR, else configs/storage.toml, else D:/vesuvius_data."""
     env = os.environ.get("VESUVIUS_DATA_DIR")
-    return Path(env) if env else Path("D:/vesuvius_data")
+    if env:
+        return Path(env)
+    try:
+        with config_path.open("rb") as fh:
+            root = tomllib.load(fh).get("storage", {}).get("data_root")
+    except (OSError, tomllib.TOMLDecodeError):
+        root = None
+    return Path(root) if isinstance(root, str) and root else Path("D:/vesuvius_data")
 
 
 def missing_from_repo(repo: Ledger, other_path: Path) -> list[str]:
@@ -304,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     other = args.compare_with or (default_data_root() / "outputs" / "RESEARCH_LEDGER.jsonl")
     try:
         missing = missing_from_repo(ledger, other)
-    except LedgerError as exc:
+    except (LedgerError, OSError) as exc:
         print(f"warning: could not read {other}: {exc}", file=sys.stderr)
         missing = []
     if missing:

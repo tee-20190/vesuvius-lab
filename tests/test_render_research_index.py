@@ -100,6 +100,90 @@ def test_read_ledger_rejects_duplicates_and_unknown_supersedes(
         rri.read_ledger(unknown)
 
 
+def test_read_ledger_rejects_supersedes_cycles(rri: ModuleType, tmp_path: Path) -> None:
+    pair = _write(
+        tmp_path / "pair.jsonl",
+        [_entry("EXP-A", supersedes=["EXP-B"]), _entry("EXP-B", supersedes=["EXP-A"])],
+    )
+    with pytest.raises(rri.LedgerError, match="supersedes cycle EXP-A -> EXP-B -> EXP-A"):
+        rri.read_ledger(pair)
+    ring = _write(
+        tmp_path / "ring.jsonl",
+        [
+            _entry("EXP-A", supersedes=["EXP-C"]),
+            _entry("EXP-B", supersedes=["EXP-A"]),
+            _entry("EXP-C", supersedes=["EXP-B"]),
+        ],
+    )
+    with pytest.raises(rri.LedgerError, match="supersedes cycle"):
+        rri.read_ledger(ring)
+    # A chain is fine: C retires B, which retired A.
+    chain = _write(
+        tmp_path / "chain.jsonl",
+        [
+            _entry("EXP-A"),
+            _entry("EXP-B", supersedes=["EXP-A"]),
+            _entry("EXP-C", supersedes=["EXP-B"]),
+        ],
+    )
+    assert [e["id"] for e in rri.read_ledger(chain).live()] == ["EXP-C"]
+
+
+def test_corrects_flags_an_entry_without_retiring_it(rri: ModuleType, tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "ledger.jsonl",
+        [_entry("EXP-A"), _entry("EXP-B", status="BLOCKER_FOUND", corrects=["EXP-A"])],
+    )
+    ledger = rri.read_ledger(path)
+    assert ledger.corrected_by == {"EXP-A": ["EXP-B"]}
+    assert [e["id"] for e in ledger.live()] == ["EXP-A", "EXP-B"]
+    text = rri.render_index(ledger)
+    assert "- **Corrected by:** [EXP-B](#EXP-B) (read it together with this entry)" in text
+    assert "- **Corrects:** [EXP-A](#EXP-A)" in text
+    assert "- **corrects:**" not in text  # not repeated as an extra field
+    bad = _write(tmp_path / "bad.jsonl", [_entry("EXP-A", corrects=["EXP-Z"])])
+    with pytest.raises(rri.LedgerError, match="corrects unknown id EXP-Z"):
+        rri.read_ledger(bad)
+    wrong_type = _write(tmp_path / "type.jsonl", [_entry("EXP-A", corrects="EXP-B")])
+    with pytest.raises(rri.LedgerError, match="corrects must be a list of ids"):
+        rri.read_ledger(wrong_type)
+
+
+def test_contents_links_keep_underscores_like_github(rri: ModuleType, tmp_path: Path) -> None:
+    assert rri._slug("Other entries (WEIRD_STATUS)") == "other-entries-weird_status"
+    assert rri._slug("Dead ends: do not repeat") == "dead-ends-do-not-repeat"
+    path = _write(tmp_path / "ledger.jsonl", [_entry("EXP-A", status="WEIRD_STATUS")])
+    text = rri.render_index(rri.read_ledger(path))
+    assert "[Other entries (WEIRD_STATUS)](#other-entries-weird_status) (1)" in text
+    assert "## Other entries (WEIRD_STATUS)" in text
+
+
+def test_default_data_root_follows_env_then_storage_config(
+    rri: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "storage.toml"
+    config.write_text('[storage]\ndata_root = "E:/elsewhere"\n', encoding="utf-8")
+    monkeypatch.delenv("VESUVIUS_DATA_DIR", raising=False)
+    assert rri.default_data_root(config) == Path("E:/elsewhere")
+    assert rri.default_data_root(tmp_path / "missing.toml") == Path("D:/vesuvius_data")
+    monkeypatch.setenv("VESUVIUS_DATA_DIR", str(tmp_path / "data"))
+    assert rri.default_data_root(config) == tmp_path / "data"
+
+
+def test_unreadable_drive_copy_only_warns(
+    rri: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger_path = _write(tmp_path / "ledger.jsonl", [_entry("EXP-A")])
+    damaged = tmp_path / "drive.jsonl"
+    damaged.write_bytes(b'{"id": "EXP-A"}\n\xff\xfe\x00 not utf-8\n')
+    index_path = tmp_path / "INDEX.md"
+    common = ["--ledger", str(ledger_path), "--index", str(index_path)]
+    common += ["--compare-with", str(damaged)]
+    assert rri.main(common) == 0
+    assert rri.main([*common, "--check"]) == 0
+    assert "warning: could not read" in capsys.readouterr().err
+
+
 def test_check_mode_and_drive_comparison(
     rri: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
