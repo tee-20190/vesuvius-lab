@@ -1,5 +1,5 @@
 {
-  "about": "The submitted model weights. The files are release downloads, not part of the git tree; check each download against its SHA-256 before use (scripts/predict_z_roi.py --checkpoint-sha256).",
+  "about": "The submitted model weights. The files are release downloads, not part of the git tree. scripts/predict_z_roi.py checks every run against this file: the checkpoint's SHA-256 must be listed here, and the run's inference settings must hash to its frozen_inference_config_sha256.",
   "weights": [
     {
       "name": "[[PLACEHOLDER: checkpoint variant used for the submitted runs]]",

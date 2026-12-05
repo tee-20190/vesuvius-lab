@@ -54,7 +54,9 @@ python scripts/predict_z_roi.py \
   --out-dir runs/PHerc0139_z5600-6100
 ```
 
-`--volume` takes a local path, an `https://` URL or an `s3://` URI of an OME-Zarr volume. Leave out `--z-start` and `--z-end` to run the whole volume; `--out-dir` must be new or empty. The script reads the voxel size from the volume. For a volume that does not state it, pass `--pitch-um`; when the path does not name the scroll, pass `--scroll-id`. These two flags describe the volume and change no model setting. `python scripts/predict_z_roi.py --help` lists every option.
+`--volume` takes a local path, an `https://` URL or an `s3://` URI of an OME-Zarr volume, of any scroll, released or not. Leave out `--z-start` and `--z-end` to run the whole volume; `--out-dir` must be new or empty. The script reads the voxel size from the volume; for a volume that does not state it, pass `--pitch-um`. `--scroll-id` is optional and only names the scroll in the run receipt. Neither flag changes a model setting.
+
+Every run is checked against `WEIGHTS.json`: the checkpoint's SHA-256 must be one listed there, and the run's inference settings must hash to the listed `frozen_inference_config_sha256`. The run receipt (`ZROI_RUN_RECEIPT.json`) then records `submission_check` as `verified`. A run with other settings (another `--stride`, `--cosine-overlap-blend`, `--bf16` or `--air-max-u8`) is refused before anything is written, unless you pass `--allow-unsubmitted-config`; its receipt then says it is not the submitted configuration. `python scripts/predict_z_roi.py --help` lists every option.
 
 [[PLACEHOLDER: confirm the final command and flags in the clean-machine dry run; state the output format (data type, value range, layout, alignment with the input volume's level 0), the run receipt it writes, the GPU memory it needs and the measured time per crop on the GPUs tested]]
 

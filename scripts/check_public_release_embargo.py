@@ -194,6 +194,9 @@ JUNK_DIR_NAMES = frozenset(
 )
 
 DEFAULT_MAX_TEXT_BYTES = 2 * 1024 * 1024
+# The training manifest is validated record by record, and a full one (2,731 records, written with
+# indent=2 by scripts/export_public_training_manifest.py) is several megabytes: it gets its own limit.
+MAX_MANIFEST_TEXT_BYTES = 32 * 1024 * 1024
 MAX_IN_MEMORY_BYTES = 64 * 1024 * 1024
 STREAM_CHUNK = 1 << 20
 STREAM_OVERLAP = 512
@@ -327,6 +330,19 @@ WORD_RE = re.compile(r"[a-z0-9]+")
 URL_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s\"'<>()\[\]{}`\\]+")
 URL_BREAK = "\x00"  # never a word, so never part of a private shingle
 LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+# Container formats, looked for past the first byte of binary data in no format the check parses:
+# a ZIP behind a preamble, say, which no reader here would open, so it is refused, not skipped.
+EMBEDDED_CONTAINER_RES = (
+    ("ZIP", re.compile(rb"PK\x03\x04|PK\x05\x06")),
+    ("gzip", re.compile(rb"\x1f\x8b\x08")),
+    ("bzip2", re.compile(rb"BZh[1-9]1AY&SY")),
+    ("xz", re.compile(rb"\xfd7zXZ\x00")),
+    ("zstd", re.compile(rb"\x28\xb5\x2f\xfd")),
+    ("7z", re.compile(rb"7z\xbc\xaf\x27\x1c")),
+    ("RAR", re.compile(rb"Rar!\x1a\x07")),
+    ("PNG", re.compile(re.escape(b"\x89PNG\r\n\x1a\n"))),
+    ("PDF", re.compile(rb"%PDF-")),
+)
 EXACT_PIN_RE = re.compile(
     r"^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._\-]*)\s*(?:\[[^\]]*\])?\s*==\s*"
     r"(?P<version>[A-Za-z0-9.+!\-_]+)\s*(?:;.*)?$"
@@ -1899,6 +1915,49 @@ def _inspect_nested(
             _inspect_payload(
                 ctx, label, stream, f"in a PDF stream of {name!r}", None, depth + 1, budget
             )
+    elif decode_text(data)[0] is None:
+        _inspect_opaque(ctx, label, name, data, depth, budget)
+
+
+def _looks_like_zlib(data: bytes) -> bool:
+    """A zlib header: deflate, a window of 32 KiB or less, no preset dictionary, a valid check."""
+    return (
+        len(data) >= 8
+        and data[0] & 0x0F == 8
+        and data[0] >> 4 <= 7
+        and not data[1] & 0x20
+        and ((data[0] << 8) | data[1]) % 31 == 0
+    )
+
+
+def _inspect_opaque(
+    ctx: _Context, label: str, name: str, data: bytes, depth: int, budget: _Budget
+) -> None:
+    """Binary data in no format the check parses. A complete zlib stream (how serialized objects
+    often travel inside base64) is decompressed and inspected. A container that starts past the
+    first byte cannot be opened here, so it is an error, never a silent gap."""
+    if _looks_like_zlib(data):
+        try:
+            inner = _inflate(data, budget)
+        except ValueError:
+            inner = None  # bytes that only look like a zlib header
+        if inner is not None:
+            _inspect_payload(
+                ctx, label, inner, f"in a zlib stream ({name})", None, depth + 1, budget
+            )
+            return
+    for kind, rx in EMBEDDED_CONTAINER_RES:
+        m = rx.search(data, 1)
+        if m:
+            ctx.sink.add(
+                Finding(
+                    "uninspectable",
+                    label,
+                    f"{kind} data starts at byte {m.start():,} ({name}), after other data: the "
+                    "check opens a container only from its first byte",
+                )
+            )
+            return
 
 
 def _inspect_container(
@@ -2253,18 +2312,30 @@ def _int_list(value: Any, n: int) -> bool:
 
 
 def _without_manifest_coordinates(data: Any) -> Any:
-    """The training manifest without the coordinate fields its schema defines (validated as small
-    integer arrays), so that a long but legitimate list of crops is not taken for voxel data."""
+    """The training manifest without the small coordinate fields its schema defines, each validated
+    as the exporter writes it, so that a long but legitimate list of crops is not taken for voxel
+    data. A field that does not validate still counts."""
     if not isinstance(data, dict) or not isinstance(data.get("records"), list):
         return data
+
+    def schema_field(key: str, value: Any) -> bool:
+        if key in ("crop_shape_zyx", "crop_origin_zyx_L0"):
+            return _int_list(value, 3)
+        if key == "label_shift_yx":
+            return _int_list(value, 2)
+        if key == "row_frac":  # [lo, hi] with 0 <= lo <= hi <= 1, as the exporter checks
+            return (
+                isinstance(value, list)
+                and len(value) == 2
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value)
+                and 0 <= value[0] <= value[1] <= 1
+            )
+        return False
+
     records = []
     for rec in data["records"]:
         if isinstance(rec, dict):
-            rec = {
-                k: v
-                for k, v in rec.items()
-                if not (k in ("crop_shape_zyx", "crop_origin_zyx_L0") and _int_list(v, 3))
-            }
+            rec = {k: v for k, v in rec.items() if not schema_field(k, v)}
             proof = rec.get("firewall")
             if isinstance(proof, dict) and _int_list(proof.get("z_interval"), 2):
                 rec["firewall"] = {k: v for k, v in proof.items() if k != "z_interval"}
@@ -2813,12 +2884,15 @@ def _scan_entry(ctx: _Context, entry: Entry) -> None:
                 "text-encoding", label, f"{encoding} text: publish text as UTF-8", None, "warning"
             )
         )
-    if entry.size > ctx.max_text_bytes:
+    limit = ctx.max_text_bytes
+    if rel == TRAINING_MANIFEST:
+        limit = max(limit, MAX_MANIFEST_TEXT_BYTES)
+    if entry.size > limit:
         sink.add(
             Finding(
                 "oversize",
                 label,
-                f"text file over the {ctx.max_text_bytes:,}-byte limit",
+                f"text file over the {limit:,}-byte limit",
                 excerpt=f"{entry.size} bytes",
             )
         )

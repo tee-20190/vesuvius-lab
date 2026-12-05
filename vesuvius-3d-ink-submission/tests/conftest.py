@@ -24,6 +24,10 @@ REQUIRED_TESTS = (
     "tests/test_release_smoke.py::test_inference_script_prints_its_help",
     "tests/test_torch_zroi_stream.py::test_streamed_roi_equals_in_memory_predictor",
     "tests/test_torch_zroi_stream.py::test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt",
+    # The submitted whole-volume and z-ROI commands, checked against WEIGHTS.json, and the locality of
+    # every prediction to its crop.
+    "tests/test_torch_zroi_stream.py::test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing_else",
+    "tests/test_torch_zroi_stream.py::test_cli_output_depends_only_on_the_ct_inside_its_crop_and_the_crop_size_is_checked",
 )
 
 _passed: set[str] = set()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import bz2
+import codecs
 import gzip
 import hashlib
 import importlib.util
@@ -738,13 +739,23 @@ def test_embedded_payloads_fail(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "text",
-    ['{"cells": null}', '{"cells": [null, 3, "x"]}', "[" * 100_000 + "]" * 100_000, "{not json"],
+    ("text", "why"),
+    [
+        ('{"cells": null}', "a notebook needs a list of cells"),
+        ('{"cells": [null, 3, "x"]}', "a notebook cell is not an object"),
+        ('["not", "a", "notebook"]', "a notebook needs a list of cells"),
+        ("[" * 100_000 + "]" * 100_000, "nested too deeply to parse"),
+        ("{not json", "does not parse"),
+    ],
+    ids=["cells-null", "cells-not-objects", "not-an-object", "too-deep", "not-json"],
 )
-def test_malformed_json_is_reported_not_raised(tmp_path, text):
+def test_malformed_json_is_reported_not_raised(tmp_path, text, why):
     write(clean_tree(tmp_path), "nb.ipynb", text)
     report = check(tmp_path)  # must not raise
     assert report.files_scanned == 7
+    # Review 2: scanning on is not enough; the malformed notebook is itself an error.
+    hits = of_rule(report, "invalid-json")
+    assert len(hits) == 1 and why in hits[0].message, [f.message for f in hits]
 
 
 def test_oversize_text_is_still_read_by_every_check(tmp_path):
@@ -1469,3 +1480,492 @@ def test_a_public_url_shared_with_a_private_document_is_not_a_copy(tmp_path):
     write(tree, "docs/USAGE.md", f"# Usage\n\nSee {url}: {sentence}.\n")
     hits = of_rule(check(tree, private_corpus=corpus), "private-copy")
     assert hits and "NOTES.md" in hits[0].message
+
+
+# --- the second review's untested claims, each isolated ------------------------------------------
+# Each test plants one hazard that only the named code path can see, with every other input valid.
+
+
+@pytest.mark.parametrize("bom", [codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE])
+def test_review2_a_utf32_document_is_read_as_text(tmp_path, bom):
+    encoding = "utf-32-le" if bom == codecs.BOM_UTF32_LE else "utf-32-be"
+    write(clean_tree(tmp_path), "docs/notes.txt", bom + f"notes\n{MARKER}\n".encode(encoding))
+    report = check(tmp_path)
+    hits = of_rule(report, "private-marker")
+    assert [(f.path, f.line, f.message) for f in hits] == [
+        ("docs/notes.txt", 2, "private-document marker")  # decoded as text: found on its line
+    ]
+    assert "text-encoding" in rules(report, "warning")
+
+
+@pytest.mark.parametrize(
+    ("rel", "text"),
+    [
+        # Implicitly concatenated literals, one half per line: only the parsed literal holds it.
+        ("src/demo/notes.py", f'NOTE = (\n    "{MARKER[:4]}"\n    "{MARKER[4:]}"\n)\n'),
+        # A TOML line-ending backslash joins the two halves; no line, decoded or not, holds it.
+        ("configs/demo.toml", f'[demo]\nnote = """\n{MARKER[:4]}\\\n    {MARKER[4:]}"""\n'),
+    ],
+    ids=["python-concatenation", "toml-line-continuation"],
+)
+def test_review2_a_marker_only_the_parser_can_see_fails(tmp_path, rel, text):
+    write(clean_tree(tmp_path), rel, text)
+    hits = of_rule(check(tmp_path), "private-marker")
+    assert [f.message for f in hits] == ["private-document marker in a decoded string literal"]
+
+
+@pytest.mark.parametrize(
+    ("form", "rel", "text", "rule", "why"),
+    [
+        ("html", f"docs/&#{ord(MARKER[0])};{MARKER[1:]}.md", "x\n", "private-marker", "HTML"),
+        ("url", f"docs/%{ord(MARKER[0]):02X}{MARKER[1:]}.md", "x\n", "private-marker", "URL"),
+        ("url", "docs/CURRENT%5FSTATE.md", "x\n", "private-ref", "URL"),
+        ("url", "docs/USAGE.md", "Data: D%3A%5Cvesuvius_data%5Cout\n", "private-ref", "URL"),
+        (
+            "base64",
+            "docs/USAGE.md",
+            base64.b64encode(b"data in D:\\vesuvius_data\\outputs").decode() + "\n",
+            "private-ref",
+            "base64 token",
+        ),
+    ],
+    ids=["marker-in-name-html", "marker-in-name-url", "ref-in-name", "ref-in-text", "ref-base64"],
+)
+def test_review2_encoded_names_and_internal_references_are_decoded(
+    tmp_path, form, rel, text, rule, why
+):
+    write(clean_tree(tmp_path), rel, text)
+    hits = of_rule(check(tmp_path, final=True), rule)
+    assert hits and all(f.severity == "error" for f in hits)
+    assert any(why in f.message for f in hits), [f.message for f in hits]
+
+
+def _sentence_halves() -> tuple[str, str]:
+    words = LEDGER_SENTENCE.split()
+    return " ".join(words[:9]), " ".join(words[9:])
+
+
+@pytest.mark.parametrize(
+    ("rel", "payload", "why"),
+    [
+        (
+            "data/meta.json",
+            '{"note": "' + LEDGER_SENTENCE.replace(" ", "\\u0020") + '"}\n',
+            "decod",
+        ),
+        (
+            "src/demo/notes.py",  # code is matched by whole lines; each line holds half the words
+            'NOTE = (\n    "{} "\n    "{}"\n)\n'.format(*_sentence_halves()),
+            "in a decoded string literal",
+        ),
+        ("docs/notes.txt.gz", gzip.compress(f"{LEDGER_SENTENCE}.\n".encode()), "decompressed"),
+        ("docs/bundle.zip", _zip({"notes.md": f"{LEDGER_SENTENCE}.\n".encode()}), "archive member"),
+        (
+            "docs/blob.txt",
+            base64.b64encode(zlib.compress(f"{LEDGER_SENTENCE}.\n".encode())).decode() + "\n",
+            "zlib stream",
+        ),
+    ],
+    ids=["json-escapes", "python-concatenation", "gzip", "zip-member", "zlib-in-base64"],
+)
+def test_review2_a_private_sentence_hidden_by_encoding_is_still_a_copy(tmp_path, rel, payload, why):
+    corpus = _corpus(tmp_path, "NOTES.md", f"{LEDGER_SENTENCE}.\n")
+    tree = clean_tree(tmp_path / "release")
+    write(tree, rel, payload)
+    hits = of_rule(check(tree, private_corpus=corpus), "private-copy")
+    assert [f.path for f in hits] == [rel], [f.message for f in hits]
+    assert why in hits[0].message and "NOTES.md" in hits[0].message
+
+
+LFS_POINTER = b"version https://git-lfs.github.com/spec/v1\noid sha256:" + b"a" * 64 + b"\nsize 9\n"
+BAD_PDF = (
+    b"%PDF-1.4\n1 0 obj\n<< /Length 12 /Filter /FlateDecode >>\nstream\n\x78\x9cnot deflate"
+    b"\nendstream\nendobj\n%%EOF\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("payload", "why"),
+    [
+        (gzip.compress(b"plain text\n") + b"tail bytes", "bytes after the gzip stream"),
+        (bz2.compress(b"plain text\n") + b"tail", "bytes after the bzip2 stream"),
+        (_zip({"weights.bin": LFS_POINTER}), "Git LFS pointer in archive member"),
+        (_tar({"w/weights.bin": LFS_POINTER}), "Git LFS pointer in archive member"),
+        (BAD_PDF, "1 stream(s) the check cannot decode"),
+        (b"preamble" + _zip({"notes.txt": b"x"}), "ZIP data starts at byte 8"),
+        (
+            base64.b64encode(b"preamble" + _zip({"notes.txt": b"x"})) + b"\n",
+            "ZIP data starts at byte 8 (inside a base64 token)",
+        ),
+    ],
+    ids=[
+        "gzip-tail",
+        "bzip2-tail",
+        "lfs-in-zip",
+        "lfs-in-tar",
+        "pdf-stream",
+        "zip-preamble",
+        "zip-preamble-in-base64",
+    ],
+)
+def test_review2_content_the_check_cannot_read_in_full_is_refused(tmp_path, payload, why):
+    write(clean_tree(tmp_path), "docs/bundle.dat", payload)
+    hits = of_rule(check(tmp_path), "uninspectable")
+    assert any(why in f.message for f in hits), [f.message for f in hits]
+
+
+def _v7_tar(name: str, data: bytes) -> bytes:
+    """A tar archive in the old v7 layout: no 'ustar' magic for a reader to recognise it by."""
+    raw = bytearray(_tar({name: data}))
+    raw[257:265] = bytes(8)
+    raw[148:156] = b" " * 8
+    raw[148:156] = f"{sum(raw[:512]):06o}\0 ".encode()
+    return bytes(raw)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"preamble" + _zip({"notes.txt": MARKER.encode()}), _v7_tar("notes.txt", b"x")],
+    ids=["zip-preamble", "tar-without-ustar-magic"],
+)
+def test_review2_only_a_fully_parsed_png_can_be_allowlisted(tmp_path, payload):
+    # Round 2: an allowlisted ZIP with a preamble or a tar lacking 'ustar' magic passed as opaque
+    # bytes. Only a PNG the check parses in full can be allowlisted now.
+    path = write(clean_tree(tmp_path), "assets/bundle.bin", payload)
+    assert tarfile.is_tarfile(io.BytesIO(payload)) or zipfile.is_zipfile(io.BytesIO(payload))
+    hits = of_rule(check(tmp_path, binary_allowlist=_allow(tmp_path, path)), "binary-file")
+    assert len(hits) == 1 and hits[0].message.startswith("only PNG images can be allowlisted")
+
+
+def test_review2_two_references_on_one_line_need_two_waivers(tmp_path):
+    text = "pair = (volume.properties.transforms, volume.properties.transforms)\n"
+    path = write(clean_tree(tmp_path), "src/demo/m.py", text)
+    hits = of_rule(check(tmp_path), "transforms-ref")
+    assert [(f.line, f.excerpt) for f in hits] == [(1, hits[0].excerpt)] * 2
+    one = _waiver("src/demo/m.py", "transforms-ref", sha(path), match=hits[0].excerpt)
+    report = check(tmp_path, waivers=[one])
+    assert sorted(f.waived_by is None for f in of_rule(report, "transforms-ref")) == [False, True]
+    assert not report.ok
+    assert check(tmp_path, waivers=[{**one, "count": 2}]).ok
+
+
+@needs_git
+def test_review2_a_tag_that_points_straight_at_a_blob_is_checked(tmp_path):
+    repo = _repo(tmp_path / "r")
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=repo,
+        input=f"{MARKER}\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    _git(repo, "tag", "loose", blob)
+    hits = of_rule(check(repo), "private-marker")
+    assert [f.path for f in hits] == [f"(object {blob[:12]})"]
+
+
+def _failing(real, prefix: str, nth: int = 1, *, cut: int = 0):
+    """`real` (a git runner), except that its nth call whose arguments start with `prefix` fails,
+    or, with `cut`, succeeds with the last `cut` bytes of its output missing."""
+    calls = {"n": 0}
+
+    def run(args, cwd, **kwargs):
+        if " ".join(args).startswith(prefix):
+            calls["n"] += 1
+            if calls["n"] == nth:
+                if cut:
+                    out = real(args, cwd, **kwargs)
+                    return subprocess.CompletedProcess(
+                        out.args, out.returncode, out.stdout[:-cut], out.stderr
+                    )
+                empty = b"" if "input_bytes" in kwargs else ""
+                return subprocess.CompletedProcess(args, 128, empty, empty)
+        return real(args, cwd, **kwargs)
+
+    return run
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("prefix", "nth", "why"),
+    [
+        ("rev-list --all", 1, "cannot list the commits on its refs"),
+        ("ls-tree", 1, "cannot list commit"),
+        ("ls-files -s", 1, "cannot list the index"),
+        ("cat-file --batch-check", 1, "cannot read blob sizes"),
+        ("rev-list --objects", 1, "cannot list the objects reachable from its refs"),
+        ("cat-file --batch-check", 2, "cannot read the types of the objects reachable"),
+        ("for-each-ref", 1, "cannot list its refs"),
+    ],
+)
+def test_review2_a_git_command_that_fails_is_an_error(tmp_path, monkeypatch, prefix, nth, why):
+    repo = _repo(tmp_path / "r")
+    assert check(repo).ok
+    monkeypatch.setattr(emb, "_git", _failing(emb._git, prefix, nth))
+    report = check(repo)
+    assert not report.ok
+    assert any(why in f.message for f in of_rule(report, "uninspectable")), emb.format_report(
+        report
+    )
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("runner", "prefix", "cut", "why"),
+    [
+        ("_git_bytes", "cat-file blob", 1, "the git object could not be read in full"),
+        ("_git_bytes", "cat-file --batch", 2, "was cut short"),  # commit and tag objects
+        ("_git", "cat-file --batch-check", 30, "is missing or not a blob"),  # a short answer
+    ],
+)
+def test_review2_a_short_answer_from_git_is_an_error(
+    tmp_path, monkeypatch, runner, prefix, cut, why
+):
+    repo = _repo(tmp_path / "r")
+    monkeypatch.setattr(emb, runner, _failing(getattr(emb, runner), prefix, cut=cut))
+    report = check(repo)
+    assert not report.ok
+    assert any(why in f.message for f in of_rule(report, "uninspectable")), emb.format_report(
+        report
+    )
+
+
+def test_review2_a_file_that_changes_while_it_is_read_is_an_error(tmp_path, monkeypatch):
+    tree = clean_tree(tmp_path)
+    real = emb._walk_filesystem
+
+    def walk_then_grow(root, sink, **kwargs):
+        entries = real(root, sink, **kwargs)
+        with (tree / "README.md").open("a", encoding="utf-8") as fh:
+            fh.write("appended after the listing\n")
+        return entries
+
+    monkeypatch.setattr(emb, "_walk_filesystem", walk_then_grow)
+    hits = of_rule(check(tree), "uninspectable")
+    assert [(f.path, f.message) for f in hits] == [
+        ("README.md", "the file changed while it was being read")
+    ]
+
+
+def _walk_failing_at(folder: str):
+    """os.walk as it behaves when one folder cannot be listed: it reports the error and leaves the
+    folder out. (Permissions cannot simulate this for the root user or on every system.)"""
+    real = os.walk
+
+    def walk(top, *args, onerror=None, **kwargs):
+        for dirpath, dirnames, filenames in real(top, *args, onerror=onerror, **kwargs):
+            if Path(dirpath).name == folder:
+                dirnames[:] = []
+                onerror(PermissionError(13, "Permission denied", dirpath))
+                continue
+            yield dirpath, dirnames, filenames
+
+    return walk
+
+
+def test_review2_a_folder_that_cannot_be_listed_is_an_error(tmp_path, monkeypatch):
+    tree = clean_tree(tmp_path / "tree")
+    write(tree, "private/notes.md", f"{MARKER}\n")
+    monkeypatch.setattr(emb.os, "walk", _walk_failing_at("private"))
+    hits = of_rule(check(tree), "uninspectable")
+    assert [(f.path, f.severity) for f in hits] == [("private", "error")]
+    assert "folder cannot be listed" in hits[0].message
+
+
+def test_review2_a_private_document_the_check_cannot_read_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(emb, "MAX_CORPUS_FILE_BYTES", 64)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    big = write(tmp_path, "notes/BIG.md", "x" * 65 + "\n")
+    folder = write(tmp_path, "unlisted/inner/NOTES.md", "fine\n").parent.parent
+    with monkeypatch.context() as m:
+        m.setattr(emb.os, "walk", _walk_failing_at("inner"))
+        corpus = emb.load_private_corpus([empty, tmp_path / "missing.md", big, folder])
+    reasons = sorted(item.split(" (", 1)[1] for item in corpus.skipped)
+    assert reasons == [
+        "an empty folder: name the documents themselves)",
+        "an empty folder: name the documents themselves)",  # the folder whose listing failed
+        "cannot be listed: Permission denied)",
+        "does not exist)",
+        "over 64 bytes)",
+    ]
+    tree = final_tree(tmp_path / "tree")
+    final = of_rule(emb.check_tree(tree, final=True, private_corpus=corpus), "private-corpus")
+    assert len(final) == 5 and all(f.severity == "error" for f in final)
+    scaffold = of_rule(check(tree, private_corpus=corpus), "private-corpus")
+    assert len(scaffold) == 5 and all(f.severity == "warning" for f in scaffold)
+
+
+def test_review2_the_release_day_corpus_is_checked_against_the_build(tmp_path):
+    notes = write(tmp_path / "private", "NOTES.md", "Old notes, long enough to be a whole line.\n")
+    built = {"path": str(notes), "origin": "external", "sha256": sha(notes), "bytes": 43}
+    gone = {**built, "path": str(tmp_path / "private" / "GONE.md")}
+    write(tmp_path / "private", "NOTES.md", f"Old notes.\n\n{LEDGER_SENTENCE}.\n")  # edited since
+    corpus = emb.load_private_corpus([notes])
+    tree = final_tree(tmp_path / "tree")
+    write(tree, "docs/WRITEUP.md", f"# Method\n\n{LEDGER_SENTENCE}.\n")
+    receipt = {**_receipt(tree), "private_corpus": [built, gone]}
+    report = emb.check_tree(tree, final=True, receipt=receipt, private_corpus=corpus)
+    found = {f.path: (f.severity, f.message) for f in of_rule(report, "private-corpus")}
+    assert set(found) == {gone["path"], str(notes)}
+    assert found[gone["path"]][0] == "error"
+    assert found[gone["path"]][1].startswith("the build read this private document and this")
+    assert found[str(notes)] == (
+        "warning",
+        "changed since the build; this check used its current text",
+    )
+    # Its current text is what this check matched: a sentence added since the build is caught.
+    assert [f.path for f in of_rule(report, "private-copy")] == ["docs/WRITEUP.md"]
+    report = emb.check_tree(
+        tree, final=True, receipt={**receipt, "private_corpus": []}, private_corpus=corpus
+    )
+    assert [f.message for f in of_rule(report, "private-corpus")] == [
+        "the receipt records no private documents"
+    ]
+
+
+@needs_git
+def test_review2_a_file_mode_that_differs_from_the_receipt_fails(tmp_path):
+    repo = _repo(tmp_path / "r", final=True)
+    receipt = _tip_receipt(repo)
+    for entry in receipt["files"]:
+        entry["mode"] = "100644"
+    assert not of_rule(check(repo, receipt=receipt), "receipt-mismatch")
+    _git(repo, "update-index", "--chmod=+x", "scripts/predict_z_roi.py")
+    _git(repo, "commit", "-q", "-m", "executable")
+    hits = of_rule(check(repo, receipt=receipt), "receipt-mismatch")
+    assert [(f.path, f.message) for f in hits] == [
+        ("scripts/predict_z_roi.py", "file mode 100755 differs from the receipt's 100644")
+    ]
+
+
+def test_review2_a_full_size_training_manifest_passes(tmp_path):
+    # 2,731 records as the exporter writes them: their coordinates alone exceed the generic limit
+    # on numbers in JSON arrays, so each schema field is validated and set aside first.
+    records = [
+        {**manifest_record(i), "row_frac": [0.0, 0.68], "label_shift_yx": [0, -3]}
+        for i in range(2731)
+    ]
+    data = {**manifest(), "records": records}
+    data["firewall_proof"]["records_checked"] = len(records)
+    tree = final_tree(tmp_path)
+    text = json.dumps(data, indent=2, sort_keys=True) + "\n"  # as the exporter writes it
+    assert len(text) > emb.DEFAULT_MAX_TEXT_BYTES  # so it needs the manifest's own size limit too
+    write(tree, "PUBLIC_TRAINING_DATA_MANIFEST.json", text)
+    report = emb.check_tree(tree, final=True)
+    assert report.ok, emb.format_report(report)
+    # A field that does not validate still counts: voxels smuggled in as a "coordinate" fail.
+    records[7]["crop_origin_zyx_L0"] = list(range(5000))
+    write(tree, "PUBLIC_TRAINING_DATA_MANIFEST.json", json.dumps(data) + "\n")
+    report = emb.check_tree(tree, final=True)
+    assert "embedded-binary" in rules(report) and "release-contract" in rules(report)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("name", " "),
+        ("license", ""),
+        ("training_receipt_sha256", "0" * 64),
+        ("training_receipt_sha256", hashlib.sha256(b"").hexdigest()),
+        ("frozen_inference_config_sha256", "ab" * 32),
+        ("frozen_inference_config_sha256", None),
+    ],
+)
+def test_review2_each_weights_field_is_checked_on_its_own(tmp_path, key, value):
+    weights = {"weights": [{**WEIGHTS["weights"][0], key: value}]}
+    write(final_tree(tmp_path), "WEIGHTS.json", json.dumps(weights, indent=2) + "\n")
+    hits = of_rule(check(tmp_path, final=True), "release-contract")
+    assert len(hits) == 1 and f"weights[0].{key} must be" in hits[0].message
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        ".GIT/config",
+        "sub/.Git/HEAD",
+        "Node_Modules/x/index.js",
+        "src/__PYCACHE__/m.cpython-312.pyc",
+        "src/Demo.Egg-Info/PKG-INFO",
+        "VENV/lib/x.py",
+    ],
+)
+def test_review2_reserved_folders_fail_in_any_letter_case(tmp_path, rel):
+    write(clean_tree(tmp_path), rel, "x\n")
+    assert "reserved-path" in rules(check(tmp_path))
+
+
+def test_review2_a_zip_folder_entry_that_carries_data_is_refused(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(zipfile.ZipInfo("notes/"), b"bytes hidden in a folder entry")
+    write(clean_tree(tmp_path), "docs/bundle.dat", buf.getvalue())
+    hits = of_rule(check(tmp_path), "uninspectable")
+    assert any("folder entry 'notes/' carries data" in f.message for f in hits)
+
+
+def test_review2_ct_bytes_inside_a_short_base64_token_are_caught(tmp_path):
+    write(clean_tree(tmp_path), "docs/data.txt", base64.b64encode(TIFF).decode() + "\n")
+    hits = of_rule(check(tmp_path), "raw-ct")
+    assert [f.path for f in hits] == ["docs/data.txt"]
+    assert "TIFF image inside a base64 token" in hits[0].message
+
+
+def test_review2_a_manifest_with_a_null_record_fails(tmp_path):
+    data = {**MANIFEST, "records": [None]}
+    write(final_tree(tmp_path), "PUBLIC_TRAINING_DATA_MANIFEST.json", json.dumps(data))
+    hits = of_rule(check(tmp_path, final=True), "release-contract")
+    assert [f.message for f in hits] == ["records[0] is not an object"]
+
+
+def test_review2_an_allowlisted_binary_cannot_stand_in_for_a_required_file(tmp_path):
+    tree = final_tree(tmp_path)
+    weights = write(tree, "WEIGHTS.json", _png())
+    report = emb.check_tree(tree, final=True, binary_allowlist=_allow(tree, weights))
+    hits = of_rule(report, "missing-required")
+    assert [f.path for f in hits] == ["WEIGHTS.json"]
+    assert "required file must be text" in hits[0].message
+
+
+def test_review2_a_report_never_writes_through_a_hard_link(tmp_path):
+    tree = final_tree(tmp_path / "tree")
+    other = write(tmp_path, "elsewhere.md", "not a report\n")
+    report = tmp_path / "report.json"
+    try:
+        os.link(other, report)
+    except OSError:
+        pytest.skip("hard links are not available here")
+    assert emb.main([str(tree), "--json", str(report)]) == 2
+    assert other.read_text() == "not a report\n"
+
+
+def test_review2_a_report_that_cannot_be_written_exits_with_status_two(tmp_path, capsys):
+    tree = final_tree(tmp_path / "tree")
+    assert emb.main([str(tree), "--json", str(tmp_path / "missing" / "r.json")]) == 2
+    assert "cannot write the report" in capsys.readouterr().err
+
+
+def test_review2_redaction_masks_a_credential_in_a_file_name(tmp_path, capsys):
+    key = SECRETS["AWS access key id"]
+    tree = final_tree(tmp_path / "tree")
+    write(tree, f"docs/{key}.md", "x\n")
+    assert emb.main([str(tree), "--redact"]) == 1
+    out = capsys.readouterr().out
+    assert "secret" in out and key not in out
+
+
+def test_review2_a_waiver_approval_must_be_a_name_and_a_date_in_final_mode(tmp_path):
+    path = write(final_tree(tmp_path), "configs/m.md", "Read volume.properties.transforms here.\n")
+    hit = of_rule(check(tmp_path), "transforms-ref")[0]
+    waiver = _waiver("configs/m.md", "transforms-ref", sha(path), match=hit.excerpt)
+    assert check(tmp_path, final=True, waivers=[waiver]).ok
+    report = check(tmp_path, final=True, waivers=[{**waiver, "approved_by": "tee"}])
+    hits = of_rule(report, "invalid-waiver")
+    assert len(hits) == 1 and "must read '<name>, <YYYY-MM-DD>'" in hits[0].message
+
+
+def test_review2_the_cuda_lock_must_carry_the_documented_cuda_build(tmp_path):
+    write(clean_tree(tmp_path), "requirements/cuda.txt", lock("cu124"))
+    hits = of_rule(check(tmp_path), "unpinned-dependency")
+    assert [f.path for f in hits] == ["requirements/cuda.txt"]
