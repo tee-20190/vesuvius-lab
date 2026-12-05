@@ -584,11 +584,16 @@ def test_cli_plan_only_reads_pitch_from_the_name_and_refuses_conflicts(
     assert out["pitch_um"] == pytest.approx(9.362) and out["pitch_source"] == "volume name"
     assert out["tiling_from"] == "defaults (no --checkpoint)" and out["tiles_total"] == 1
     assert out["volume"]["level"] == "0" and out["max_crops_per_voxel"] == 1
+    assert out["scroll_id"] == "PHercTEST" and out["scroll_id_source"] == "volume path"
+    assert out["submission_check"] is None and out["frozen_config_sha256"] is None and out["volume_policy"] is None
 
     with pytest.raises(SystemExit, match="disagrees with the 9.362"):
         cli.main(["--volume", str(named), "--plan-only", "--pitch-um", "7.91"])
-    with pytest.raises(SystemExit, match="disagrees with PHercTEST in the path"):
-        cli.main(["--volume", str(named), "--plan-only", "--scroll-id", "PHerc0139"])
+    # --scroll-id only names the scroll: it is recorded over the path's name, never refused
+    assert cli.main(["--volume", str(named), "--plan-only", "--scroll-id", "PHerc0139"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["scroll_id"] == "PHerc0139" and out["scroll_id_source"] == "--scroll-id"
+    assert out["scroll_id_in_path"] == "PHercTEST" and out["other_scroll_names"] == ["PHercTEST"]
     anon = tmp_path / "PHercTEST" / "anon.zarr"
     _ome_group(anon, arr)
     with pytest.raises(SystemExit, match="pass --pitch-um"):
@@ -600,22 +605,60 @@ def test_cli_plan_only_reads_pitch_from_the_name_and_refuses_conflicts(
         cli.main(["--volume", str(anon), "--plan-only", "--pitch-um", "9.362", "--stride", "200"])
 
 
-def test_cli_treats_a_copy_of_a_gp_volume_as_that_volume(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_runs_an_unnamed_volume_and_only_notes_a_gp_shape(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cli = _load_cli()
     entry = fw.HoldoutFirewall().raw_manifest["volumes"][0]
     copy = tmp_path / "mirror" / "volume.zarr"
     _metadata_only_array(copy, entry["shape_zyx_L0"])
     zmin = int(entry["z_holdout_min"])
     roi = ["--z-start", str(zmin - 100), "--z-end", str(zmin + 100), "--y-end", "300", "--x-end", "300"]
-    assert cli.main(["--volume", str(copy), "--plan-only", *roi]) == 0
+    # no scroll is needed, only the pitch the volume does not state
+    with pytest.raises(SystemExit, match="pass --pitch-um"):
+        cli.main(["--volume", str(copy), "--plan-only", *roi])
+    assert cli.main(["--volume", str(copy), "--plan-only", "--pitch-um", "9.362", *roi]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["scroll_id"] == entry["scroll_id"] and out["pitch_source"] == "Grand Prize holdout manifest"
-    assert out["reserved_third"]["roi_slices_in_reserved_top_third"] == 100
+    assert out["scroll_id"] is None and out["scroll_id_source"] is None and out["gp_volume"] is None
+    assert [g["listed_volume_id"] for g in out["gp_volume_shape_match"]] == [str(entry["listed_volume_id"])]
+    assert out["reserved_third"] is None and out["pitch_source"] == "--pitch-um"
+    # naming another scroll describes the volume; it is not checked against the shape
     other = next(v["scroll_id"] for v in fw.HoldoutFirewall().raw_manifest["volumes"][1:])
-    with pytest.raises(SystemExit, match="runs only as that volume"):
-        cli.main(["--volume", str(copy), "--plan-only", "--scroll-id", other, *roi])
-    with pytest.raises(SystemExit, match="disagrees with the manifest pitch"):
-        cli.main(["--volume", str(copy), "--plan-only", "--pitch-um", "7.91", *roi])
+    assert cli.main(["--volume", str(copy), "--plan-only", "--pitch-um", "9.362", "--scroll-id", other, *roi]) == 0
+    assert json.loads(capsys.readouterr().out)["scroll_id"] == other
+
+
+def test_submitted_config_check_needs_the_listed_checkpoint_and_config_hash(tmp_path: Path) -> None:
+    cli = _load_cli()
+    assert cli.default_weights_json() in (None, REPO / "WEIGHTS.json")
+    w, c = "a" * 64, "b" * 64
+    weights = tmp_path / "WEIGHTS.json"
+    entry = {"name": "ema", "sha256": w.upper(), "frozen_inference_config_sha256": c}
+    weights.write_text(json.dumps({"weights": [entry]}), encoding="utf-8")
+    rec = cli.check_submitted_config(weights, weights_sha256=w, frozen_config_sha256=c, allow=False)
+    assert rec["status"] == "verified" and rec["listed_as"] == ["ema"] and rec["problem"] is None
+    assert rec["submitted_frozen_config_sha256"] == [c] and rec["weights_json_sha256"] is not None
+    for kw, match in (
+        ({"weights_sha256": w, "frozen_config_sha256": "d" * 64}, "hashes to"),
+        ({"weights_sha256": "e" * 64, "frozen_config_sha256": c}, "not one of the weights"),
+    ):
+        with pytest.raises(SystemExit, match=match):
+            cli.check_submitted_config(weights, allow=False, **kw)
+        rec = cli.check_submitted_config(weights, allow=True, **kw)
+        assert rec["status"] == cli.NOT_SUBMITTED and rec["run_anyway_flag"] is True and match in rec["problem"]
+    placeholder = tmp_path / "placeholder.json"
+    placeholder.write_text(
+        json.dumps({"weights": [{"sha256": w, "frozen_inference_config_sha256": "[[PLACEHOLDER: hash]]"}]}),
+        encoding="utf-8",
+    )
+    no_list = tmp_path / "no_list.json"
+    no_list.write_text("{}", encoding="utf-8")
+    for path, match in (
+        (placeholder, "without a frozen_inference_config_sha256"),
+        (no_list, "no 'weights' list"),
+        (tmp_path / "missing.json", "cannot be read"),
+        (None, "no WEIGHTS.json"),
+    ):
+        with pytest.raises(SystemExit, match=match):
+            cli.check_submitted_config(path, weights_sha256=w, frozen_config_sha256=c, allow=False)
 
 
 # ---------------------------------------------------------------------------------------------------------

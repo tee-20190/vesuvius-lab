@@ -46,7 +46,9 @@ import numpy as np
 from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import ink3d_paired_face as pf
 
-ZROI_RECEIPT_SCHEMA = "vesuvius_zroi_run_receipt/v1"
+# v2: the scroll is only described (it may be unknown), the receipt says whether the run is a submitted
+# configuration (WEIGHTS.json), and a caller's volume policy is recorded apart (`volume_policy`)
+ZROI_RECEIPT_SCHEMA = "vesuvius_zroi_run_receipt/v2"
 ZROI_RECEIPT_NAME = "ZROI_RUN_RECEIPT.json"
 ZROI_OUTPUT_NAME = "zroi_pred.zarr"
 DEFAULT_AIR_MAX_U8 = 16
