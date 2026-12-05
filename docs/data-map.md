@@ -48,6 +48,8 @@ Until 4 December the current state lived on `D:`. These files are now superseded
 
 `scripts/render_research_index.py` warns if anyone adds an entry to the old `D:` ledger that the repository's ledger lacks.
 
+Proposed, waiting on tee: once this layout is on `main`, rename each of the first three files with a `.superseded-20261204` suffix and put a three-line pointer to its replacement at the old path, so an agent that still opens the old path lands in the right place. Nothing would be deleted, and renaming the originals back undoes it.
+
 ## Backup and repair
 
 **The situation (checked 4 December 2026).** Windows reports the `D:` volume as "Full Repair Needed" (health: Warning), first seen on 25 November; on 26 November the disk itself reported healthy, so the fault is in the file system. `D:` holds the only copy of most results. The mirror last ran on 27 November at 07:43; since then 44,771 files (52.4 GB) have been written to `outputs\` alone. `C:` has about 55 GB free.
