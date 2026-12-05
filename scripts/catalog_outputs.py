@@ -42,7 +42,13 @@ CITING_DOCS: tuple[tuple[str, str], ...] = (
 
 # First match wins. Order the groups from current work to old work.
 TRACKS: tuple[tuple[str, str], ...] = (
-    ("3D Ink ($150K, current)", r"^(prize_3d_ink|stage0_|stage1_prep|stage1_wiring|council_)"),
+    (
+        "3D Ink ($150K, current)",
+        (
+            r"^(prize_3d_ink|stage0_|stage1_prep|stage1_wiring|stage1_baseline|council_|ink3d_"
+            r"|public_training_manifest|workstream_c_)"
+        ),
+    ),
     (
         "Surface tools and known-answer checks",
         r"^(track-b|trackb|surface-volumes|surface-eng|cpu-reader-parity)",
@@ -241,7 +247,7 @@ def build_catalog(outputs: Path, ledger_path: Path, repo_root: Path) -> str:
             "**Cited by** lists the ledger entries (see [research/INDEX.md](../research/INDEX.md))"
             " and the documents that mention the folder by name: `now`, `plan`, `findings`,"
             " `data-map`, `history` (the detailed history, 21 to 27 Nov) and `direction` (the"
-            " archived plan, 21 Nov to 2 Dec)."
+            " archived plan, 21 Nov to 4 Dec)."
         ),
         "",
         "## Summary",

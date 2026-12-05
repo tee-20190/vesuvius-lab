@@ -39,7 +39,11 @@ uv run vesuvius-lab inspect PHerc0125           # volumes, resolutions, surface 
 uv run vesuvius-lab prize-check PHerc1203 20250820131727 --track grand_prize
 uv run vesuvius-lab torch-env | Invoke-Expression   # wire the CPU PyTorch cached on D:
 uv run --no-sync python scripts/colab_pipeline/job_stage1_paired_face.py --dry-test   # the Stage 1 trainer on synthetic data, CPU
-uv run pytest -q                                # the full suite takes about 6.5 minutes
+uv run pytest tests/test_stage1_runner.py tests/test_ink3d_stage0_firewall.py -q   # fast checks, no PyTorch needed
+uv run pytest -q                                # the full suite, with the CPU PyTorch above; it needs several GB of memory, run it alone
+uv run --no-sync python scripts/sync_vesuvius_intel.py stats                         # the Discord and GitHub database
+uv run --no-sync python scripts/sync_vesuvius_intel.py search "dinovol" --organizer-only
+uv run --no-sync python scripts/run_frontier_council.py --help                       # the blind council (AGENTS.md section 3)
 ```
 
 Run `doctor` before any heavy job. Data never goes in this repository: it lives in `D:\vesuvius_data` (set by `configs/storage.toml` or `VESUVIUS_DATA_DIR`).
