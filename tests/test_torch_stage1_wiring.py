@@ -143,7 +143,15 @@ def test_every_saved_checkpoint_reloads_to_identical_weights_and_predictions(tra
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
 @pytest.mark.parametrize(
-    "fault", ["drop_head", "wrong_shape", "nan_in_later_head", "one_tensor_changed"]
+    "fault",
+    [
+        "drop_head",
+        "wrong_shape",
+        "nan_in_later_head",
+        "one_tensor_changed",
+        "dtype_only",
+        "required_output_missing_from_both",
+    ],
 )
 def test_round_trip_fails_on_each_kind_of_mismatch(
     trained_tiny, tmp_path: Path, monkeypatch, fault: str
@@ -153,13 +161,25 @@ def test_round_trip_fails_on_each_kind_of_mismatch(
     res, probe = trained_tiny["res"], trained_tiny["probe"]
     ck = res["receipt"]["checkpoints"]["soup"]
     path = Path(ck["path"])
-    if fault == "one_tensor_changed":
+    if fault in ("one_tensor_changed", "dtype_only"):
         saved = torch.load(path, map_location="cpu", weights_only=True)
-        key = min(saved["state_dict"])
-        saved["state_dict"][key] = saved["state_dict"][key].clone()
-        saved["state_dict"][key].view(-1)[0] += 1e-3
-        path = tmp_path / "changed.pth"
+        key = min(k for k, v in saved["state_dict"].items() if v.is_floating_point())
+        if fault == "one_tensor_changed":
+            saved["state_dict"][key] = saved["state_dict"][key].clone()
+            saved["state_dict"][key].view(-1)[0] += 1e-3
+        else:
+            # The same values in float64: load_state_dict would cast them back without a word.
+            saved["state_dict"][key] = saved["state_dict"][key].double()
+        path = tmp_path / f"{fault}.pth"
         torch.save(saved, path)
+        if fault == "dtype_only":
+            with pytest.raises(TypeError, match="wrong dtype"):
+                st1.load_stage1_paired_face_checkpoint(path)
+    elif fault == "required_output_missing_from_both":
+        # An output both models lack (a head the architecture no longer builds) is still caught.
+        monkeypatch.setattr(
+            st1, "_GEOMETRY_OUTPUT_KEYS", (*st1._GEOMETRY_OUTPUT_KEYS, "unbuilt_head")
+        )
     else:
         real_loader = st1.load_stage1_paired_face_checkpoint
 
@@ -186,8 +206,12 @@ def test_round_trip_fails_on_each_kind_of_mismatch(
     rt = st1.verify_checkpoint_round_trip(res["model"], res["state_dicts"]["soup"], path, probe)
     assert rt["passed"] is False
     assert rt["problems"], rt
-    if fault == "one_tensor_changed":
+    if fault in ("one_tensor_changed", "dtype_only"):
         assert rt["state_dict_identical"] is False
+    if fault == "dtype_only":
+        assert "dtype torch.float64, expected torch.float32" in rt["problems"][0]
+    if fault == "required_output_missing_from_both":
+        assert any("unbuilt_head" in p for p in rt["problems"]), rt["problems"]
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
@@ -221,6 +245,37 @@ def test_loader_reads_older_checkpoints_and_refuses_bad_ones(trained_tiny, tmp_p
     torch.save({"config": ckpt["config"]}, no_state)
     with pytest.raises(TypeError, match="state_dict"):
         st1.load_stage1_paired_face_checkpoint(no_state)
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_job_still_publishes_when_a_checkpoint_record_is_missing(
+    trained_tiny, tmp_path: Path, monkeypatch
+) -> None:
+    job = _load_job("job_stage1_paired_face.py", "job_stage1_paired_face_missing_record")
+    real_train = st1.train_stage1_paired_face
+
+    def train_then_lose_the_ema_record(**kwargs):
+        res = real_train(**kwargs)
+        del res["receipt"]["checkpoints"]["ema"]
+        return res
+
+    monkeypatch.setattr(st1, "train_stage1_paired_face", train_then_lose_the_ema_record)
+    out_dir = tmp_path / "run"
+    summary = job.run_stage1_job(
+        bank_dir=trained_tiny["bank_dir"],
+        out_dir=out_dir,
+        cfg=_tiny_cfg(),
+        device="cpu",
+        use_bf16=False,
+        n_updates=2,
+        eval_variants=("raw_final",),
+    )
+    rx = summary["checkpoint_reload_receipt"]
+    assert summary["checkpoint_reload_passed"] is False
+    assert rx["ema"]["passed"] is False and rx["ema"]["checkpoint_path"] is None
+    assert "KeyError" in rx["ema"]["error"]
+    assert rx["raw_final"]["passed"] is True and rx["soup"]["passed"] is True
+    assert (out_dir / "STAGE1_PAIRED_FACE_RESULTS.json").is_file()
 
 
 # --- Receipt, loss weights and gradient audit ---------------------------------------------------------------
@@ -397,6 +452,111 @@ def test_cpu_check_rules_pass_on_the_real_wiring_and_catch_injected_faults(
     fed = check.evaluate_targets_fed(_check_pieces(check, trained_tiny, fresh_model()))
     assert fed["passed"] is False
 
+    # Fault 3: a loss that ignores the ink mask, so it trains voxels nobody labelled.
+    def loss_ignoring_mask(out, batch, **kw):
+        return real_loss(out, {**batch, "ink_mask": torch.ones_like(batch["ink_mask"])}, **kw)
+
+    monkeypatch.setattr(st1, "compute_paired_face_loss", loss_ignoring_mask)
+    unmasked = _check_pieces(check, trained_tiny, fresh_model())
+    assert check.evaluate_targets_fed(unmasked)["passed"] is False
+    assert any(pc["ink_term_sensitivity"]["voxels_trained_outside_ink_mask"] > 0 for pc in unmasked)
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_cpu_check_tries_another_crop_when_the_first_has_no_ink_support(
+    trained_tiny, monkeypatch
+) -> None:
+    import torch
+
+    from vesuvius_lab import ink3d_paired_face as pf
+
+    check = _cpu_check_module()
+    real_subcrop = check.pilot.sample_random_subcrop
+    calls = {"n": 0}
+
+    def first_crop_unlabelled(sample, size, rng, prefer_ink=None):
+        crop = real_subcrop(sample, size, rng, prefer_ink=prefer_ink)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            crop = {**crop, "ink_mask": np.zeros_like(crop["ink_mask"])}
+        return crop
+
+    monkeypatch.setattr(check.pilot, "sample_random_subcrop", first_crop_unlabelled)
+    torch.manual_seed(0)
+    model = pf.build_paired_face_student_3d(widths=TINY_WIDTHS)
+    model.train()
+    recs, bank = trained_tiny["tr_recs"], trained_tiny["tr_bank"]
+    i = next(
+        j
+        for j in trained_tiny["res"]["included_indices"]
+        if recs[j].get("kind") != "window_scale_blank"
+        and int(recs[j].get("ink_positive_vox", 0)) > 0
+    )
+    pc = check.check_piece(model, bank[i], recs[i], _tiny_cfg(), 5)
+    assert pc["crop_attempts"] == 2
+    assert pc["terms"]["l_ink"]["supervising_voxels"] > 0
+    assert check.evaluate_targets_fed([pc])["passed"] is True
+
+    # With a single attempt the unlabelled crop is all there is, and check 1 reports it.
+    calls["n"] = 0
+    pc1 = check.check_piece(model, bank[i], recs[i], _tiny_cfg(), 5, max_crop_attempts=1)
+    assert pc1["crop_attempts"] == 1
+    assert pc1["terms"]["l_ink"]["supervising_voxels"] == 0
+    assert check.evaluate_targets_fed([pc1])["passed"] is False
+
+
+def _perfect_piece(name: str, *, rot90_heads: tuple[str, ...] | None = None) -> dict:
+    """A check_piece record in which every term is supervised and reaches its intended heads and the trunk."""
+    check = _cpu_check_module()
+    terms = {
+        t: {
+            "supervising_voxels": 1,
+            "modules_reached": sorted({*heads, "enc"}),
+            "nonfinite_modules": [],
+        }
+        for t, heads in check.INTENDED_HEADS.items()
+    }
+    if rot90_heads is not None:
+        terms["l_verso_rot90"]["modules_reached"] = sorted({*rot90_heads, "enc"})
+    return {
+        "rel_shard": name,
+        "terms": terms,
+        "nonzero_grad_tensors": 1,
+        "nonfinite_grad_tensors": [],
+        "total_tensors": 1,
+    }
+
+
+def test_cpu_check_never_credits_a_nonfinite_gradient() -> None:
+    check = _cpu_check_module()
+    norms = {"a": 1.0, "b": 0.0, "c": float("inf"), "d": float("nan")}
+    assert check._modules_reached(norms) == (["a"], ["c", "d"])
+
+    modules = sorted({h for heads in check.INTENDED_HEADS.values() for h in heads} | {"enc"})
+    assert check.evaluate_heads_reached([_perfect_piece("p0")], modules)["passed"] is True
+    poisoned_term = _perfect_piece("p1")
+    poisoned_term["terms"]["l_lc"]["nonfinite_modules"] = ["layer_count_head"]
+    heads = check.evaluate_heads_reached([poisoned_term], modules)
+    assert heads["passed"] is False and heads["terms"]["l_lc"]["passed"] is False
+    poisoned_total = _perfect_piece("p2")
+    poisoned_total["nonfinite_grad_tensors"] = ["stem.0.weight"]
+    assert check.evaluate_heads_reached([poisoned_total], modules)["passed"] is False
+
+
+def test_cpu_check_rot90_negatives_must_reach_the_appearance_head_too() -> None:
+    check = _cpu_check_module()
+    modules = sorted({h for heads in check.INTENDED_HEADS.values() for h in heads} | {"enc"})
+    only_mlp = check.evaluate_heads_reached(
+        [_perfect_piece("p", rot90_heads=("ink_mlp",))], modules, use_verso_90_negatives=True
+    )
+    assert only_mlp["terms"]["l_verso_rot90"]["passed"] is False
+    both = check.evaluate_heads_reached(
+        [_perfect_piece("p", rot90_heads=("ink_mlp", "appearance_head"))],
+        modules,
+        use_verso_90_negatives=True,
+    )
+    assert both["passed"] is True
+
 
 def test_cpu_check_reload_rule_needs_all_three_variants_bit_identical() -> None:
     check = _cpu_check_module()
@@ -456,7 +616,19 @@ def test_pilot_job_selects_the_paired_face_model(capsys) -> None:
         (["--pilot-version", "paired_face", "--max-updates", "5"], ["--max-updates", "5"]),
         (["--pilot-version=paired_face", "--dry-test"], ["--dry-test"]),
         (["--pilot-ver", "paired_face", "--bf16"], ["--bf16"]),
+        (["--pilot-v=paired_face", "--n-updates", "3"], ["--n-updates", "3"]),
         (["-h", "--pilot-version", "paired_face"], ["-h"]),
+        # Options both jobs share are handed over, not swallowed.
+        (
+            ["--pilot-version", "paired_face", "--prebuilt-bank-dir", "b", "--dry-test"],
+            ["--prebuilt-bank-dir", "b", "--dry-test"],
+        ),
+        # The last selector wins, as in argparse; scanning stops at "--".
+        (["--pilot-version", "v2.0", "--pilot-version", "paired_face"], []),
+        (
+            ["--pilot-version", "paired_face", "--", "--pilot-version", "v2.0"],
+            ["--", "--pilot-version", "v2.0"],
+        ),
     ],
 )
 def test_pilot_job_forwards_every_spelling_of_the_selector(
@@ -469,6 +641,29 @@ def test_pilot_job_forwards_every_spelling_of_the_selector(
     )
     assert pilot_job.main(argv) == 0
     assert calls == [forwarded]
+
+
+def test_pilot_job_leaves_ambiguous_and_other_selectors_to_its_own_parser(
+    monkeypatch, capsys
+) -> None:
+    pilot_job = _load_job("job_ink3d_pilot.py", "job_ink3d_pilot_routing_neg")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        pilot_job, "run_paired_face_job", lambda rest: calls.append(list(rest)) or 0
+    )
+    # `--p` could be --pilot-version or --prebuilt-bank-dir: the parser refuses it and nothing is routed.
+    with pytest.raises(SystemExit) as exc:
+        pilot_job.main(["--p", "paired_face"])
+    assert exc.value.code == 2
+    assert "ambiguous" in capsys.readouterr().err
+    # `--a` still means --arm-cu-budget, and an older version still runs the older pipeline.
+    seen: dict = {}
+    monkeypatch.setattr(
+        pilot_job, "run_pilot_pipeline", lambda **kw: seen.update(kw) or {"ok": True}
+    )
+    assert pilot_job.main(["--a", "3.5", "--pilot-version", "v2.0"]) == 0
+    assert seen["arm_cu_budget"] == 3.5 and seen["pilot_version"] == "v2.0"
+    assert calls == []
 
 
 def _write_manifest(bank: Path, manifest: dict) -> Path:

@@ -241,11 +241,12 @@ def run_stage1_job(
         probe_ct = None
         probe_error = f"{type(exc).__name__}: {exc}"
     for var_name in ("raw_final", "ema", "soup"):
-        ck = train_res["receipt"]["checkpoints"][var_name]
         if probe_ct is None:
             reload_receipt[var_name] = {"passed": False, "variant": var_name, "error": f"probe: {probe_error}"}
             continue
+        ck: Any = None
         try:
+            ck = train_res["receipt"]["checkpoints"][var_name]
             reload_receipt[var_name] = st1.verify_checkpoint_round_trip(
                 model,
                 state_dicts[var_name],
@@ -259,7 +260,7 @@ def run_stage1_job(
             reload_receipt[var_name] = {
                 "passed": False,
                 "variant": var_name,
-                "checkpoint_path": ck["path"],
+                "checkpoint_path": ck.get("path") if isinstance(ck, dict) else None,
                 "error": f"{type(exc).__name__}: {exc}",
             }
     reload_ok = all(v.get("passed") is True for v in reload_receipt.values()) and set(reload_receipt) == {

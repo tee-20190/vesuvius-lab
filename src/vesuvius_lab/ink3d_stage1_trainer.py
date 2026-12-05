@@ -696,17 +696,8 @@ def _checkpoint_model_kwargs(ckpt: dict[str, Any], path: Path) -> dict[str, Any]
     }
 
 
-def load_stage1_paired_face_checkpoint(
-    path: Path,
-    *,
-    device: str = "cpu",
-    expected_sha256: str | None = None,
-) -> tuple[Any, dict[str, Any]]:
-    """Rebuild `PairedFaceStudent3D` from a Stage-1 checkpoint and load its weights strictly, in eval mode.
-
-    Reads the `paired_face_{raw_final,ema,soup}.pth` and `ckpt_stepNNNN.pth` files that
-    `train_stage1_paired_face` writes. A wrong architecture or a missing or extra tensor raises.
-    """
+def _read_stage1_checkpoint(path: Path, expected_sha256: str | None = None) -> tuple[dict[str, Any], str]:
+    """Read a Stage-1 checkpoint file as saved (CPU tensors, nothing loaded into a model) and its SHA-256."""
     import torch
 
     p = Path(path)
@@ -716,8 +707,35 @@ def load_stage1_paired_face_checkpoint(
     ckpt = torch.load(p, map_location="cpu", weights_only=True)
     if not isinstance(ckpt, dict) or not isinstance(ckpt.get("state_dict"), dict):
         raise TypeError(f"{p} is not a Stage-1 paired-face checkpoint (no state_dict)")
+    return ckpt, digest
+
+
+def load_stage1_paired_face_checkpoint(
+    path: Path,
+    *,
+    device: str = "cpu",
+    expected_sha256: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Rebuild `PairedFaceStudent3D` from a Stage-1 checkpoint and load its weights strictly, in eval mode.
+
+    Reads the `paired_face_{raw_final,ema,soup}.pth` and `ckpt_stepNNNN.pth` files that
+    `train_stage1_paired_face` writes. A wrong architecture, a missing or extra tensor, or a tensor of the
+    wrong dtype (which `load_state_dict` would otherwise cast without a word) raises.
+    """
+    import torch
+
+    p = Path(path)
+    ckpt, digest = _read_stage1_checkpoint(p, expected_sha256)
     kwargs = _checkpoint_model_kwargs(ckpt, p)
     model = pf.build_paired_face_student_3d(use_grad_checkpoint=False, **kwargs)
+    own = model.state_dict()
+    wrong_dtype = sorted(
+        k
+        for k, v in ckpt["state_dict"].items()
+        if k in own and (not torch.is_tensor(v) or v.dtype != own[k].dtype)
+    )
+    if wrong_dtype:
+        raise TypeError(f"{p}: {len(wrong_dtype)} checkpoint tensors have the wrong dtype: {wrong_dtype[:5]}")
     model.load_state_dict(ckpt["state_dict"], strict=True)
     model.to(device)
     model.eval()
@@ -745,16 +763,27 @@ _GEOMETRY_OUTPUT_KEYS = (
 _INK_OUTPUT_KEYS = ("ink", "ink_soft", "logit_plus", "logit_minus")
 
 
-def _state_dict_mismatches(expected: dict[str, Any], got: dict[str, Any]) -> list[str]:
-    """Names of tensors that are missing, extra, or not bit-identical between two state_dicts."""
+def _state_dict_mismatches(expected: dict[str, Any], got: dict[str, Any]) -> dict[str, str]:
+    """Tensors that are missing, extra, or not bit-identical (dtype, shape, values) between two state_dicts."""
     import torch
 
-    bad = sorted(set(expected) ^ set(got))
+    bad: dict[str, str] = {k: "missing" for k in sorted(set(expected) - set(got))}
+    bad.update({k: "extra" for k in sorted(set(got) - set(expected))})
     for key in sorted(set(expected) & set(got)):
-        a, b = expected[key].detach().cpu(), got[key].detach().cpu()
-        if a.dtype != b.dtype or a.shape != b.shape or not torch.equal(a, b):
-            bad.append(key)
+        a, b = expected[key], got[key]
+        if not (torch.is_tensor(a) and torch.is_tensor(b)):
+            bad[key] = "not a tensor"
+        elif a.dtype != b.dtype:
+            bad[key] = f"dtype {b.dtype}, expected {a.dtype}"
+        elif a.shape != b.shape:
+            bad[key] = f"shape {tuple(b.shape)}, expected {tuple(a.shape)}"
+        elif not torch.equal(a.detach().cpu(), b.detach().cpu()):
+            bad[key] = "values differ"
     return bad
+
+
+def _first_items(d: dict[str, str], n: int = 5) -> dict[str, str]:
+    return dict(list(d.items())[:n])
 
 
 def verify_checkpoint_round_trip(
@@ -770,23 +799,56 @@ def verify_checkpoint_round_trip(
 ) -> dict[str, Any]:
     """Check that `checkpoint_path`, reloaded from disk, holds and predicts exactly what `state_dict` does.
 
-    Two tests, both required: (1) every tensor of the reloaded checkpoint is bit-identical to `state_dict`,
-    with no tensor missing or extra; (2) a copy of `model` holding `state_dict` and a fresh model rebuilt by
+    Two tests, both required: (1) every tensor in the file, as saved and before any loading (which could cast
+    a dtype), and every tensor of the model rebuilt from it, is bit-identical to `state_dict` in dtype, shape
+    and value, with none missing or extra; (2) a copy of `model` holding `state_dict` and the model rebuilt by
     `load_stage1_paired_face_checkpoint` give the same outputs on `probe_ct` (raw CT, Z/Y/X, every side >= 32
-    and divisible by 16): the same output names, shapes and dtypes, every value finite, every head within
-    `atol`. The caller's `model` is not modified. Run it on CPU (the default), where the two forward passes
-    are deterministic and agree bit for bit; on a GPU, kernel selection can differ by more than `atol`.
+    and divisible by 16): the same output names, shapes and dtypes, every required output present, every
+    value finite, every head within `atol`. The reference is a copy of the caller's live `model` (not a model
+    rebuilt from the same stored arguments), so a constructor setting the checkpoint fails to record shows up;
+    the caller's `model` is not modified. Run it on CPU (the default), where the two forward passes are
+    deterministic and agree bit for bit; on a GPU, kernel selection can differ by more than `atol`.
     """
     import torch
 
     probe_shape = [int(v) for v in probe_ct.shape]
+    raw_ckpt, raw_digest = _read_stage1_checkpoint(Path(checkpoint_path), expected_sha256)
+    saved_mismatch = _state_dict_mismatches(state_dict, raw_ckpt["state_dict"])
+    problems: list[str] = []
+    if saved_mismatch:
+        problems.append(
+            f"{len(saved_mismatch)} checkpoint tensors, as saved, differ from the in-memory weights: "
+            f"{_first_items(saved_mismatch)}"
+        )
+    base = {
+        "atol": float(atol),
+        "state_dict_tensors_compared": len(state_dict),
+        "device": str(device),
+        "checkpoint_path": str(Path(checkpoint_path)),
+        "checkpoint_sha256": raw_digest,
+        "probe_shape_zyx": probe_shape,
+    }
+    if any(reason != "values differ" for reason in saved_mismatch.values()):
+        # A missing, extra, retyped or reshaped tensor: the loader refuses it (or would cast it), so stop here.
+        return {
+            "passed": False,
+            "problems": problems,
+            "max_abs_diff": float("inf"),
+            "per_output_max_abs_diff": {},
+            "state_dict_identical": False,
+            "variant": raw_ckpt.get("variant"),
+            **base,
+        }
+
     ref_model = copy.deepcopy(model)
     ref_model.zero_grad(set_to_none=True)
     ref_model.load_state_dict(state_dict, strict=True)
     ref_model.to(device)
     ref_model.eval()
     loaded, meta = load_stage1_paired_face_checkpoint(checkpoint_path, device=device, expected_sha256=expected_sha256)
-    state_mismatch = _state_dict_mismatches(state_dict, loaded.state_dict())
+    if meta["sha256"] != raw_digest:
+        problems.append(f"the checkpoint file changed between reads: {raw_digest} then {meta['sha256']}")
+    loaded_mismatch = _state_dict_mismatches(state_dict, loaded.state_dict())
 
     x = torch.from_numpy(np.ascontiguousarray(probe_ct, dtype=np.float32)[None, None]).to(device)
     with torch.no_grad():
@@ -795,7 +857,6 @@ def verify_checkpoint_round_trip(
     ref_keys = {k for k, v in ref.items() if torch.is_tensor(v)}
     got_keys = {k for k, v in got.items() if torch.is_tensor(v)}
     required = set(_GEOMETRY_OUTPUT_KEYS) | (set() if meta["model_kwargs"]["withhold_ink_head"] else set(_INK_OUTPUT_KEYS))
-    problems: list[str] = []
     if ref_keys != got_keys:
         problems.append(f"output names differ: only in memory {sorted(ref_keys - got_keys)}, only reloaded {sorted(got_keys - ref_keys)}")
     missing = sorted(required - (ref_keys & got_keys))
@@ -814,8 +875,11 @@ def verify_checkpoint_round_trip(
         diffs[key] = float((a.float() - b.float()).abs().max().item())
     if nonfinite:
         problems.append(f"non-finite outputs: {nonfinite}")
-    if state_mismatch:
-        problems.append(f"{len(state_mismatch)} checkpoint tensors differ from the in-memory weights: {state_mismatch[:5]}")
+    if loaded_mismatch:
+        problems.append(
+            f"{len(loaded_mismatch)} tensors of the reloaded model differ from the in-memory weights: "
+            f"{_first_items(loaded_mismatch)}"
+        )
     max_diff = max(diffs.values()) if diffs else float("inf")
     if not diffs:
         problems.append("no output could be compared")
@@ -825,15 +889,10 @@ def verify_checkpoint_round_trip(
         "passed": not problems,
         "problems": problems,
         "max_abs_diff": max_diff,
-        "atol": float(atol),
         "per_output_max_abs_diff": diffs,
-        "state_dict_identical": not state_mismatch,
-        "state_dict_tensors_compared": len(state_dict),
-        "device": str(device),
+        "state_dict_identical": not saved_mismatch and not loaded_mismatch,
         "variant": meta["variant"],
-        "checkpoint_path": meta["path"],
-        "checkpoint_sha256": meta["sha256"],
-        "probe_shape_zyx": probe_shape,
+        **base,
     }
 
 

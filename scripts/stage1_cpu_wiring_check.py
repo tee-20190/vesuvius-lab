@@ -5,15 +5,18 @@ It runs the three checks the plan asks for before any Stage 1 GPU spend:
 
 1. A real bank piece feeds its targets. For every training shard that training would draw from (chosen by
    the trainer's own eligibility filter, with the job's eval-parent exclusion; Frag1 is skipped by
-   default), one crop is built with the trainer's own crop, augmentation and batch code. On every piece the
-   ink term must have labelled voxels and a non-zero gradient, must drop to zero when the ink mask is
-   cleared, and, on labelled pieces, must change when the ink labels are flipped (window-scale blanks are
-   supervised to zero by construction, so only the mask test applies to them).
+   default), a crop is built with the trainer's own crop, augmentation and batch code (up to
+   MAX_CROP_ATTEMPTS crops, until one has voxels the ink term can supervise). The ink term's gradient with
+   respect to the two face logits is then read voxel by voxel: on every piece it must be non-zero, land
+   only on voxels the ink mask covers, vanish when the ink mask is cleared, and, on labelled pieces, change
+   when the ink labels are flipped (window-scale blanks are supervised to zero by construction, so only the
+   mask tests apply to them). Gradients are compared rather than loss values, because a reduced loss can
+   come out the same under different labels.
 2. Its heads get gradients, from real supervision. Each loss term is differentiated on its own. A term
    counts only on pieces where it has supervising voxels (the loss reports them), so a fallback term
    (`x.sum() * 0.0`, or the small L2 pull `l_lc` falls back to) proves nothing. Every term must reach its
    own head on at least one piece where it is supervised, and every top-level module must get a non-zero
-   gradient from at least one supervised term.
+   gradient from at least one supervised term. Only finite gradients count; any non-finite gradient fails.
 3. A saved checkpoint reloads to the same weights and predictions: `job_stage1_paired_face.run_stage1_job`
    trains a few updates on the same bank, then reloads raw_final, ema and soup, compares every tensor and
    every output head, checks locality and runs the evaluation.
@@ -26,6 +29,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import subprocess
 import time
 from dataclasses import asdict, replace
@@ -42,6 +46,7 @@ from vesuvius_lab import ink3d_stage1_trainer as st1
 
 JOB_PATH = Path(__file__).resolve().parent / "colab_pipeline" / "job_stage1_paired_face.py"
 RECEIPT_NAME = "CPU_WIRING_CHECK_RECEIPT.json"
+MAX_CROP_ATTEMPTS = 4
 
 
 def _load_stage1_job():
@@ -81,11 +86,43 @@ def _grad_norms_by_module(
     return {k: round(v**0.5, 10) for k, v in sorted(sq.items())}
 
 
+def _modules_reached(norms: dict[str, float]) -> tuple[list[str], list[str]]:
+    """Modules with a finite, non-zero gradient norm, and modules whose norm is not finite (never credited)."""
+    reached = sorted(k for k, v in norms.items() if math.isfinite(v) and v > 0.0)
+    nonfinite = sorted(k for k, v in norms.items() if not math.isfinite(v))
+    return reached, nonfinite
+
+
+def _ink_support_hint(batch: dict[str, Any], is_blank: bool) -> int:
+    """Voxels of a crop the ink term could supervise: covered by the ink mask and, on labelled pieces, with a
+    signed normal (the loss also drops exact ties of the axis, a set of measure zero). Used to pick a crop."""
+    import torch
+
+    cover = batch["ink_mask"] > 0.05
+    if is_blank:
+        return int(cover.sum())
+    n_len = torch.linalg.norm(batch["normal_xyz"], dim=1, keepdim=True)
+    return int((cover & (batch["normal_signed_mask"] > 0.5) & (n_len > 0.5)).sum())
+
+
+def _ink_logit_grads(l_ink, out: dict[str, Any]):
+    """The ink term's gradient with respect to `logit_plus` and `logit_minus`, voxel by voxel."""
+    import torch
+
+    inputs = [out["logit_plus"], out["logit_minus"]]
+    if not l_ink.requires_grad:
+        return [torch.zeros_like(t) for t in inputs]
+    grads = torch.autograd.grad(l_ink, inputs, retain_graph=True, allow_unused=True)
+    return [
+        torch.zeros_like(t) if g is None else g.detach() for t, g in zip(inputs, grads, strict=True)
+    ]
+
+
 # The head each loss term is meant to train (besides the shared trunk), read from compute_paired_face_loss.
 INTENDED_HEADS: dict[str, tuple[str, ...]] = {
     "l_ink": ("ink_mlp", "appearance_head"),
     "l_verso": ("ink_mlp", "appearance_head"),
-    "l_verso_rot90": ("ink_mlp",),
+    "l_verso_rot90": ("ink_mlp", "appearance_head"),
     "l_soft": ("ink_mlp",),
     "l_mid": ("mid_sheet_head",),
     "l_axis": ("axis_head",),
@@ -113,22 +150,31 @@ def _loss_terms(out, batch, *, is_blank: bool, cfg, model, support: dict[str, in
 
 
 def check_piece(
-    model, sample: dict[str, np.ndarray], rec: dict[str, Any], cfg, seed: int
+    model,
+    sample: dict[str, np.ndarray],
+    rec: dict[str, Any],
+    cfg,
+    seed: int,
+    *,
+    max_crop_attempts: int = MAX_CROP_ATTEMPTS,
 ) -> dict[str, Any]:
-    """Build one training-style crop from a real shard and differentiate every loss term on its own."""
+    """Build a training-style crop from a real shard and differentiate every loss term on its own."""
     import torch
 
     rng = np.random.default_rng(seed)
     is_blank = str(rec.get("kind") or "") == "window_scale_blank"
     prefer_ink = None if is_blank else bool(int(rec.get("ink_positive_vox", 0)) > 0)
-    sub = pilot.sample_random_subcrop(sample, cfg.crop_size_train, rng, prefer_ink=prefer_ink)
-    aug = st1.augment_stage1_crop_det1(
-        sub,
-        rng,
-        blank_surround_prob=cfg.blank_surround_prob,
-        axial_blur_max_sigma=cfg.axial_blur_max_sigma,
-    )
-    batch = pilot._sample_to_torch_batch(aug, use_physics_channels=False, device="cpu")
+    for attempt in range(1, max(1, int(max_crop_attempts)) + 1):
+        sub = pilot.sample_random_subcrop(sample, cfg.crop_size_train, rng, prefer_ink=prefer_ink)
+        aug = st1.augment_stage1_crop_det1(
+            sub,
+            rng,
+            blank_surround_prob=cfg.blank_surround_prob,
+            axial_blur_max_sigma=cfg.axial_blur_max_sigma,
+        )
+        batch = pilot._sample_to_torch_batch(aug, use_physics_channels=False, device="cpu")
+        if _ink_support_hint(batch, is_blank) > 0:
+            break
     n_len = torch.linalg.norm(batch["normal_xyz"], dim=1, keepdim=True)
     coverage = {
         "recto_mask_vox": int((batch["recto_mask"] > 0.5).sum()),
@@ -145,33 +191,40 @@ def check_piece(
     support: dict[str, int] = {}
     total, terms = _loss_terms(out, batch, is_blank=is_blank, cfg=cfg, model=model, support=support)
 
-    # Controlled changes to the targets: the ink term must read the ink mask and, on labelled pieces, the labels.
-    with torch.no_grad():
-        l_ink = float(terms["l_ink"].detach())
-        _, t_nomask = _loss_terms(
-            out,
-            {**batch, "ink_mask": torch.zeros_like(batch["ink_mask"])},
-            is_blank=is_blank,
-            cfg=cfg,
-            model=model,
+    # Controlled changes to the targets, read voxel by voxel through the gradient on the two face logits.
+    g_plus, g_minus = _ink_logit_grads(terms["l_ink"], out)
+    trained = (g_plus != 0) | (g_minus != 0)
+    covered = batch["ink_mask"] > 0.05
+    _, t_nomask = _loss_terms(
+        out,
+        {**batch, "ink_mask": torch.zeros_like(batch["ink_mask"])},
+        is_blank=is_blank,
+        cfg=cfg,
+        model=model,
+    )
+    g0_plus, g0_minus = _ink_logit_grads(t_nomask["l_ink"], out)
+    n_trained_mask_cleared = int(((g0_plus != 0) | (g0_minus != 0)).sum())
+    n_changed = None
+    l_ink_flipped = None
+    if not is_blank:
+        _, t_flip = _loss_terms(
+            out, {**batch, "ink": 1.0 - batch["ink"]}, is_blank=is_blank, cfg=cfg, model=model
         )
-        l_ink_mask_cleared = float(t_nomask["l_ink"].detach())
-        l_ink_labels_flipped = None
-        if not is_blank:
-            _, t_flip = _loss_terms(
-                out, {**batch, "ink": 1.0 - batch["ink"]}, is_blank=is_blank, cfg=cfg, model=model
-            )
-            l_ink_labels_flipped = float(t_flip["l_ink"].detach())
+        gf_plus, gf_minus = _ink_logit_grads(t_flip["l_ink"], out)
+        n_changed = int((trained & ((gf_plus != g_plus) | (gf_minus != g_minus))).sum())
+        l_ink_flipped = round(float(t_flip["l_ink"].detach()), 6)
+    n_trained = int(trained.sum())
+    n_outside = int((trained & ~covered).sum())
     ink_sensitivity = {
-        "l_ink": round(l_ink, 6),
-        "l_ink_with_ink_mask_cleared": round(l_ink_mask_cleared, 6),
-        "l_ink_with_ink_labels_flipped": None
-        if l_ink_labels_flipped is None
-        else round(l_ink_labels_flipped, 6),
-        "mask_gates_loss": l_ink_mask_cleared == 0.0 and l_ink != 0.0,
-        "labels_change_loss": None
-        if l_ink_labels_flipped is None
-        else abs(l_ink_labels_flipped - l_ink) > 1e-6,
+        "l_ink": round(float(terms["l_ink"].detach()), 6),
+        "l_ink_with_ink_mask_cleared": round(float(t_nomask["l_ink"].detach()), 6),
+        "l_ink_with_ink_labels_flipped": l_ink_flipped,
+        "voxels_trained": n_trained,
+        "voxels_trained_outside_ink_mask": n_outside,
+        "voxels_trained_with_ink_mask_cleared": n_trained_mask_cleared,
+        "voxels_whose_gradient_changes_when_labels_flip": n_changed,
+        "mask_gates_gradient": n_trained > 0 and n_outside == 0 and n_trained_mask_cleared == 0,
+        "labels_change_gradient": None if n_changed is None else n_changed > 0,
     }
 
     per_term: dict[str, Any] = {}
@@ -182,20 +235,22 @@ def check_piece(
                 "supervising_voxels": int(support.get(t_name, 0)),
                 "active": False,
                 "modules_reached": [],
+                "nonfinite_modules": [],
             }
             continue
         grads = torch.autograd.grad(t_val, params, retain_graph=True, allow_unused=True)
-        norms = _grad_norms_by_module(named, list(grads))
-        reached = sorted(k for k, v in norms.items() if v > 0.0)
+        reached, nonfinite_modules = _modules_reached(_grad_norms_by_module(named, list(grads)))
         per_term[t_name] = {
             "value": round(float(t_val.detach()), 6),
             "supervising_voxels": int(support.get(t_name, 0)),
             "active": bool(reached),
             "modules_reached": reached,
+            "nonfinite_modules": nonfinite_modules,
         }
     total.backward()
     seen: set[str] = set()
-    st1.record_nonzero_grad_tensors(named, seen)
+    nonfinite_tensors: set[str] = set()
+    st1.record_nonzero_grad_tensors(named, seen, nonfinite_tensors)
     total_norms = _grad_norms_by_module(named, [p.grad for p in params])
     return {
         "segment_id": rec.get("segment_id") or rec.get("scroll"),
@@ -205,14 +260,18 @@ def check_piece(
         "shard_sha256": rec.get("sha256"),
         "is_window_scale_blank": is_blank,
         "crop_size": int(cfg.crop_size_train),
+        "crop_attempts": attempt,
         "target_voxels": coverage,
         "ink_term_sensitivity": ink_sensitivity,
         "total_loss": round(float(total.detach()), 6),
         "terms": per_term,
         "total_grad_norm_by_module": total_norms,
         "nonzero_grad_tensors": len(seen),
+        "nonfinite_grad_tensors": sorted(nonfinite_tensors),
         "total_tensors": len(named),
-        "zero_grad_tensors": sorted(n for n, _ in named if n not in seen),
+        "zero_grad_tensors": sorted(
+            n for n, _ in named if n not in seen and n not in nonfinite_tensors
+        ),
     }
 
 
@@ -222,20 +281,25 @@ def evaluate_targets_fed(pieces: list[dict[str, Any]]) -> dict[str, Any]:
     def _ink_fed(pc: dict[str, Any]) -> bool:
         t, sens = pc["terms"]["l_ink"], pc["ink_term_sensitivity"]
         if pc["is_window_scale_blank"]:
-            labels_ok = sens["labels_change_loss"] is None  # supervised to zero by construction
+            labels_ok = sens["labels_change_gradient"] is None  # supervised to zero by construction
         else:
-            labels_ok = sens["labels_change_loss"] is True
+            labels_ok = sens["labels_change_gradient"] is True
         return bool(
-            t["active"] and t["supervising_voxels"] > 0 and sens["mask_gates_loss"] and labels_ok
+            t["active"]
+            and t["supervising_voxels"] > 0
+            and sens["mask_gates_gradient"]
+            and labels_ok
         )
 
     ink_term_fed = {str(pc["rel_shard"]): _ink_fed(pc) for pc in pieces}
     return {
         "passed": bool(pieces) and all(ink_term_fed.values()),
-        "rule": "on every included training piece, l_ink has labelled voxels and a non-zero gradient, drops to "
-        "zero when the ink mask is cleared, and (labelled pieces) changes when the ink labels are flipped",
+        "rule": "on every included training piece, l_ink has supervising voxels, and its gradient on the face "
+        "logits is non-zero, lands only inside the ink mask, vanishes when the mask is cleared, and (labelled "
+        "pieces) changes when the ink labels are flipped",
         "pieces_checked": len(pieces),
         "l_ink_fed_by_piece": ink_term_fed,
+        "crop_attempts_by_piece": {str(pc["rel_shard"]): pc.get("crop_attempts") for pc in pieces},
     }
 
 
@@ -247,6 +311,9 @@ def evaluate_heads_reached(
     term_reaches_head: dict[str, dict[str, Any]] = {}
     for t_name in expected_terms:
         supervised = [pc for pc in pieces if pc["terms"][t_name]["supervising_voxels"] > 0]
+        nonfinite = sorted(
+            {m for pc in supervised for m in pc["terms"][t_name].get("nonfinite_modules", [])}
+        )
         heads_reached = sorted(
             {
                 h
@@ -259,7 +326,10 @@ def evaluate_heads_reached(
             "intended_heads": list(INTENDED_HEADS[t_name]),
             "pieces_supervised": len(supervised),
             "heads_reached_when_supervised": heads_reached,
-            "passed": bool(supervised) and set(heads_reached) == set(INTENDED_HEADS[t_name]),
+            "nonfinite_modules_when_supervised": nonfinite,
+            "passed": bool(supervised)
+            and set(heads_reached) == set(INTENDED_HEADS[t_name])
+            and not nonfinite,
         }
     reached_union = sorted(
         {
@@ -270,12 +340,19 @@ def evaluate_heads_reached(
             for m in t["modules_reached"]
         }
     )
+    nonfinite_by_piece = {
+        str(pc["rel_shard"]): pc["nonfinite_grad_tensors"]
+        for pc in pieces
+        if pc.get("nonfinite_grad_tensors")
+    }
     return {
         "passed": bool(pieces)
         and all(v["passed"] for v in term_reaches_head.values())
-        and reached_union == sorted(all_modules),
-        "rule": "every loss term reaches its own head on a piece where it is supervised, and every top-level "
-        "module gets a non-zero gradient from a supervised term",
+        and reached_union == sorted(all_modules)
+        and not nonfinite_by_piece,
+        "rule": "every loss term reaches its own head on a piece where it is supervised, every top-level "
+        "module gets a non-zero gradient from a supervised term, and no gradient is non-finite",
+        "nonfinite_grad_tensors_by_piece": nonfinite_by_piece,
         "terms": term_reaches_head,
         "modules": sorted(all_modules),
         "modules_reached_by_supervised_terms": reached_union,
@@ -420,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     ema_eval = summary["evaluations"].get("ema", {})
     receipt = {
-        "schema": "vesuvius_stage1_cpu_wiring_check/v2",
+        "schema": "vesuvius_stage1_cpu_wiring_check/v3",
         "created_utc": datetime.now(UTC).isoformat(),
         "git": _git_state(),
         "bank_dir": str(args.bank_dir),
