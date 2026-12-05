@@ -21,7 +21,7 @@ cubic lateral sampling, no Z-flip) falsification pilot strictly within <=30 CU:
 
 `--pilot-version paired_face` trains the Stage 1 PairedFaceStudent3D instead: every other argument is
 handed to `job_stage1_paired_face.py` (see its --help). The older versions build CropInk3D (V1/V2) and
-refuse a det=+1 signed Stage 1 bank unless --allow-legacy-model-on-det1-bank is passed.
+refuse a det=+1 signed Stage 1 bank unless --legacy-model-on-signed-bank is passed.
 """
 
 from __future__ import annotations
@@ -67,19 +67,28 @@ PAIRED_FACE_VERSION = "paired_face"
 STAGE1_PAIRED_FACE_JOB = Path(__file__).resolve().with_name("job_stage1_paired_face.py")
 
 
+def bank_has_det1_signed_shards(manifest: dict[str, Any]) -> bool:
+    """True if any part of a bank manifest says its shards were sign-canonicalized to det=+1.
+
+    Any one marker counts: the bank-level `all_shards_det1_signed` flag, a schema ending in `_det1`, or a
+    record with `canonicalized_det1` (the per-shard field the Stage 1 trainer checks). A mixed bank counts.
+    """
+    if manifest.get("all_shards_det1_signed") is True or str(manifest.get("schema") or "").endswith("_det1"):
+        return True
+    return any(bool(r.get("canonicalized_det1")) for r in manifest.get("records") or [] if isinstance(r, dict))
+
+
 def refuse_legacy_model_on_signed_bank(bank_dir: Path, pilot_version: str, *, allow: bool = False) -> None:
     """Stop the older CropInk3D (V1/V2) trainer from silently training on the det=+1 signed Stage 1 bank."""
     m_path = Path(bank_dir) / "arm_s_bank_manifest.json"
     if allow or not m_path.is_file():
         return
-    b_man = json.loads(m_path.read_text(encoding="utf-8"))
-    signed = b_man.get("all_shards_det1_signed") is True or str(b_man.get("schema") or "").endswith("_det1")
-    if signed:
+    if bank_has_det1_signed_shards(json.loads(m_path.read_text(encoding="utf-8"))):
         raise ValueError(
-            f"{m_path} is the det=+1 signed Stage 1 bank, and --pilot-version {pilot_version} would train the "
-            f"older CropInk3D (V1/V2) model on it. To train the Stage 1 PairedFaceStudent3D, pass "
+            f"{m_path} holds det=+1 signed Stage 1 shards, and --pilot-version {pilot_version} would train the "
+            f"older CropInk3D (V1/V2) model on them. To train the Stage 1 PairedFaceStudent3D, pass "
             f"--pilot-version {PAIRED_FACE_VERSION} (or run job_stage1_paired_face.py). To train the old model "
-            f"on this bank on purpose, add --allow-legacy-model-on-det1-bank."
+            f"on this bank on purpose, add --legacy-model-on-signed-bank."
         )
 
 
@@ -988,7 +997,8 @@ def run_pilot_pipeline(
 
 def main(argv: list[str] | None = None) -> int:
     argv_list = list(sys.argv[1:] if argv is None else argv)
-    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    # Same abbreviation rules as the full parser below, so `--pilot-ver paired_face` routes the same way.
+    pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--pilot-version")
     known, rest = pre.parse_known_args(argv_list)
     if known.pilot_version == PAIRED_FACE_VERSION:
@@ -1004,7 +1014,8 @@ def main(argv: list[str] | None = None) -> int:
         "the others train the older CropInk3D.",
     )
     ap.add_argument(
-        "--allow-legacy-model-on-det1-bank",
+        "--legacy-model-on-signed-bank",
+        dest="allow_legacy_model_on_det1_bank",
         action="store_true",
         help="Let an older --pilot-version train CropInk3D on a det=+1 signed Stage 1 bank (refused by default).",
     )

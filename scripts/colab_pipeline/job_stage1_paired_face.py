@@ -91,9 +91,33 @@ def _load_bank_splits(
     return manifest, tr_bank, tr_recs, val_bank, val_recs, ev_bank, ev_recs
 
 
-def _reload_probe_crop(bank: arm_s.LazyShardCropBank, size: int = 64) -> np.ndarray:
-    """Centre crop of the first training shard's CT, used only to compare reloaded checkpoints (no metrics)."""
-    ct = bank[0]["ct"]
+def _cross_scroll_eval_parents(
+    firewall: fw.HoldoutFirewall,
+    val_recs: list[dict[str, Any]],
+    ev_recs: list[dict[str, Any]],
+) -> frozenset[str]:
+    """Refuse sealed scrolls in the val and eval splits, and return the eval parents training must not touch.
+
+    Reads manifest records only, so it runs before any shard payload is opened.
+    """
+    eval_parents: set[str] = set()
+    for split_label, recs in (("val_same_scroll", val_recs), ("eval", ev_recs)):
+        for r in recs:
+            raw_p = str(r.get("physical_parent") or r.get("scroll") or "")
+            parent = firewall.resolve_physical_parent(raw_p, hf_row_path=r.get("hf_row_path"))
+            firewall.assert_not_sealed(parent, context=f"stage1 {split_label}")
+            if split_label == "eval":
+                eval_parents.add(parent)
+    return frozenset(eval_parents)
+
+
+def _reload_probe_crop(bank: arm_s.LazyShardCropBank, index: int = 0, size: int = 64) -> np.ndarray:
+    """Centre crop of one training shard's CT, used only to compare reloaded checkpoints (no metrics).
+
+    Pass an index the trainer drew from (`train_stage1_paired_face(...)["included_indices"]`), so the probe
+    opens no shard that training did not already use.
+    """
+    ct = bank[int(index)]["ct"]
     side = min(int(size), int(min(ct.shape)))
     side -= side % 16
     if side < 32:
@@ -175,14 +199,7 @@ def run_stage1_job(
             f"Bank manifest holdout SHA {manifest.get('holdout_manifest_sha256')} != firewall {firewall.manifest_sha256}"
         )
     # Enforce sealed-scroll firewall on ALL val & eval records BEFORE touching any shard payload!
-    cross_scroll_eval_parents: set[str] = set()
-    for split_label, recs in (("val_same_scroll", val_recs), ("eval", ev_recs)):
-        for r in recs:
-            raw_p = str(r.get("physical_parent") or r.get("scroll") or "")
-            parent = firewall.resolve_physical_parent(raw_p, hf_row_path=r.get("hf_row_path"))
-            firewall.assert_not_sealed(parent, context=f"stage1 {split_label}")
-            if split_label == "eval":
-                cross_scroll_eval_parents.add(parent)
+    cross_scroll_eval_parents = _cross_scroll_eval_parents(firewall, val_recs, ev_recs)
 
     dataset_sha = fw.sha256_file(bank_dir / "arm_s_bank_manifest.json")
 
@@ -196,7 +213,7 @@ def run_stage1_job(
         use_bf16=use_bf16,
         dataset_sha256=dataset_sha,
         n_updates_override=n_updates,
-        eval_parents=frozenset(cross_scroll_eval_parents),
+        eval_parents=cross_scroll_eval_parents,
         allow_gp_lower=bool(manifest.get("allow_gp_lower", True)),
         allow_pherc1447_lower=bool(manifest.get("allow_pherc1447_lower", False)),
     )
@@ -214,22 +231,42 @@ def run_stage1_job(
         soft_gate=cfg.soft_gate_eval,
     )
 
-    # Every saved checkpoint must reload from disk to the predictions of the weights evaluated below.
-    # A mismatch is recorded and printed rather than raised, so a finished GPU run keeps its results.
-    probe_ct = _reload_probe_crop(tr_bank, size=loc_crop)
+    # Every saved checkpoint must reload from disk to the weights and predictions evaluated below. The check
+    # runs on CPU, where it is deterministic, and leaves `model` untouched. A failure, including an exception,
+    # is recorded and printed rather than raised, so a finished GPU run keeps its results.
     reload_receipt: dict[str, Any] = {}
+    try:
+        probe_ct = _reload_probe_crop(tr_bank, index=train_res["included_indices"][0], size=loc_crop)
+    except Exception as exc:  # noqa: BLE001 - recorded as a failed check, never fatal
+        probe_ct = None
+        probe_error = f"{type(exc).__name__}: {exc}"
     for var_name in ("raw_final", "ema", "soup"):
         ck = train_res["receipt"]["checkpoints"][var_name]
-        reload_receipt[var_name] = st1.verify_checkpoint_round_trip(
-            model,
-            state_dicts[var_name],
-            Path(ck["path"]),
-            probe_ct,
-            device=device,
-            expected_sha256=ck["sha256"],
-            soft_gate=cfg.soft_gate_eval,
-        )
-    reload_ok = all(v["passed"] for v in reload_receipt.values())
+        if probe_ct is None:
+            reload_receipt[var_name] = {"passed": False, "variant": var_name, "error": f"probe: {probe_error}"}
+            continue
+        try:
+            reload_receipt[var_name] = st1.verify_checkpoint_round_trip(
+                model,
+                state_dicts[var_name],
+                Path(ck["path"]),
+                probe_ct,
+                device="cpu",
+                expected_sha256=ck["sha256"],
+                soft_gate=cfg.soft_gate_eval,
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded as a failed check, never fatal
+            reload_receipt[var_name] = {
+                "passed": False,
+                "variant": var_name,
+                "checkpoint_path": ck["path"],
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+    reload_ok = all(v.get("passed") is True for v in reload_receipt.values()) and set(reload_receipt) == {
+        "raw_final",
+        "ema",
+        "soup",
+    }
     if not reload_ok:
         print(f"WARNING: a saved checkpoint does not reload to the same predictions: {reload_receipt}", flush=True)
 
@@ -418,7 +455,9 @@ def main(argv: list[str] | None = None) -> int:
                         "nonzero_grad_tensors": (
                             f"{tr['nonzero_grad_trainable_tensors']}/{tr['total_trainable_tensors']}"
                         ),
-                        "checkpoint_reload_max_abs_diff": max(v["max_abs_diff"] for v in reload_rx.values()),
+                        "checkpoint_reload_max_abs_diff": max(
+                            v.get("max_abs_diff", float("inf")) for v in reload_rx.values()
+                        ),
                         "locality_max_diff": res["locality_receipt"]["max_abs_diff"],
                         "eval_clean_segments": res["evaluations"]["ema"]["eval_cross_scroll"]["eval_clean"]["segments"],
                         "w045_warning": res["evaluations"]["ema"]["eval_cross_scroll"]["eval_w045_diagnostic"]["support_warning"],

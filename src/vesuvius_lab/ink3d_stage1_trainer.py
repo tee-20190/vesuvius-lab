@@ -369,12 +369,15 @@ def compute_paired_face_loss(
     use_verso_90_negatives: bool = False,
     ink_mlp: Any | None = None,
     terms_out: dict[str, Any] | None = None,
+    support_out: dict[str, int] | None = None,
 ) -> tuple[Any, dict[str, float]]:
     """Gauge-equivariant FP32 multi-head loss for `PairedFaceStudent3D`.
 
     All geometry & ink heads receive clean supervision while remaining strictly invariant under
     simultaneous `(axis_xyz, d_plus, d_minus, recto_side_logit) -> (-axis_xyz, d_minus, d_plus, -recto_side_logit)`.
     If `terms_out` is given, the unweighted term tensors (still attached to the graph) are stored in it.
+    If `support_out` is given, it receives the number of voxels that supervise each term; 0 means the term
+    fell back to a constant (`x.sum() * 0.0`, or for `l_lc` a small L2 pull) and carried no label.
     """
     import torch
     from torch.nn import functional as F
@@ -565,6 +568,23 @@ def compute_paired_face_loss(
                 "l_lc": l_lc,
             }
         )
+    if support_out is not None:
+        n_ink_eff = int(m_ink_eff.sum().item())
+        n_res = int(m_res.sum().item())
+        support_out.update(
+            {
+                "l_ink": n_ink_eff,
+                "l_verso": int(m_sheet.sum().item()) if is_blank_shard else int(open_verso.sum().item()),
+                "l_verso_rot90": int(open_verso.sum().item()) if use_verso_90_negatives else 0,
+                "l_soft": n_ink_eff,
+                "l_mid": int(m_r_bool.sum().item()),
+                "l_axis": int(m_nrm.sum().item()),
+                "l_side": int(m_side.sum().item()),
+                "l_off": int(m_sheet_routed.sum().item()),
+                "l_res": n_res,
+                "l_lc": n_res,
+            }
+        )
     metrics = {
         "total": float(total.detach().item()),
         "l_ink": float(l_ink.detach().item()),
@@ -615,17 +635,31 @@ def average_state_dicts(state_dicts: Sequence[dict[str, Any]]) -> dict[str, Any]
     return out
 
 
-def record_nonzero_grad_tensors(named_params: Sequence[tuple[str, Any]], seen: set[str]) -> None:
-    """Add to `seen` the name of every parameter whose current `.grad` holds at least one non-zero value.
+def record_nonzero_grad_tensors(
+    named_params: Sequence[tuple[str, Any]],
+    seen: set[str],
+    nonfinite: set[str] | None = None,
+) -> None:
+    """Add to `seen` every parameter whose accumulated `.grad` is finite and holds at least one non-zero value.
 
-    Checking that a weight changed is not enough: AdamW's decoupled weight decay moves every parameter that
-    has a gradient tensor, even an all-zero one, so a head trained only by a `x.sum() * 0.0` fallback term
-    would still look "updated".
+    Call it after all micro-steps of an update and before clipping and the optimizer step. Checking that a
+    weight changed is not enough: AdamW's decoupled weight decay moves every parameter that has a gradient
+    tensor, even an all-zero one, so a head trained only by a `x.sum() * 0.0` fallback term would still look
+    "updated". A gradient holding NaN or Inf is never credited; its name goes to `nonfinite` instead. Micro-step
+    gradients that cancel exactly count as zero, since this sees only their sum.
     """
-    for name, p in named_params:
-        if name in seen or p.grad is None:
-            continue
-        if bool((p.grad.detach() != 0).any()):
+    import torch
+
+    grads = [(name, p.grad.detach()) for name, p in named_params if p.grad is not None]
+    if not grads:
+        return
+    finite = torch.stack([g.isfinite().all() for _, g in grads]).cpu().tolist()
+    nonzero = torch.stack([(g != 0).any() for _, g in grads]).cpu().tolist()
+    for (name, _), is_finite, is_nonzero in zip(grads, finite, nonzero, strict=True):
+        if not is_finite:
+            if nonfinite is not None:
+                nonfinite.add(name)
+        elif is_nonzero:
             seen.add(name)
 
 
@@ -699,11 +733,7 @@ def load_stage1_paired_face_checkpoint(
     return model, meta
 
 
-_ROUND_TRIP_OUTPUT_KEYS = (
-    "ink",
-    "ink_soft",
-    "logit_plus",
-    "logit_minus",
+_GEOMETRY_OUTPUT_KEYS = (
     "mid_sheet_logit",
     "axis_xyz",
     "face_offsets",
@@ -712,6 +742,19 @@ _ROUND_TRIP_OUTPUT_KEYS = (
     "layer_count_logit",
     "appearance",
 )
+_INK_OUTPUT_KEYS = ("ink", "ink_soft", "logit_plus", "logit_minus")
+
+
+def _state_dict_mismatches(expected: dict[str, Any], got: dict[str, Any]) -> list[str]:
+    """Names of tensors that are missing, extra, or not bit-identical between two state_dicts."""
+    import torch
+
+    bad = sorted(set(expected) ^ set(got))
+    for key in sorted(set(expected) & set(got)):
+        a, b = expected[key].detach().cpu(), got[key].detach().cpu()
+        if a.dtype != b.dtype or a.shape != b.shape or not torch.equal(a, b):
+            bad.append(key)
+    return bad
 
 
 def verify_checkpoint_round_trip(
@@ -725,36 +768,72 @@ def verify_checkpoint_round_trip(
     soft_gate: bool = False,
     atol: float = 1e-6,
 ) -> dict[str, Any]:
-    """Check that `checkpoint_path`, reloaded from disk, predicts what `state_dict` predicts in memory.
+    """Check that `checkpoint_path`, reloaded from disk, holds and predicts exactly what `state_dict` does.
 
-    Loads `state_dict` into `model` (so the caller's model ends up holding it), rebuilds a fresh model from
-    the checkpoint with `load_stage1_paired_face_checkpoint`, runs both on `probe_ct` (raw CT, Z/Y/X, every
-    side >= 32 and divisible by 16) and compares every output head. On CPU the outputs are bit-identical.
+    Two tests, both required: (1) every tensor of the reloaded checkpoint is bit-identical to `state_dict`,
+    with no tensor missing or extra; (2) a copy of `model` holding `state_dict` and a fresh model rebuilt by
+    `load_stage1_paired_face_checkpoint` give the same outputs on `probe_ct` (raw CT, Z/Y/X, every side >= 32
+    and divisible by 16): the same output names, shapes and dtypes, every value finite, every head within
+    `atol`. The caller's `model` is not modified. Run it on CPU (the default), where the two forward passes
+    are deterministic and agree bit for bit; on a GPU, kernel selection can differ by more than `atol`.
     """
     import torch
 
-    model.load_state_dict(state_dict, strict=True)
-    model.to(device)
-    model.eval()
+    probe_shape = [int(v) for v in probe_ct.shape]
+    ref_model = copy.deepcopy(model)
+    ref_model.zero_grad(set_to_none=True)
+    ref_model.load_state_dict(state_dict, strict=True)
+    ref_model.to(device)
+    ref_model.eval()
     loaded, meta = load_stage1_paired_face_checkpoint(checkpoint_path, device=device, expected_sha256=expected_sha256)
+    state_mismatch = _state_dict_mismatches(state_dict, loaded.state_dict())
+
     x = torch.from_numpy(np.ascontiguousarray(probe_ct, dtype=np.float32)[None, None]).to(device)
     with torch.no_grad():
-        ref = model(x, apply_narrow_writeout=True, soft_gate=soft_gate)
+        ref = ref_model(x, apply_narrow_writeout=True, soft_gate=soft_gate)
         got = loaded(x, apply_narrow_writeout=True, soft_gate=soft_gate)
+    ref_keys = {k for k, v in ref.items() if torch.is_tensor(v)}
+    got_keys = {k for k, v in got.items() if torch.is_tensor(v)}
+    required = set(_GEOMETRY_OUTPUT_KEYS) | (set() if meta["model_kwargs"]["withhold_ink_head"] else set(_INK_OUTPUT_KEYS))
+    problems: list[str] = []
+    if ref_keys != got_keys:
+        problems.append(f"output names differ: only in memory {sorted(ref_keys - got_keys)}, only reloaded {sorted(got_keys - ref_keys)}")
+    missing = sorted(required - (ref_keys & got_keys))
+    if missing:
+        problems.append(f"required outputs missing: {missing}")
     diffs: dict[str, float] = {}
-    for key in _ROUND_TRIP_OUTPUT_KEYS:
-        if key in ref and key in got:
-            diffs[key] = float((ref[key].float() - got[key].float()).abs().max().item())
+    nonfinite: list[str] = []
+    for key in sorted(ref_keys & got_keys):
+        a, b = ref[key], got[key]
+        if a.shape != b.shape or a.dtype != b.dtype:
+            problems.append(f"{key}: in memory {tuple(a.shape)} {a.dtype}, reloaded {tuple(b.shape)} {b.dtype}")
+            continue
+        if not (bool(a.isfinite().all()) and bool(b.isfinite().all())):
+            nonfinite.append(key)
+            continue
+        diffs[key] = float((a.float() - b.float()).abs().max().item())
+    if nonfinite:
+        problems.append(f"non-finite outputs: {nonfinite}")
+    if state_mismatch:
+        problems.append(f"{len(state_mismatch)} checkpoint tensors differ from the in-memory weights: {state_mismatch[:5]}")
     max_diff = max(diffs.values()) if diffs else float("inf")
+    if not diffs:
+        problems.append("no output could be compared")
+    elif max_diff > float(atol):
+        problems.append(f"max abs output difference {max_diff} exceeds atol {atol}")
     return {
-        "passed": bool(diffs) and max_diff <= float(atol),
+        "passed": not problems,
+        "problems": problems,
         "max_abs_diff": max_diff,
         "atol": float(atol),
         "per_output_max_abs_diff": diffs,
+        "state_dict_identical": not state_mismatch,
+        "state_dict_tensors_compared": len(state_dict),
+        "device": str(device),
         "variant": meta["variant"],
         "checkpoint_path": meta["path"],
         "checkpoint_sha256": meta["sha256"],
-        "probe_shape_zyx": [int(v) for v in probe_ct.shape],
+        "probe_shape_zyx": probe_shape,
     }
 
 
@@ -1171,6 +1250,7 @@ def train_stage1_paired_face(
     frozen_params = sum(p.numel() for p in model.parameters() if not p.requires_grad)
     trainable_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     grad_seen: set[str] = set()
+    grad_nonfinite: set[str] = set()
     model_kwargs = paired_face_model_kwargs(model)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -1186,6 +1266,7 @@ def train_stage1_paired_face(
     snap_steps = sorted({max(1, round(f * n_updates)) for f in (0.50, 0.625, 0.75, 0.875, 1.0)})
     soup_snapshots: list[tuple[int, dict[str, Any]]] = []
     parent_draw_counts: dict[str, int] = {}
+    shard_draw_counts: dict[str, int] = {}
     history: list[dict[str, float]] = []
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1205,6 +1286,8 @@ def train_stage1_paired_face(
             s_idx, parent_name = sample_parent_balanced_index(pools, prefer_ink=prefer_ink, rng=rng)
             parent_draw_counts[parent_name] = parent_draw_counts.get(parent_name, 0) + 1
             rec = train_records[s_idx]
+            shard_key = str(rec.get("rel_shard") or s_idx)
+            shard_draw_counts[shard_key] = shard_draw_counts.get(shard_key, 0) + 1
             is_blank = str(rec.get("kind") or "") == "window_scale_blank"
 
             raw_sample = train_bank[s_idx]
@@ -1240,7 +1323,7 @@ def train_stage1_paired_face(
             for lk, lv in ldict.items():
                 step_losses[lk] = step_losses.get(lk, 0.0) + lv / float(cfg.grad_accum_steps)
 
-        record_nonzero_grad_tensors(trainable_named, grad_seen)
+        record_nonzero_grad_tensors(trainable_named, grad_seen, grad_nonfinite)
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm).item())
         optimizer.step()
         update_ema_state_dict(ema_sd, model, decay=ema_decay)
@@ -1337,6 +1420,7 @@ def train_stage1_paired_face(
         "unchanged_trainable_tensors": unchanged_tensors,
         "nonzero_grad_trainable_tensors": len(grad_seen),
         "zero_grad_trainable_tensors": sorted(n for n in initial_params if n not in grad_seen),
+        "nonfinite_grad_trainable_tensors": sorted(grad_nonfinite),
         "sampling_pools": {
             "n_included_shards": len(pools["included_indices"]),
             "pos_parents": pools["pos_parents"],
@@ -1344,6 +1428,7 @@ def train_stage1_paired_face(
             "skipped_frag1": pools["skipped_frag1"],
             "skipped_excluded_parent": pools["skipped_excluded_parent"],
             "parent_draw_counts": dict(sorted(parent_draw_counts.items())),
+            "shard_draw_counts": dict(sorted(shard_draw_counts.items())),
         },
         "holdout_manifest_sha256": firewall.manifest_sha256,
         "dataset_sha256": dataset_sha256,
@@ -1367,4 +1452,5 @@ def train_stage1_paired_face(
         "model": model,
         "state_dicts": {"raw_final": raw_sd, "ema": copy.deepcopy(ema_sd), "soup": soup_sd},
         "receipt": receipt,
+        "included_indices": list(pools["included_indices"]),
     }

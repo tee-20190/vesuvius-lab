@@ -3,16 +3,20 @@
 
 It runs the three checks the plan asks for before any Stage 1 GPU spend:
 
-1. A real bank piece feeds its targets. For every training shard that training would use (Frag1 is
-   skipped by default, as in training), one crop is built with the trainer's own crop, augmentation and
-   batch code, and each unweighted loss term is differentiated on its own. A term built from real
-   supervision has a non-zero gradient; a term that fell back to `x.sum() * 0.0` has an exactly zero one.
-   (`l_lc` falls back to a small L2 pull, so its gradient alone proves nothing; `l_res` uses the same mask.)
-2. Its heads get gradients: the gradient norm of every top-level module, per term and in total, and the
-   count of weight tensors whose gradient is non-zero.
-3. A saved checkpoint reloads to the same predictions: `job_stage1_paired_face.run_stage1_job` trains a few
-   updates on the same bank, then reloads every saved checkpoint and compares all output heads, checks
-   locality and runs the evaluation.
+1. A real bank piece feeds its targets. For every training shard that training would draw from (chosen by
+   the trainer's own eligibility filter, with the job's eval-parent exclusion; Frag1 is skipped by
+   default), one crop is built with the trainer's own crop, augmentation and batch code. On every piece the
+   ink term must have labelled voxels and a non-zero gradient, must drop to zero when the ink mask is
+   cleared, and, on labelled pieces, must change when the ink labels are flipped (window-scale blanks are
+   supervised to zero by construction, so only the mask test applies to them).
+2. Its heads get gradients, from real supervision. Each loss term is differentiated on its own. A term
+   counts only on pieces where it has supervising voxels (the loss reports them), so a fallback term
+   (`x.sum() * 0.0`, or the small L2 pull `l_lc` falls back to) proves nothing. Every term must reach its
+   own head on at least one piece where it is supervised, and every top-level module must get a non-zero
+   gradient from at least one supervised term.
+3. A saved checkpoint reloads to the same weights and predictions: `job_stage1_paired_face.run_stage1_job`
+   trains a few updates on the same bank, then reloads raw_final, ema and soup, compares every tensor and
+   every output head, checks locality and runs the evaluation.
 
 Writes CPU_WIRING_CHECK_RECEIPT.json to --out-dir and exits 1 if a check fails.
 """
@@ -77,6 +81,37 @@ def _grad_norms_by_module(
     return {k: round(v**0.5, 10) for k, v in sorted(sq.items())}
 
 
+# The head each loss term is meant to train (besides the shared trunk), read from compute_paired_face_loss.
+INTENDED_HEADS: dict[str, tuple[str, ...]] = {
+    "l_ink": ("ink_mlp", "appearance_head"),
+    "l_verso": ("ink_mlp", "appearance_head"),
+    "l_verso_rot90": ("ink_mlp",),
+    "l_soft": ("ink_mlp",),
+    "l_mid": ("mid_sheet_head",),
+    "l_axis": ("axis_head",),
+    "l_side": ("recto_side_head",),
+    "l_off": ("face_offsets_head",),
+    "l_res": ("resolvability_head",),
+    "l_lc": ("layer_count_head",),
+}
+
+
+def _loss_terms(out, batch, *, is_blank: bool, cfg, model, support: dict[str, int] | None = None):
+    terms: dict[str, Any] = {}
+    total, _ = st1.compute_paired_face_loss(
+        out,
+        batch,
+        is_blank_shard=is_blank,
+        label_smoothing=cfg.label_smoothing,
+        centerline_brier_nnpu=cfg.centerline_brier_nnpu,
+        use_verso_90_negatives=cfg.use_verso_90_negatives,
+        ink_mlp=model.ink_mlp,
+        terms_out=terms,
+        support_out=support,
+    )
+    return total, terms
+
+
 def check_piece(
     model, sample: dict[str, np.ndarray], rec: dict[str, Any], cfg, seed: int
 ) -> dict[str, Any]:
@@ -107,22 +142,44 @@ def check_piece(
     params = [p for _, p in named]
     model.zero_grad(set_to_none=True)
     out = model(batch["ct"], apply_narrow_writeout=False)
-    terms: dict[str, Any] = {}
-    total, _ = st1.compute_paired_face_loss(
-        out,
-        batch,
-        is_blank_shard=is_blank,
-        label_smoothing=cfg.label_smoothing,
-        centerline_brier_nnpu=cfg.centerline_brier_nnpu,
-        use_verso_90_negatives=cfg.use_verso_90_negatives,
-        ink_mlp=model.ink_mlp,
-        terms_out=terms,
-    )
+    support: dict[str, int] = {}
+    total, terms = _loss_terms(out, batch, is_blank=is_blank, cfg=cfg, model=model, support=support)
+
+    # Controlled changes to the targets: the ink term must read the ink mask and, on labelled pieces, the labels.
+    with torch.no_grad():
+        l_ink = float(terms["l_ink"].detach())
+        _, t_nomask = _loss_terms(
+            out,
+            {**batch, "ink_mask": torch.zeros_like(batch["ink_mask"])},
+            is_blank=is_blank,
+            cfg=cfg,
+            model=model,
+        )
+        l_ink_mask_cleared = float(t_nomask["l_ink"].detach())
+        l_ink_labels_flipped = None
+        if not is_blank:
+            _, t_flip = _loss_terms(
+                out, {**batch, "ink": 1.0 - batch["ink"]}, is_blank=is_blank, cfg=cfg, model=model
+            )
+            l_ink_labels_flipped = float(t_flip["l_ink"].detach())
+    ink_sensitivity = {
+        "l_ink": round(l_ink, 6),
+        "l_ink_with_ink_mask_cleared": round(l_ink_mask_cleared, 6),
+        "l_ink_with_ink_labels_flipped": None
+        if l_ink_labels_flipped is None
+        else round(l_ink_labels_flipped, 6),
+        "mask_gates_loss": l_ink_mask_cleared == 0.0 and l_ink != 0.0,
+        "labels_change_loss": None
+        if l_ink_labels_flipped is None
+        else abs(l_ink_labels_flipped - l_ink) > 1e-6,
+    }
+
     per_term: dict[str, Any] = {}
     for t_name, t_val in terms.items():
         if not t_val.requires_grad:
             per_term[t_name] = {
                 "value": round(float(t_val.detach()), 6),
+                "supervising_voxels": int(support.get(t_name, 0)),
                 "active": False,
                 "modules_reached": [],
             }
@@ -132,6 +189,7 @@ def check_piece(
         reached = sorted(k for k, v in norms.items() if v > 0.0)
         per_term[t_name] = {
             "value": round(float(t_val.detach()), 6),
+            "supervising_voxels": int(support.get(t_name, 0)),
             "active": bool(reached),
             "modules_reached": reached,
         }
@@ -148,12 +206,111 @@ def check_piece(
         "is_window_scale_blank": is_blank,
         "crop_size": int(cfg.crop_size_train),
         "target_voxels": coverage,
+        "ink_term_sensitivity": ink_sensitivity,
         "total_loss": round(float(total.detach()), 6),
         "terms": per_term,
         "total_grad_norm_by_module": total_norms,
         "nonzero_grad_tensors": len(seen),
         "total_tensors": len(named),
         "zero_grad_tensors": sorted(n for n, _ in named if n not in seen),
+    }
+
+
+def evaluate_targets_fed(pieces: list[dict[str, Any]]) -> dict[str, Any]:
+    """Check 1: the ink term reads each piece's own labels and mask (see `check_piece`)."""
+
+    def _ink_fed(pc: dict[str, Any]) -> bool:
+        t, sens = pc["terms"]["l_ink"], pc["ink_term_sensitivity"]
+        if pc["is_window_scale_blank"]:
+            labels_ok = sens["labels_change_loss"] is None  # supervised to zero by construction
+        else:
+            labels_ok = sens["labels_change_loss"] is True
+        return bool(
+            t["active"] and t["supervising_voxels"] > 0 and sens["mask_gates_loss"] and labels_ok
+        )
+
+    ink_term_fed = {str(pc["rel_shard"]): _ink_fed(pc) for pc in pieces}
+    return {
+        "passed": bool(pieces) and all(ink_term_fed.values()),
+        "rule": "on every included training piece, l_ink has labelled voxels and a non-zero gradient, drops to "
+        "zero when the ink mask is cleared, and (labelled pieces) changes when the ink labels are flipped",
+        "pieces_checked": len(pieces),
+        "l_ink_fed_by_piece": ink_term_fed,
+    }
+
+
+def evaluate_heads_reached(
+    pieces: list[dict[str, Any]], all_modules: list[str], *, use_verso_90_negatives: bool = False
+) -> dict[str, Any]:
+    """Check 2, counting a term only where it has supervising voxels, so fallback terms prove nothing."""
+    expected_terms = [t for t in INTENDED_HEADS if t != "l_verso_rot90" or use_verso_90_negatives]
+    term_reaches_head: dict[str, dict[str, Any]] = {}
+    for t_name in expected_terms:
+        supervised = [pc for pc in pieces if pc["terms"][t_name]["supervising_voxels"] > 0]
+        heads_reached = sorted(
+            {
+                h
+                for pc in supervised
+                for h in INTENDED_HEADS[t_name]
+                if h in pc["terms"][t_name]["modules_reached"]
+            }
+        )
+        term_reaches_head[t_name] = {
+            "intended_heads": list(INTENDED_HEADS[t_name]),
+            "pieces_supervised": len(supervised),
+            "heads_reached_when_supervised": heads_reached,
+            "passed": bool(supervised) and set(heads_reached) == set(INTENDED_HEADS[t_name]),
+        }
+    reached_union = sorted(
+        {
+            m
+            for pc in pieces
+            for t in pc["terms"].values()
+            if t["supervising_voxels"] > 0
+            for m in t["modules_reached"]
+        }
+    )
+    return {
+        "passed": bool(pieces)
+        and all(v["passed"] for v in term_reaches_head.values())
+        and reached_union == sorted(all_modules),
+        "rule": "every loss term reaches its own head on a piece where it is supervised, and every top-level "
+        "module gets a non-zero gradient from a supervised term",
+        "terms": term_reaches_head,
+        "modules": sorted(all_modules),
+        "modules_reached_by_supervised_terms": reached_union,
+        "modules_never_reached": sorted(set(all_modules) - set(reached_union)),
+        "tensors_with_nonzero_grad_per_piece": {
+            str(pc["rel_shard"]): pc["nonzero_grad_tensors"] for pc in pieces
+        },
+        "total_tensors": pieces[0]["total_tensors"] if pieces else 0,
+    }
+
+
+RELOAD_VARIANTS = ("raw_final", "ema", "soup")
+
+
+def evaluate_reload(reload_rx: dict[str, Any]) -> dict[str, Any]:
+    """Check 3: all three saved variants, and only they, reload to bit-identical weights and outputs."""
+    return {
+        "passed": set(reload_rx) == set(RELOAD_VARIANTS)
+        and all(
+            reload_rx[v].get("passed") is True
+            and reload_rx[v].get("state_dict_identical") is True
+            and reload_rx[v].get("max_abs_diff") == 0.0
+            for v in RELOAD_VARIANTS
+        ),
+        "rule": "raw_final, ema and soup each reload from disk to bit-identical weights and outputs on every head",
+        "max_abs_diff_by_variant": {k: v.get("max_abs_diff") for k, v in reload_rx.items()},
+        "state_dict_identical_by_variant": {
+            k: v.get("state_dict_identical") for k, v in reload_rx.items()
+        },
+        "problems_by_variant": {
+            k: v.get("problems") or v.get("error") for k, v in reload_rx.items()
+        },
+        "checkpoint_sha256_by_variant": {
+            k: v.get("checkpoint_sha256") for k, v in reload_rx.items()
+        },
     }
 
 
@@ -189,10 +346,12 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     job = _load_stage1_job()
-    manifest, tr_bank, tr_recs, _, _, _, _ = job._load_bank_splits(args.bank_dir)
+    manifest, tr_bank, tr_recs, _, val_recs, _, ev_recs = job._load_bank_splits(args.bank_dir)
     firewall = fw.HoldoutFirewall()
     if manifest.get("holdout_manifest_sha256") != firewall.manifest_sha256:
         raise fw.HoldoutViolationError("bank holdout manifest SHA does not match the firewall")
+    # The same split checks and eval-parent exclusion the job applies, before any shard is opened.
+    eval_parents = job._cross_scroll_eval_parents(firewall, val_recs, ev_recs)
 
     widths = tuple(int(v) for v in args.widths.split(",") if v.strip())
     cs = int(args.crop_size)
@@ -216,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         exclude_parents=cfg.exclude_parents,
         allow_unsigned_legacy=cfg.allow_unsigned_legacy,
         firewall=firewall,
+        eval_parents=eval_parents,
         allow_gp_lower=bool(manifest.get("allow_gp_lower", True)),
         allow_pherc1447_lower=bool(manifest.get("allow_pherc1447_lower", False)),
     )
@@ -229,28 +389,12 @@ def main(argv: list[str] | None = None) -> int:
         for i in pools["included_indices"]
     ]
     all_modules = sorted({n.split(".", 1)[0] for n, _ in model.named_parameters()})
-    reached_union = sorted(
-        {m for pc in pieces for m, v in pc["total_grad_norm_by_module"].items() if v > 0.0}
+    check1 = evaluate_targets_fed(pieces)
+    check1["frag1_skipped"] = pools["skipped_frag1"]
+    check1["eval_parents_excluded"] = sorted(eval_parents)
+    check2 = evaluate_heads_reached(
+        pieces, all_modules, use_verso_90_negatives=cfg.use_verso_90_negatives
     )
-    ink_term_fed = {str(pc["rel_shard"]): bool(pc["terms"]["l_ink"]["active"]) for pc in pieces}
-    check1 = {
-        "passed": all(ink_term_fed.values()) and len(pieces) > 0,
-        "rule": "every included training piece gives l_ink a non-zero gradient from its own targets",
-        "pieces_checked": len(pieces),
-        "frag1_skipped": pools["skipped_frag1"],
-        "l_ink_fed_by_piece": ink_term_fed,
-    }
-    check2 = {
-        "passed": reached_union == all_modules,
-        "rule": "every top-level module gets a non-zero gradient from at least one real piece",
-        "modules": all_modules,
-        "modules_reached": reached_union,
-        "modules_never_reached": sorted(set(all_modules) - set(reached_union)),
-        "tensors_with_nonzero_grad_per_piece": {
-            str(pc["rel_shard"]): pc["nonzero_grad_tensors"] for pc in pieces
-        },
-        "total_tensors": pieces[0]["total_tensors"] if pieces else 0,
-    }
 
     # Check 3 (and the whole job path): train, reload every checkpoint, locality, evaluation.
     job_out = out_dir / "job_run"
@@ -265,21 +409,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     reload_rx = summary["checkpoint_reload_receipt"]
     tr_rx = summary["training_receipt"]
-    check3 = {
-        "passed": all(v["passed"] and v["max_abs_diff"] == 0.0 for v in reload_rx.values()),
-        "rule": "raw_final, ema and soup each reload from disk to bit-identical outputs on every head",
-        "max_abs_diff_by_variant": {k: v["max_abs_diff"] for k, v in reload_rx.items()},
-        "checkpoint_sha256_by_variant": {k: v["checkpoint_sha256"] for k, v in reload_rx.items()},
-    }
+    check3 = evaluate_reload(reload_rx)
     training_grad_audit = {
-        "passed": tr_rx["nonzero_grad_trainable_tensors"] == tr_rx["total_trainable_tensors"],
+        "passed": tr_rx["nonzero_grad_trainable_tensors"] == tr_rx["total_trainable_tensors"]
+        and not tr_rx.get("nonfinite_grad_trainable_tensors"),
         "nonzero_grad_trainable_tensors": tr_rx["nonzero_grad_trainable_tensors"],
         "total_trainable_tensors": tr_rx["total_trainable_tensors"],
         "zero_grad_trainable_tensors": tr_rx["zero_grad_trainable_tensors"],
+        "nonfinite_grad_trainable_tensors": tr_rx.get("nonfinite_grad_trainable_tensors"),
     }
     ema_eval = summary["evaluations"].get("ema", {})
     receipt = {
-        "schema": "vesuvius_stage1_cpu_wiring_check/v1",
+        "schema": "vesuvius_stage1_cpu_wiring_check/v2",
         "created_utc": datetime.now(UTC).isoformat(),
         "git": _git_state(),
         "bank_dir": str(args.bank_dir),

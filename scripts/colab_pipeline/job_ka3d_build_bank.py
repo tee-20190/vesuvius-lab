@@ -9,7 +9,7 @@ Top-tier GPU VMs then load this prebuilt shard bank via `job_ink3d_pilot.py --pi
 --prebuilt-bank-dir <dir>` and spend >=90% of billed GPU wall time strictly in optimizer steps.
 Once `scripts/verify_and_sign_stage1_bank.py` has signed the bank det=+1, Stage 1 trains on it with
 `job_stage1_paired_face.py` (or `job_ink3d_pilot.py --pilot-version paired_face`); the older versions
-refuse a signed bank unless --allow-legacy-model-on-det1-bank is passed.
+refuse a signed bank unless --legacy-model-on-signed-bank is passed.
 """
 
 from __future__ import annotations
