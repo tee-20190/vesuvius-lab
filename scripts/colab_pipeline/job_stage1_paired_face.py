@@ -91,21 +91,62 @@ def _load_bank_splits(
     return manifest, tr_bank, tr_recs, val_bank, val_recs, ev_bank, ev_recs
 
 
+def _assert_outside_reserved_top_third(
+    firewall: fw.HoldoutFirewall, rec: dict[str, Any], parent: str, context: str
+) -> None:
+    """Refuse a record that reaches into a Grand Prize scroll's reserved top third (or its 32-voxel moat).
+
+    The same native L0 bounds rule the trainer applies to training records: `z_interval`, else `crop_origin_zyx`
+    plus the crop's depth; a Grand Prize record without bounds, or on a non-canonical volume, is refused.
+    Records of other scrolls pass.
+    """
+    spec = firewall.gp_volumes.get(parent)
+    if spec is None:
+        return
+    z_iv = rec.get("z_interval")
+    orig = rec.get("crop_origin_zyx")
+    if isinstance(z_iv, (list, tuple)) and len(z_iv) == 2:
+        z_lo, z_hi = int(z_iv[0]), int(z_iv[1])
+    elif isinstance(orig, (list, tuple)) and len(orig) >= 1:
+        shape_zyx = rec.get("shape_zyx")
+        dz = int(rec.get("crop_size") or (shape_zyx[0] if isinstance(shape_zyx, (list, tuple)) and shape_zyx else 256))
+        z_lo, z_hi = int(orig[0]), int(orig[0]) + dz
+    else:
+        raise fw.HoldoutViolationError(f"{context}: {parent} record has no native L0 z_interval / crop_origin_zyx")
+    if z_lo < 0 or z_hi <= z_lo:
+        raise fw.HoldoutViolationError(f"{context}: invalid z interval [{z_lo}, {z_hi}) for {parent}")
+    vol_id = rec.get("volume_id")
+    if vol_id is None or str(vol_id) != spec.listed_volume_id:
+        raise fw.HoldoutViolationError(
+            f"{context}: {parent} record has volume_id={vol_id!r}, not the canonical {spec.listed_volume_id!r}"
+        )
+    eff_z_hi = z_hi + int(rec.get("halo_voxels") or 0)
+    safe_z_limit = spec.z_holdout_min - fw.SAFETY_MOAT_VOXELS
+    if eff_z_hi > safe_z_limit:
+        raise fw.HoldoutViolationError(
+            f"TOP-THIRD RESERVE VIOLATION in {context}: {parent} z_hi+halo={eff_z_hi} exceeds z_holdout_min - moat "
+            f"= {spec.z_holdout_min} - {fw.SAFETY_MOAT_VOXELS} = {safe_z_limit}"
+        )
+
+
 def _cross_scroll_eval_parents(
     firewall: fw.HoldoutFirewall,
     val_recs: list[dict[str, Any]],
     ev_recs: list[dict[str, Any]],
 ) -> frozenset[str]:
-    """Refuse sealed scrolls in the val and eval splits, and return the eval parents training must not touch.
+    """Refuse sealed scrolls, and any record inside a Grand Prize scroll's reserved top third (with its moat), in
+    the val and eval splits, and return the eval parents training must not touch.
 
-    Reads manifest records only, so it runs before any shard payload is opened.
+    Reads manifest records only, so it runs before any shard payload is opened. Training records get the full
+    training-box check in the trainer, also before any payload is opened.
     """
     eval_parents: set[str] = set()
     for split_label, recs in (("val_same_scroll", val_recs), ("eval", ev_recs)):
-        for r in recs:
+        for idx, r in enumerate(recs):
             raw_p = str(r.get("physical_parent") or r.get("scroll") or "")
             parent = firewall.resolve_physical_parent(raw_p, hf_row_path=r.get("hf_row_path"))
             firewall.assert_not_sealed(parent, context=f"stage1 {split_label}")
+            _assert_outside_reserved_top_third(firewall, r, parent, context=f"stage1 {split_label} record {idx}")
             if split_label == "eval":
                 eval_parents.add(parent)
     return frozenset(eval_parents)
@@ -198,7 +239,8 @@ def run_stage1_job(
         raise fw.HoldoutViolationError(
             f"Bank manifest holdout SHA {manifest.get('holdout_manifest_sha256')} != firewall {firewall.manifest_sha256}"
         )
-    # Enforce sealed-scroll firewall on ALL val & eval records BEFORE touching any shard payload!
+    # Enforce the sealed-scroll and reserved top-third firewall on ALL val & eval records BEFORE touching any
+    # shard payload!
     cross_scroll_eval_parents = _cross_scroll_eval_parents(firewall, val_recs, ev_recs)
 
     dataset_sha = fw.sha256_file(bank_dir / "arm_s_bank_manifest.json")
@@ -231,8 +273,10 @@ def run_stage1_job(
         soft_gate=cfg.soft_gate_eval,
     )
 
-    # Every saved checkpoint must reload from disk to the weights and predictions evaluated below. The check
-    # runs on CPU, where it is deterministic, and leaves `model` untouched. A failure, including an exception,
+    # Every saved checkpoint must reload from disk to the weights and predictions evaluated below, bit for bit,
+    # with the right variant label. The check runs on CPU, where it is deterministic, on a CPU copy of `model`
+    # (nothing is allocated on the GPU, and `model` is untouched), with one 64^3 probe crop: about a second and
+    # a few hundred MB of host memory per variant at the production widths. A failure, including an exception,
     # is recorded and printed rather than raised, so a finished GPU run keeps its results.
     reload_receipt: dict[str, Any] = {}
     try:
@@ -254,6 +298,7 @@ def run_stage1_job(
                 probe_ct,
                 device="cpu",
                 expected_sha256=ck["sha256"],
+                expected_variant=var_name,
                 soft_gate=cfg.soft_gate_eval,
             )
         except Exception as exc:  # noqa: BLE001 - recorded as a failed check, never fatal
@@ -346,7 +391,10 @@ def run_stage1_job(
         "wall_seconds": round(time.monotonic() - t0, 2),
     }
     res_path = out_dir / "STAGE1_PAIRED_FACE_RESULTS.json"
-    res_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    # Standard JSON even when a value is not finite (a failed check, a NaN gradient norm in the loss history).
+    res_path.write_text(
+        json.dumps(st1.json_safe_floats(summary), indent=2, allow_nan=False), encoding="utf-8"
+    )
 
     tar_sha = None
     tar_bytes = 0
@@ -444,10 +492,17 @@ def main(argv: list[str] | None = None) -> int:
             assert tr["updated_trainable_tensors"] == tr["total_trainable_tensors"], (
                 f"Silent-drift defect in dry-test: unchanged={tr['unchanged_trainable_tensors']}"
             )
+            # AdamW's weight decay moves a weight whose gradient is all zero, so "updated" alone proves nothing:
+            # every trainable tensor must also have had a finite, non-zero gradient.
+            assert tr["gradient_audit_passed"] is True, (
+                f"Gradient audit failed in dry-test: zero-gradient tensors={tr['zero_grad_trainable_tensors']}, "
+                f"non-finite={tr['nonfinite_grad_trainable_tensors']}"
+            )
             assert tr["sampling_pools"]["skipped_frag1"] == 1
             assert "eval_w045_diagnostic" in res["evaluations"]["ema"]["eval_cross_scroll"]
             reload_rx = res["checkpoint_reload_receipt"]
             assert res["checkpoint_reload_passed"] is True, f"Checkpoint reload mismatch: {reload_rx}"
+            reload_diffs = [v.get("max_abs_diff") for v in reload_rx.values()]
             print(
                 json.dumps(
                     {
@@ -456,8 +511,8 @@ def main(argv: list[str] | None = None) -> int:
                         "nonzero_grad_tensors": (
                             f"{tr['nonzero_grad_trainable_tensors']}/{tr['total_trainable_tensors']}"
                         ),
-                        "checkpoint_reload_max_abs_diff": max(
-                            v.get("max_abs_diff", float("inf")) for v in reload_rx.values()
+                        "checkpoint_reload_max_abs_diff": (
+                            max(reload_diffs) if all(isinstance(d, float) for d in reload_diffs) else None
                         ),
                         "locality_max_diff": res["locality_receipt"]["max_abs_diff"],
                         "eval_clean_segments": res["evaluations"]["ema"]["eval_cross_scroll"]["eval_clean"]["segments"],

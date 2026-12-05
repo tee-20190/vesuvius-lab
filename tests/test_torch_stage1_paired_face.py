@@ -96,10 +96,10 @@ def test_gauge_equivariant_loss_parent_balance_ema_soup_and_dry_runner() -> None
 
     # 1. Parent-balanced pools: exclude Frag1, enforce det=+1, balance Paris4 vs 0814 equally
     recs = (
-        [{"split": "train", "scroll": "PHercParis4", "physical_parent": "PHercParis4", "kind": "ink", "ink_positive_vox": 500, "canonicalized_det1": True}] * 60
-        + [{"split": "train", "scroll": "PHerc0814", "physical_parent": "PHerc0814", "kind": "ink", "ink_positive_vox": 500, "canonicalized_det1": True}] * 10
-        + [{"split": "train", "scroll": "PHercParis2Fr47", "physical_parent": "PHercParis2Fr47", "kind": "frag1_degraded_ir", "ink_positive_vox": 500, "canonicalized_det1": True}] * 16
-        + [{"split": "train", "scroll": "PHerc0257", "physical_parent": "PHerc0257", "volume_id": "20250821151750", "crop_origin_zyx": [1000, 1000, 1000], "z_interval": [1000, 1256], "kind": "window_scale_blank", "ink_positive_vox": 0, "canonicalized_det1": True}] * 10
+        [{"split": "train", "scroll": "PHercParis4", "physical_parent": "PHercParis4", "kind": "ink", "ink_positive_vox": 500, "canonicalized_det1": True, "recto_normal_sign_applied": 1}] * 60
+        + [{"split": "train", "scroll": "PHerc0814", "physical_parent": "PHerc0814", "kind": "ink", "ink_positive_vox": 500, "canonicalized_det1": True, "recto_normal_sign_applied": 1}] * 10
+        + [{"split": "train", "scroll": "PHercParis2Fr47", "physical_parent": "PHercParis2Fr47", "kind": "frag1_degraded_ir", "ink_positive_vox": 500, "canonicalized_det1": True, "recto_normal_sign_applied": 1}] * 16
+        + [{"split": "train", "scroll": "PHerc0257", "physical_parent": "PHerc0257", "volume_id": "20250821151750", "crop_origin_zyx": [1000, 1000, 1000], "z_interval": [1000, 1256], "kind": "window_scale_blank", "ink_positive_vox": 0, "canonicalized_det1": True, "recto_normal_sign_applied": 1}] * 10
     )
     pools = st1.build_parent_balanced_pools(recs, include_frag1=False)
     assert pools["skipped_frag1"] == 16
@@ -119,7 +119,7 @@ def test_gauge_equivariant_loss_parent_balance_ema_soup_and_dry_runner() -> None
 
     with pytest.raises(fw.HoldoutViolationError, match="SPLIT LEAK"):
         st1.build_parent_balanced_pools(
-            [{"split": "train", "scroll": "PHerc0343P", "kind": "ink", "ink_positive_vox": 100, "canonicalized_det1": True}],
+            [{"split": "train", "scroll": "PHerc0343P", "kind": "ink", "ink_positive_vox": 100, "canonicalized_det1": True, "recto_normal_sign_applied": 1}],
             eval_parents=frozenset({"PHerc0343"}),
         )
     with pytest.raises(fw.HoldoutViolationError, match="TOP-THIRD RESERVE"):
@@ -131,6 +131,7 @@ def test_gauge_equivariant_loss_parent_balance_ema_soup_and_dry_runner() -> None
                 "z_interval": [12400, 12656],  # crosses PHerc0257 moat (12581 - 32 = 12549)!
                 "kind": "window_scale_blank",
                 "canonicalized_det1": True,
+                "recto_normal_sign_applied": 1,
             }]
         )
 

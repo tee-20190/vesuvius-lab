@@ -66,6 +66,7 @@ DEFAULT_CU_PER_HOUR = {
 TOP_TIER_GPU_TOKENS = ("h100", "g4", "rtx pro 6000", "blackwell", "a100")
 
 PAIRED_FACE_VERSION = "paired_face"
+PILOT_VERSIONS = ("arm_s", "v2.0", "v1.1", "v1.0", PAIRED_FACE_VERSION)
 STAGE1_PAIRED_FACE_JOB = Path(__file__).resolve().with_name("job_stage1_paired_face.py")
 
 
@@ -1015,9 +1016,12 @@ def paired_face_forward_args(argv_list: list[str], long_options: list[str]) -> l
     """If `argv_list` selects `--pilot-version paired_face`, read as this job's own parser reads it, return the
     arguments to hand to `job_stage1_paired_face.py` (every selector removed, all else kept in order).
 
-    Returns None otherwise. A selector spelt with an ambiguous prefix (`--p` could be `--pilot-version` or
-    `--prebuilt-bank-dir`) is not a selector: this job's parser rejects it, so it is left for that parser to
-    report. Scanning stops at `--`. The last selector wins, as in argparse.
+    Returns None otherwise, and also when any selector lacks its value or names an unknown version (as in
+    `--pilot-version --bf16 ...` or `--pilot-version typo ...`): this job's parser then reports it, exactly as it
+    would without routing, instead of the selector swallowing the next option. A selector spelt with an
+    ambiguous prefix (`--p` could be `--pilot-version` or `--prebuilt-bank-dir`) is not a selector: this job's
+    parser rejects it, so it is left for that parser to report. Scanning stops at `--`. The last selector wins,
+    as in argparse.
     """
     selected: str | None = None
     keep: list[str] = []
@@ -1029,9 +1033,12 @@ def paired_face_forward_args(argv_list: list[str], long_options: list[str]) -> l
             break
         if tok.startswith("--") and _resolve_long_option(tok, long_options) == "--pilot-version":
             if "=" in tok:
-                selected, i = tok.split("=", 1)[1], i + 1
+                value, i = tok.split("=", 1)[1], i + 1
             else:
-                selected, i = (argv_list[i + 1] if i + 1 < len(argv_list) else None), i + 2
+                value, i = (argv_list[i + 1] if i + 1 < len(argv_list) else None), i + 2
+            if value not in PILOT_VERSIONS:
+                return None
+            selected = value
             continue
         keep.append(tok)
         i += 1
@@ -1050,7 +1057,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, list[str]]:
     add("--dry-test", action="store_true", help="Zero-CU local synthetic end-to-end pipeline dry-test.")
     add(
         "--pilot-version",
-        choices=("arm_s", "v2.0", "v1.1", "v1.0", PAIRED_FACE_VERSION),
+        choices=PILOT_VERSIONS,
         default="v2.0",
         help=f"{PAIRED_FACE_VERSION} trains the Stage 1 PairedFaceStudent3D via job_stage1_paired_face.py; "
         "the others train the older CropInk3D.",

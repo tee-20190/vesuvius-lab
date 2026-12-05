@@ -6,22 +6,35 @@ It runs the three checks the plan asks for before any Stage 1 GPU spend:
 1. A real bank piece feeds its targets. For every training shard that training would draw from (chosen by
    the trainer's own eligibility filter, with the job's eval-parent exclusion; Frag1 is skipped by
    default), a crop is built with the trainer's own crop, augmentation and batch code (up to
-   MAX_CROP_ATTEMPTS crops, until one has voxels the ink term can supervise). The ink term's gradient with
-   respect to the two face logits is then read voxel by voxel: on every piece it must be non-zero, land
-   only on voxels the ink mask covers, vanish when the ink mask is cleared, and, on labelled pieces, change
-   when the ink labels are flipped (window-scale blanks are supervised to zero by construction, so only the
-   mask tests apply to them). Gradients are compared rather than loss values, because a reduced loss can
-   come out the same under different labels.
-2. Its heads get gradients, from real supervision. Each loss term is differentiated on its own. A term
-   counts only on pieces where it has supervising voxels (the loss reports them), so a fallback term
-   (`x.sum() * 0.0`, or the small L2 pull `l_lc` falls back to) proves nothing. Every term must reach its
-   own head on at least one piece where it is supervised, and every top-level module must get a non-zero
-   gradient from at least one supervised term. Only finite gradients count; any non-finite gradient fails.
+   MAX_CROP_ATTEMPTS crops, until one has voxels the ink term can supervise). Then:
+   - Alignment. A voxel-index volume rides through the same crop and augmentation calls, so every crop voxel
+     is traced back to the shard voxel it came from. The crop must be a rigid copy of the shard turned only
+     about Z, every label and mask must equal its source voxel, every normal must equal its source normal
+     turned by the rotation the trace implies, the CT must match its source best at zero shift, and the batch
+     must hold the crop unchanged.
+   - Labelling rule, against an independent oracle. With both face logits replaced by zeros, the sign of the
+     ink term's gradient at each voxel says which way descent moves that logit. Only the written face (read
+     from the axis and the bank's signed normal) may get a gradient, only inside the ink mask; voxels
+     labelled ink must be pushed up and voxels labelled blank down, each in proportion to the mask's weight.
+   - Sensitivity. With the model's own logits, the ink term's gradient must be non-zero, vanish when the ink
+     mask is cleared, and, on labelled pieces, change when the labels are flipped.
+   - The ink term must enter the optimizer's total loss with its declared positive weight.
+2. Its heads get gradients, from real supervision that reaches the optimizer. Each loss term is
+   differentiated on its own. A term counts only on pieces where it has supervising voxels (the loss reports
+   them), so a fallback term (`x.sum() * 0.0`, or the small L2 pull `l_lc` falls back to) proves nothing, and
+   only where the term, as returned, enters the total loss with its declared positive weight (d total /
+   d term), so a term the total leaves out, or weights 0, proves nothing either. Every term must reach its
+   own head on a piece where it is supervised, every top-level module must get a non-zero gradient from a
+   supervised term, and the total must equal the weighted sum of the terms. Only finite gradients count.
 3. A saved checkpoint reloads to the same weights and predictions: `job_stage1_paired_face.run_stage1_job`
-   trains a few updates on the same bank, then reloads raw_final, ema and soup, compares every tensor and
-   every output head, checks locality and runs the evaluation.
+   trains a few updates on the same bank (with activation checkpointing on, as on the GPU, unless
+   --no-grad-checkpoint), then reloads raw_final, ema and soup, compares every tensor and every output head
+   bit for bit, checks locality and runs the evaluation. Its training receipt must show every trainable
+   tensor with a finite non-zero gradient and every loss term supervised at least once.
 
-Writes CPU_WIRING_CHECK_RECEIPT.json to --out-dir and exits 1 if a check fails.
+Refuses to start if the disk guards fail (C: >= 15 GB, data drive >= 50 GB free, 1 GB at --out-dir) or if
+--out-dir is inside the repository. Writes CPU_WIRING_CHECK_RECEIPT.json to --out-dir and exits 1 if a check
+fails.
 """
 
 from __future__ import annotations
@@ -43,10 +56,20 @@ from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import ink3d_paired_face as pf
 from vesuvius_lab import ink3d_pilot as pilot
 from vesuvius_lab import ink3d_stage1_trainer as st1
+from vesuvius_lab import storage
 
+REPO = Path(__file__).resolve().parents[1]
 JOB_PATH = Path(__file__).resolve().parent / "colab_pipeline" / "job_stage1_paired_face.py"
 RECEIPT_NAME = "CPU_WIRING_CHECK_RECEIPT.json"
 MAX_CROP_ATTEMPTS = 4
+MIN_OUT_DIR_FREE_GB = 1.0
+TRACE_KEY = "__source_voxel_index__"
+ONE_VOXEL_SHIFTS = tuple(
+    (dz, dy, dx) for dz in (-1, 0, 1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+)
+# Relative tolerances for float32 rounding: gradient-to-mask-weight ratios, and d total / d term vs weight.
+WEIGHT_RATIO_RTOL = 1e-5
+COEFFICIENT_RTOL = 1e-6
 
 
 def _load_stage1_job():
@@ -59,19 +82,38 @@ def _load_stage1_job():
 
 
 def _git_state() -> dict[str, Any]:
-    repo = Path(__file__).resolve().parents[1]
     try:
         head = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=repo, text=True, timeout=30
+            ["git", "rev-parse", "HEAD"], cwd=REPO, text=True, timeout=30
         ).strip()
         dirty = bool(
             subprocess.check_output(
-                ["git", "status", "--porcelain"], cwd=repo, text=True, timeout=30
+                ["git", "status", "--porcelain"], cwd=REPO, text=True, timeout=30
             ).strip()
         )
     except (OSError, subprocess.SubprocessError):
         return {"head": None, "dirty": None}
     return {"head": head, "dirty": dirty}
+
+
+def disk_preflight(out_dir: Path) -> dict[str, Any]:
+    """The review contract's disk guards, before anything is written: refuse an --out-dir inside the repository,
+    and refuse to start unless C: and the data drive clear their floors and --out-dir has 1 GB free."""
+    target = Path(out_dir).resolve()
+    if target == REPO or target.is_relative_to(REPO):
+        raise SystemExit(
+            f"--out-dir {target} is inside the repository {REPO}; outputs belong outside it"
+        )
+    status = storage.check_disk_guards(storage.load_storage_config())
+    out_free = storage.free_space_gb(target)
+    status = {
+        **status,
+        "out_dir_free_gb": round(out_free, 2),
+        "out_dir_min_gb": MIN_OUT_DIR_FREE_GB,
+    }
+    if not status["ok"] or out_free < MIN_OUT_DIR_FREE_GB:
+        raise SystemExit(f"Disk guard tripped, nothing written: {status}")
+    return status
 
 
 def _grad_norms_by_module(
@@ -149,6 +191,238 @@ def _loss_terms(out, batch, *, is_blank: bool, cfg, model, support: dict[str, in
     return total, terms
 
 
+def _shifted_corr(
+    a: np.ndarray,
+    b: np.ndarray,
+    shift: tuple[int, int, int],
+    lo: tuple[int, ...],
+    hi: tuple[int, ...],
+) -> float | None:
+    """Pearson correlation of the window a[lo:hi] with the same window of b moved by `shift`."""
+    dz, dy, dx = shift
+    aa = a[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]].astype(np.float64).ravel()
+    bb = b[lo[0] + dz : hi[0] + dz, lo[1] + dy : hi[1] + dy, lo[2] + dx : hi[2] + dx]
+    bb = bb.astype(np.float64).ravel()
+    sa, sb = float(aa.std()), float(bb.std())
+    if sa == 0.0 or sb == 0.0:
+        return None
+    return float(((aa - aa.mean()) * (bb - bb.mean())).mean() / (sa * sb))
+
+
+def trace_alignment(
+    src: dict[str, np.ndarray], aug: dict[str, np.ndarray], trace: np.ndarray, batch: dict[str, Any]
+) -> dict[str, Any]:
+    """Follow every crop voxel back to the shard voxel it came from and check that nothing slipped.
+
+    `trace` holds, for each crop voxel, the flat index of its source voxel in the shard: a voxel-index volume
+    added to the shard rode through the same `sample_random_subcrop` and `augment_stage1_crop_det1` calls as
+    the real arrays (both treat every 3D array alike, and their random draws do not depend on the data).
+    Checks: the crop is a rigid, unit-step copy of the shard grid turned only about Z (det +1, Z unchanged);
+    every label and mask equals its source voxel exactly; every normal equals its source normal turned by the
+    rotation derived here from the trace (not taken from the augmentation code); the CT, which also gets
+    intensity jitter and so cannot match exactly, correlates with its source best at zero shift among the 27
+    one-voxel shifts (measured in the central half of the crop, inside any blanked surround); and the batch
+    holds the crop's arrays unchanged.
+    """
+    zs, ys, xs = np.unravel_index(np.asarray(trace, dtype=np.int64), src["ct"].shape)
+    problems: list[str] = []
+    rows: list[np.ndarray | None] = []
+    for axis, name in ((2, "x"), (1, "y"), (0, "z")):
+        steps = np.stack([np.diff(c, axis=axis).ravel() for c in (xs, ys, zs)], axis=1)
+        uniq = np.unique(steps, axis=0)
+        if len(uniq) != 1 or int(np.abs(uniq[0]).sum()) != 1:
+            problems.append(
+                f"a unit step along crop axis {name} is not one fixed unit step in the shard: {uniq[:4].tolist()}"
+            )
+            rows.append(None)
+        else:
+            rows.append(uniq[0])
+    rotation = None
+    if all(r is not None for r in rows):
+        # Row i: the shard step taken by one step along crop axis i (x, y, z). This matrix maps shard
+        # displacements to crop displacements, so it is the rotation the normals must have been given.
+        rotation = np.array(rows, dtype=np.int64)
+        if round(float(np.linalg.det(rotation))) != 1 or rotation[2].tolist() != [0, 0, 1]:
+            problems.append(
+                f"the crop is not a rotation about Z (det +1, Z unchanged): {rotation.tolist()}"
+            )
+
+    label_keys = sorted(
+        k for k, v in aug.items() if k not in ("ct", "normal_xyz") and np.ndim(v) == 3
+    )
+    labels_differ = [
+        k for k in label_keys if k in src and not np.array_equal(aug[k], src[k][zs, ys, xs])
+    ]
+    if labels_differ:
+        problems.append(f"labels or masks differ from their source voxels: {labels_differ}")
+
+    normal_err = None
+    if "normal_xyz" in aug:
+        if rotation is None:
+            problems.append("normals not checked: the crop is not a rigid copy of the shard")
+        else:
+            expected = np.einsum(
+                "ij,jdhw->idhw", rotation.astype(np.float32), src["normal_xyz"][:, zs, ys, xs]
+            )
+            normal_err = float(np.abs(aug["normal_xyz"] - expected).max())
+            if normal_err > 1e-6:
+                problems.append(
+                    f"normals are not their source normals turned with the voxels (max error {normal_err})"
+                )
+
+    side = [max(8, s // 2) for s in aug["ct"].shape]
+    lo = tuple((s - w) // 2 for s, w in zip(aug["ct"].shape, side, strict=True))
+    hi = tuple(a + w for a, w in zip(lo, side, strict=True))
+    src_ct = np.asarray(src["ct"], dtype=np.float32)[zs, ys, xs]
+    corr = {s: _shifted_corr(aug["ct"], src_ct, s, lo, hi) for s in ONE_VOXEL_SHIFTS}
+    c0 = corr[(0, 0, 0)]
+    others = [v for s, v in corr.items() if s != (0, 0, 0) and v is not None]
+    ct_best_at_zero = None if c0 is None else (not others or c0 > max(others))
+    if ct_best_at_zero is False:
+        best = max((s for s in corr if corr[s] is not None), key=lambda s: corr[s])
+        problems.append(f"the CT matches its source best at shift {best}, not at zero")
+
+    batch_differs = [
+        k for k in label_keys if not np.array_equal(batch[k][0, 0].detach().cpu().numpy(), aug[k])
+    ]
+    if "normal_xyz" in aug and not np.array_equal(
+        batch["normal_xyz"][0].detach().cpu().numpy(), aug["normal_xyz"]
+    ):
+        batch_differs.append("normal_xyz")
+    if not np.array_equal(batch["ct"][0, 0].detach().cpu().numpy(), aug["ct"]):
+        batch_differs.append("ct")
+    if batch_differs:
+        problems.append(f"the batch does not hold the crop's arrays unchanged: {batch_differs}")
+    return {
+        "passed": not problems,
+        "problems": problems,
+        "rotation_xyz": None if rotation is None else rotation.tolist(),
+        "labels_checked": label_keys,
+        "normal_max_error": normal_err,
+        "ct_corr_at_zero_shift": None if c0 is None else round(c0, 6),
+        "ct_best_other_shift_corr": round(max(others), 6) if others else None,
+        "ct_best_at_zero_shift": ct_best_at_zero,
+    }
+
+
+def ink_label_oracle(
+    out: dict[str, Any], batch: dict[str, Any], *, is_blank: bool, cfg, model
+) -> dict[str, Any]:
+    """Check the ink term's labelling rule against an independent oracle, voxel by voxel.
+
+    The loss is fed face logits of exactly zero (sigmoid 0.5) in place of the model's, so the sign of the ink
+    term's gradient at a voxel says which way one descent step moves that face's logit there. The oracle,
+    computed here from the batch and the model's axis only:
+    - the written face is `logit_plus` where axis . normal > 0 (the bank's normals point to the written face)
+      and `logit_minus` where it is < 0; the other face gets no gradient from the ink term, and no voxel
+      outside the ink mask, or without a signed normal, gets any;
+    - a voxel labelled ink (1) must get a negative gradient on its written face (descent raises the logit), a
+      voxel labelled blank (0) a positive one; on a window-scale blank both faces are pushed down everywhere;
+    - within each of those groups, the gradient's size is proportional to the ink mask's weight.
+    The sign rule holds for the default BCE term with label smoothing up to 0.2 (its pos_weight is capped at
+    8); with the centerline Brier-nnPU term only the face and mask rules are checked.
+    """
+    import torch
+
+    zp = torch.zeros_like(out["logit_plus"], dtype=torch.float32, requires_grad=True)
+    zm = torch.zeros_like(out["logit_minus"], dtype=torch.float32, requires_grad=True)
+    _, terms0 = _loss_terms(
+        {**out, "logit_plus": zp, "logit_minus": zm}, batch, is_blank=is_blank, cfg=cfg, model=model
+    )
+    gp = gm = None
+    if terms0["l_ink"].requires_grad:
+        gp, gm = torch.autograd.grad(terms0["l_ink"], [zp, zm], allow_unused=True)
+    gp = torch.zeros_like(zp) if gp is None else gp.detach()
+    gm = torch.zeros_like(zm) if gm is None else gm.detach()
+
+    y = batch["ink"].float()
+    weight = batch["ink_mask"].float()
+    covered = weight > 0.05
+    n = batch["normal_xyz"].float()
+    n_len = torch.linalg.norm(n, dim=1, keepdim=True)
+    s = (out["axis_xyz"].detach().float() * (n / n_len.clamp_min(1e-6))).sum(dim=1, keepdim=True)
+    hard_ink = y >= 1.0 - 0.5 / 255.0
+    hard_blank = y <= 0.5 / 255.0
+    sign_rule = (not cfg.centerline_brier_nnpu) and float(cfg.label_smoothing) <= 0.2
+    any_grad = (gp != 0) | (gm != 0)
+    if is_blank:
+        supervised = covered
+        wrong_face = 0
+        missing = int((supervised & ((gp == 0) | (gm == 0))).sum())
+        wrong_sign = int((supervised & ((gp <= 0) | (gm <= 0))).sum()) if sign_rule else None
+        groups = [(gp, supervised), (gm, supervised)]
+    else:
+        supervised = (
+            covered & (batch["normal_signed_mask"] > 0.5) & (n_len > 0.5) & (s.abs() > 1e-6)
+        )
+        g_written = torch.where(s > 0, gp, gm)
+        wrong_face = int((((gp != 0) & ~(s > 0)) | ((gm != 0) & ~(s < 0))).sum())
+        hard = supervised & (hard_ink | hard_blank)
+        missing = int((hard & (g_written == 0)).sum())
+        wrong_sign = (
+            int(
+                (supervised & hard_ink & (g_written >= 0)).sum()
+                + (supervised & hard_blank & (g_written <= 0)).sum()
+            )
+            if sign_rule
+            else None
+        )
+        groups = [(g_written, supervised & hard_ink), (g_written, supervised & hard_blank)]
+    stray = int((any_grad & ~supervised).sum())
+    spread = 0.0
+    for g, m in groups:
+        if bool(m.any()):
+            ratio = g[m].abs().double() / weight[m].double()
+            top = float(ratio.max())
+            if top > 0.0:
+                spread = max(spread, (top - float(ratio.min())) / top)
+    n_supervised = int(supervised.sum())
+    passed = bool(
+        n_supervised > 0
+        and stray == 0
+        and wrong_face == 0
+        and missing == 0
+        and spread <= WEIGHT_RATIO_RTOL
+        and (wrong_sign == 0 if sign_rule else True)
+    )
+    return {
+        "passed": passed,
+        "voxels_supervised": n_supervised,
+        "voxels_labelled_ink": int((supervised & hard_ink).sum()),
+        "voxels_labelled_blank": int((supervised & hard_blank).sum()),
+        "voxels_with_gradient_outside_supervision": stray,
+        "voxels_with_gradient_on_the_unwritten_face": wrong_face,
+        "labelled_voxels_without_gradient": missing,
+        "sign_rule_checked": sign_rule,
+        "voxels_pushed_the_wrong_way": wrong_sign,
+        "gradient_to_mask_weight_spread": spread,
+    }
+
+
+def total_coefficients(total, terms: dict[str, Any]) -> dict[str, float | None]:
+    """d total / d term for every loss term: the weight with which each term, as the loss returns it, enters the
+    objective the optimizer descends. None if it does not enter it at all."""
+    import torch
+
+    names = [k for k, v in terms.items() if v.requires_grad]
+    coef: dict[str, float | None] = dict.fromkeys(terms)
+    if names:
+        grads = torch.autograd.grad(
+            total, [terms[k] for k in names], retain_graph=True, allow_unused=True
+        )
+        for k, g in zip(names, grads, strict=True):
+            coef[k] = None if g is None else float(g)
+    return coef
+
+
+def _enters_total_as_declared(coef: float | None, declared: float) -> bool:
+    return (
+        coef is not None
+        and declared > 0.0
+        and abs(coef - declared) <= COEFFICIENT_RTOL * max(1.0, abs(declared))
+    )
+
+
 def check_piece(
     model,
     sample: dict[str, np.ndarray],
@@ -158,23 +432,29 @@ def check_piece(
     *,
     max_crop_attempts: int = MAX_CROP_ATTEMPTS,
 ) -> dict[str, Any]:
-    """Build a training-style crop from a real shard and differentiate every loss term on its own."""
+    """Build a training-style crop from a real shard, trace it, and differentiate every loss term on its own."""
     import torch
 
     rng = np.random.default_rng(seed)
     is_blank = str(rec.get("kind") or "") == "window_scale_blank"
     prefer_ink = None if is_blank else bool(int(rec.get("ink_positive_vox", 0)) > 0)
+    traced = {
+        **sample,
+        TRACE_KEY: np.arange(sample["ct"].size, dtype=np.int64).reshape(sample["ct"].shape),
+    }
     for attempt in range(1, max(1, int(max_crop_attempts)) + 1):
-        sub = pilot.sample_random_subcrop(sample, cfg.crop_size_train, rng, prefer_ink=prefer_ink)
+        sub = pilot.sample_random_subcrop(traced, cfg.crop_size_train, rng, prefer_ink=prefer_ink)
         aug = st1.augment_stage1_crop_det1(
             sub,
             rng,
             blank_surround_prob=cfg.blank_surround_prob,
             axial_blur_max_sigma=cfg.axial_blur_max_sigma,
         )
+        trace = aug.pop(TRACE_KEY)  # so the batch is exactly what training builds
         batch = pilot._sample_to_torch_batch(aug, use_physics_channels=False, device="cpu")
         if _ink_support_hint(batch, is_blank) > 0:
             break
+    alignment = trace_alignment(sample, aug, trace, batch)
     n_len = torch.linalg.norm(batch["normal_xyz"], dim=1, keepdim=True)
     coverage = {
         "recto_mask_vox": int((batch["recto_mask"] > 0.5).sum()),
@@ -190,6 +470,11 @@ def check_piece(
     out = model(batch["ct"], apply_narrow_writeout=False)
     support: dict[str, int] = {}
     total, terms = _loss_terms(out, batch, is_blank=is_blank, cfg=cfg, model=model, support=support)
+    weights = st1.PAIRED_FACE_LOSS_WEIGHTS
+    coefficients = total_coefficients(total, terms)
+    weighted_sum = sum(float(weights[k]) * float(terms[k].detach()) for k in weights)
+    total_gap = abs(float(total.detach()) - weighted_sum)
+    oracle = ink_label_oracle(out, batch, is_blank=is_blank, cfg=cfg, model=model)
 
     # Controlled changes to the targets, read voxel by voxel through the gradient on the two face logits.
     g_plus, g_minus = _ink_logit_grads(terms["l_ink"], out)
@@ -229,10 +514,18 @@ def check_piece(
 
     per_term: dict[str, Any] = {}
     for t_name, t_val in terms.items():
+        entry = {
+            "value": round(float(t_val.detach()), 6),
+            "supervising_voxels": int(support.get(t_name, 0)),
+            "declared_weight": float(weights[t_name]),
+            "coefficient_in_total": coefficients.get(t_name),
+            "enters_total_as_declared": _enters_total_as_declared(
+                coefficients.get(t_name), float(weights[t_name])
+            ),
+        }
         if not t_val.requires_grad:
             per_term[t_name] = {
-                "value": round(float(t_val.detach()), 6),
-                "supervising_voxels": int(support.get(t_name, 0)),
+                **entry,
                 "active": False,
                 "modules_reached": [],
                 "nonfinite_modules": [],
@@ -241,8 +534,7 @@ def check_piece(
         grads = torch.autograd.grad(t_val, params, retain_graph=True, allow_unused=True)
         reached, nonfinite_modules = _modules_reached(_grad_norms_by_module(named, list(grads)))
         per_term[t_name] = {
-            "value": round(float(t_val.detach()), 6),
-            "supervising_voxels": int(support.get(t_name, 0)),
+            **entry,
             "active": bool(reached),
             "modules_reached": reached,
             "nonfinite_modules": nonfinite_modules,
@@ -262,11 +554,15 @@ def check_piece(
         "crop_size": int(cfg.crop_size_train),
         "crop_attempts": attempt,
         "target_voxels": coverage,
+        "alignment": alignment,
+        "ink_label_oracle": oracle,
         "ink_term_sensitivity": ink_sensitivity,
         "total_loss": round(float(total.detach()), 6),
+        "total_minus_weighted_sum_of_terms": total_gap,
+        "total_is_weighted_sum_of_terms": total_gap <= 1e-5 * max(1.0, abs(weighted_sum)),
         "terms": per_term,
         "total_grad_norm_by_module": total_norms,
-        "nonzero_grad_tensors": len(seen),
+        "nonzero_grad_tensors": len(seen - nonfinite_tensors),
         "nonfinite_grad_tensors": sorted(nonfinite_tensors),
         "total_tensors": len(named),
         "zero_grad_tensors": sorted(
@@ -276,7 +572,7 @@ def check_piece(
 
 
 def evaluate_targets_fed(pieces: list[dict[str, Any]]) -> dict[str, Any]:
-    """Check 1: the ink term reads each piece's own labels and mask (see `check_piece`)."""
+    """Check 1: each piece's own labels, masks and normals reach the ink term, aligned and the right way round."""
 
     def _ink_fed(pc: dict[str, Any]) -> bool:
         t, sens = pc["terms"]["l_ink"], pc["ink_term_sensitivity"]
@@ -287,18 +583,28 @@ def evaluate_targets_fed(pieces: list[dict[str, Any]]) -> dict[str, Any]:
         return bool(
             t["active"]
             and t["supervising_voxels"] > 0
+            and t.get("enters_total_as_declared") is True
             and sens["mask_gates_gradient"]
             and labels_ok
+            and pc.get("alignment", {}).get("passed") is True
+            and pc.get("ink_label_oracle", {}).get("passed") is True
         )
 
     ink_term_fed = {str(pc["rel_shard"]): _ink_fed(pc) for pc in pieces}
     return {
         "passed": bool(pieces) and all(ink_term_fed.values()),
-        "rule": "on every included training piece, l_ink has supervising voxels, and its gradient on the face "
-        "logits is non-zero, lands only inside the ink mask, vanishes when the mask is cleared, and (labelled "
-        "pieces) changes when the ink labels are flipped",
+        "rule": "on every included training piece: every crop voxel traces back to its shard voxel with labels, "
+        "masks and normals intact and the CT aligned; with zeroed face logits the ink term pushes only the written "
+        "face, only inside the ink mask, up where the label says ink and down where it says blank, in proportion "
+        "to the mask weight; with the model's logits its gradient is non-zero, vanishes when the mask is cleared "
+        "and (labelled pieces) changes when the labels flip; and it enters the total loss with its declared weight",
         "pieces_checked": len(pieces),
         "l_ink_fed_by_piece": ink_term_fed,
+        "alignment_problems_by_piece": {
+            str(pc["rel_shard"]): pc["alignment"]["problems"]
+            for pc in pieces
+            if pc.get("alignment", {}).get("problems")
+        },
         "crop_attempts_by_piece": {str(pc["rel_shard"]): pc.get("crop_attempts") for pc in pieces},
     }
 
@@ -306,7 +612,7 @@ def evaluate_targets_fed(pieces: list[dict[str, Any]]) -> dict[str, Any]:
 def evaluate_heads_reached(
     pieces: list[dict[str, Any]], all_modules: list[str], *, use_verso_90_negatives: bool = False
 ) -> dict[str, Any]:
-    """Check 2, counting a term only where it has supervising voxels, so fallback terms prove nothing."""
+    """Check 2, counting a term only where it is supervised and enters the total with its declared weight."""
     expected_terms = [t for t in INTENDED_HEADS if t != "l_verso_rot90" or use_verso_90_negatives]
     term_reaches_head: dict[str, dict[str, Any]] = {}
     for t_name in expected_terms:
@@ -322,21 +628,28 @@ def evaluate_heads_reached(
                 if h in pc["terms"][t_name]["modules_reached"]
             }
         )
+        not_in_total = sorted(
+            str(pc["rel_shard"])
+            for pc in supervised
+            if pc["terms"][t_name].get("enters_total_as_declared") is not True
+        )
         term_reaches_head[t_name] = {
             "intended_heads": list(INTENDED_HEADS[t_name]),
             "pieces_supervised": len(supervised),
             "heads_reached_when_supervised": heads_reached,
             "nonfinite_modules_when_supervised": nonfinite,
+            "supervised_pieces_where_the_total_does_not_carry_it": not_in_total,
             "passed": bool(supervised)
             and set(heads_reached) == set(INTENDED_HEADS[t_name])
-            and not nonfinite,
+            and not nonfinite
+            and not not_in_total,
         }
     reached_union = sorted(
         {
             m
             for pc in pieces
             for t in pc["terms"].values()
-            if t["supervising_voxels"] > 0
+            if t["supervising_voxels"] > 0 and t.get("enters_total_as_declared") is True
             for m in t["modules_reached"]
         }
     )
@@ -345,14 +658,22 @@ def evaluate_heads_reached(
         for pc in pieces
         if pc.get("nonfinite_grad_tensors")
     }
+    total_not_weighted_sum = sorted(
+        str(pc["rel_shard"])
+        for pc in pieces
+        if pc.get("total_is_weighted_sum_of_terms") is not True
+    )
     return {
         "passed": bool(pieces)
         and all(v["passed"] for v in term_reaches_head.values())
         and reached_union == sorted(all_modules)
-        and not nonfinite_by_piece,
-        "rule": "every loss term reaches its own head on a piece where it is supervised, every top-level "
-        "module gets a non-zero gradient from a supervised term, and no gradient is non-finite",
+        and not nonfinite_by_piece
+        and not total_not_weighted_sum,
+        "rule": "every loss term reaches its own head on a piece where it is supervised and enters the total with "
+        "its declared positive weight there; every top-level module gets a non-zero gradient from such a term; "
+        "the total is the weighted sum of the terms; and no gradient is non-finite",
         "nonfinite_grad_tensors_by_piece": nonfinite_by_piece,
+        "pieces_whose_total_is_not_the_weighted_sum": total_not_weighted_sum,
         "terms": term_reaches_head,
         "modules": sorted(all_modules),
         "modules_reached_by_supervised_terms": reached_union,
@@ -375,19 +696,40 @@ def evaluate_reload(reload_rx: dict[str, Any]) -> dict[str, Any]:
             reload_rx[v].get("passed") is True
             and reload_rx[v].get("state_dict_identical") is True
             and reload_rx[v].get("max_abs_diff") == 0.0
+            and reload_rx[v].get("variant") == v
             for v in RELOAD_VARIANTS
         ),
-        "rule": "raw_final, ema and soup each reload from disk to bit-identical weights and outputs on every head",
+        "rule": "raw_final, ema and soup each reload from disk, labelled with their own variant, to bit-identical "
+        "weights and outputs on every head",
         "max_abs_diff_by_variant": {k: v.get("max_abs_diff") for k, v in reload_rx.items()},
         "state_dict_identical_by_variant": {
             k: v.get("state_dict_identical") for k, v in reload_rx.items()
         },
+        "stored_variant_by_slot": {k: v.get("variant") for k, v in reload_rx.items()},
+        "seconds_by_variant": {k: v.get("seconds") for k, v in reload_rx.items()},
         "problems_by_variant": {
             k: v.get("problems") or v.get("error") for k, v in reload_rx.items()
         },
         "checkpoint_sha256_by_variant": {
             k: v.get("checkpoint_sha256") for k, v in reload_rx.items()
         },
+    }
+
+
+def evaluate_training_audit(tr_rx: dict[str, Any]) -> dict[str, Any]:
+    """The trainer's own receipt: every trainable tensor got a finite non-zero gradient and every loss term was
+    supervised in at least one micro-step (so no head was kept alive by a fallback term alone)."""
+    return {
+        "passed": tr_rx.get("gradient_audit_passed") is True
+        and tr_rx["nonzero_grad_trainable_tensors"] == tr_rx["total_trainable_tensors"]
+        and not tr_rx.get("nonfinite_grad_trainable_tensors")
+        and tr_rx.get("terms_never_supervised") == [],
+        "nonzero_grad_trainable_tensors": tr_rx["nonzero_grad_trainable_tensors"],
+        "total_trainable_tensors": tr_rx["total_trainable_tensors"],
+        "zero_grad_trainable_tensors": tr_rx["zero_grad_trainable_tensors"],
+        "nonfinite_grad_trainable_tensors": tr_rx.get("nonfinite_grad_trainable_tensors"),
+        "term_supervised_micro_steps": tr_rx.get("term_supervised_micro_steps"),
+        "terms_never_supervised": tr_rx.get("terms_never_supervised"),
     }
 
 
@@ -414,13 +756,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--updates", type=int, default=3, help="Training updates for the end-to-end job run."
     )
+    ap.add_argument(
+        "--no-grad-checkpoint",
+        action="store_true",
+        help="Train the end-to-end job run without activation checkpointing (the GPU job uses it).",
+    )
     ap.add_argument("--seed", type=int, default=20261205)
     args = ap.parse_args(argv)
 
-    import torch
-
     t0 = time.monotonic()
     out_dir = args.out_dir
+    disk_guard = disk_preflight(out_dir)
+
+    import torch
+
     out_dir.mkdir(parents=True, exist_ok=True)
     job = _load_stage1_job()
     manifest, tr_bank, tr_recs, _, val_recs, _, ev_recs = job._load_bank_splits(args.bank_dir)
@@ -436,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
         st1.Stage1PairedFaceConfig(),
         seed=int(args.seed),
         widths=widths,
-        use_grad_checkpoint=False,
+        use_grad_checkpoint=not bool(args.no_grad_checkpoint),
         crop_size_train=cs,
         crop_size_infer=cs,
         core_size_infer=cs,
@@ -445,7 +794,8 @@ def main(argv: list[str] | None = None) -> int:
         max_updates=int(args.updates),
     )
 
-    # Checks 1 and 2: every shard that training would draw from, with a fresh model.
+    # Checks 1 and 2: every shard that training would draw from, with a fresh model (activation checkpointing
+    # changes no value or gradient, so the per-term analysis runs without it).
     pools = st1.build_parent_balanced_pools(
         tr_recs,
         include_frag1=cfg.include_frag1,
@@ -487,17 +837,10 @@ def main(argv: list[str] | None = None) -> int:
     reload_rx = summary["checkpoint_reload_receipt"]
     tr_rx = summary["training_receipt"]
     check3 = evaluate_reload(reload_rx)
-    training_grad_audit = {
-        "passed": tr_rx["nonzero_grad_trainable_tensors"] == tr_rx["total_trainable_tensors"]
-        and not tr_rx.get("nonfinite_grad_trainable_tensors"),
-        "nonzero_grad_trainable_tensors": tr_rx["nonzero_grad_trainable_tensors"],
-        "total_trainable_tensors": tr_rx["total_trainable_tensors"],
-        "zero_grad_trainable_tensors": tr_rx["zero_grad_trainable_tensors"],
-        "nonfinite_grad_trainable_tensors": tr_rx.get("nonfinite_grad_trainable_tensors"),
-    }
+    training_grad_audit = evaluate_training_audit(tr_rx)
     ema_eval = summary["evaluations"].get("ema", {})
     receipt = {
-        "schema": "vesuvius_stage1_cpu_wiring_check/v3",
+        "schema": "vesuvius_stage1_cpu_wiring_check/v4",
         "created_utc": datetime.now(UTC).isoformat(),
         "git": _git_state(),
         "bank_dir": str(args.bank_dir),
@@ -506,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
         "holdout_manifest_sha256": firewall.manifest_sha256,
         "config": asdict(cfg),
         "torch_version": torch.__version__,
+        "disk_guard": disk_guard,
         "all_passed": bool(
             check1["passed"]
             and check2["passed"]
@@ -520,6 +864,7 @@ def main(argv: list[str] | None = None) -> int:
         "job_run": {
             "results_json": str(job_out / "STAGE1_PAIRED_FACE_RESULTS.json"),
             "results_sha256": fw.sha256_file(job_out / "STAGE1_PAIRED_FACE_RESULTS.json"),
+            "grad_checkpoint": bool(cfg.use_grad_checkpoint),
             "locality_receipt": summary["locality_receipt"],
             "sec_per_update_cpu": tr_rx["sec_per_update"],
             "sampling_pools": tr_rx["sampling_pools"],
@@ -532,7 +877,10 @@ def main(argv: list[str] | None = None) -> int:
         },
         "wall_seconds": round(time.monotonic() - t0, 1),
     }
-    (out_dir / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    # Standard JSON even when a value is not finite: a failing run still writes a receipt that says why.
+    (out_dir / RECEIPT_NAME).write_text(
+        json.dumps(st1.json_safe_floats(receipt), indent=2, allow_nan=False), encoding="utf-8"
+    )
     print(
         json.dumps(
             {
@@ -540,7 +888,7 @@ def main(argv: list[str] | None = None) -> int:
                 "check1_targets_fed": check1["passed"],
                 "check2_heads_get_gradients": check2["passed"],
                 "check3_checkpoint_reload": check3["passed"],
-                "training_gradient_audit": f"{training_grad_audit['nonzero_grad_trainable_tensors']}/{training_grad_audit['total_trainable_tensors']}",
+                "training_gradient_audit": training_grad_audit["passed"],
                 "receipt": str(out_dir / RECEIPT_NAME),
                 "wall_seconds": receipt["wall_seconds"],
             },

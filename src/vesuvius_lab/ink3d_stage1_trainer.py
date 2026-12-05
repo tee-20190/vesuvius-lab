@@ -22,6 +22,7 @@ Torch is imported lazily inside functions so importing `vesuvius_lab` stays torc
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import time
@@ -108,6 +109,19 @@ def _is_frag1_record(rec: dict[str, Any]) -> bool:
     return kind == "frag1_degraded_ir" or parent == "PHercParis2Fr47"
 
 
+def record_is_det1_signed(rec: dict[str, Any]) -> bool:
+    """True if a bank record says its normals were signed toward the written face, on a scan of handedness +1.
+
+    Both markers are needed. `recto_normal_sign_applied` (+1 or -1) is written only by the signing step
+    (`ink3d_orientation_audit.canonicalize_stage1_bank_tarball`). `canonicalized_det1` says the scan's handedness
+    is +1, and on its own proves no signing: the compact shard writer sets it for any scan of known handedness,
+    signed or not (the unsigned 3 December bank carries it on 36 pieces).
+    """
+    sign = rec.get("recto_normal_sign_applied")
+    sign_ok = isinstance(sign, (int, float)) and not isinstance(sign, bool) and sign in (1, -1)
+    return sign_ok and rec.get("canonicalized_det1") is True
+
+
 def build_parent_balanced_pools(
     records: Sequence[dict[str, Any]],
     *,
@@ -178,7 +192,7 @@ def build_parent_balanced_pools(
             eval_parents=norm_eval_parents,
         )
 
-        if (not allow_unsigned_legacy) and (not bool(rec.get("canonicalized_det1", False))):
+        if (not allow_unsigned_legacy) and (not record_is_det1_signed(rec)):
             skipped_unsigned += 1
             continue
 
@@ -192,8 +206,10 @@ def build_parent_balanced_pools(
 
     if skipped_unsigned > 0 and not allow_unsigned_legacy:
         raise ValueError(
-            f"Refusing Stage-1 training on {skipped_unsigned} shards with canonicalized_det1!=True "
-            "(run scripts/verify_and_sign_stage1_bank.py --apply first, or pass --allow-unsigned-legacy)"
+            f"Refusing Stage-1 training on {skipped_unsigned} shards whose normals were not signed det=+1 "
+            "(each record needs recto_normal_sign_applied = +1 or -1, written by the signing step, and "
+            "canonicalized_det1=True; run scripts/verify_and_sign_stage1_bank.py --apply first, or pass "
+            "--allow-unsigned-legacy)"
         )
     if not included_indices:
         raise ValueError("No eligible training shards remained after filtering!")
@@ -645,7 +661,8 @@ def record_nonzero_grad_tensors(
     Call it after all micro-steps of an update and before clipping and the optimizer step. Checking that a
     weight changed is not enough: AdamW's decoupled weight decay moves every parameter that has a gradient
     tensor, even an all-zero one, so a head trained only by a `x.sum() * 0.0` fallback term would still look
-    "updated". A gradient holding NaN or Inf is never credited; its name goes to `nonfinite` instead. Micro-step
+    "updated". A gradient holding NaN or Inf is never credited; its name goes to `nonfinite` instead (callers
+    should not credit a tensor that is in `nonfinite`, even if it was finite at other updates). Micro-step
     gradients that cancel exactly count as zero, since this sees only their sum.
     """
     import torch
@@ -786,6 +803,37 @@ def _first_items(d: dict[str, str], n: int = 5) -> dict[str, str]:
     return dict(list(d.items())[:n])
 
 
+def json_safe_floats(obj: Any) -> Any:
+    """`obj` with every non-finite float written as its name ("nan", "inf" or "-inf"), so a receipt that records
+    a failure (a NaN gradient norm, say) is still standard JSON: `json.dumps(..., allow_nan=False)` accepts it."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else repr(obj)
+    if isinstance(obj, dict):
+        return {k: json_safe_floats(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe_floats(v) for v in obj]
+    return obj
+
+
+def _cpu_copy_of_model(model):
+    """A copy of `model` whose parameters and buffers are new CPU tensors, made without allocating on the device
+    `model` lives on (a GPU after training) and without copying its gradients."""
+    import torch
+
+    memo: dict[int, Any] = {}
+    for p in model.parameters():
+        memo[id(p)] = torch.nn.Parameter(p.detach().to("cpu", copy=True), requires_grad=p.requires_grad)
+    for b in model.buffers():
+        memo[id(b)] = b.detach().to("cpu", copy=True)
+    return copy.deepcopy(model, memo)
+
+
+RELOAD_CHECK_SCOPE = (
+    "cpu_fp32_single_probe: the file on disk against the weights in memory, one FP32 forward pass on CPU; "
+    "not a parity check of the tiled GPU or BF16 evaluation path"
+)
+
+
 def verify_checkpoint_round_trip(
     model,
     state_dict: dict[str, Any],
@@ -794,8 +842,9 @@ def verify_checkpoint_round_trip(
     *,
     device: str = "cpu",
     expected_sha256: str | None = None,
+    expected_variant: str | None = None,
     soft_gate: bool = False,
-    atol: float = 1e-6,
+    atol: float = 0.0,
 ) -> dict[str, Any]:
     """Check that `checkpoint_path`, reloaded from disk, holds and predicts exactly what `state_dict` does.
 
@@ -804,28 +853,35 @@ def verify_checkpoint_round_trip(
     and value, with none missing or extra; (2) a copy of `model` holding `state_dict` and the model rebuilt by
     `load_stage1_paired_face_checkpoint` give the same outputs on `probe_ct` (raw CT, Z/Y/X, every side >= 32
     and divisible by 16): the same output names, shapes and dtypes, every required output present, every
-    value finite, every head within `atol`. The reference is a copy of the caller's live `model` (not a model
-    rebuilt from the same stored arguments), so a constructor setting the checkpoint fails to record shows up;
-    the caller's `model` is not modified. Run it on CPU (the default), where the two forward passes are
-    deterministic and agree bit for bit; on a GPU, kernel selection can differ by more than `atol`.
+    value finite, every head within `atol` (0 by default: bit-identical). If `expected_variant` is given, the
+    file's stored `variant` label must match it. The reference is a CPU copy of the caller's live `model` (not
+    a model rebuilt from the same stored arguments), so a constructor setting the checkpoint fails to record
+    shows up; the caller's `model` is not modified, and nothing is allocated on its device. Run it on CPU (the
+    default), where the two forward passes are deterministic and agree bit for bit; on a GPU, kernel selection
+    can differ between the two models. `max_abs_diff` is None when no output could be compared.
     """
     import torch
 
+    t_start = time.monotonic()
     probe_shape = [int(v) for v in probe_ct.shape]
     raw_ckpt, raw_digest = _read_stage1_checkpoint(Path(checkpoint_path), expected_sha256)
     saved_mismatch = _state_dict_mismatches(state_dict, raw_ckpt["state_dict"])
     problems: list[str] = []
+    if expected_variant is not None and raw_ckpt.get("variant") != expected_variant:
+        problems.append(f"the file is labelled variant {raw_ckpt.get('variant')!r}, expected {expected_variant!r}")
     if saved_mismatch:
         problems.append(
             f"{len(saved_mismatch)} checkpoint tensors, as saved, differ from the in-memory weights: "
             f"{_first_items(saved_mismatch)}"
         )
     base = {
+        "scope": RELOAD_CHECK_SCOPE,
         "atol": float(atol),
         "state_dict_tensors_compared": len(state_dict),
         "device": str(device),
         "checkpoint_path": str(Path(checkpoint_path)),
         "checkpoint_sha256": raw_digest,
+        "expected_variant": expected_variant,
         "probe_shape_zyx": probe_shape,
     }
     if any(reason != "values differ" for reason in saved_mismatch.values()):
@@ -833,15 +889,15 @@ def verify_checkpoint_round_trip(
         return {
             "passed": False,
             "problems": problems,
-            "max_abs_diff": float("inf"),
+            "max_abs_diff": None,
             "per_output_max_abs_diff": {},
             "state_dict_identical": False,
             "variant": raw_ckpt.get("variant"),
+            "seconds": round(time.monotonic() - t_start, 3),
             **base,
         }
 
-    ref_model = copy.deepcopy(model)
-    ref_model.zero_grad(set_to_none=True)
+    ref_model = _cpu_copy_of_model(model)
     ref_model.load_state_dict(state_dict, strict=True)
     ref_model.to(device)
     ref_model.eval()
@@ -880,8 +936,8 @@ def verify_checkpoint_round_trip(
             f"{len(loaded_mismatch)} tensors of the reloaded model differ from the in-memory weights: "
             f"{_first_items(loaded_mismatch)}"
         )
-    max_diff = max(diffs.values()) if diffs else float("inf")
-    if not diffs:
+    max_diff = max(diffs.values()) if diffs else None
+    if max_diff is None:
         problems.append("no output could be compared")
     elif max_diff > float(atol):
         problems.append(f"max abs output difference {max_diff} exceeds atol {atol}")
@@ -892,6 +948,7 @@ def verify_checkpoint_round_trip(
         "per_output_max_abs_diff": diffs,
         "state_dict_identical": not saved_mismatch and not loaded_mismatch,
         "variant": meta["variant"],
+        "seconds": round(time.monotonic() - t_start, 3),
         **base,
     }
 
@@ -1271,13 +1328,17 @@ def train_stage1_paired_face(
     firewall: fw.HoldoutFirewall,
     device: str = "cpu",
     use_bf16: bool = False,
-    dataset_sha256: str = "unknown",
+    dataset_sha256: str | None = None,
     n_updates_override: int | None = None,
     eval_parents: frozenset[str] = frozenset(),
     allow_gp_lower: bool = True,
     allow_pherc1447_lower: bool = False,
 ) -> dict[str, Any]:
-    """Train `PairedFaceStudent3D` with EMA + periodic checkpoint soup + anti-silent-drift receipt."""
+    """Train `PairedFaceStudent3D` with EMA + periodic checkpoint soup + anti-silent-drift receipt.
+
+    `dataset_sha256` should be the bank manifest's SHA-256 (the Stage 1 job passes it). Without one, the receipt
+    records `records-sha256:` and the SHA-256 of the training records instead, never "unknown".
+    """
     import torch
 
     firewall.assert_inference_crop_legal(cfg.crop_size_train, pitch_um=9.362)
@@ -1326,6 +1387,9 @@ def train_stage1_paired_face(
     soup_snapshots: list[tuple[int, dict[str, Any]]] = []
     parent_draw_counts: dict[str, int] = {}
     shard_draw_counts: dict[str, int] = {}
+    # Micro-steps in which each loss term had supervising voxels (0 means it only ever ran its fallback).
+    term_supervised_micro_steps: dict[str, int] = dict.fromkeys(PAIRED_FACE_LOSS_WEIGHTS, 0)
+    autocast_bf16 = bool(use_bf16 and "cuda" in str(device))
     history: list[dict[str, float]] = []
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1361,12 +1425,13 @@ def train_stage1_paired_face(
             )
             batch = pilot._sample_to_torch_batch(aug_sample, use_physics_channels=False, device=device)
 
-            if use_bf16 and "cuda" in str(device):
+            if autocast_bf16:
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                     out = model(batch["ct"], apply_narrow_writeout=False)
             else:
                 out = model(batch["ct"], apply_narrow_writeout=False)
 
+            support: dict[str, int] = {}
             loss, ldict = compute_paired_face_loss(
                 out,
                 batch,
@@ -1375,7 +1440,11 @@ def train_stage1_paired_face(
                 centerline_brier_nnpu=cfg.centerline_brier_nnpu,
                 use_verso_90_negatives=cfg.use_verso_90_negatives,
                 ink_mlp=model.ink_mlp,
+                support_out=support,
             )
+            for t_name, n_vox in support.items():
+                if n_vox > 0:
+                    term_supervised_micro_steps[t_name] = term_supervised_micro_steps.get(t_name, 0) + 1
             if not bool(torch.isfinite(loss)):
                 raise FloatingPointError(f"Non-finite loss at upd={upd}, acc={acc}: {ldict}")
             (loss / float(cfg.grad_accum_steps)).backward()
@@ -1446,10 +1515,23 @@ def train_stage1_paired_face(
     )
 
     last_win = history[-min(20, len(history)) :]
+    records_sha = hashlib.sha256(
+        json.dumps(list(train_records), sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    caller_sha = None if dataset_sha256 in (None, "", "unknown") else str(dataset_sha256)
+    credited = grad_seen - grad_nonfinite
+    expected_terms = [t for t in PAIRED_FACE_LOSS_WEIGHTS if t != "l_verso_rot90" or cfg.use_verso_90_negatives]
     receipt = {
         "schema": "vesuvius_stage1_paired_face_training_receipt/v1",
         "created_utc": datetime.now(UTC).isoformat(),
         "config": asdict(cfg),
+        "device": str(device),
+        "precision": {
+            "use_bf16_requested": bool(use_bf16),
+            "forward_autocast_dtype": "bfloat16" if autocast_bf16 else None,
+            "weights_and_loss_dtype": "float32",
+        },
+        "torch_version": str(torch.__version__),
         "n_updates_completed": n_updates,
         "ema_decay_resolved": ema_decay,
         "soup_steps": [s for s, _ in soup_snapshots[-4:]],
@@ -1477,9 +1559,14 @@ def train_stage1_paired_face(
         "total_trainable_tensors": len(initial_params),
         "updated_trainable_tensors": updated_tensors,
         "unchanged_trainable_tensors": unchanged_tensors,
-        "nonzero_grad_trainable_tensors": len(grad_seen),
-        "zero_grad_trainable_tensors": sorted(n for n in initial_params if n not in grad_seen),
+        # The three lists partition the trainable tensors. A tensor whose gradient was ever non-finite is not
+        # credited, even if it was finite at other updates.
+        "nonzero_grad_trainable_tensors": len(credited),
+        "zero_grad_trainable_tensors": sorted(n for n in initial_params if n not in grad_seen and n not in grad_nonfinite),
         "nonfinite_grad_trainable_tensors": sorted(grad_nonfinite),
+        "gradient_audit_passed": len(credited) == len(initial_params) and not grad_nonfinite,
+        "term_supervised_micro_steps": dict(term_supervised_micro_steps),
+        "terms_never_supervised": sorted(t for t in expected_terms if term_supervised_micro_steps.get(t, 0) == 0),
         "sampling_pools": {
             "n_included_shards": len(pools["included_indices"]),
             "pos_parents": pools["pos_parents"],
@@ -1490,7 +1577,9 @@ def train_stage1_paired_face(
             "shard_draw_counts": dict(sorted(shard_draw_counts.items())),
         },
         "holdout_manifest_sha256": firewall.manifest_sha256,
-        "dataset_sha256": dataset_sha256,
+        "dataset_sha256": caller_sha if caller_sha is not None else f"records-sha256:{records_sha}",
+        "dataset_sha256_source": "caller" if caller_sha is not None else "train_records",
+        "train_records_sha256": records_sha,
         "checkpoints": {
             "raw_final": {"path": str(raw_ckpt), "sha256": fw.sha256_file(raw_ckpt)},
             "ema": {"path": str(ema_ckpt), "sha256": fw.sha256_file(ema_ckpt)},
@@ -1502,6 +1591,8 @@ def train_stage1_paired_face(
             if last_win
             else None
         ),
+        # Every update's mean losses, learning rate and pre-clip gradient norm, unrounded.
+        "loss_history": history,
         "ancestry_audit": {
             sc: firewall.check_teacher_ancestry([], sc) for sc in ("PHerc0139", "PHerc0814", "PHerc0306B", "PHerc0841")
         },
