@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from collections import Counter
@@ -57,6 +58,21 @@ RECORD_FIELDS: tuple[str, ...] = (
     "shard_format",
 )
 
+SPLITS: tuple[str, ...] = ("train", "eval", "val_same_scroll")
+
+# Exported identifier fields must be plain names: no paths, spaces or free text.
+_ID_FIELDS: dict[str, re.Pattern[str]] = {
+    "scroll": re.compile(r"^PHerc[0-9A-Za-z]+$"),
+    "physical_parent": re.compile(r"^PHerc[0-9A-Za-z]+$"),
+    "segment_id": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"),
+    "volume_id": re.compile(r"^[0-9]{8,20}$"),
+    "kind": re.compile(r"^[a-z0-9_]{1,64}$"),
+    "shard_format": re.compile(r"^[a-z0-9_.]{1,64}$"),
+    "source_mesh": re.compile(r"^[A-Za-z0-9._-]{1,128}$"),
+}
+_SHARD_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
 LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("internal tag", re.compile(r"PRIVATE_INTERNAL", re.IGNORECASE)),
     ("windows path", re.compile(r"\b[A-Za-z]:[\\/]")),
@@ -67,6 +83,8 @@ LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("google drive", re.compile(r"drive\.google\.com|My Drive", re.IGNORECASE)),
     ("email address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
     ("local host", re.compile(r"localhost|127\.0\.0\.1")),
+    ("temp path", re.compile(r"/tmp/|/var/folders/|AppData", re.IGNORECASE)),
+    ("data uri", re.compile(r"\bdata:[a-z]+/[a-z0-9.+-]+[;,]", re.IGNORECASE)),
 )
 
 
@@ -76,6 +94,67 @@ class ExportError(RuntimeError):
 
 def _https(uri: str | None) -> str | None:
     return ds.uri_to_https(uri) if uri else None
+
+
+def _shard_name(rec: dict[str, Any]) -> str:
+    return Path(str(rec.get("rel_shard") or rec.get("path") or "").replace("\\", "/")).name
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def _int_list(v: Any, n: int) -> bool:
+    return isinstance(v, (list, tuple)) and len(v) == n and all(_is_int(x) for x in v)
+
+
+def validate_record(rec: dict[str, Any]) -> None:
+    """Refuse a record whose exported fields are not of the expected type and shape (raises ExportError)."""
+    name = _shard_name(rec)
+
+    def bad(field: str, expected: str) -> ExportError:
+        return ExportError(f"record {name or '?'}: {field}={rec.get(field)!r} is not {expected}")
+
+    if not _SHARD_NAME.match(name):
+        raise ExportError(f"record shard name {name!r} is not a plain file name")
+    if rec.get("split") not in SPLITS:
+        raise bad("split", f"one of {list(SPLITS)}")
+    for field, pat in _ID_FIELDS.items():
+        v = rec.get(field)
+        if v is None and field in ("scroll", "kind"):
+            raise bad(field, "set")
+        if v is not None and (not isinstance(v, str) or not pat.match(v)):
+            raise bad(field, f"a plain identifier matching {pat.pattern}")
+    if rec.get("pitch_um") is not None and not (_is_num(rec["pitch_um"]) and float(rec["pitch_um"]) > 0):
+        raise bad("pitch_um", "a positive finite number")
+    if not (_int_list(rec.get("shape_zyx"), 3) and all(v > 0 for v in rec["shape_zyx"])):
+        raise bad("shape_zyx", "three positive integers")
+    origin = rec.get("crop_origin_zyx")
+    if origin is not None and not (_int_list(origin, 3) and all(v >= 0 for v in origin)):
+        raise bad("crop_origin_zyx", "three non-negative integers")
+    for field in ("recto_normal_sign_applied", "volume_det3d"):
+        v = rec.get(field)
+        if v is not None and (not _is_num(v) or float(v) not in (-1.0, 1.0)):
+            raise bad(field, "+1 or -1")
+    if rec.get("handedness_det") is not None and not _is_num(rec["handedness_det"]):
+        raise bad("handedness_det", "a finite number")
+    if rec.get("canonicalized_det1") is not None and not isinstance(rec["canonicalized_det1"], bool):
+        raise bad("canonicalized_det1", "true or false")
+    rf = rec.get("row_frac")
+    if rf is not None and not (
+        isinstance(rf, (list, tuple)) and len(rf) == 2 and all(_is_num(x) for x in rf) and 0 <= rf[0] <= rf[1] <= 1
+    ):
+        raise bad("row_frac", "[lo, hi] with 0 <= lo <= hi <= 1")
+    if rec.get("label_shift_yx") is not None and not _int_list(rec["label_shift_yx"], 2):
+        raise bad("label_shift_yx", "two integers")
+    if not (_is_int(rec.get("bytes")) and int(rec["bytes"]) > 0):
+        raise bad("bytes", "a positive integer")
+    if not (isinstance(rec.get("sha256"), str) and _SHA256.match(str(rec["sha256"]).lower())):
+        raise bad("sha256", "64 hex digits")
 
 
 def _segment_registry() -> dict[str, ds.DonorSegmentSpec]:
@@ -226,6 +305,8 @@ def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, fi
     recto_signs = bank.get("segment_recto_signs") or {}
     det3d = bank.get("scroll_volume_det3d") or {}
 
+    for rec in records:
+        validate_record(rec)
     out_records: list[dict[str, Any]] = []
     volumes: dict[tuple[str, str], dict[str, Any]] = {}
     segments: dict[str, dict[str, Any]] = {}
@@ -251,6 +332,12 @@ def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, fi
         out_records.append(entry)
 
         vid = str(rec.get("volume_id"))
+        if origin is None:
+            frame = (sources.get((parent, vid)) or {}).get("frame", "unknown")
+            entry["rebuild_note"] = (
+                f"No native L0 crop origin: this shard was cut in the volume's {frame} frame. Rebuild it from the "
+                "volume's listed sources with vesuvius_lab.ink3d_arm_s_data (FRAG1_SPEC) in the vesuvius-lab repository."
+            )
         key = (parent, vid)
         if key not in volumes:
             src = sources.get(key)
@@ -280,10 +367,17 @@ def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, fi
             volumes[key] = vol
 
         seg_id = rec.get("segment_id")
-        if seg_id and seg_id not in segments:
+        if seg_id:
             spec_seg = registry.get(str(seg_id))
             if spec_seg is None:
                 raise ExportError(f"segment {seg_id!r} is not in the public segment registry")
+            seg_parent = firewall.resolve_physical_parent(spec_seg.scroll)
+            if seg_parent != parent or str(spec_seg.volume_id) != vid:
+                raise ExportError(
+                    f"record {entry['shard']}: segment {seg_id!r} belongs to {seg_parent} volume {spec_seg.volume_id}, "
+                    f"not to the record's {parent} volume {vid}"
+                )
+        if seg_id and seg_id not in segments:
             segments[str(seg_id)] = {
                 "segment_id": spec_seg.segment_id,
                 "physical_parent": parent,
@@ -323,7 +417,8 @@ def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, fi
         ],
         "firewall_proof": {
             "holdout_manifest_sha256": firewall.manifest_sha256,
-            "safety_moat_voxels": int(bank.get("safety_moat_voxels", fw.SAFETY_MOAT_VOXELS)),
+            "safety_moat_voxels": int(fw.SAFETY_MOAT_VOXELS),
+            "bank_declared_safety_moat_voxels": bank.get("safety_moat_voxels"),
             "records_checked": len(out_records),
             "gp_records": len(gp_margins),
             "reserved_third_overlap_slices": 0,
@@ -341,6 +436,7 @@ def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, fi
                 "normal sign (vesuvius_lab.ink3d_dataset / ink3d_arm_s_data in the vesuvius-lab repository)."
             ),
             "verify": "A rebuilt shard should hash to shard_sha256 (SHA-256 of the .npz file).",
+            "no_origin_records": "Records without crop_origin_zyx_L0 carry their own rebuild_note.",
         },
     }
 

@@ -11,7 +11,10 @@ Volumes (`open_volume`): a local path, an `http(s)://` URL or an anonymous `s3:/
 - a Zarr v3 array, plain or `sharding_indexed`: inner chunks are fetched by byte range after the shard index,
   whose CRC32C is checked; codecs `bytes`, `gzip`, `zstd`, `blosc`, `crc32c`, and `vc-delta3d` (the
   organizers' `.vcd3d.zarr` volumes) when the `vc-delta3d` package is installed;
-- an OME-Zarr group, whose level `0` is read.
+- an OME-Zarr group, whose first multiscales dataset (its full-resolution level; else `0`) is read, and
+  whose multiscales axes must be `[z, y, x]`.
+The voxel pitch a volume states (OME scale in micrometres, else the `-<pitch>um-` of its name scaled by the
+level's OME scale) comes from `volume_pitch_from_metadata`.
 Only `uint8` volumes are read, and the CT is the only input: no mesh, no transform.
 
 `OmeZarrU8Writer` writes a chunked `uint8` OME-Zarr v2 of the volume's full level-0 shape, so output voxel
@@ -49,6 +52,14 @@ DEFAULT_AIR_MAX_U8 = 16
 QUANTIZATION_RULE = "u8 = clip(rint(p * 255), 0, 255); non-finite p -> 0"
 EMPTY_SHARD_ENTRY = 0xFFFFFFFFFFFFFFFF
 RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+# A server that ignores a Range header answers with the whole object; accept that only for small objects.
+MAX_IGNORED_RANGE_BYTES = 64 << 20
+AIR_SKIP_PARITY_NOTE = (
+    "an air tile (whole crop max <= air_max_u8) gets no forward pass and its owned block stays 0, so the output "
+    "equals predict_z_roi_paired_face on the same ROI exactly only with air skipping off (air_max_u8 None, "
+    "--air-max-u8 -1); with it on, air tiles hold 0 instead of the model's (near-zero) output"
+)
+_CONTENT_RANGE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", re.IGNORECASE)
 
 
 class VolumeFormatError(RuntimeError):
@@ -57,6 +68,10 @@ class VolumeFormatError(RuntimeError):
 
 class VolumeReadError(RuntimeError):
     """A volume read failed (network, missing range, short read)."""
+
+
+class _RetryableRead(Exception):
+    """A response whose body did not match its own headers (a truncated transfer): worth one more try."""
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -170,6 +185,15 @@ class _LocalStore:
             raise VolumeReadError(f"{p}: asked for the last {length} bytes of a {size}-byte file")
         return self.get_range(key, size - int(length), int(length))
 
+    def read_shard_index(self, key: str, length: int, *, at_end: bool) -> tuple[bytes, int] | None:
+        """The `length` index bytes at the end (or start) of a shard file, and the file's size in bytes."""
+        p = self._path(key)
+        if not p.is_file():
+            return None
+        size = int(p.stat().st_size)
+        data = self.get_suffix(key, length) if at_end else self.get_range(key, 0, length)
+        return None if data is None else (data, size)
+
     def close(self) -> None:
         pass
 
@@ -208,58 +232,132 @@ class _HttpStore:
     def describe(self) -> str:
         return self.base_url
 
-    def _get(self, key: str, headers: dict[str, str], *, probe: bool) -> tuple[int, bytes] | None:
+    def _fetch(
+        self,
+        key: str,
+        *,
+        probe: bool = False,
+        start: int | None = None,
+        length: int | None = None,
+        suffix: int | None = None,
+    ) -> tuple[bytes, int | None] | None:
+        """GET a whole object, bytes `[start, start + length)` of it, or its last `suffix` bytes.
+
+        Returns the bytes and the object's total size (None when the server does not say), or None when the
+        object does not exist. Bodies are streamed, sent without content coding, and checked against the
+        Range asked for: a 206 must carry the exact `Content-Range`, and a 200 to a range request (a server that
+        ignored the header) is accepted only up to `MAX_IGNORED_RANGE_BYTES`. Transport errors, retryable HTTP
+        statuses and bodies shorter than their own headers are retried with paced backoff.
+        """
         import httpx
 
         url = f"{self.base_url}/{key.lstrip('/')}"
+        headers = {"Accept-Encoding": "identity"}
+        if start is not None:
+            if int(start) < 0 or length is None or int(length) <= 0:
+                raise ValueError(f"bad byte range start={start} length={length}")
+            headers["Range"] = f"bytes={int(start)}-{int(start) + int(length) - 1}"
+        elif suffix is not None:
+            if int(suffix) <= 0:
+                raise ValueError(f"bad suffix length {suffix}")
+            headers["Range"] = f"bytes=-{int(suffix)}"
+        problem = "no attempt made"
         for attempt in range(self._max_retries + 1):
+            if attempt:
+                self._sleep(min(30.0, self._backoff * (2 ** (attempt - 1))))
             try:
-                resp = self._client.get(url, headers=headers)
+                with self._client.stream("GET", url, headers=headers) as resp:
+                    status = int(resp.status_code)
+                    if status == 404 or (probe and status in (400, 401, 403)):
+                        return None
+                    if status in RETRYABLE_HTTP_STATUS:
+                        problem = f"HTTP {status}"
+                        continue
+                    if status not in (200, 206):
+                        raise VolumeReadError(f"GET {url} returned HTTP {status}")
+                    if status == 200 and "Range" in headers:
+                        clen = str(resp.headers.get("content-length") or "")
+                        if not clen.isdigit() or int(clen) > MAX_IGNORED_RANGE_BYTES:
+                            raise VolumeReadError(
+                                f"GET {url} ignored the Range header and answered with the whole object "
+                                f"({clen or 'unknown'} bytes; limit {MAX_IGNORED_RANGE_BYTES}): refusing to download it"
+                            )
+                    content_range = resp.headers.get("content-range") if status == 206 else None
+                    body = resp.read()
             except httpx.TransportError as exc:
-                if attempt < self._max_retries:
-                    self._sleep(min(30.0, self._backoff * (2**attempt)))
-                    continue
-                raise VolumeReadError(f"GET {url} failed after {attempt + 1} attempts: {exc}") from exc
-            status = int(resp.status_code)
-            if status in (200, 206):
-                body = bytes(resp.content)
-                with self._lock:
-                    self.requests += 1
-                    self.bytes_read += len(body)
-                return status, body
-            if status == 404 or (probe and status in (400, 401, 403)):
-                return None
-            if status in RETRYABLE_HTTP_STATUS and attempt < self._max_retries:
-                self._sleep(min(30.0, self._backoff * (2**attempt)))
+                problem = f"{type(exc).__name__}: {exc}"
                 continue
-            raise VolumeReadError(f"GET {url} returned HTTP {status}")
-        raise VolumeReadError(f"GET {url} failed")  # pragma: no cover
+            try:
+                out = self._check_body(url, status, content_range, body, start=start, length=length, suffix=suffix)
+            except _RetryableRead as exc:
+                problem = str(exc)
+                continue
+            with self._lock:
+                self.requests += 1
+                self.bytes_read += len(body)
+            return out
+        raise VolumeReadError(f"GET {url} failed after {self._max_retries + 1} attempts: {problem}")
+
+    @staticmethod
+    def _check_body(
+        url: str,
+        status: int,
+        content_range: str | None,
+        body: bytes,
+        *,
+        start: int | None,
+        length: int | None,
+        suffix: int | None,
+    ) -> tuple[bytes, int | None]:
+        n = len(body)
+        if start is None and suffix is None:
+            return body, n
+        if status == 200:  # the server ignored the Range header: cut the range out of the (small) whole object
+            if suffix is not None:
+                if n < int(suffix):
+                    raise VolumeReadError(f"GET {url}: the object has {n} bytes, fewer than the last {suffix} asked for")
+                return body[n - int(suffix) :], n
+            assert start is not None and length is not None
+            if int(start) + int(length) > n:
+                raise VolumeReadError(f"GET {url}: bytes {start}..{int(start) + int(length)} lie beyond its {n} bytes")
+            return body[int(start) : int(start) + int(length)], n
+        m = _CONTENT_RANGE.match(content_range or "")
+        if m is None:
+            raise VolumeReadError(f"GET {url}: HTTP 206 without a single-range Content-Range ({content_range!r})")
+        first, last = int(m.group(1)), int(m.group(2))
+        total = None if m.group(3) == "*" else int(m.group(3))
+        if suffix is not None:
+            if total is None:
+                raise VolumeReadError(f"GET {url}: the server did not report the object's size for a suffix range")
+            if total < int(suffix):
+                raise VolumeReadError(f"GET {url}: the object has {total} bytes, fewer than the last {suffix} asked for")
+            want = (total - int(suffix), total - 1)
+        else:
+            assert start is not None and length is not None
+            want = (int(start), int(start) + int(length) - 1)
+        if (first, last) != want:
+            raise VolumeReadError(f"GET {url}: asked for bytes {want[0]}-{want[1]}, the server sent {first}-{last}")
+        if n != last - first + 1:
+            raise _RetryableRead(f"GET {url}: Content-Range {first}-{last} but {n} body bytes")
+        return body, total
 
     def get(self, key: str, *, probe: bool = False) -> bytes | None:
-        got = self._get(key, {}, probe=probe)
-        return None if got is None else got[1]
+        got = self._fetch(key, probe=probe)
+        return None if got is None else got[0]
 
     def get_range(self, key: str, start: int, length: int) -> bytes | None:
-        got = self._get(key, {"Range": f"bytes={int(start)}-{int(start) + int(length) - 1}"}, probe=False)
-        if got is None:
-            return None
-        status, body = got
-        if status == 200:  # the server ignored the Range header
-            body = body[int(start) : int(start) + int(length)]
-        if len(body) != int(length):
-            raise VolumeReadError(f"{key}: asked for {length} bytes at {start}, got {len(body)}")
-        return body
+        got = self._fetch(key, start=int(start), length=int(length))
+        return None if got is None else got[0]
 
     def get_suffix(self, key: str, length: int) -> bytes | None:
-        got = self._get(key, {"Range": f"bytes=-{int(length)}"}, probe=False)
-        if got is None:
-            return None
-        status, body = got
-        if status == 200:
-            body = body[-int(length) :]
-        if len(body) != int(length):
-            raise VolumeReadError(f"{key}: asked for the last {length} bytes, got {len(body)}")
-        return body
+        got = self._fetch(key, suffix=int(length))
+        return None if got is None else got[0]
+
+    def read_shard_index(self, key: str, length: int, *, at_end: bool) -> tuple[bytes, int | None] | None:
+        """The `length` index bytes at the end (or start) of a shard, and the shard's size (from Content-Range)."""
+        if at_end:
+            return self._fetch(key, suffix=int(length))
+        return self._fetch(key, start=0, length=int(length))
 
     def close(self) -> None:
         if self._owns_client:
@@ -454,6 +552,9 @@ class ZarrVolume:
             "shards_absent": 0,
         }
         self._fetch_s = 0.0
+        # set by open_volume when the array is a level of an (OME-)Zarr group
+        self.level: str | None = None
+        self.multiscales: dict[str, Any] | None = None
 
     # -- metadata ---------------------------------------------------------------------------------------
     def _key(self, rel: str) -> str:
@@ -578,15 +679,17 @@ class ZarrVolume:
         body_len = 16 * n
         total = body_len + (4 if self._index_crc else 0)
         key = self._chunk_key(sidx)
-        raw = self._store.get_suffix(key, total) if self._index_at_end else self._store.get_range(key, 0, total)
+        got = self._store.read_shard_index(key, total, at_end=self._index_at_end)
         index: np.ndarray | None
-        if raw is None:
+        if got is None:
             index = None
         else:
+            raw, size = got
             body = raw[:body_len]
             if self._index_crc and crc32c(body) != int.from_bytes(raw[body_len:], "little"):
                 raise VolumeFormatError(f"shard {key}: index CRC32C mismatch")
             index = np.frombuffer(body, dtype="<u8").reshape(n, 2)
+            self._check_shard_index(key, index, size, total)
         with self._lock:
             self._counts["shard_indexes_read"] += 1
             if index is None:
@@ -595,6 +698,35 @@ class ZarrVolume:
             while len(self._index_cache) > 64:
                 self._index_cache.popitem(last=False)
         return index
+
+    def _check_shard_index(self, key: str, index: np.ndarray, size: int | None, index_bytes: int) -> None:
+        """Refuse an index whose entries are half-empty or point outside the shard's chunk bytes."""
+        offs, nbs = index[:, 0], index[:, 1]
+        empty = offs == EMPTY_SHARD_ENTRY
+        mixed = np.flatnonzero(empty != (nbs == EMPTY_SHARD_ENTRY))
+        if mixed.size:
+            raise VolumeFormatError(
+                f"shard {key}: index entry {int(mixed[0])} mixes the empty marker with a real offset or length"
+            )
+        live = ~empty
+        if not live.any():
+            return
+        if size is None:
+            raise VolumeFormatError(f"shard {key}: the store did not report the shard's size, so its index is unchecked")
+        lo = 0 if self._index_at_end else int(index_bytes)
+        hi = int(size) - int(index_bytes) if self._index_at_end else int(size)
+        if hi < lo:
+            raise VolumeFormatError(f"shard {key}: {size} bytes cannot hold its {index_bytes}-byte index")
+        o, nb = offs[live], nbs[live]
+        lo_u, hi_u = np.uint64(lo), np.uint64(hi)
+        bad = (nb == 0) | (o < lo_u) | (o > hi_u)
+        bad |= nb > (hi_u - np.minimum(o, hi_u))
+        if bad.any():
+            j = int(np.flatnonzero(bad)[0])
+            raise VolumeFormatError(
+                f"shard {key}: chunk entry (offset {int(o[j])}, {int(nb[j])} bytes) lies outside the shard's "
+                f"chunk bytes [{lo}, {hi})"
+            )
 
     def _load_sharded(self, missing: list[tuple[int, int, int]]) -> dict[tuple[int, int, int], np.ndarray | None]:
         per = self._per_shard
@@ -699,6 +831,8 @@ class ZarrVolume:
         return {
             "location": self.location,
             "array_path": self.array_path,
+            "level": self.level,
+            "multiscales": self.multiscales,
             "metadata_key": self.metadata_key,
             "metadata_sha256": self.metadata_sha256,
             "zarr_format": self.zarr_format,
@@ -759,39 +893,164 @@ class ArrayVolume:
         pass
 
 
+def _probe_array(store: _LocalStore | _HttpStore, prefix: str) -> tuple[str, bytes] | None:
+    """The metadata key and bytes of the Zarr v2 or v3 array at `prefix` of the store, if there is one."""
+    for meta_name in (".zarray", "zarr.json"):
+        key = f"{prefix}/{meta_name}" if prefix else meta_name
+        raw = store.get(key, probe=True)
+        if raw is None:
+            continue
+        if meta_name == "zarr.json" and json.loads(raw).get("node_type") != "array":
+            continue
+        return key, raw
+    return None
+
+
+_MICROMETER_UNITS = frozenset({"micrometer", "micrometre", "micron", "um", "µm"})
+
+
+def _scale_of(node: dict[str, Any]) -> list[float] | None:
+    for t in node.get("coordinateTransformations") or []:
+        if isinstance(t, dict) and t.get("type") == "scale" and isinstance(t.get("scale"), list):
+            return [float(v) for v in t["scale"]]
+    return None
+
+
+def read_group_multiscales(store: _LocalStore | _HttpStore) -> dict[str, Any] | None:
+    """The first OME `multiscales` entry of the group at the store root (Zarr v2 `.zattrs`, or v3 `zarr.json`
+    attributes, plain or under `ome`): axes, units and each dataset's path and scale. Refuses non-zyx axes."""
+    attrs: Any = None
+    raw = store.get(".zattrs", probe=True)
+    if raw is not None:
+        attrs = json.loads(raw)
+    else:
+        raw = store.get("zarr.json", probe=True)
+        if raw is not None:
+            meta = json.loads(raw)
+            if meta.get("node_type") == "group":
+                attrs = meta.get("attributes") or {}
+    if not isinstance(attrs, dict):
+        return None
+    ms = attrs.get("multiscales") or (attrs.get("ome") or {}).get("multiscales")
+    if not isinstance(ms, list) or not ms or not isinstance(ms[0], dict):
+        return None
+    entry = ms[0]
+    datasets = [d for d in entry.get("datasets") or [] if isinstance(d, dict) and d.get("path") is not None]
+    if not datasets:
+        raise VolumeFormatError("the group's OME multiscales lists no datasets")
+    axes = units = None
+    if entry.get("axes") is not None:
+        axes = [str(a.get("name") if isinstance(a, dict) else a).lower() for a in entry["axes"]]
+        if axes != ["z", "y", "x"]:
+            raise VolumeFormatError(f"OME multiscales axes {axes} are not [z, y, x]: this reader reads zyx volumes only")
+        got = [a.get("unit") if isinstance(a, dict) else None for a in entry["axes"]]
+        units = None if all(u is None for u in got) else [None if u is None else str(u) for u in got]
+    outer = _scale_of(entry)
+    out = []
+    for d in datasets:
+        s = _scale_of(d)
+        if s is not None and outer is not None and len(outer) == len(s):
+            s = [a * b for a, b in zip(s, outer)]
+        out.append({"path": str(d["path"]).strip("/"), "scale": s})
+    return {"axes": axes, "units": units, "datasets": out}
+
+
 def open_volume(
     location: str,
     *,
-    level: str = "0",
+    level: str | None = None,
     cache_bytes: int = 2 << 30,
     workers: int = 16,
 ) -> ZarrVolume:
-    """Open the `uint8` Zarr array at `location`, or level `level` of the (OME-)Zarr group there."""
+    """Open the `uint8` Zarr array at `location`, or a level of the (OME-)Zarr group there.
+
+    `level` None reads the group's first OME multiscales dataset (its full-resolution level), or `0` when the
+    group has no multiscales; a group whose multiscales axes are not `[z, y, x]` is refused. The level read and
+    the group's multiscales are kept on the volume (`level`, `multiscales`) and in `describe()`.
+    """
     store = _open_store(location, max_connections=max(32, 2 * int(workers)))
     try:
-        for prefix in ("", str(level).strip("/")):
-            for meta_name in (".zarray", "zarr.json"):
-                key = f"{prefix}/{meta_name}" if prefix else meta_name
-                raw = store.get(key, probe=True)
-                if raw is None:
-                    continue
-                if meta_name == "zarr.json" and json.loads(raw).get("node_type") != "array":
-                    continue
-                return ZarrVolume(
-                    store,
-                    location=location,
-                    array_path=prefix,
-                    metadata_key=key,
-                    metadata=raw,
-                    cache_bytes=cache_bytes,
-                    workers=workers,
-                )
-        raise VolumeFormatError(
-            f"no Zarr v2 .zarray or v3 zarr.json array at {location} or at its level {level!r}"
+        lvl = None if level is None or str(level).strip("/") in ("", "auto") else str(level).strip("/")
+        found = _probe_array(store, "")
+        array_path = ""
+        multiscales = None
+        if found is None:
+            multiscales = read_group_multiscales(store)
+            if lvl is None:
+                lvl = multiscales["datasets"][0]["path"] if multiscales else "0"
+            found = _probe_array(store, lvl)
+            array_path = lvl
+        if found is None:
+            raise VolumeFormatError(f"no Zarr v2 .zarray or v3 zarr.json array at {location} or at its level {lvl!r}")
+        key, raw = found
+        vol = ZarrVolume(
+            store,
+            location=location,
+            array_path=array_path,
+            metadata_key=key,
+            metadata=raw,
+            cache_bytes=cache_bytes,
+            workers=workers,
         )
+        vol.level = array_path or None
+        if multiscales is not None:
+            paths = [d["path"] for d in multiscales["datasets"]]
+            vol.multiscales = {**multiscales, "level_index": paths.index(array_path) if array_path in paths else None}
+        return vol
     except BaseException:
         store.close()
         raise
+
+
+_NAME_PITCH = re.compile(r"-(\d+(?:\.\d+)?)um(?=[-._]|$)")
+
+
+def pitch_from_name(location: str) -> float | None:
+    """The `<pitch>um` in a volume's path (`.../20250728140407-9.362um-1.2m-113keV-masked.zarr`): the last one."""
+    hits: list[float] = []
+    for part in str(location).replace("\\", "/").split("/"):
+        hits += [float(m.group(1)) for m in _NAME_PITCH.finditer(part)]
+    return hits[-1] if hits else None
+
+
+def volume_pitch_from_metadata(vol: Any) -> dict[str, Any] | None:
+    """The voxel pitch (um) of the array read, as the volume itself states it, or None when it does not.
+
+    OME multiscales scales in micrometres give it directly. Otherwise the `-<pitch>um-` of the volume's name
+    (the scan's full-resolution pitch) is used, times the level's OME scale over the first dataset's; a level
+    whose relation to the full-resolution array is unknown, or an anisotropic scale, gives None.
+    """
+    ms = getattr(vol, "multiscales", None)
+    location = str(getattr(vol, "location", ""))
+    idx = ms.get("level_index") if ms else None
+    if ms and idx is not None:
+        scale = ms["datasets"][idx]["scale"]
+        units = ms.get("units")
+        if scale and units and all(u is not None and u.lower() in _MICROMETER_UNITS for u in units):
+            if len(set(scale)) == 1 and scale[0] > 0:
+                return {"pitch_um": float(scale[0]), "source": "OME multiscales scale in micrometres"}
+            return None
+    name = pitch_from_name(location)
+    if name is None or not name > 0:
+        return None
+    if ms:
+        if idx is None:
+            return None
+        s, s0 = ms["datasets"][idx]["scale"], ms["datasets"][0]["scale"]
+        if idx == 0:
+            factor = 1.0
+        elif s and s0 and len(set(s)) == 1 and len(set(s0)) == 1 and s0[0] > 0:
+            factor = float(s[0]) / float(s0[0])
+        else:
+            return None
+    else:
+        # no group metadata: the name's pitch is trusted only for a plainly full-resolution array
+        tail = location.replace("\\", "/").rstrip("/").split("/")[-1]
+        if getattr(vol, "level", None) not in (None, "0") or (tail.isdigit() and tail != "0"):
+            return None
+        factor = 1.0
+    source = "volume name" if factor == 1.0 else f"volume name x OME level scale {factor:g}"
+    return {"pitch_um": name * factor, "source": source, "name_pitch_um": name, "level_factor": factor}
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -809,6 +1068,18 @@ def infer_scroll_id(location: str) -> str | None:
     return None
 
 
+def _gp_entry(entry: dict[str, Any], *, matched_by: str, matched_base: str | None) -> dict[str, Any]:
+    return {
+        "scroll_id": str(entry["scroll_id"]),
+        "listed_volume_id": str(entry["listed_volume_id"]),
+        "pitch_um": float(entry["pitch_um"]),
+        "shape_zyx_L0": [int(v) for v in entry["shape_zyx_L0"]],
+        "z_holdout_min": int(entry["z_holdout_min"]),
+        "matched_by": matched_by,
+        "matched_base": matched_base,
+    }
+
+
 def match_gp_volume(location: str, firewall: fw.HoldoutFirewall) -> dict[str, Any] | None:
     """The Grand Prize holdout-manifest volume whose OME-Zarr or same-scan `.vcd3d.zarr` holds `location`."""
     loc = canonical_location(location)
@@ -822,15 +1093,18 @@ def match_gp_volume(location: str, firewall: fw.HoldoutFirewall) -> dict[str, An
                 continue
             cb = canonical_location(base)
             if loc == cb or loc.startswith(cb + "/"):
-                return {
-                    "scroll_id": str(entry["scroll_id"]),
-                    "listed_volume_id": str(entry["listed_volume_id"]),
-                    "pitch_um": float(entry["pitch_um"]),
-                    "shape_zyx_L0": [int(v) for v in entry["shape_zyx_L0"]],
-                    "z_holdout_min": int(entry["z_holdout_min"]),
-                    "matched_base": str(base),
-                }
+                return _gp_entry(entry, matched_by="location", matched_base=str(base))
     return None
+
+
+def match_gp_shape(shape_zyx: Sequence[int], firewall: fw.HoldoutFirewall) -> list[dict[str, Any]]:
+    """Grand Prize holdout-manifest volumes whose level-0 shape equals `shape_zyx` (a copy kept elsewhere)."""
+    want = [int(v) for v in shape_zyx]
+    return [
+        _gp_entry(entry, matched_by="shape", matched_base=None)
+        for entry in firewall.raw_manifest.get("volumes") or []
+        if [int(v) for v in entry.get("shape_zyx_L0") or []] == want
+    ]
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -858,6 +1132,7 @@ class OmeZarrU8Writer:
         *,
         chunks: Sequence[int] = (128, 128, 128),
         attrs: dict[str, Any] | None = None,
+        pitch_um: float | None = None,
     ) -> None:
         import zarr
         from numcodecs import Blosc
@@ -865,13 +1140,19 @@ class OmeZarrU8Writer:
         self.path = Path(path)
         if self.path.exists():
             raise FileExistsError(f"{self.path} exists; z-ROI outputs are never overwritten")
+        if pitch_um is not None and not (np.isfinite(float(pitch_um)) and float(pitch_um) > 0):
+            raise ValueError(f"pitch_um={pitch_um!r} is not a positive finite number")
+        self.pitch_um = None if pitch_um is None else float(pitch_um)
+        # OME scale in micrometres when the pitch is known, else in voxels (no unit)
+        unit = {"unit": "micrometer"} if self.pitch_um is not None else {}
+        scale = [self.pitch_um or 1.0] * 3
         root = zarr.open_group(str(self.path), mode="w-")
         root.attrs["multiscales"] = [
             {
                 "version": "0.4",
                 "name": "ink",
-                "axes": [{"name": a, "type": "space"} for a in ("z", "y", "x")],
-                "datasets": [{"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]}],
+                "axes": [{"name": a, "type": "space", **unit} for a in ("z", "y", "x")],
+                "datasets": [{"path": "0", "coordinateTransformations": [{"type": "scale", "scale": scale}]}],
             }
         ]
         if attrs:
@@ -901,6 +1182,9 @@ class OmeZarrU8Writer:
             "path": str(self.path),
             "array": "0",
             "format": "OME-Zarr v2 (zarr v2 array), level-0 aligned",
+            "ome_scale": (
+                f"{self.pitch_um} micrometer per voxel" if self.pitch_um is not None else "1 voxel (pitch not given)"
+            ),
             "shape_zyx": list(self.array.shape),
             "chunks_zyx": list(self.array.chunks),
             "dtype": "uint8",
@@ -1007,7 +1291,28 @@ def plan_zroi(
             if pos != wl:
                 raise RuntimeError(f"strict tiling covers {pos} of {wl} voxels on axis {axis}")
     n = len(starts[0]) * len(starts[1]) * len(starts[2])
-    return {"dims": dims, "work": work, "starts": starts, "plans": plans, "margin": margin, "tiles_total": n}
+    per_axis = [_max_cover(st, pl) for st, pl in zip(starts, plans)]
+    return {
+        "dims": dims,
+        "work": work,
+        "starts": starts,
+        "plans": plans,
+        "margin": margin,
+        "tiles_total": n,
+        "max_crops_per_voxel": int(np.prod(per_axis, dtype=np.int64)),
+    }
+
+
+def _max_cover(starts: Sequence[int], plan: Sequence[tuple[int, int, Any]]) -> int:
+    """The most tiles whose written span `[s + r0, s + r1)` covers one position on an axis."""
+    events = sorted([(s0 + r0, 1) for s0, (r0, _r1, _w) in zip(starts, plan)] + [
+        (s0 + r1, -1) for s0, (_r0, r1, _w) in zip(starts, plan)
+    ])
+    cur = best = 0
+    for _pos, delta in events:  # at one position, span ends (-1) sort before span starts (+1)
+        cur += delta
+        best = max(best, cur)
+    return best
 
 
 def stream_predict_zroi(
@@ -1173,9 +1478,11 @@ def stream_predict_zroi(
         "locality": (
             "strict_single_crop: every output voxel depends on exactly one crop"
             if strict_single_crop
-            else "cosine_overlap_blend: an output voxel averages up to 8 overlapping crops"
+            else f"cosine_overlap_blend: an output voxel averages up to {plan['max_crops_per_voxel']} overlapping crops"
         ),
+        "max_crops_per_voxel": int(plan["max_crops_per_voxel"]),
         "air_max_u8": None if air_max_u8 is None else int(air_max_u8),
+        "air_skip_parity": AIR_SKIP_PARITY_NOTE if air_max_u8 is not None else "air skipping off: exact parity",
         "crops_le_256_and_le_2500um": True,
     }
 
@@ -1233,13 +1540,17 @@ __all__ = [
     "estimate_tiles",
     "frozen_inference_config",
     "infer_scroll_id",
+    "match_gp_shape",
     "match_gp_volume",
     "open_volume",
+    "pitch_from_name",
     "plan_zroi",
     "quantize_u8",
+    "read_group_multiscales",
     "reserved_third_overlap",
     "s3_to_https",
     "stream_predict_zroi",
     "vc_delta3d_available",
+    "volume_pitch_from_metadata",
     "zroi_box_from_args",
 ]

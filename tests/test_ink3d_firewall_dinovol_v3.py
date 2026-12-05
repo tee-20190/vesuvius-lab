@@ -50,6 +50,7 @@ def test_v3_opt_in_admits_only_the_pinned_781k_bytes(firewall: fw.HoldoutFirewal
         rec = firewall.assert_checkpoint_allowed_150k(name, sha256=V3_SHA, allow_exempt_dinovol_v3=True)
         assert rec["name"] == "g256_compassrope_qknorm_step_781000"
         assert rec["sha256"] == V3_SHA
+        assert rec["sha256_source"] == "caller_supplied"
         assert rec["source"] == name
         assert rec["exempt_under_pr2836"] is True
         assert rec["zero_exposure"] is False
@@ -111,11 +112,27 @@ def test_v3_opt_in_does_not_lift_bans_or_change_allowlisted_receipts(firewall: f
         assert rec == {
             "name": "reader-v3",
             "sha256": vr.READER_V3_SHA256,
+            "sha256_source": "caller_supplied",
             "source": "reader-v3",
             "exempt_under_pr2836": False,
         }
     with pytest.raises(fw.HoldoutViolationError, match="UNVERIFIED"):
         firewall.assert_checkpoint_allowed_150k("opaque.pt", sha256="1" * 64, allow_exempt_dinovol_v3=True)
+
+
+def test_receipts_say_whether_the_sha_was_hashed_from_the_file(
+    firewall: fw.HoldoutFirewall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "teacher.pth"
+    ckpt.write_bytes(b"a small allowlisted test teacher")
+    sha = fw.sha256_file(ckpt)
+    monkeypatch.setitem(fw.ALLOWED_150K_TEACHER_SHAS, "test-teacher", sha)
+    rec = firewall.assert_checkpoint_allowed_150k(ckpt)
+    assert rec["name"] == "test-teacher" and rec["sha256_source"] == "file" and rec["sha256"] == sha
+    rec = firewall.assert_checkpoint_allowed_150k(ckpt, sha256=sha.upper())
+    assert rec["sha256_source"] == "file"
+    rec = firewall.assert_checkpoint_allowed_150k("test-teacher", sha256=sha)
+    assert rec["sha256_source"] == "caller_supplied"
 
 
 def test_legacy_broad_flag_keeps_its_old_meaning(firewall: fw.HoldoutFirewall) -> None:

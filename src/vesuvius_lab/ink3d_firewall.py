@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -461,7 +462,12 @@ class HoldoutFirewall:
                 f"PRIZE CROP LIMIT VIOLATION: crop max_dim={max_dim} vx > max_voxels={int(max_voxels)} "
                 "(<=256^3 Stage-0 guard; 384 raw-CT padding banned)"
             )
-        phys_um = float(max_dim) * float(pitch_um)
+        pitch = float(pitch_um)
+        if not math.isfinite(pitch) or pitch <= 0.0:
+            raise HoldoutViolationError(
+                f"PRIZE CROP LIMIT UNCHECKABLE: voxel pitch {pitch_um!r} um is not a positive finite number"
+            )
+        phys_um = float(max_dim) * pitch
         if phys_um > MAX_PRIZE_CROP_UM + 1e-6:
             raise HoldoutViolationError(
                 f"PRIZE CROP LIMIT VIOLATION: {max_dim} vx * {pitch_um} um = {phys_um:.2f} um > {MAX_PRIZE_CROP_UM} um"
@@ -481,7 +487,9 @@ class HoldoutFirewall:
         name or pinned file SHA-256. `allow_exempt_dinovol_v3=True` admits exactly one of them, the v3 781k
         checkpoint, and only when its bytes match the pinned SHA-256; the receipt then says `exempt_under_pr2836`
         and marks the scrolls on which its results are not leave-scroll-out. `allow_exempt_broad_dinovol` keeps its
-        old meaning (it skips the name block only; nothing outside the allowlist passes through it)."""
+        old meaning (it skips the name block only; nothing outside the allowlist passes through it). Every receipt
+        says whether its SHA-256 was hashed from the file (`sha256_source: "file"`) or taken on the caller's word
+        (`"caller_supplied"`, when no file exists at `name_or_path`)."""
         raw_str = str(name_or_path).strip()
         low = raw_str.lower()
         for tok in BANNED_150K_CHECKPOINT_TOKENS:
@@ -498,7 +506,9 @@ class HoldoutFirewall:
         supplied_sha = sha256.strip().lower() if sha256 else None
         p = Path(raw_str)
         resolved_sha: str | None = None
+        sha_source = "caller_supplied"
         if p.is_file():
+            sha_source = "file"
             disk_sha = sha256_file(p).lower()
             if supplied_sha is not None and supplied_sha != disk_sha:
                 raise HoldoutViolationError(
@@ -528,7 +538,7 @@ class HoldoutFirewall:
                         f"EXEMPT DINOVOL V3 SHA MISMATCH: {raw_str!r} ({resolved_sha[:12]}) is not the pinned "
                         f"{EXEMPT_DINOVOL_V3_MODEL} file ({pinned[:12]}); only those exact bytes are exempt"
                     )
-                return self._exempt_dinovol_v3_receipt(raw_str, resolved_sha)
+                return self._exempt_dinovol_v3_receipt(raw_str, resolved_sha, sha_source)
             if not allow_exempt_broad_dinovol:
                 self._refuse_broad_dinovol(raw_str, broad, v3_opt_in)
         for canonical_name, allowed_sha in ALLOWED_150K_TEACHER_SHAS.items():
@@ -536,6 +546,7 @@ class HoldoutFirewall:
                 return {
                     "name": canonical_name,
                     "sha256": resolved_sha,
+                    "sha256_source": sha_source,
                     "source": raw_str,
                     "exempt_under_pr2836": False,
                 }
@@ -564,12 +575,13 @@ class HoldoutFirewall:
             f"BROAD DINOVOL BLOCKED IN BLIND PILOT: {raw_str!r} matches GP-exposed {model!r} ({hint})"
         )
 
-    def _exempt_dinovol_v3_receipt(self, raw_str: str, resolved_sha: str) -> dict[str, Any]:
+    def _exempt_dinovol_v3_receipt(self, raw_str: str, resolved_sha: str, sha_source: str) -> dict[str, Any]:
         spec = self.broad_dinovol_specs.get(EXEMPT_DINOVOL_V3_MODEL) or {}
         not_clean = "/".join(EXEMPT_DINOVOL_V3_NOT_LEAVE_SCROLL_OUT)
         return {
             "name": EXEMPT_DINOVOL_V3_MODEL.split("/")[-1],
             "sha256": resolved_sha,
+            "sha256_source": sha_source,
             "source": raw_str,
             "exempt_under_pr2836": True,
             "zero_exposure": False,

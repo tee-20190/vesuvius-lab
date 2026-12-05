@@ -186,10 +186,20 @@ def test_export_refuses_leaks_unknown_sources_overwrites_and_other_holdout_manif
 ) -> None:
     bank = _bank(firewall)
     bank["records"][3]["source_mesh"] = "D:\\vesuvius_data\\meshes\\ca03"
-    _refused(tmp_path, bank, firewall, "leak scan")
+    _refused(tmp_path, bank, firewall, "plain identifier")
     bank = _bank(firewall)
     bank["records"][0]["kind"] = "ink PRIVATE_INTERNAL"
-    _refused(tmp_path, bank, firewall, "leak scan")
+    _refused(tmp_path, bank, firewall, "plain identifier")
+    # free-text fields that pass the typed checks still go through the leak scan
+    for field, value in (
+        ("schema", "ka3d_bank built in /content/arm_s_bank"),
+        ("created_utc", "2026-12-05 from /tmp/bank"),
+        ("teacher_sha256s", ["data:text/plain;base64,AAAA"]),
+        ("schema", "built by someone@example.org"),
+    ):
+        bank = _bank(firewall)
+        bank[field] = value
+        _refused(tmp_path, bank, firewall, "leak scan")
     bank = _bank(firewall)
     bank["records"][0]["segment_id"] = "PHercParis4-unlisted"
     _refused(tmp_path, bank, firewall, "not in the public segment registry")
@@ -205,6 +215,59 @@ def test_export_refuses_leaks_unknown_sources_overwrites_and_other_holdout_manif
     assert ex.leak_scan("see https://scrollprize.org/data") == []
     assert ex.leak_scan("/home/someone/x") == ["home path"]
     assert ex.leak_scan("a@b.org") == ["email address"]
+
+
+@pytest.mark.parametrize(
+    ("index", "field", "value", "match"),
+    [
+        (0, "split", "test", "split"),
+        (0, "split", None, "split"),
+        (0, "volume_id", "../20230205180739", "plain identifier"),
+        (0, "segment_id", "PHercParis4/20231012184424", "plain identifier"),
+        (0, "scroll", "PHercParis4 ", "plain identifier"),
+        (0, "pitch_um", float("nan"), "pitch_um"),
+        (0, "pitch_um", "7.91", "pitch_um"),
+        (0, "shape_zyx", [256, 256], "shape_zyx"),
+        (0, "shape_zyx", [256, 256, 0], "shape_zyx"),
+        (0, "crop_origin_zyx", [5000, -1, 2000], "crop_origin_zyx"),
+        (0, "crop_origin_zyx", [5000.5, 3000, 2000], "crop_origin_zyx"),
+        (0, "recto_normal_sign_applied", 0, "recto_normal_sign_applied"),
+        (0, "canonicalized_det1", "yes", "canonicalized_det1"),
+        (0, "row_frac", [0.6, 0.2], "row_frac"),
+        (0, "label_shift_yx", [0, 0.5], "label_shift_yx"),
+        (0, "bytes", -1, "bytes"),
+        (0, "bytes", True, "bytes"),
+        (0, "sha256", "a" * 63, "sha256"),
+        (0, "rel_shard", "shards/bad name.npz", "shard name"),
+    ],
+)
+def test_export_refuses_mistyped_record_fields(
+    tmp_path: Path, firewall: fw.HoldoutFirewall, index: int, field: str, value, match: str
+) -> None:
+    bank = _bank(firewall)
+    bank["records"][index][field] = value
+    _refused(tmp_path, bank, firewall, match)
+
+
+def test_export_binds_segments_to_their_volume_and_reports_the_moat_it_used(
+    tmp_path: Path, firewall: fw.HoldoutFirewall
+) -> None:
+    bank = _bank(firewall)
+    bank["records"][1]["segment_id"] = "PHercParis4-20231012184424"  # a PHercParis4 segment on a PHerc0139 record
+    _refused(tmp_path, bank, firewall, "belongs to PHercParis4")
+    bank = _bank(firewall)
+    bank["records"][0]["volume_id"] = "20230205142449"  # the Frag1 volume id on a PHercParis4 record
+    _refused(tmp_path, bank, firewall, "VIOLATION|belongs to|no public source|disagree|parent")
+
+    bank = _bank(firewall)
+    bank["safety_moat_voxels"] = 8  # what the bank says it used is reported, never trusted
+    ex.export(_write(tmp_path, bank), tmp_path / "moat", firewall=firewall)
+    man = json.loads((tmp_path / "moat" / ex.JSON_NAME).read_text(encoding="utf-8"))
+    proof = man["firewall_proof"]
+    assert proof["safety_moat_voxels"] == fw.SAFETY_MOAT_VOXELS and proof["bank_declared_safety_moat_voxels"] == 8
+    frag = next(r for r in man["records"] if r["crop_origin_zyx_L0"] is None)
+    assert "No native L0 crop origin" in frag["rebuild_note"] and "FRAG1_SPEC" in frag["rebuild_note"]
+    assert all("rebuild_note" not in r for r in man["records"] if r["crop_origin_zyx_L0"] is not None)
 
 
 def test_cli_exit_codes(tmp_path: Path, firewall: fw.HoldoutFirewall, capsys: pytest.CaptureFixture[str]) -> None:

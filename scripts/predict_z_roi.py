@@ -15,6 +15,11 @@ Tiling: `--strict-single-crop` (default, stride 192: every output voxel comes fr
 Tiles whose whole crop is at most `--air-max-u8` (default 16; -1 turns it off) get no forward pass and stay 0.
 The CT volume and the checkpoint are the only inputs: no mesh, no transform. PHerc0841 is refused unless
 `--locked-final-eval-0841` is passed for the one locked final evaluation.
+
+Voxel pitch: a Grand Prize volume's comes from the holdout manifest; any other volume's from `--pitch-um`, else
+from the volume itself (`-<pitch>um-` in its name, scaled by the OME scale of the level read). A pitch that
+disagrees with the one the volume states is refused. The whole tile plan (crop legality, core, stride, blend
+memory) is checked before anything is written.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import platform
 import subprocess
 import sys
@@ -55,7 +61,9 @@ def _git_commit(repo: Path) -> str | None:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--volume", required=True, help="CT volume: local path, https:// URL or s3:// URI (array or OME-Zarr group)")
-    ap.add_argument("--level", default="0", help="group level to read when --volume is a group (default 0 = L0)")
+    ap.add_argument(
+        "--level", default=None, help="group level to read when --volume is a group (default: its first OME dataset, else 0)"
+    )
     ap.add_argument("--checkpoint", type=Path, help="Stage-1 checkpoint (paired_face_{ema,soup,raw_final}.pth)")
     ap.add_argument("--checkpoint-sha256", default=None, help="refuse a checkpoint whose SHA-256 differs")
     ap.add_argument("--out-dir", type=Path, help="new or empty directory for zroi_pred.zarr and the receipt")
@@ -63,7 +71,9 @@ def build_parser() -> argparse.ArgumentParser:
         ap.add_argument(f"--{axis}-start", type=int, default=None, help=f"ROI {axis} start (default 0)")
         ap.add_argument(f"--{axis}-end", type=int, default=None, help=f"ROI {axis} end, exclusive (default: volume edge)")
     ap.add_argument("--scroll-id", default=None, help="scroll of the volume (default: from the manifest or the path)")
-    ap.add_argument("--pitch-um", type=float, default=None, help="voxel pitch; required unless the volume is a GP volume")
+    ap.add_argument(
+        "--pitch-um", type=float, default=None, help="voxel pitch (default: GP manifest, else the volume's own metadata)"
+    )
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--strict-single-crop", dest="strict", action="store_true", default=True)
     mode.add_argument("--cosine-overlap-blend", dest="strict", action="store_false")
@@ -77,39 +87,95 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-blend-gib", type=float, default=8.0, help="memory cap for --cosine-overlap-blend")
     ap.add_argument("--progress-every", type=int, default=50, help="log a progress line every N tiles (0 = off)")
     ap.add_argument("--locked-final-eval-0841", action="store_true", help="allow PHerc0841 for the locked final evaluation")
-    ap.add_argument("--plan-only", action="store_true", help="open the volume, print the tile plan and stop")
+    ap.add_argument(
+        "--plan-only", action="store_true", help="open the volume, check and print the tile plan (with --checkpoint: its)"
+    )
     return ap
 
 
 def _resolve_volume(args: argparse.Namespace, firewall: fw.HoldoutFirewall, vol: Any) -> dict[str, Any]:
+    """Scroll, Grand Prize volume and voxel pitch of `vol`, cross-checked; refuses conflicts and sealed scrolls."""
+    locked = bool(args.locked_final_eval_0841)
+    path_scroll = zs.infer_scroll_id(args.volume)
     gp = zs.match_gp_volume(args.volume, firewall)
-    scroll_id = args.scroll_id or (gp["scroll_id"] if gp else zs.infer_scroll_id(args.volume))
+    # a copy of a Grand Prize volume kept elsewhere is still that volume: its level-0 shape gives it away
+    same = [] if gp is not None else zs.match_gp_shape(vol.shape, firewall)
+    # every scroll this volume is said to be, or looks like, is checked against the sealed list first
+    named = {args.scroll_id, path_scroll, gp["scroll_id"] if gp else None, *(g["scroll_id"] for g in same)}
+    for sid in sorted(s for s in named if s):
+        firewall.assert_not_sealed(sid, context="z-ROI inference", allow_locked_final_eval_0841=locked)
+    if args.scroll_id and path_scroll:
+        a = firewall.resolve_physical_parent(args.scroll_id)
+        b = firewall.resolve_physical_parent(path_scroll)
+        if a != b:
+            raise SystemExit(f"--scroll-id {args.scroll_id} (parent {a}) disagrees with {path_scroll} in the path (parent {b})")
+    claimed = args.scroll_id or path_scroll
+    if gp is None and same:
+        if claimed:
+            mine = [
+                g
+                for g in same
+                if firewall.resolve_physical_parent(claimed) == firewall.resolve_physical_parent(g["scroll_id"])
+            ]
+        else:
+            mine = same if len(same) == 1 else []
+        if not mine:
+            names = ", ".join(f"{g['scroll_id']} {g['listed_volume_id']}" for g in same)
+            raise SystemExit(
+                f"{args.volume} has the level-0 shape {list(vol.shape)} of Grand Prize volume {names}: a copy of a Grand "
+                "Prize volume runs only as that volume (pass its --scroll-id)"
+            )
+        gp = mine[0]
+    scroll_id = args.scroll_id or (gp["scroll_id"] if gp else path_scroll)
     if not scroll_id:
         raise SystemExit("cannot tell which scroll this volume is: pass --scroll-id")
     parent = firewall.resolve_physical_parent(scroll_id)
-    if gp and parent != gp["scroll_id"]:
+    if gp and parent != firewall.resolve_physical_parent(gp["scroll_id"]):
         raise SystemExit(f"--scroll-id {scroll_id} (parent {parent}) disagrees with the volume's scroll {gp['scroll_id']}")
-    firewall.assert_not_sealed(
-        parent, context="z-ROI inference", allow_locked_final_eval_0841=bool(args.locked_final_eval_0841)
-    )
+    firewall.assert_not_sealed(parent, context="z-ROI inference", allow_locked_final_eval_0841=locked)
+    stated = zs.volume_pitch_from_metadata(vol)
     if gp:
         if list(vol.shape) != gp["shape_zyx_L0"]:
             raise SystemExit(
-                f"{args.volume} level {args.level!r} has shape {list(vol.shape)}, not the L0 shape {gp['shape_zyx_L0']}"
+                f"{args.volume} level {vol.level!r} has shape {list(vol.shape)}, not the L0 shape {gp['shape_zyx_L0']}"
             )
-        if args.pitch_um is not None and abs(float(args.pitch_um) - gp["pitch_um"]) > 1e-6:
-            raise SystemExit(f"--pitch-um {args.pitch_um} disagrees with the manifest pitch {gp['pitch_um']}")
-        pitch = gp["pitch_um"]
-    elif args.pitch_um is None:
-        raise SystemExit("not a Grand Prize volume in the holdout manifest: pass --pitch-um")
+        pitch, source = float(gp["pitch_um"]), "Grand Prize holdout manifest"
+        if args.pitch_um is not None and abs(float(args.pitch_um) - pitch) > 1e-6:
+            raise SystemExit(f"--pitch-um {args.pitch_um} disagrees with the manifest pitch {pitch}")
+    elif args.pitch_um is not None:
+        pitch, source = float(args.pitch_um), "--pitch-um"
+    elif stated is not None:
+        pitch, source = float(stated["pitch_um"]), str(stated["source"])
     else:
-        pitch = float(args.pitch_um)
-    return {"gp": gp, "scroll_id": scroll_id, "physical_parent": parent, "pitch_um": pitch}
+        raise SystemExit(
+            "the volume does not state its voxel pitch (no micrometre OME scale, no '-<pitch>um-' in its name, or a "
+            "level whose scale is unknown): pass --pitch-um"
+        )
+    if not (math.isfinite(pitch) and pitch > 0):
+        raise SystemExit(f"voxel pitch {pitch!r} um is not a positive finite number")
+    if stated is not None and not math.isclose(float(stated["pitch_um"]), pitch, rel_tol=1e-3):
+        raise SystemExit(
+            f"voxel pitch {pitch} um ({source}) disagrees with the {stated['pitch_um']} um the volume states "
+            f"({stated['source']})"
+        )
+    return {
+        "gp": gp,
+        "scroll_id": scroll_id,
+        "physical_parent": parent,
+        "pitch_um": pitch,
+        "pitch_source": source,
+        "volume_stated_pitch": stated,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     t0 = time.time()
+    if not args.plan_only and (args.checkpoint is None or args.out_dir is None):
+        raise SystemExit("--checkpoint and --out-dir are required unless --plan-only")
+    out_dir = None if args.out_dir is None else Path(args.out_dir)
+    if not args.plan_only and out_dir is not None and out_dir.exists() and any(out_dir.iterdir()):
+        raise SystemExit(f"{out_dir} is not empty; z-ROI outputs are never overwritten")
     firewall = fw.HoldoutFirewall()
     vol = zs.open_volume(args.volume, level=args.level, cache_bytes=int(args.cache_gib * (1 << 30)), workers=args.workers)
     try:
@@ -125,19 +191,67 @@ def main(argv: list[str] | None = None) -> int:
         )
         air = None if args.air_max_u8 is not None and args.air_max_u8 < 0 else args.air_max_u8
 
+        model = meta = torch = None
+        device = "cpu"
+        ckpt_cfg: dict[str, Any] = {}
+        if args.checkpoint is not None:
+            import torch
+
+            from vesuvius_lab import ink3d_stage1_trainer as st1
+
+            if not args.plan_only:
+                device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+            model, meta = st1.load_stage1_paired_face_checkpoint(
+                args.checkpoint, device=device, expected_sha256=args.checkpoint_sha256
+            )
+            ckpt_cfg = meta.get("config") or {}
+        crop = int(ckpt_cfg.get("crop_size_infer", 256))
+        core = int(ckpt_cfg.get("core_size_infer", 192))
+        stride = int(args.stride) if args.stride else (int(ckpt_cfg.get("stride_infer", 192)) if args.strict else 160)
+        soft_gate = bool(ckpt_cfg.get("soft_gate_eval", False))
+
+        # The whole plan is checked before anything is written: crop legality (<= 256 vx and <= 2.5 mm at this
+        # pitch), core and stride, the strict partition, and the blend memory.
+        try:
+            plan = zs.plan_zroi(
+                [b - a for a, b in zip(lo, hi)],
+                crop_size=crop,
+                core_size=core,
+                stride=stride,
+                taper_vx=16,
+                strict_single_crop=bool(args.strict),
+                pitch_um=ident["pitch_um"],
+            )
+        except fw.HoldoutViolationError:
+            raise  # the prize crop limit and other firewall refusals keep their own type
+        except (ValueError, RuntimeError) as exc:
+            raise SystemExit(f"tile plan refused: {exc}") from exc
+        blend_bytes = None if args.strict else math.prod(plan["work"]) * 8
+        if blend_bytes is not None and blend_bytes > int(args.max_blend_gib * (1 << 30)):
+            raise SystemExit(
+                f"overlap blending would hold {blend_bytes / 2**30:.1f} GiB > --max-blend-gib {args.max_blend_gib}: "
+                "use strict single-crop tiling or a smaller ROI"
+            )
+
         if args.plan_only:
-            stride = args.stride or (192 if args.strict else 160)
-            roi = [b - a for a, b in zip(lo, hi)]
             print(
                 json.dumps(
                     {
                         "volume": vol.describe(),
                         "scroll_id": ident["scroll_id"],
                         "pitch_um": ident["pitch_um"],
+                        "pitch_source": ident["pitch_source"],
                         "roi_low_zyx": list(lo),
                         "roi_high_zyx": list(hi),
-                        "tiles_total": zs.estimate_tiles(roi, 256, stride),
+                        "tiling_from": "checkpoint frozen config" if meta is not None else "defaults (no --checkpoint)",
+                        "crop_size": crop,
+                        "core_size": core,
                         "stride": stride,
+                        "tiling": "strict_single_crop" if args.strict else "cosine_overlap_blend",
+                        "tile_grid_zyx": [len(v) for v in plan["starts"]],
+                        "tiles_total": plan["tiles_total"],
+                        "max_crops_per_voxel": plan["max_crops_per_voxel"],
+                        "blend_bytes": blend_bytes,
                         "reserved_third": zs.reserved_third_overlap(ident["gp"], lo[0], hi[0]),
                     },
                     indent=2,
@@ -145,26 +259,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.checkpoint is None or args.out_dir is None:
-            raise SystemExit("--checkpoint and --out-dir are required unless --plan-only")
-        out_dir = Path(args.out_dir)
-        if out_dir.exists() and any(out_dir.iterdir()):
-            raise SystemExit(f"{out_dir} is not empty; z-ROI outputs are never overwritten")
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        import torch
-
-        from vesuvius_lab import ink3d_stage1_trainer as st1
-
-        device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
-        model, meta = st1.load_stage1_paired_face_checkpoint(
-            args.checkpoint, device=device, expected_sha256=args.checkpoint_sha256
-        )
-        ckpt_cfg = meta.get("config") or {}
-        crop = int(ckpt_cfg.get("crop_size_infer", 256))
-        core = int(ckpt_cfg.get("core_size_infer", 192))
-        stride = int(args.stride) if args.stride else (int(ckpt_cfg.get("stride_infer", 192)) if args.strict else 160)
-        soft_gate = bool(ckpt_cfg.get("soft_gate_eval", False))
+        assert model is not None and meta is not None and torch is not None and out_dir is not None
         frozen, frozen_sha = zs.frozen_inference_config(
             weights_sha256=meta["sha256"],
             model_kwargs=meta["model_kwargs"],
@@ -179,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
             use_bf16=bool(args.bf16),
             air_max_u8=air,
         )
+        out_dir.mkdir(parents=True, exist_ok=True)
         writer = zs.OmeZarrU8Writer(
             out_dir / zs.ZROI_OUTPUT_NAME,
             vol.shape,
@@ -189,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
                 "source": args.volume,
                 "frozen_config_sha256": frozen_sha,
             },
+            pitch_um=ident["pitch_um"],
         )
         stats = zs.stream_predict_zroi(
             model,
@@ -228,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
             "gp_volume": ident["gp"],
             "reserved_third": zs.reserved_third_overlap(ident["gp"], lo[0], hi[0]),
             "pitch_um": ident["pitch_um"],
+            "pitch_source": ident["pitch_source"],
+            "volume_stated_pitch": ident["volume_stated_pitch"],
             "firewall": {
                 "holdout_manifest_sha256": firewall.manifest_sha256,
                 "crop_legal": f"{crop}^3 voxels x {ident['pitch_um']} um = {crop * ident['pitch_um']:.1f} um <= 2500 um",
