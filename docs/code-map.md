@@ -80,7 +80,7 @@ Training, optimizer and data-loader code belongs to Gemini and Codex (see [AGENT
 | `claude/project-thread-vqlr3a` | This reorganization, pull request 1, with `main` merged in up to `edaec25` | Squash and merge after tee's review, and keep the branch |
 | `claude/project-thread-k6gb9k` | The Stage 1 wiring checks, pull request 2, merged into `main` as `27f2309` on 5 December; its worktree and local branch were removed that day, and the branch is still on GitHub | Nothing to do; it stays, since branches are never deleted ([AGENTS.md](../AGENTS.md) section 2a) |
 | `claude/project-thread-dels4k` | Workstream C (z-ROI inference, the training-region manifest, the DINOVOL v3 gate), merged into `main` as `edaec25` on 5 December; worktree and branch removed, kept by the local tag `archive/claude-project-thread-dels4k-20261205` (MAIN-040) | Nothing to do |
-| `claude/project-thread-c1t41l` | The release scaffold, pull request 3, open; its independent review asked for fixes | Merge after the fixes and tee's review |
+| `claude/project-thread-c1t41l` | The release scaffold, pull request 3, open; its independent review asked for fixes | Merge after the fixes, their independent review and tee's say-so |
 | `claude/project-thread-58ppbr` | The blind panel packager, in progress, no pull request yet | Review it when its pull request opens |
 | `antigravity/stage1-prep-and-hygiene` | Merged into `main` as `1d2ed4a` on 5 December, then deleted | Nothing to do |
 | `carbon/relief3d-engine` | Deleted on 4 December; its 3 commits (Relief3D engine, 25 Nov) are kept by the local tag `archive/carbon-relief3d-engine` and in the git bundle below | Push the tag to GitHub, or tee decides to drop it |
@@ -90,4 +90,4 @@ Training, optimizer and data-loader code belongs to Gemini and Codex (see [AGENT
 | `u5-ceiling-step1` worktree | Removed on 4 December; the untracked folder it held is gone | Nothing to do |
 | `origin/sprint3b/herculex-pilot` | Fully merged; deleted from GitHub by Gemini's cleanup | Nothing to do |
 
-The bundle is `D:\vesuvius_data\cache\git_archive_bundles_20261204\historical_nov22_25_branches.bundle` (with `ARCHIVE_MANIFEST.json`): it holds the three deleted branches above and `main` as of `3162a0d`, and its branch heads match the archive tags (checked 5 December). It lives only on `D:`. Pushing the archive tags, or deleting anything on GitHub, needs tee's go.
+The bundle is `D:\vesuvius_data\cache\git_archive_bundles_20261204\historical_nov22_25_branches.bundle` (with `ARCHIVE_MANIFEST.json`): it holds the three deleted branches above and `main` as of `3162a0d`, and its branch heads match the archive tags (checked 5 December). It lives only on `D:`. Pushing the archive tags needs tee's go, and nothing on GitHub is deleted ([AGENTS.md](../AGENTS.md) section 2a).
