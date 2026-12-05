@@ -25,7 +25,7 @@ What we already know (details in [research/FINDINGS.md](research/FINDINGS.md)):
 - Tiny 3D networks trained from scratch on a few dozen blocks memorize and fail (V1 and V1.1, chance level).
 - Hand-made rules for which face carries the writing do not work at 9 µm (chance level), so the model must learn it.
 
-The Stage 1 model (the paired-face 3D student) is built to close exactly the gap between "ink in the right place" and "strokes you can read".
+The Stage 1 model (the paired-face 3D student) is built to close exactly the gap between "ink in the right place" and "strokes you can read". It exists in code (`src/vesuvius_lab/ink3d_paired_face.py`) and passes synthetic tests, but it has never been trained: the job that loads the Stage 1 bank (`scripts/colab_pipeline/job_ink3d_pilot.py`) still builds the older V1/V2 model (checked 4 December).
 
 ## Milestones
 
@@ -33,7 +33,7 @@ The dates follow the synthesis, with the first two steps moved by up to two days
 
 | Dates | Milestone | Done when | Owner | Compute |
 |---|---|---|---|---|
-| 5 to 7 Dec | **Decisions and the correctness PR** (handedness of the 172 unknown bank pieces, the w045 seam fill, firewall alias and halo check, equal-FPR and anti-bleed checks, panel renders for every run) | tee's go is given; Codex signs off; tests pass | tee, Gemini, Codex | 0 |
+| 5 to 7 Dec | **Decisions and the correctness PR** (wire the paired-face model into the bank trainer, with a CPU check; handedness for the five scans behind the 172 unknown bank pieces; the w045 seam fill; firewall alias and halo check; equal-FPR and anti-bleed checks; panel renders for every run) | tee's go is given; Codex signs off; tests pass | tee, Gemini, Codex | 0 |
 | 6 to 8 Dec | **Stage 1 baseline** on the existing bank, without Frag1, with EMA weight averaging | Scored on the clean dev split, frozen panels read blind; stop rule applied | Gemini, Codex | 15 CU or less |
 | 8 to 15 Dec | **Single-change tests**: donor swaps (+0343, +0500P2, with and without 1667), split ink decoder with centreline loss, back-face negatives | Each change kept only if the dev score and the blind read both improve | Gemini, Codex | 30 CU or less |
 | 16 to 28 Dec | **Stage 2 scale-up**: the best Stage 1 model scaled up; the exempt DINOVOL 781k teacher and Paris 4 Radon reconstruction tested against it | Two model families, reading blind, see crisp strokes on the frozen PHerc0846B, PHerc0306B and PHerc0211 panels | Gemini, Codex, blind readers | Set at Gate 3 |
@@ -63,7 +63,8 @@ Why legibility first: the judges score letters, not pixels. Arm T scores 0.736 a
 | Risk | What we do about it |
 |---|---|
 | The output stays blurry | Blind legibility from the first run, and the stop rule after the baseline |
-| Handedness unknown for 172 of 208 bank pieces | Correctness PR, before any training |
+| The paired-face model has never been trained; the bank trainer builds the older model | First item of the correctness PR, with a CPU check (a real bank piece feeds its targets, its heads get gradients, a saved checkpoint reloads to the same predictions) before any GPU spend; meter the real cost in the baseline's first minutes |
+| Handedness unknown for 172 of 208 bank pieces, from five scans, including every evaluation and validation piece | Correctness PR, before any training; PHerc0139 (evaluation) and PHerc0814 (validation) first |
 | Training data is mostly old 54 keV scans (116 of 176 training pieces), and Frag1 shows no transfer | Baseline drops Frag1; donor swaps are tested one at a time |
 | Leakage from reserved regions or PHerc0841 | Firewall in code, a coordinate manifest for every training region, Codex audit |
 | The D: drive fails | Mirror to Drive, then repair (NOW.md, D4); the research ledger now lives in git |

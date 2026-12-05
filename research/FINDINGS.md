@@ -2,7 +2,7 @@
 
 What the project has learned, in plain words, one line per finding. Each line links to its full entry in [INDEX.md](INDEX.md), which has the exact numbers, the rule it set and the evidence paths on `D:`. Where a line here and its entry differ, the entry wins. Lines marked _Note (Claude, 4 Dec)_ are cross-checks added while writing this page, not part of the entry.
 
-_Written 4 December 2026 from [ledger.jsonl](ledger.jsonl) (all 50 current entries appear below) and, for 21 to 29 November, from [docs/history](../docs/history/README.md)._
+_Written 4 December 2026 from [ledger.jsonl](ledger.jsonl) (all 51 current entries appear below) and, for 21 to 29 November, from [docs/history](../docs/history/README.md)._
 
 ## The ten that matter most now
 
@@ -10,7 +10,7 @@ _Written 4 December 2026 from [ledger.jsonl](ledger.jsonl) (all 50 current entri
 2. **A trained 3D network carries signal to an unseen scroll.** V2.0: AP 0.6765 on PHerc0139-w040. ([MAIN-024](INDEX.md#EXP-20261202-MAIN-024))
 3. **Tiny 3D networks trained from scratch on a few dozen blocks memorize them and fail.** ([MAIN-021](INDEX.md#EXP-20261202-MAIN-021))
 4. **Which face carries the writing must be learned.** Hand-made face tests scored at chance at 9 µm. ([MAIN-034](INDEX.md#EXP-20261203-MAIN-034))
-5. **Handedness is the first thing to fix.** 59.4% of grown surface patches were mirror images ([011](INDEX.md#EXP-20261130-011)), and handedness is unknown for 172 of the 208 Stage 1 bank pieces ([MAIN-036](INDEX.md#EXP-20261204-MAIN-036)).
+5. **Handedness is the first thing to fix.** 59.4% of grown surface patches were mirror images ([011](INDEX.md#EXP-20261130-011)), and handedness is unknown for 172 of the 208 Stage 1 bank pieces ([MAIN-036](INDEX.md#EXP-20261204-MAIN-036)). Those pieces come from just five scans and include every evaluation and validation piece ([CLAUDE-001](INDEX.md#EXP-20261205-CLAUDE-001)).
 6. **Our fine-tuned hard-negative models are banned for the $150K prize**, because they trained on windows inside reserved regions ([MAIN-020](INDEX.md#EXP-20261202-MAIN-020)). _Note (Claude, 4 Dec): argus-v3-ik-clean is also excluded now, until cleared in writing (Phase B v2 brief, line 105; banned in `ink3d_firewall.py` since `ec13a33`)._
 7. **Stock reader-v3 and reader-v4 are cleared by the organizers, and the official DINOVOL checkpoints are exempt.** ([MAIN-019](INDEX.md#EXP-20261202-MAIN-019), [MAIN-036](INDEX.md#EXP-20261204-MAIN-036))
 8. **Blank surroundings fool 2D-style readers**: all five tested lose 24% to 31% of their true ink on an unseen scroll when the edges are blanked. A 2.5 mm crop has edges. ([MAIN-009](INDEX.md#EXP-20261130-MAIN-009))
@@ -40,6 +40,7 @@ _Written 4 December 2026 from [ledger.jsonl](ledger.jsonl) (all 50 current entri
 
 **Constraints and open questions**
 
+- The paired-face Stage 1 model has never been trained. The job that loads the Stage 1 bank still builds the older V1/V2 model, so wiring the new model in, and proving it on CPU, comes before any Stage 1 run. ([CLAUDE-001](INDEX.md#EXP-20261205-CLAUDE-001))
 - Organizer rulings, 1 to 2 December: the $150K rules; community models trained outside the reserved regions may be used without retraining; reader-v3 and reader-v4 cleared. ([MAIN-019](INDEX.md#EXP-20261202-MAIN-019))
 - The five fine-tuned hard-negative checkpoints are tainted for the $150K prize; the stock public models are clean. ([MAIN-020](INDEX.md#EXP-20261202-MAIN-020))
 - Open: at 9.362 µm, 10 µm detail is lost and 30 to 50 µm partly survives; a sheet innovation test (29.5 CU or less) is proposed, not run. ([019](INDEX.md#EXP-20261130-019))

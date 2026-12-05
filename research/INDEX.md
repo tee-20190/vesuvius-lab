@@ -2,7 +2,7 @@
 
 _Generated from [ledger.jsonl](ledger.jsonl) by `scripts/render_research_index.py`. Do not edit by hand: append to the ledger and run the script._
 
-59 entries from 2026-11-30 to 2026-12-04: 50 current and 9 superseded. 31 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
+60 entries from 2026-11-30 to 2026-12-05: 51 current and 9 superseded. 32 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
 
 For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
@@ -10,7 +10,7 @@ For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
 1. [Dead ends: do not repeat](#dead-ends-do-not-repeat) (15)
 2. [Results that held up](#results-that-held-up) (25)
-3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (4)
+3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (5)
 4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (5)
 5. [Open ideas, not yet tested](#open-ideas-not-yet-tested) (1)
 6. [Superseded entries](#superseded-entries) (9)
@@ -577,10 +577,25 @@ Problems found, and limits we must respect.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261205-CLAUDE-001](#EXP-20261205-CLAUDE-001) | 2026-12-05 | prize_3d_ink | Stage 1 is not runnable as planned: the bank trainer builds the older V1/V2 model, and the 172 unknown-handedness bank pieces come from five scans that include every evaluation and validation piece |
 | [EXP-20261202-MAIN-020](#EXP-20261202-MAIN-020) | 2026-12-02 | compliance_lineage | $150K 3D Ink Teacher Provenance Audit: All 5 Fine-Tuned HN Checkpoints TAINTED; All 4 Stock Base Models 100% CLEAN |
 | [EXP-20261130-023](#EXP-20261130-023) | 2026-11-30 | grand_prize_geometry | Slit-ARAP curvature floor discovery on 743,972-node PHerc1667: distributed roughness (18,239 rad abs vs 10.5 rad net) |
 | [EXP-20261130-012](#EXP-20261130-012) | 2026-11-30 | compliance_lineage | 2027 $1M Grand Prize target list & 53-repo native-only lineage census |
 | [EXP-20261130-011](#EXP-20261130-011) | 2026-11-30 | orientation_physics | Systemic det=-1 horizontal mirror-reversal on 59.4% of VC3D patches |
+
+<a id="EXP-20261205-CLAUDE-001"></a>
+
+### EXP-20261205-CLAUDE-001: Stage 1 is not runnable as planned: the bank trainer builds the older V1/V2 model, and the 172 unknown-handedness bank pieces come from five scans that include every evaluation and validation piece
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (records check at main 3162a0d; first raised by a separate records audit on 2026-12-04)
+- **Key metrics:** scripts/colab_pipeline/job_ink3d_pilot.py, the only job that reads arm_s_bank_manifest.json (--prebuilt-bank-dir), imports ink3d_model and calls m3d.build_crop_ink_3d (CropInk3D) at lines 135, 695, 767 and 775; src/vesuvius_lab/ink3d_paired_face.py (PairedFaceStudent3D) is imported only by tests/test_torch_ink3d_stage0.py; no file named *paired* under D:/vesuvius_data outputs, checkpoints or cache (depth 4). Bank manifest: 172 of 208 records have handedness_det=null (140 train, 8 val_same_scroll, 24 eval), from five volumes: PHercParis4 20230205180739 (60 train), PHerc1667 20231117161658 (40 train), PHerc0009B 20250521125136 (20 train), PHerc0139 20250728140407 (24 eval), PHerc0814 20250804134230 (20 train, 8 val). Only PHercParis2Fr47 (16) and PHerc0257 (20) have handedness_det=1. 0 CU.
+- **Rule it set:** Before any Stage 1 GPU spend: wire PairedFaceStudent3D into the bank trainer and prove on CPU that a real bank piece supplies its targets, its heads receive gradients, and a saved checkpoint reloads to identical predictions. Resolve handedness for the five scans, PHerc0139 and PHerc0814 first, or keep their pieces out of orientation-dependent comparisons. Meter the baseline's real cost in its first minutes: 15 CU is a cap, not an estimate.
+- **Evidence:**
+  - `scripts/colab_pipeline/job_ink3d_pilot.py`
+  - `src/vesuvius_lab/ink3d_paired_face.py`
+  - `tests/test_torch_ink3d_stage0.py`
+  - `D:\vesuvius_data\cache\stage1_bank_20261203\arm_s_bank_manifest.json`
 
 <a id="EXP-20261202-MAIN-020"></a>
 
