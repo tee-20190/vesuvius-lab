@@ -20,7 +20,7 @@ Submission to the Vesuvius Challenge [3D Ink Detection Prize](https://scrollpriz
 
 ### 2.3 Figures
 
-[[PLACEHOLDER: three to five figures: prediction next to the CT slab, thin-slab renders at the written face and at the back face, and a known-answer passage. Each caption gives scroll, scan, coordinates and the checkpoint SHA-256]]
+[[PLACEHOLDER: three to five figures: prediction next to the CT slab, thin-slab renders at the written face and at the back face, and a known-answer passage. Each caption gives scroll, scan, coordinates and the checkpoint SHA-256. A figure that shows scan pixels is scan data: clear its scan's redistribution terms and record them in the binary allowlist (contains_scan_pixels, redistribution) before it ships, or show the model output alone and link to the open-data scan]]
 
 ## 3. Method
 

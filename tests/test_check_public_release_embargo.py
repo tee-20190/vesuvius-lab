@@ -62,29 +62,74 @@ def lock(torch_build: str) -> str:
     )
 
 
+def digest(seed: str) -> str:
+    return hashlib.sha256(seed.encode()).hexdigest()
+
+
 WEIGHTS = {
     "weights": [
         {
             "name": "paired-face student, EMA",
-            "url": "https://example.org/releases/v1/model.pt",
-            "sha256": "a" * 64,
+            "url": "https://github.com/demo/vesuvius-3d-ink-submission/releases/download/v1/model.pt",
+            "sha256": digest("weights"),
             "bytes": 123456,
             "license": "CC-BY-4.0",
-            "training_receipt_sha256": "b" * 64,
-            "frozen_inference_config_sha256": "c" * 64,
+            "training_receipt_sha256": digest("training receipt"),
+            "frozen_inference_config_sha256": digest("inference config"),
         }
     ]
 }
-MANIFEST = {
-    "schema": emb.TRAINING_MANIFEST_SCHEMA,
-    "records": [{"scroll": "PHerc0000", "crop_origin_zyx_L0": [0, 0, 0]}],
-}
+
+
+def manifest_record(i: int = 0) -> dict:
+    """One record as scripts/export_public_training_manifest.py writes it."""
+    return {
+        "scroll": "PHerc0172",
+        "physical_parent": "PHerc0172",
+        "split": "train",
+        "kind": "paired_face",
+        "shard": f"shard_{i:05d}.npz",
+        "shard_sha256": digest(f"shard {i}"),
+        "shard_bytes": 1_048_576,
+        "crop_shape_zyx": [256, 256, 256],
+        "crop_origin_zyx_L0": [1024 + i, 2048, 4096],
+        "firewall": {
+            "physical_parent": "PHerc0172",
+            "gp_volume": True,
+            "rule": "training_box",
+            "z_interval": [1024 + i, 1280 + i],
+            "checked": True,
+            "z_holdout_min": 9000,
+            "moat_margin_slices": 7720,
+            "reserved_third_overlap_slices": 0,
+        },
+    }
+
+
+def manifest(n: int = 1) -> dict:
+    return {
+        "schema": emb.TRAINING_MANIFEST_SCHEMA,
+        "contains_ct_bytes": False,
+        "records": [manifest_record(i) for i in range(n)],
+        "firewall_proof": {"reserved_third_overlap_slices": 0, "records_checked": n},
+    }
+
+
+MANIFEST = manifest()
+CONFTEST = (
+    '"""Strict mode."""\n\nimport os\n\nSTRICT = os.environ.get("VESUVIUS_RELEASE_STRICT") == "1"\n'
+    'REQUIRED_TESTS = ("tests/test_torch_zroi_stream.py::test_end_to_end",)\n\n\n'
+    "def pytest_sessionfinish(session, exitstatus):\n    pass\n"
+)
 
 
 def release_files() -> dict[str, str]:
     """Every required file of a complete release, with contents that pass --final."""
     return {
-        ".github/workflows/ci.yml": "name: ci\non: [push]\n",
+        ".github/workflows/ci.yml": (
+            "name: ci\non: [push]\nenv:\n  VESUVIUS_RELEASE_STRICT: '1'\n"
+            "jobs:\n  t:\n    steps:\n      - run: python -m pytest -q\n"
+        ),
         ".python-version": "3.12\n",
         "LICENSE": MIT,
         "PUBLIC_TRAINING_DATA_MANIFEST.json": json.dumps(MANIFEST, indent=2) + "\n",
@@ -97,9 +142,13 @@ def release_files() -> dict[str, str]:
         "requirements/cpu.txt": lock("cpu"),
         "requirements/cuda.txt": lock("cu126"),
         "requirements/lock.sh": "#!/bin/sh\nset -eu\n",
-        "scripts/fetch_and_build_training_data.py": '"""Fetch and build."""\n',
-        "scripts/predict_z_roi.py": '"""Predict."""\n',
+        "scripts/fetch_and_build_training_data.py": (
+            '"""Fetch and build."""\n\nif __name__ == "__main__":\n    pass\n'
+        ),
+        "scripts/predict_z_roi.py": '"""Predict."""\n\nif __name__ == "__main__":\n    pass\n',
+        "tests/conftest.py": CONFTEST,
         "tests/test_release_smoke.py": "def test_ok():\n    assert True\n",
+        "tests/test_torch_zroi_stream.py": "def test_end_to_end():\n    assert True\n",
     }
 
 
@@ -227,15 +276,17 @@ def test_a_utf16_document_is_decoded_and_warned_about(tmp_path):
 
 
 def test_the_marker_in_utf16_without_a_byte_order_mark_is_found_in_binary(tmp_path):
-    blob = write(clean_tree(tmp_path), "assets/w.bin", b"\x00\x01" + MARKER.encode("utf-16-le"))
-    allow = {"assets/w.bin": {"path": "assets/w.bin", "sha256": sha(blob), "reason": "weights"}}
-    assert rules(check(tmp_path, binary_allowlist=allow)) == {"private-marker"}
+    write(clean_tree(tmp_path), "assets/w.bin", b"\x00\x01" + MARKER.encode("utf-16-le"))
+    report = check(tmp_path)
+    hits = of_rule(report, "private-marker")
+    assert hits and "(UTF-16) in binary content" in hits[0].message
+    assert rules(report) == {"private-marker", "binary-file"}
 
 
-def test_the_marker_inside_an_allowlisted_binary_still_fails(tmp_path):
-    blob = write(clean_tree(tmp_path), "assets/w.bin", b"\x00\x01" + MARKER.encode() + b"\x00")
-    allow = {"assets/w.bin": {"path": "assets/w.bin", "sha256": sha(blob), "reason": "weights"}}
-    assert rules(check(tmp_path, binary_allowlist=allow)) == {"private-marker"}
+def test_the_marker_inside_an_allowlisted_image_still_fails(tmp_path):
+    clean_tree(tmp_path)
+    png = write(tmp_path, "docs/fig.png", _png([(b"tEXt", b"Comment\x00" + MARKER.encode())]))
+    assert rules(check(tmp_path, binary_allowlist=_allow(tmp_path, png))) == {"private-marker"}
 
 
 def test_the_marker_cannot_be_waived(tmp_path):
@@ -426,11 +477,23 @@ def test_a_git_lfs_pointer_is_uninspectable_and_cannot_be_waived(tmp_path):
     assert {"uninspectable", "invalid-waiver"} <= rules(report)
 
 
-def _png(chunks: list[tuple[bytes, bytes]]) -> bytes:
-    out = b"\x89PNG\r\n\x1a\n"
-    for ctype, body in [(b"IHDR", bytes(13)), *chunks, (b"IEND", b"")]:
-        crc = zlib.crc32(ctype + body).to_bytes(4, "big")
-        out += len(body).to_bytes(4, "big") + ctype + body + crc
+def _chunk(ctype: bytes, body: bytes) -> bytes:
+    return len(body).to_bytes(4, "big") + ctype + body + zlib.crc32(ctype + body).to_bytes(4, "big")
+
+
+def _png(chunks: list[tuple[bytes, bytes]] = (), *, pixel: int = 0) -> bytes:
+    """A complete one-pixel greyscale PNG with `chunks` between its header and its image data."""
+    ihdr = (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + bytes([8, 0, 0, 0, 0])
+    idat = zlib.compress(bytes([0, pixel]))
+    body = [(b"IHDR", ihdr), *chunks, (b"IDAT", idat), (b"IEND", b"")]
+    return b"\x89PNG\r\n\x1a\n" + b"".join(_chunk(t, b) for t, b in body)
+
+
+def _allow(root: Path, *paths: Path, **extra) -> dict:
+    out = {}
+    for p in paths:
+        rel = p.relative_to(root).as_posix()
+        out[rel] = {"path": rel, "sha256": sha(p), "reason": "figure", **extra}
     return out
 
 
@@ -441,16 +504,40 @@ def test_compressed_text_in_png_and_pdf_files_is_read(tmp_path):
     stream = zlib.compress(f"BT ({MARKER}) Tj ET".encode())
     pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + stream
     pdf = write(tmp_path, "docs/fig.pdf", pdf_bytes + b"\nendstream\nendobj\n%%EOF\n")
-    allow = {
-        p.relative_to(tmp_path).as_posix(): {
-            "path": p.relative_to(tmp_path).as_posix(),
-            "sha256": sha(p),
-            "reason": "figure",
-        }
-        for p in (png, pdf)
-    }
-    hits = of_rule(check(tmp_path, binary_allowlist=allow), "private-marker")
+    report = check(tmp_path, binary_allowlist=_allow(tmp_path, png, pdf))
+    hits = of_rule(report, "private-marker")
     assert {f.path for f in hits} == {"docs/fig.png", "docs/fig.pdf"}
+    # A PDF is read, but it cannot be allowlisted: only PNG files are parsed in full.
+    assert [f.path for f in of_rule(report, "binary-file")] == ["docs/fig.pdf"]
+    assert "uninspectable" not in rules(report)
+
+
+def test_an_allowlisted_png_with_clean_text_passes(tmp_path):
+    clean_tree(tmp_path)
+    png = write(tmp_path, "docs/fig.png", _png([(b"tEXt", b"Title\x00Ink probability")]))
+    assert check(tmp_path, binary_allowlist=_allow(tmp_path, png)).ok
+
+
+@pytest.mark.parametrize(
+    ("chunks", "why"),
+    [
+        ([(b"prVt", b"x")], "not one the check can inspect"),
+        ([(b"zTXt", b"Comment\x00\x00" + zlib.compress(b"x")[:-2])], "does not end"),
+        ([(b"zTXt", b"Comment\x00\x00" + zlib.compress(b"x") + b"more")], "bytes after"),
+    ],
+)
+def test_a_png_the_check_cannot_parse_in_full_is_uninspectable(tmp_path, chunks, why):
+    clean_tree(tmp_path)
+    png = write(tmp_path, "docs/fig.png", _png(chunks))
+    hits = of_rule(check(tmp_path, binary_allowlist=_allow(tmp_path, png)), "uninspectable")
+    assert hits and why in hits[0].message
+
+
+def test_bytes_after_the_end_of_a_png_are_uninspectable(tmp_path):
+    clean_tree(tmp_path)
+    png = write(tmp_path, "docs/fig.png", _png() + b"PK\x03\x04 trailing archive")
+    hits = of_rule(check(tmp_path, binary_allowlist=_allow(tmp_path, png)), "uninspectable")
+    assert hits and "after the IEND chunk" in hits[0].message
 
 
 # --- credentials: one fixture per pattern --------------------------------------------------------
@@ -479,9 +566,11 @@ def test_each_credential_pattern_is_caught_on_its_own(tmp_path, label):
 
 def test_a_credential_in_binary_content_fails(tmp_path):
     payload = b"\x00\x01\x02" + SECRETS["AWS access key id"].encode() + b"\x00"
-    blob = write(clean_tree(tmp_path), "assets/w.bin", payload)
-    allow = {"assets/w.bin": {"path": "assets/w.bin", "sha256": sha(blob), "reason": "weights"}}
-    assert rules(check(tmp_path, binary_allowlist=allow)) == {"secret"}
+    write(clean_tree(tmp_path), "assets/w.bin", payload)
+    assert rules(check(tmp_path)) == {"secret", "binary-file"}
+    png = write(tmp_path, "docs/fig.png", _png([(b"tEXt", b"k\x00" + payload[3:-1])]))
+    write(tmp_path, "assets/w.bin", "now text\n")
+    assert rules(check(tmp_path, binary_allowlist=_allow(tmp_path, png))) == {"secret"}
 
 
 def test_an_escaped_credential_in_json_fails(tmp_path):
@@ -683,12 +772,36 @@ def test_invalid_json_fails(tmp_path):
 
 
 def test_unlisted_binary_fails_and_the_allowlist_needs_the_exact_hash(tmp_path):
-    blob = write(clean_tree(tmp_path), "assets/logo.bin", b"\x00\x10\x20binary")
+    blob = write(clean_tree(tmp_path), "assets/logo.png", _png())
     assert rules(check(tmp_path)) == {"binary-file"}
-    good = {"assets/logo.bin": {"path": "assets/logo.bin", "sha256": sha(blob), "reason": "logo"}}
+    good = {"assets/logo.png": {"path": "assets/logo.png", "sha256": sha(blob), "reason": "logo"}}
     assert check(tmp_path, binary_allowlist=good).ok
-    bad = {"assets/logo.bin": {"path": "assets/logo.bin", "sha256": "f" * 64, "reason": "logo"}}
+    bad = {"assets/logo.png": {"path": "assets/logo.png", "sha256": "f" * 64, "reason": "logo"}}
     assert "binary-file" in rules(check(tmp_path, binary_allowlist=bad))
+
+
+def test_only_png_images_can_be_allowlisted(tmp_path):
+    # Weights, archives and PDFs are not parsed in full, so no allowlist entry can let one ship.
+    blob = write(clean_tree(tmp_path), "assets/model.pt", b"\x00\x10\x20 weights")
+    hits = of_rule(check(tmp_path, binary_allowlist=_allow(tmp_path, blob)), "binary-file")
+    assert hits and "only PNG images can be allowlisted" in hits[0].message
+
+
+def test_an_allowlisted_image_needs_provenance_and_an_approval_for_final(tmp_path):
+    final_tree(tmp_path)
+    png = write(tmp_path, "docs/fig.png", _png())
+    hits = of_rule(
+        emb.check_tree(tmp_path, final=True, binary_allowlist=_allow(tmp_path, png)), "binary-file"
+    )
+    assert hits and "provenance" in hits[0].message and "approval" in hits[0].message
+    approved = _allow(
+        tmp_path,
+        png,
+        provenance="Ink probability, rendered from our model's output",
+        contains_scan_pixels=False,
+        approved_by="tee, 2026-12-05",
+    )
+    assert emb.check_tree(tmp_path, final=True, binary_allowlist=approved).ok
 
 
 def test_symlinks_fail(tmp_path):
@@ -1068,9 +1181,10 @@ def test_a_shallow_clone_cannot_pass(tmp_path):
 def test_release_history_must_not_come_from_the_lab(tmp_path):
     lab = _repo(tmp_path / "lab")
     _git(tmp_path, "clone", "-q", str(lab), "cloned")
-    assert "shared-history" in rules(check(tmp_path / "cloned", lab_root=lab))
+    none = emb.PrivateCorpus()  # this test is about history; the lab's files are the release's
+    assert "shared-history" in rules(check(tmp_path / "cloned", lab_root=lab, private_corpus=none))
     fresh = _repo(tmp_path / "fresh")
-    assert check(fresh, lab_root=lab).ok
+    assert check(fresh, lab_root=lab, private_corpus=none).ok
 
 
 @needs_git
@@ -1122,10 +1236,10 @@ def _receipt(tree: Path, **extra) -> dict:
 def test_the_tree_must_match_its_build_receipt(tmp_path):
     tree = final_tree(tmp_path)
     receipt = _receipt(tree)
-    assert emb.check_tree(tree, final=True, receipt=receipt).ok
+    assert emb.check_tree(tree, receipt=receipt).ok
     write(tree, "README.md", "# Demo\n\nChanged after the build.\n")
     write(tree, "extra.md", "added after the build\n")
-    hits = of_rule(emb.check_tree(tree, final=True, receipt=receipt), "receipt-mismatch")
+    hits = of_rule(emb.check_tree(tree, receipt=receipt), "receipt-mismatch")
     assert {f.path for f in hits} == {"README.md", "extra.md"}
 
 
@@ -1133,30 +1247,31 @@ def test_a_final_check_needs_a_receipt_from_a_passing_final_build(tmp_path):
     tree = final_tree(tmp_path)
     for bad in ({"mode": "scaffold"}, {"ok": False}):
         report = emb.check_tree(tree, final=True, receipt=_receipt(tree, **bad))
-        assert rules(report) == {"receipt-mismatch"}
+        hits = of_rule(report, "receipt-mismatch")
+        assert any("not from a passing --final build" in f.message for f in hits)
 
 
 # --- command line --------------------------------------------------------------------------------
 
 
 def test_command_line_exit_codes_and_outputs(tmp_path, capsys):
-    tree = clean_tree(tmp_path / "tree")
+    tree = final_tree(tmp_path / "tree")
     out_json = tmp_path / "report.json"
     summary = tmp_path / "summary.md"
-    argv = [str(tree), "--require", "--json", str(out_json), "--summary-md", str(summary)]
+    argv = [str(tree), "--json", str(out_json), "--summary-md", str(summary)]
     assert emb.main(argv) == 0
     assert json.loads(out_json.read_text())["ok"] is True
     assert "embargo check passed" in summary.read_text()
     write(tree, "notes.md", f"{MARKER}\n")
-    assert emb.main([str(tree), "--require"]) == 1
+    assert emb.main([str(tree)]) == 1
     assert "RESULT: FAIL" in capsys.readouterr().out
     assert emb.main([str(tmp_path / "missing")]) == 2
 
 
 def test_reports_may_not_be_written_inside_the_checked_tree(tmp_path):
-    tree = clean_tree(tmp_path / "tree")
-    assert emb.main([str(tree), "--require", "--json", str(tree / "r.json")]) == 2
-    assert emb.main([str(tree), "--require", "--summary-md", str(tree / "s.md")]) == 2
+    tree = final_tree(tmp_path / "tree")
+    assert emb.main([str(tree), "--json", str(tree / "r.json")]) == 2
+    assert emb.main([str(tree), "--summary-md", str(tree / "s.md")]) == 2
     assert not (tree / "r.json").exists() and not (tree / "s.md").exists()
 
 
@@ -1182,15 +1297,175 @@ def test_final_mode_on_the_command_line_needs_every_input(tmp_path, capsys):
 
 
 def test_bad_inputs_exit_with_status_two(tmp_path):
-    tree = clean_tree(tmp_path / "tree")
+    tree = final_tree(tmp_path / "tree")
     bad = write(tmp_path, "w.json", '{"waivers": ["x"]}')
-    assert emb.main([str(tree), "--require", "--waivers", str(bad)]) == 2
+    assert emb.main([str(tree), "--waivers", str(bad)]) == 2
 
 
 def test_redaction_hides_matched_text(tmp_path, capsys):
-    tree = clean_tree(tmp_path / "tree")
+    tree = final_tree(tmp_path / "tree")
     write(tree, "src/demo/paths.py", 'DATA = "D:/vesuvius_data/outputs"\n')
-    emb.main([str(tree), "--require", "--redact"])
+    emb.main([str(tree), "--redact"])
     assert "vesuvius_data" not in capsys.readouterr().out
-    emb.main([str(tree), "--require"])
+    emb.main([str(tree)])
     assert "vesuvius_data" in capsys.readouterr().out
+
+
+# --- the second review's reproduced bypasses, each in the reviewer's own form ---------------------
+
+
+def _tip_receipt(repo: Path) -> dict:
+    """A hand-written receipt that lists the files at the tip, as the reviewer wrote one."""
+    files = []
+    for rel in _git(repo, "ls-files", "-z").split("\0"):
+        if rel:
+            files.append({"path": rel, "sha256": sha(repo / rel)})
+    return {"mode": "final", "ok": True, "files": files}
+
+
+@needs_git
+def test_review2_commit_and_tag_messages_are_checked(tmp_path):
+    # Reproduced bypass 1: a commit message and an annotated tag message carrying the marker and a
+    # workstation path passed --final in git mode with no finding.
+    repo = final_tree(tmp_path / "r")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", f"Release {MARKER}\n\nBuilt from D:\\vesuvius_data\\outputs")
+    _git(repo, "tag", "-a", "v1", "-m", f"Tagged {MARKER} from D:\\vesuvius_data\\outputs\\tree")
+    commit = _git(repo, "rev-parse", "HEAD").strip()[:12]
+    tag = _git(repo, "rev-parse", "v1").strip()[:12]
+    report = emb.check_tree(repo, final=True)
+    labels = {f"(commit {commit})", f"(tag {tag})"}
+    assert labels <= {f.path for f in of_rule(report, "private-marker")}
+    assert labels <= {f.path for f in of_rule(report, "private-ref") if f.severity == "error"}
+    # The tag is also a ref the audited release does not have.
+    assert "refs/tags/v1" in {f.path for f in of_rule(report, "release-history")}
+
+
+@needs_git
+def test_review2_a_marker_in_a_commit_message_fails_in_every_mode(tmp_path):
+    repo = clean_tree(tmp_path / "r")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", f"notes {MARKER.lower()}")
+    assert rules(check(repo)) == {"private-marker"}
+
+
+@needs_git
+def test_review2_final_mode_cannot_skip_the_history_or_the_required_files(tmp_path, capsys):
+    # Reproduced bypass 2: `TREE --final --no-git --require --lab-root LAB --receipt R
+    # --private-corpus P` passed a repository with a marked file in an earlier commit, using a
+    # hand-written receipt of the one file at the tip; a bare --require dropped the required files.
+    repo = tmp_path / "tree"
+    write(repo, "notes.md", f"{MARKER}\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "notes")
+    _git(repo, "rm", "-q", "notes.md")
+    write(repo, "README.md", "# Demo\n\nPublic text only.\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "clean up")
+    lab = _repo(tmp_path / "lab")
+    corpus = write(tmp_path, "private/notes.md", "A private note.\n")
+    receipt = write(tmp_path, "receipt.json", json.dumps(_tip_receipt(repo)))
+    reviewers = [
+        str(repo),
+        "--final",
+        "--no-git",
+        "--require",
+        "--lab-root",
+        str(lab),
+        "--receipt",
+        str(receipt),
+        "--private-corpus",
+        str(corpus),
+    ]
+    with pytest.raises(SystemExit) as stopped:  # --require now needs at least one path
+        emb.main(reviewers)
+    assert stopped.value.code == 2
+    capsys.readouterr()
+    without_require = [a for a in reviewers if a != "--require"]
+    approved = ["--receipt-sha256", sha(receipt)]
+    assert emb.main([*without_require, *approved]) == 2
+    assert "--no-git" in capsys.readouterr().err
+    in_git_mode = [a for a in without_require if a != "--no-git"]
+    assert emb.main([*in_git_mode, *approved]) == 2  # the reviewer's receipt names no lab commit
+    assert "does not name the lab commit" in capsys.readouterr().err
+    # A receipt forged to name the lab's commit gets as far as the scan, and fails it.
+    forged = {**_tip_receipt(repo), "lab": {"commit": _git(lab, "rev-parse", "HEAD").strip()}}
+    receipt.write_text(json.dumps(forged))
+    assert emb.main([*in_git_mode, "--receipt-sha256", sha(receipt)]) == 1
+    out = capsys.readouterr().out
+    assert "private-marker" in out and "(in commit " in out  # the earlier commit is read
+    assert "receipt-mismatch" in out  # a hand-written receipt is not a build receipt
+    assert "missing-required" in out  # the fixed required set always applies
+
+
+def test_review2_require_adds_to_the_required_files(tmp_path, capsys):
+    tree = clean_tree(tmp_path / "tree")
+    assert emb.main([str(tree), "--no-git", "--require", "docs/extra.md"]) == 0
+    out = capsys.readouterr().out
+    assert "docs/extra.md" in out and "WEIGHTS.json" in out  # both missing, both reported
+
+
+UNMARKED_LAB_DOCUMENTS = {
+    "NOW.md": "Now: the paired face student trains on the third shard bank while the moat holds.",
+    "PLAN.md": "Plan: freeze the weights on the thirtieth and rehearse the release two days later.",
+    "research/FINDINGS.md": (
+        "- The paired face student beat the frozen teacher by four points once the moat margin "
+        "was widened to seven thousand slices ([MAIN-412](ledger.jsonl#L412))."
+    ),
+    "docs/history/README.md": "History: the first student overfit the low slices of one scroll.",
+    "docs/data-map.md": "Data map: shard banks live beside the outputs, one folder per stage run.",
+    "docs/prize-rules.md": "Rules as we read them: the reserved top third stays untouched by any run.",
+    "HISTORY.md": "Long history of every run, kept for the team and never for the public release.",
+}
+FINDINGS_PASTED = (
+    "The paired face student beat the frozen teacher by four points once the moat margin was "
+    "widened to seven thousand slices."
+)
+
+
+@needs_git
+def test_review2_unmarked_lab_documents_are_private(tmp_path):
+    # Reproduced bypass 3: discovery indexed only files that carry the marker, so a line of
+    # research/FINDINGS.md, its ledger link removed, pasted into the write-up passed --final.
+    lab = tmp_path / "lab"
+    for rel, text in UNMARKED_LAB_DOCUMENTS.items():
+        write(lab, rel, f"# {Path(rel).stem}\n\n{text}\n")
+    write(lab, "src/demo/tool.py", "print('code is not a document')\n")
+    write(lab, "LICENSE", MIT)
+    _git(lab, "init", "-q")
+    _git(lab, "add", ".")
+    _git(lab, "commit", "-q", "-m", "lab")
+    corpus = emb.discover_private_corpus(lab)
+    assert {r["path"] for r in corpus.records} == set(UNMARKED_LAB_DOCUMENTS)
+    assert not any(MARKER in (lab / rel).read_text() for rel in UNMARKED_LAB_DOCUMENTS)
+
+    tree = final_tree(tmp_path / "tree")
+    write(tree, "docs/WRITEUP.md", f"# Method\n\n{FINDINGS_PASTED}\n")
+    hits = of_rule(emb.check_tree(tree, final=True, private_corpus=corpus), "private-copy")
+    assert hits and hits[0].path == "docs/WRITEUP.md" and hits[0].severity == "error"
+    assert "research/FINDINGS.md" in hits[0].message
+    # A shipped lab file is public by definition, so it is left out of the corpus.
+    shipped = emb.discover_private_corpus(lab, exclude=["research/FINDINGS.md"])
+    assert "research/FINDINGS.md" not in {r["path"] for r in shipped.records}
+
+
+def test_a_public_url_shared_with_a_private_document_is_not_a_copy(tmp_path):
+    # The open-data URL of a volume appears in lab configs and in the README: a URL is an
+    # identifier, not prose, so it never counts as copied text, and no run of words crosses it.
+    url = "s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV.zarr"
+    corpus = emb.PrivateCorpus()
+    corpus.add_document(json.dumps({"uri": url}).encode(), "manifest.json", "configs/m.json")
+    sentence = (
+        "the paired face student beat the frozen teacher by four points on the held out fragment"
+    )
+    corpus.add_document(f"{sentence}\n".encode(), "NOTES.md", "NOTES.md")
+    tree = clean_tree(tmp_path)
+    write(tree, "docs/USAGE.md", f"# Usage\n\nVOLUME={url}\n\nRead {url} with any reader.\n")
+    assert check(tree, private_corpus=corpus).ok
+    # Text around a URL is still matched on each side of it.
+    write(tree, "docs/USAGE.md", f"# Usage\n\nSee {url}: {sentence}.\n")
+    hits = of_rule(check(tree, private_corpus=corpus), "private-copy")
+    assert hits and "NOTES.md" in hits[0].message

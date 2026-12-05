@@ -1,0 +1,60 @@
+{
+  "scope": "PRIVATE_INTERNAL",
+  "about": "Release questions that no automatic check can answer. A --final build fails until every one is approved: approved_by reads '<name>, <YYYY-MM-DD>' and evidence names where the proof is kept. Only tee approves them. This file never ships; it carries the private marker so that the embargo check fails if it ever does.",
+  "signoffs": [
+    {
+      "id": "training-data-license",
+      "question": "Every scan and label the final weights were trained on is public under an open license the prize accepts, or the organizers confirmed in writing that it qualifies. The 2023 Diamond Light Source scans are under EduceLab-Scrolls terms that forbid redistribution without written approval.",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    },
+    {
+      "id": "cross-scan-overlap",
+      "question": "No training region in another scan of a Grand Prize scroll images that scroll's reserved top third: registration evidence is recorded for each such scan.",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    },
+    {
+      "id": "teacher-provenance",
+      "question": "Every teacher and pseudo-label behind the final weights is named in the final training receipt, and none comes from a checkpoint banned for this prize or touched a reserved region.",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    },
+    {
+      "id": "anonymous-data-rebuild",
+      "question": "The training data was rebuilt signed out from the public manifest with scripts/fetch_and_build_training_data.py, and every shard's SHA-256 matches the manifest.",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    },
+    {
+      "id": "weights-asset",
+      "question": "The weights asset was downloaded with authorized access while the repository was private, and its size and SHA-256 match WEIGHTS.json, as do the digests of its training receipt and frozen inference config. After the repository is public, the same download works signed out.",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    },
+    {
+      "id": "inference-cli",
+      "question": "The shipped inference script runs on any scroll the judges name, unreleased volumes included, without the lab's sealed-evaluation rules, and with the reviewed settings of the frozen inference config.",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    },
+    {
+      "id": "cuda-lock",
+      "question": "requirements/cuda.txt installs, and the end-to-end inference test passes, on a GPU that AGENTS.md permits (G4, H100 or A100).",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    },
+    {
+      "id": "third-party-notices",
+      "question": "The third-party notices in LICENSE match the code that ships and the upstream projects' own license text.",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    },
+    {
+      "id": "editorial-read",
+      "question": "Every shipped text and figure had an editorial read in the two-family release audit: the embargo check cannot see paraphrase, short excerpts or text inside images.",
+      "approved_by": "pending: tee",
+      "evidence": ""
+    }
+  ]
+}

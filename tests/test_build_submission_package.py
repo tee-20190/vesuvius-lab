@@ -10,12 +10,15 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
+import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from test_check_public_release_embargo import MARKER, _git, release_files, write
+from test_check_public_release_embargo import MARKER, _git, _png, emb, release_files, write
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "build_submission_package.py"
@@ -32,6 +35,12 @@ PACKAGE = {
     "src/vesuvius_lab/util.py": "import json\n",
 }
 PENDING = {"path": "scripts/infer.py", "source": "scripts/infer.py", "pending": "inference CLI"}
+SIGNOFF = {
+    "id": "training-data",
+    "question": "Is every training source open-licensed and eligible for the prize?",
+    "approved_by": "tee, 2026-12-05",
+    "evidence": "the organizers' written answer of 2026-12-01",
+}
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
 
@@ -51,12 +60,18 @@ def write_list(lab: Path, **spec) -> Path:
     return write(lab, LIST, json.dumps(base, indent=2) + "\n")
 
 
+def write_signoffs(lab: Path, *entries: dict) -> Path:
+    body = {"scope": MARKER, "signoffs": list(entries)}
+    return write(lab, f"{TEMPLATE}/RELEASE_SIGNOFFS.json", json.dumps(body, indent=2) + "\n")
+
+
 def mini_lab(tmp_path: Path, *, files: list | None = None, extra: list | None = None) -> Path:
     """A small lab: a template folder holding a complete release, a package, a release list."""
     lab = tmp_path / "lab"
     for rel, text in release_files().items():
         write(lab, f"{TEMPLATE}/{rel}", text)
     write(lab, f"{TEMPLATE}/RUNBOOK.md", f"Scope: {MARKER}\n\nRelease day happens in January.\n")
+    write_signoffs(lab, SIGNOFF)
     for rel, text in PACKAGE.items():
         write(lab, rel, text)
     write(lab, "src/vesuvius_lab/lab_only_tool.py", "import secrets\n")
@@ -130,11 +145,18 @@ def test_only_listed_files_ship_and_the_receipt_matches_the_tree(tmp_path):
     assert not list(out.parent.glob(".release.staging-*"))
 
     receipt = json.loads(bsp.receipt_path_for(out).read_text())
-    assert receipt["schema"] == "vesuvius_submission_build_receipt/v2"
+    assert receipt["schema"] == "vesuvius_submission_build_receipt/v3"
     assert receipt["ok"] is True and receipt["promoted"] is True and receipt["mode"] == "scaffold"
     assert {f["path"]: f["sha256"] for f in receipt["files"]} == {
         rel: sha(out / rel) for rel in files_in(out)
     }
+    assert {f["mode"] for f in receipt["files"]} == {"100644"}
+    signoffs = lab / TEMPLATE / "RELEASE_SIGNOFFS.json"
+    assert receipt["inputs"]["signoffs"] == {
+        "path": signoffs.relative_to(lab).as_posix(),
+        "sha256": sha(signoffs),
+    }
+    assert receipt["inputs"]["waivers"] is None and receipt["inputs"]["binary_allowlist"] is None
     lines = "".join(f"{rel}\t{sha(out / rel)}\n" for rel in sorted(files_in(out)))
     assert receipt["inventory_sha256"] == hashlib.sha256(lines.encode()).hexdigest()
     assert receipt["inputs"]["release_list"] == {"path": LIST, "sha256": sha(lab / LIST)}
@@ -484,10 +506,11 @@ def test_a_committed_lab_passes_final_mode_and_ships_the_committed_bytes(tmp_pat
     assert receipt["mode"] == "final" and receipt["lab"] == {"commit": head, "dirty": False}
     assert {f["copied_from"] for f in receipt["files"]} == {"HEAD"}
     assert all(f["source_clean"] for f in receipt["files"])
-    assert [Path(p["path"]).name for p in receipt["private_corpus"]] == [
-        "RELEASE_FILES.json",
-        "RUNBOOK.md",
-        "RESEARCH_LEDGER.jsonl",
+    # Every lab document that does not ship is private, marked or not; the list and the other
+    # policy files are build inputs, not documents.
+    assert [p["path"] for p in receipt["private_corpus"]] == [
+        f"{TEMPLATE}/RUNBOOK.md",
+        str(tmp_path / "outputs" / "RESEARCH_LEDGER.jsonl"),
     ]
 
 
@@ -573,3 +596,480 @@ def test_os_path_helpers_refuse_links_on_the_way(tmp_path):
     assert bsp.resolve_in_lab(lab, "real/x.txt")[1] is None
     assert "symbolic link" in bsp.resolve_in_lab(lab, "link/x.txt")[1]
     assert os.path.lexists(lab / "link")
+
+
+# --- the second review: builder fixes -------------------------------------------------------------
+
+
+def test_a_summary_that_aliases_a_release_file_is_refused(tmp_path, capsys):
+    lab = mini_lab(tmp_path)
+    out = tmp_path / "out" / "release"
+    (tmp_path / "out").mkdir()
+    alias = tmp_path / "summary.md"
+    hard_target = write(tmp_path, "elsewhere.md", "keep me\n")
+    try:
+        alias.symlink_to(out / "README.md")  # dangling now, the shipped README once promoted
+        (tmp_path / "into_out").symlink_to(out.parent, target_is_directory=True)
+        os.link(hard_target, tmp_path / "hard.md")
+    except OSError:
+        pytest.skip("links are not available here")
+    for summary in (alias, tmp_path / "into_out" / "release" / "README.md", tmp_path / "hard.md"):
+        with pytest.raises(ValueError, match="summary"):
+            bsp.build(out, lab_root=lab, list_path=lab / LIST, summary_md=summary)
+        argv = ["--out", str(out), "--lab-root", str(lab), "--summary-md", str(summary)]
+        assert bsp.main(argv) == 2
+        assert not out.exists()
+    assert hard_target.read_text() == "keep me\n"
+    capsys.readouterr()
+    result, _ = bsp.build(out, lab_root=lab, summary_md=tmp_path / "summary-ok.md")
+    assert result.ok
+    assert (out / "README.md").read_bytes() == (lab / TEMPLATE / "README.md").read_bytes()
+
+
+def test_the_receipt_is_written_before_the_tree_is_promoted(tmp_path, monkeypatch):
+    lab = mini_lab(tmp_path)
+
+    def cannot_write(path, text):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bsp, "_write_new", cannot_write)
+    with pytest.raises(OSError, match="disk full"):
+        run_build(tmp_path, lab)
+    assert not (tmp_path / "out" / "release").exists()
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("Docs/a.md", "docs/b.md"), ("docs/A/x.md", "docs/a/y.md"), ("src/x.py", "SRC/y.py")],
+)
+def test_folders_that_differ_only_in_letter_case_are_refused(tmp_path, first, second):
+    source = "src/vesuvius_lab/util.py"
+    extra = [{"path": first, "source": source}, {"path": second, "source": source}]
+    _out, result, _ = run_build(tmp_path, mini_lab(tmp_path, extra=extra))
+    assert any(i.kind == "bad-entry" and "collides" in i.message for i in result.errors)
+    assert nothing_written(tmp_path)
+
+
+@pytest.mark.parametrize("path", [".GIT/config", "Node_Modules/a.js", "x.EGG-INFO/PKG", ".Venv/a"])
+def test_reserved_folders_are_refused_in_any_letter_case(tmp_path, path):
+    lab = mini_lab(tmp_path, extra=[{"path": path, "source": "src/vesuvius_lab/util.py"}])
+    _out, result, _ = run_build(tmp_path, lab)
+    assert any(i.kind == "bad-entry" and "never ship" in i.message for i in result.errors)
+
+
+def test_an_import_whose_fallback_only_raises_is_required(tmp_path):
+    lab = mini_lab(tmp_path)
+    code = "try:\n    import vesuvius_lab.lab_only_tool\nexcept ImportError:\n    raise SystemExit(1)\n"
+    write(lab, "src/vesuvius_lab/needs_it.py", code)
+    data = json.loads((lab / LIST).read_text())
+    data["files"].append(
+        {"path": "src/vesuvius_lab/needs_it.py", "source": "src/vesuvius_lab/needs_it.py"}
+    )
+    write(lab, LIST, json.dumps(data))
+    _out, result, _ = run_build(tmp_path, lab)
+    hits = [i for i in result.issues if i.kind == "missing-module" and "needs_it" in i.path]
+    assert hits and hits[0].severity == "error"
+
+
+def test_a_pyproject_table_of_the_wrong_type_is_reported_not_raised(tmp_path):
+    lab = mini_lab(tmp_path)
+    text = release_files()["pyproject.toml"].replace(
+        '[project.optional-dependencies]\ntest = ["pytest==9.2.0"]\n', ""
+    )
+    text = text.replace(
+        'version = "0.1.0"\n', 'version = "0.1.0"\noptional-dependencies = ["pytest"]\n'
+    )
+    write(lab, f"{TEMPLATE}/pyproject.toml", text)
+    _out, result, report = run_build(tmp_path, lab)
+    assert not result.ok and report is not None  # reported, and the build still finished
+
+
+def test_redacted_build_output_hides_private_text(tmp_path, capsys):
+    lab = mini_lab(tmp_path)
+    write(lab, f"{TEMPLATE}/docs/{MARKER.lower()}_notes.md", "x\n")  # an unlisted template file
+    data = json.loads((lab / LIST).read_text())
+    data["files"].append({"path": "docs/x.md", "source": "D:/vesuvius_data/outputs/x.md"})
+    write(lab, LIST, json.dumps(data))
+    argv = ["--out", str(tmp_path / "o" / "r"), "--lab-root", str(lab), "--redact"]
+    assert bsp.main(argv) == 1
+    out = capsys.readouterr().out
+    assert "vesuvius_data" not in out and MARKER.lower() not in out.lower()
+    assert out.count("[redacted]") >= 2
+    assert bsp.main(argv[:-1]) == 1  # without --redact, the same problems name the paths
+    assert "vesuvius_data" in capsys.readouterr().out
+
+
+# --- release sign-offs ------------------------------------------------------------------------------
+
+PENDING_SIGNOFF = {**SIGNOFF, "id": "cuda-lock", "approved_by": "pending: tee", "evidence": ""}
+
+
+def test_open_signoffs_are_listed_while_scaffolding(tmp_path):
+    lab = mini_lab(tmp_path)
+    write_signoffs(lab, SIGNOFF, PENDING_SIGNOFF)
+    out, result, _ = run_build(tmp_path, lab)
+    assert result.ok and [o["id"] for o in result.open_signoffs] == ["cuda-lock"]
+    assert "OPEN SIGN-OFFS (1)" in bsp.format_build(result)
+    receipt = json.loads(bsp.receipt_path_for(out).read_text())
+    assert [o["id"] for o in receipt["open_signoffs"]] == ["cuda-lock"]
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "entry",
+    [
+        PENDING_SIGNOFF,
+        {**SIGNOFF, "approved_by": "tee"},  # no date
+        {**SIGNOFF, "approved_by": "pending, 2026-12-05"},
+        {**SIGNOFF, "evidence": " "},
+    ],
+)
+def test_a_final_build_needs_every_signoff_approved_with_evidence(tmp_path, monkeypatch, entry):
+    lab = mini_lab(tmp_path)
+    write_signoffs(lab, entry)
+    commit_lab(lab, monkeypatch)
+    out, result, _ = run_build(tmp_path, lab, final=True, private_corpus=[ledger(tmp_path)])
+    assert ("signoff", entry["id"]) in issues(result) and not out.exists()
+
+
+@needs_git
+def test_a_final_build_needs_the_signoffs_file(tmp_path, monkeypatch):
+    lab = mini_lab(tmp_path)
+    (lab / TEMPLATE / "RELEASE_SIGNOFFS.json").unlink()
+    commit_lab(lab, monkeypatch)
+    out, result, _ = run_build(tmp_path, lab, final=True, private_corpus=[ledger(tmp_path)])
+    assert "signoff" in kinds(result) and not out.exists()
+    scaffold, _ = bsp.build(tmp_path / "s" / "r", lab_root=lab)
+    assert scaffold.ok and "signoff" in {i.kind for i in scaffold.warnings}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"signoffs": []},
+        {"signoffs": [{"id": "x", "question": "q"}]},
+        {"signoffs": [{**SIGNOFF, "surprise": 1}]},
+        {"signoffs": [SIGNOFF, SIGNOFF]},
+    ],
+)
+def test_malformed_signoffs_stop_the_build_before_anything_is_written(tmp_path, body):
+    lab = mini_lab(tmp_path)
+    write(lab, f"{TEMPLATE}/RELEASE_SIGNOFFS.json", json.dumps(body))
+    _out, result, report = run_build(tmp_path, lab)
+    assert "bad-policy" in kinds(result) and report is None and nothing_written(tmp_path)
+
+
+@needs_git
+def test_a_final_build_reads_the_policy_committed_at_head(tmp_path, monkeypatch):
+    lab = mini_lab(tmp_path)
+    write(lab, f"{TEMPLATE}/EMBARGO_WAIVERS.json", json.dumps({"waivers": []}))
+    commit_lab(lab, monkeypatch)
+    write(lab, f"{TEMPLATE}/EMBARGO_WAIVERS.json", json.dumps({"waivers": []}) + "\n")
+    _out, result, _ = run_build(tmp_path, lab, final=True, private_corpus=[ledger(tmp_path)])
+    assert ("uncommitted-input", f"{TEMPLATE}/EMBARGO_WAIVERS.json") in issues(result)
+    assert nothing_written(tmp_path)
+
+
+# --- the second review's reproduced bypasses: the release, end to end ------------------------------
+
+HOLDOUT_WITH_NOTE = (
+    '{\n  "regions": [],\n'
+    '  "evidence": "the organizers\' volume properties.transforms fields were null"\n}\n'
+)
+FIGURE = _png([(b"tEXt", b"Title\x00Ink probability of a public fragment")])
+OUTSIDE_DOCUMENTS = {
+    "RESEARCH_LEDGER.jsonl": json.dumps({"summary": "A ledger entry that never ships."}) + "\n",
+    "RESEARCH_INDEX.md": "# Index\n\nWhere every run's notes live, for the team only.\n",
+    "CURRENT_STATE.md": "# State\n\nWhat runs today and what waits, for the team only.\n",
+}
+
+
+def release_lab(tmp_path: Path, monkeypatch) -> Path:
+    """A committed lab whose release needs the waiver and the figure that the old release-day
+    command left out: a waived transforms line in the shipped holdout config, and an allowlisted
+    PNG."""
+    lab = mini_lab(tmp_path, extra=[{"path": "docs/figure.png"}])
+    holdout = write(lab, f"{TEMPLATE}/configs/gp_top_third_holdout.json", HOLDOUT_WITH_NOTE)
+    figure = write(lab, f"{TEMPLATE}/docs/figure.png", FIGURE)
+    approval = "tee, 2026-12-05"
+    waiver = {
+        "path": "configs/gp_top_third_holdout.json",
+        "rule": "transforms-ref",
+        "line": 3,
+        "match": "properties.transforms",
+        "sha256": sha(holdout),
+        "reason": "evidence text; the firewall checks this file's hash",
+        "approved_by": approval,
+    }
+    write(
+        lab, f"{TEMPLATE}/EMBARGO_WAIVERS.json", json.dumps({"scope": MARKER, "waivers": [waiver]})
+    )
+    figure_entry = {
+        "path": "docs/figure.png",
+        "sha256": sha(figure),
+        "reason": "figure for the write-up",
+        "provenance": "ink probability rendered from the model's own output",
+        "contains_scan_pixels": False,
+        "approved_by": approval,
+    }
+    write(
+        lab,
+        f"{TEMPLATE}/BINARY_ALLOWLIST.json",
+        json.dumps({"scope": MARKER, "files": [figure_entry]}),
+    )
+    return commit_lab(lab, monkeypatch)
+
+
+def runbook_block() -> tuple[dict[str, str], list[list[str]]]:
+    """The release-day commands of RELEASE_RUNBOOK.md: its variables and its command lines."""
+    text = (REPO / TEMPLATE / "RELEASE_RUNBOOK.md").read_text(encoding="utf-8")
+    start = text.index("```bash\n", text.index("<!-- release-day-commands")) + len("```bash\n")
+    block = text[start : text.index("```", start)].replace("\\\n", " ")
+    variables: dict[str, str] = {}
+    commands: list[list[str]] = []
+    for line in block.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assignment = re.fullmatch(r"([A-Z][A-Z0-9_]*)=(\S+)", line)
+        if assignment:
+            variables[assignment.group(1)] = assignment.group(2)
+        else:
+            commands.append(shlex.split(line))
+    return variables, commands
+
+
+def _expand(value: str, variables: dict[str, str]) -> str:
+    return re.sub(r"\$([A-Z][A-Z0-9_]*)", lambda m: variables[m.group(1)], value)
+
+
+def run_runbook_line(argv: list[str], variables: dict[str, str]) -> int:
+    """Run one runbook line: the two scripts in this process, git as git."""
+    argv = [_expand(a, variables) for a in argv]
+    if argv[0] == "python":
+        script = Path(argv[1]).name
+        assert Path(argv[1]).parent == Path(variables["LAB"]) / "scripts"
+        main = {
+            "build_submission_package.py": bsp.main,
+            "check_public_release_embargo.py": emb.main,
+        }
+        return main[script](argv[2:])
+    assert argv[0] == "git", f"the runbook runs {argv[0]!r}, which this test does not know"
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    return subprocess.run(argv, env=env, capture_output=True, check=False).returncode
+
+
+def release_day(tmp_path: Path, monkeypatch) -> tuple[dict[str, str], list[list[str]]]:
+    """Run the runbook's release-day block on a small lab: build, approve the receipt, publish to a
+    private remote, clone and check. Returns the variables and the release-day check command."""
+    lab = release_lab(tmp_path, monkeypatch)
+    outside = tmp_path / "outputs"
+    for name, text in OUTSIDE_DOCUMENTS.items():
+        write(outside, name, text)
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    defaults, commands = runbook_block()
+    variables = {}
+    for name, value in defaults.items():
+        variables[name] = _expand(value, variables)
+    variables |= {"LAB": str(lab), "OUT": str(outside), "REMOTE": str(remote)}
+    variables["TREE"] = _expand(defaults["TREE"], variables)
+    variables["CLONE"] = _expand(defaults["CLONE"], variables)
+    check = None
+    for argv in commands:
+        if argv[:2] == ["python", "$LAB/scripts/check_public_release_embargo.py"]:
+            check = argv
+        if "$APPROVED_RECEIPT_SHA256" in argv:
+            receipt = Path(variables["TREE"] + ".build_receipt.json")
+            variables["APPROVED_RECEIPT_SHA256"] = sha(receipt)  # step 2: tee approves it
+        assert run_runbook_line(argv, variables) == 0, f"runbook line failed: {argv}"
+    assert check is not None
+    return variables, check
+
+
+@needs_git
+def test_review2_the_runbook_release_day_commands_pass_as_written(tmp_path, monkeypatch, capsys):
+    # Reproduced bypass 4: the runbook's release-day check left out --waivers and --allow-binary,
+    # so the waived holdout line and any allowlisted figure failed it, and its `--lab-root .`
+    # depended on the folder it ran from. The block now runs as written, values aside.
+    variables, check = release_day(tmp_path, monkeypatch)
+    assert "--waivers" not in check and "--allow-binary" not in check
+    assert check[check.index("--lab-root") + 1] == "$LAB"
+    receipt = json.loads(Path(variables["TREE"] + ".build_receipt.json").read_text())
+    assert receipt["ok"] and receipt["mode"] == "final" and receipt["promoted"]
+    shipped_sources = {f["source"] for f in receipt["files"]}
+    assert not shipped_sources & {r["path"] for r in receipt["private_corpus"]}
+    out = capsys.readouterr().out
+    assert "RESULT: PASS" in out and "transforms-ref" in out  # waived, and still reported
+
+
+@needs_git
+def test_review2_the_release_day_check_fails_closed_on_every_deviation(
+    tmp_path, monkeypatch, capsys
+):
+    variables, check = release_day(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    def run(argv: list[str]) -> int:
+        return run_runbook_line(argv, variables)
+
+    def without(flag: str, value: str | None = None) -> list[str]:
+        argv = list(check)
+        for i in range(len(argv) - 1, -1, -1):
+            if argv[i] == flag and (value is None or argv[i + 1] == value):
+                del argv[i : i + 2]
+                break
+        return argv
+
+    def replaced(flag: str, value: str) -> list[str]:
+        argv = list(check)
+        argv[argv.index(flag) + 1] = value
+        return argv
+
+    # The folder it runs from no longer matters: `--lab-root .` elsewhere cannot read the policy.
+    monkeypatch.chdir(tmp_path)
+    assert run(replaced("--lab-root", ".")) == 2
+    assert "is not in lab commit" in capsys.readouterr().err
+    # The receipt must be the approved one, and every input must be given.
+    assert run(replaced("--receipt-sha256", "0" * 64)) == 1
+    assert run(without("--receipt-sha256")) == 2
+    assert run(without("--receipt")) == 2
+    assert run([*check, "--no-git"]) == 2
+    # Policy given by hand must be the policy the build used.
+    other = write(tmp_path, "waivers.json", json.dumps({"waivers": []}))
+    assert run([*check, "--waivers", str(other)]) == 2
+    # Every private document the build read must be read again.
+    assert run(without("--private-corpus", "$OUT/CURRENT_STATE.md")) == 1
+    assert "CURRENT_STATE.md" in capsys.readouterr().out
+    # A receipt edited after the build fails, even once its new digest is approved.
+    receipt_path = Path(variables["TREE"] + ".build_receipt.json")
+    edited = json.loads(receipt_path.read_text())
+    edited["files"][0]["sha256"] = "1" * 64
+    forged = write(tmp_path, "forged_receipt.json", json.dumps(edited))
+    forged_argv = replaced("--receipt", str(forged))
+    forged_argv[forged_argv.index("--receipt-sha256") + 1] = sha(forged)
+    assert run(forged_argv) == 1
+    # The published repository must hold exactly the audited commit: no tag, no second commit.
+    capsys.readouterr()
+    clone = Path(variables["CLONE"])
+    _git(clone, "tag", "v1")
+    assert run(check) == 1
+    assert "refs/tags/v1" in capsys.readouterr().out
+    _git(clone, "tag", "-d", "v1")
+    _git(clone, "commit", "-q", "--allow-empty", "-m", "a second commit")
+    assert run(check) == 1
+
+
+@needs_git
+def test_review2_a_line_of_an_unmarked_lab_document_fails_the_final_build(tmp_path, monkeypatch):
+    # Reproduced bypass 3 through the builder: an unmarked lab document is private.
+    sentence = (
+        "The paired face student beat the frozen teacher by four points once the moat margin "
+        "was widened to seven thousand slices"
+    )
+    lab = mini_lab(tmp_path)
+    write(lab, "research/FINDINGS.md", f"# Findings\n\n- {sentence} ([MAIN-412](ledger.jsonl)).\n")
+    write(lab, f"{TEMPLATE}/docs/WRITEUP.md", f"# Method\n\n{sentence}.\n")
+    commit_lab(lab, monkeypatch)
+    _out, result, report = run_build(tmp_path, lab, final=True, private_corpus=[ledger(tmp_path)])
+    hits = [f for f in report.errors if f.rule == "private-copy"]
+    assert not result.ok and hits and "research/FINDINGS.md" in hits[0].message
+
+
+# --- the release's own tests and the lab's workflows ------------------------------------------------
+
+
+def _glob_re(pattern: str) -> re.Pattern[str]:
+    """A GitHub Actions path filter as a regular expression: `**` crosses folders, `*` does not."""
+    out = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            out += ".*"
+            i += 2
+        elif pattern[i] == "*":
+            out += "[^/]*"
+            i += 1
+        else:
+            out += re.escape(pattern[i])
+            i += 1
+    return re.compile(out)
+
+
+def test_the_reproducibility_workflow_follows_every_shipped_source():
+    # Its path filter is written by hand: a shipped source it does not name could change without
+    # the release's own tests running.
+    text = (REPO / ".github" / "workflows" / "release-reproducibility.yml").read_text()
+    on_pr = text[text.index("pull_request:") : text.index("workflow_dispatch:")]
+    patterns = [_glob_re(p) for p in re.findall(r'-\s+"([^"]+)"', on_pr)]
+    spec = json.loads((REPO / TEMPLATE / "RELEASE_FILES.json").read_text())
+    sources = [e.get("source", f"{TEMPLATE}/{e['path']}") for e in spec["files"]]
+    sources += [
+        "scripts/build_submission_package.py",
+        "scripts/check_public_release_embargo.py",
+        ".github/workflows/release-reproducibility.yml",
+    ]
+    missed = [s for s in sources if not any(p.fullmatch(s) for p in patterns)]
+    assert not missed, f"release-reproducibility.yml does not run when these change: {missed}"
+
+
+def _strict_suite(tmp_path: Path, extra: str = "", drop: str | None = None) -> Path:
+    """A stand-in for the release: the real conftest.py, and one passing test for each required id
+    (except `drop`), plus `extra` test code."""
+    conftest = REPO / TEMPLATE / "tests" / "conftest.py"
+    root = tmp_path / "release"
+    write(root, "pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-q"\n')
+    write(root, "tests/conftest.py", conftest.read_text())
+    spec = importlib.util.spec_from_file_location("release_conftest", conftest)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    files: dict[str, list[str]] = {}
+    for nodeid in module.REQUIRED_TESTS:
+        if nodeid != drop:
+            rel, name = nodeid.split("::")
+            files.setdefault(rel, []).append(f"def {name}():\n    assert True\n")
+    for rel, tests in files.items():
+        write(root, rel, "\n\n".join(tests))
+    if extra:
+        write(root, "tests/test_extra.py", extra)
+    return root
+
+
+def _run_suite(root: Path, strict: bool) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST")}
+    env["VESUVIUS_RELEASE_STRICT"] = "1" if strict else "0"
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+
+
+def test_strict_mode_passes_a_complete_suite(tmp_path):
+    proc = _run_suite(_strict_suite(tmp_path), strict=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "import pytest\n\n\ndef test_canary():\n    pytest.skip('not here yet')\n",
+        "import pytest\n\n\n@pytest.mark.xfail(reason='known')\ndef test_canary():\n    assert False\n",
+    ],
+)
+def test_strict_mode_fails_on_a_canary_skip(tmp_path, extra):
+    root = _strict_suite(tmp_path, extra=extra)
+    assert _run_suite(root, strict=False).returncode == 0  # allowed while scaffolding
+    proc = _run_suite(root, strict=True)
+    assert proc.returncode == 1 and "test_canary" in proc.stdout
+
+
+def test_strict_mode_fails_when_a_required_test_is_missing(tmp_path):
+    dropped = "tests/test_torch_zroi_stream.py::test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt"
+    proc = _run_suite(_strict_suite(tmp_path, drop=dropped), strict=True)
+    assert proc.returncode == 1 and "required but did not pass" in proc.stdout
+    assert dropped in proc.stdout

@@ -4,9 +4,11 @@
   "template_dir": "vesuvius-3d-ink-submission",
   "waivers": "EMBARGO_WAIVERS.json",
   "binary_allowlist": "BINARY_ALLOWLIST.json",
+  "signoffs": "RELEASE_SIGNOFFS.json",
   "lab_only": [
     "RELEASE_FILES.json",
     "EMBARGO_WAIVERS.json",
+    "RELEASE_SIGNOFFS.json",
     "RELEASE_RUNBOOK.md"
   ],
   "files": [
@@ -39,6 +41,10 @@
     },
     {
       "path": "WEIGHTS.json"
+    },
+    {
+      "path": "tests/conftest.py",
+      "note": "strict mode: no skipped test, and the named end-to-end tests must run and pass"
     },
     {
       "path": "tests/test_release_smoke.py"

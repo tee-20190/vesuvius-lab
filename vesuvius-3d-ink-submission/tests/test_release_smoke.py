@@ -2,7 +2,8 @@
 
 These run on CPU in a few seconds, after `pip install --no-deps --no-build-isolation -e .`. Set
 VESUVIUS_RELEASE_STRICT=1 (the release's CI does) to treat every missing file, placeholder or
-unfinished weights entry as a failure instead of a skip.
+unfinished weights entry as a failure instead of a skip; `conftest.py` then also fails the run on
+any skipped test and on any required end-to-end test that did not run and pass.
 """
 
 from __future__ import annotations
@@ -40,7 +41,9 @@ REQUIRED_FILES = (
     "requirements/lock.sh",
     "scripts/fetch_and_build_training_data.py",
     "scripts/predict_z_roi.py",
+    "tests/conftest.py",
     "tests/test_release_smoke.py",
+    "tests/test_torch_zroi_stream.py",
 )
 
 

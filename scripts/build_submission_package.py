@@ -7,38 +7,45 @@ the same path under `vesuvius-3d-ink-submission/`). An entry whose source does n
 say why under `pending`; it is an open slot, and an error with `--final`.
 
 The whole list is validated before anything is written: its types and keys; release paths that are
-relative, portable and clear of version-control, environment and cache folders, with no two that
-collide on a case-insensitive file system; sources, the template folder and the policy files inside
-the lab with no symbolic link on the way; no lab-only file listed for shipping. The tree is then
-built in a fresh staging folder next to `--out` and checked there. Only a passing build is renamed
-to `--out`; a failing one is kept as `<out>.REJECTED-<time>` for inspection. `--out` must not exist,
-and the receipt next to the tree is created, never overwritten. Scaffold builds copy each source's
-working copy; final builds copy the blob committed at the lab's HEAD, so the receipt names the
-exact commit and bytes that ship.
+relative, portable and clear of version-control, environment and cache folders (in any letter
+case), with no two that collide on a case-insensitive file system, folders included; sources, the
+template folder and the policy files inside the lab with no symbolic link on the way; no lab-only
+file listed for shipping. The tree is then built in a fresh staging folder next to `--out` and
+checked there. Only a passing build is renamed to `--out`, after its receipt is written; a failing
+one is kept as `<out>.REJECTED-<time>` for inspection. `--out` must not exist, and the receipt next
+to the tree is created, never overwritten.
+
+Every lab file the build uses is read once, and the bytes it hashes are the bytes it uses. Scaffold
+builds read the working copy. Final builds read the blobs committed at the lab's HEAD (the list,
+the waivers, the binary allowlist, the sign-offs and every shipped file), so the receipt names the
+exact commit and bytes; the release-day check reads the same policy from that commit.
 
 The build fails when:
-  - the list is invalid, or a listed source is missing and not marked pending;
-  - with --final: a slot is still pending; a source, or one of the build's own inputs (the list,
-    the waivers, the binary allowlist, this builder and the embargo check), is not committed
-    unchanged at the lab's HEAD; the lab's HEAD moves during the build; no --private-corpus is
-    given, or a private document cannot be read;
+  - the list or a policy file is invalid, or a listed source is missing and not marked pending;
+  - with --final: a slot is still pending; a release sign-off is not approved; a source, or one of
+    the build's own inputs (the list, the waivers, the binary allowlist, the sign-offs, this
+    builder and the embargo check), is not committed unchanged at the lab's HEAD; the lab's HEAD
+    moves during the build; no --private-corpus is given, or a private document cannot be read;
   - a file under `vesuvius-3d-ink-submission/` is neither listed nor declared `lab_only`, or the
-    template folder holds a symbolic link;
+    template folder holds a symbolic link, or a folder cannot be listed;
   - shipped Python imports a `vesuvius_lab` module that is not shipped, or a third-party package
     that the release `pyproject.toml` does not declare for that code (runtime code may use only
     `project.dependencies`; tests may also use the `test` extra). Imports under TYPE_CHECKING are
-    ignored. Imports guarded by `except ImportError`, and imports listed under `optional_imports`,
-    are warnings. Any other import inside a function is a warning while scaffolding and an error
-    with --final;
-  - the embargo check finds an error in the built tree (--final always runs it);
+    ignored. Imports guarded by an `except ImportError` that does not re-raise, and imports listed
+    under `optional_imports`, are warnings. Any other import inside a function is a warning while
+    scaffolding and an error with --final;
+  - the embargo check finds an error in the built tree (--final always runs it); its private
+    corpus is every lab document that does not ship, plus the documents named with
+    --private-corpus;
   - the files in the tree are not exactly the files the build copied.
 
-Final builds also read the private documents kept outside the lab, so that no line of them ships:
+Final builds also read the private documents kept outside the lab, so that no line of them ships
+(the runbook names the exact list):
 
     python scripts/build_submission_package.py --out /tmp/vesuvius-3d-ink-submission
-    python scripts/build_submission_package.py --out D:/vesuvius_data/outputs/release/tree --final \
-        --private-corpus D:/vesuvius_data/outputs/RESEARCH_LEDGER.jsonl \
-        --private-corpus D:/vesuvius_data/outputs/RESEARCH_INDEX.md \
+    python scripts/build_submission_package.py --out D:/vesuvius_data/outputs/release/tree --final \\
+        --private-corpus D:/vesuvius_data/outputs/RESEARCH_LEDGER.jsonl \\
+        --private-corpus D:/vesuvius_data/outputs/RESEARCH_INDEX.md \\
         --private-corpus D:/vesuvius_data/outputs/CURRENT_STATE.md
 """
 
@@ -96,12 +103,27 @@ LIST_KEYS = frozenset(
         "template_dir",
         "waivers",
         "binary_allowlist",
+        "signoffs",
         "lab_only",
         "files",
         "optional_imports",
     }
 )
 ENTRY_KEYS = frozenset({"path", "source", "pending", "owner", "note"})
+# The policy files the release list names, with their default names in the template folder.
+POLICY_FILES = (
+    ("waivers", "EMBARGO_WAIVERS.json"),
+    ("binary_allowlist", "BINARY_ALLOWLIST.json"),
+    ("signoffs", "RELEASE_SIGNOFFS.json"),
+)
+SIGNOFF_KEYS = frozenset({"id", "question", "approved_by", "evidence", "note"})
+# Every shipped file is a plain file, mode 644: a release published from Windows records no
+# executable bit, so the receipt does not promise one.
+SHIP_MODE = "100644"
+# Nothing larger ships: the embargo check cannot inspect it in full (MAX_IN_MEMORY_BYTES there).
+MAX_SHIP_BYTES = 64 * 1024 * 1024
+# Python larger than this is not parsed for imports (the embargo check flags it as oversize).
+MAX_PARSE_BYTES = 2 * 1024 * 1024
 
 # Import names whose distribution name differs from the import name.
 IMPORT_TO_DIST = {
@@ -129,6 +151,7 @@ class BuildResult:
     tree: str | None = None
     shipped: list[dict[str, Any]] = field(default_factory=list)
     pending: list[dict[str, str]] = field(default_factory=list)
+    open_signoffs: list[dict[str, str]] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
     embargo_ok: bool | None = None
 
@@ -147,6 +170,10 @@ class BuildResult:
         return not (self.final and self.embargo_ok is not True)
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -155,17 +182,45 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _lf(data: bytes) -> bytes:
+    """The bytes with CRLF line ends made LF: how git stores a text file checked out on Windows."""
+    return data.replace(b"\r\n", b"\n")
+
+
 def _normalize_dist(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+_CHECKERS: dict[str, Any] = {}
+
+
 def load_checker():
-    spec = importlib.util.spec_from_file_location("check_public_release_embargo", CHECKER_PATH)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules.setdefault(spec.name, module)
-    spec.loader.exec_module(module)
-    return module
+    """The embargo check at CHECKER_PATH, loaded once per path."""
+    key = str(CHECKER_PATH)
+    if key not in _CHECKERS:
+        spec = importlib.util.spec_from_file_location("check_public_release_embargo", CHECKER_PATH)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        sys.modules.setdefault(spec.name, module)
+        # No bytecode cache: it would be a new, untracked file in the lab.
+        saved, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = saved
+        _CHECKERS[key] = module
+    return _CHECKERS[key]
+
+
+def _read_limited(path: Path, limit: int = MAX_SHIP_BYTES) -> bytes:
+    """The whole file, refusing one over `limit` bytes or a link."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(f"{path} is over the {limit:,}-byte limit")
+    return data
 
 
 # ---------------------------------------------------------------------------------------------
@@ -195,8 +250,11 @@ def path_problem(path: Any) -> str | None:
 
 
 def reserved_part(path: str) -> str | None:
+    """The first folder or file name in `path` that must never ship, in any letter case: Windows
+    and macOS treat `.GIT` and `.git` as one name."""
     for part in PurePosixPath(path).parts:
-        if part in RESERVED_PARTS or part.endswith(".egg-info"):
+        folded = unicodedata.normalize("NFC", part).casefold()
+        if folded in RESERVED_PARTS or folded.endswith(".egg-info"):
             return part
     return None
 
@@ -221,8 +279,64 @@ def resolve_in_lab(lab_root: Path, rel: str) -> tuple[Path | None, str | None]:
     return path, None
 
 
+class LabReader:
+    """Reads lab files for the build, each once, so that the bytes it hashes are the bytes it uses.
+
+    A scaffold build reads the working copy. A final build reads the blob committed at the lab's
+    HEAD and refuses a file whose working copy differs from it."""
+
+    def __init__(
+        self, lab_root: Path, snapshot: dict[str, Any] | None, final: bool, result: BuildResult
+    ) -> None:
+        self.lab_root = lab_root
+        self.snapshot = snapshot
+        self.final = final
+        self.result = result
+
+    def issue(self, kind: str, path: str, message: str) -> None:
+        self.result.issues.append(Issue(kind, path, message))
+
+    def read(self, rel: str, what: str) -> bytes | None:
+        """The bytes of lab file `rel`; None, with an issue, when it cannot be used."""
+        path, problem = resolve_in_lab(self.lab_root, rel)
+        if problem is not None or path is None:
+            self.issue("bad-entry", rel, f"the {what}: {problem}")
+            return None
+        if not path.is_file():
+            self.issue("bad-entry", rel, f"the {what} is not a regular file")
+            return None
+        if self.final:
+            head = _committed(self.snapshot, rel)
+            if head is None or head[0] not in ("100644", "100755"):
+                self.issue(
+                    "uncommitted-input",
+                    rel,
+                    f"the {what} must be committed unchanged at the lab's HEAD for a final build",
+                )
+                return None
+            try:
+                return _blob_bytes(self.lab_root, head[1])
+            except OSError as exc:
+                self.issue("lab-state", rel, f"the {what}: {exc}")
+                return None
+        try:
+            return _read_limited(path)
+        except OSError as exc:
+            self.issue("bad-entry", rel, f"the {what} cannot be read: {exc}")
+            return None
+
+
+def _lab_rel(lab_root: Path, path: Path) -> str | None:
+    """`path` relative to the lab, through no link; None when it is outside the lab."""
+    real = Path(os.path.realpath(path))
+    real_lab = Path(os.path.realpath(lab_root))
+    if not real.is_relative_to(real_lab):
+        return None
+    return real.relative_to(real_lab).as_posix()
+
+
 def load_release_list(
-    list_path: Path, lab_root: Path, result: BuildResult
+    list_path: Path, lab_root: Path, result: BuildResult, reader: LabReader | None = None
 ) -> dict[str, Any] | None:
     """Parse and validate the whole release list. Problems become `bad-entry` errors; nothing is
     written. Returns None when the list cannot be used at all."""
@@ -230,14 +344,17 @@ def load_release_list(
     def bad(where: str, message: str) -> None:
         result.issues.append(Issue("bad-entry", where, message))
 
+    reader = reader or LabReader(lab_root, None, False, result)
     list_path = Path(list_path)
-    real_list = Path(os.path.realpath(list_path))
-    if not real_list.is_relative_to(Path(os.path.realpath(lab_root))) or _is_link(list_path):
+    list_rel = _lab_rel(lab_root, list_path)
+    if list_rel is None or _is_link(list_path):
         bad(str(list_path), "the release list must be a regular file inside the lab repository")
         return None
-    list_rel = real_list.relative_to(Path(os.path.realpath(lab_root))).as_posix()
+    raw = reader.read(list_rel, "release list")
+    if raw is None:
+        return None
     try:
-        spec = json.loads(list_path.read_text(encoding="utf-8"))
+        spec = json.loads(raw.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
         bad(list_rel, f"not valid JSON: {exc}")
         return None
@@ -256,11 +373,9 @@ def load_release_list(
         bad(list_rel, f"template_dir {template_dir!r}: {problem or 'not a folder'}")
         return None
 
-    policy: dict[str, Path | None] = {}
-    for key, default in (
-        ("waivers", "EMBARGO_WAIVERS.json"),
-        ("binary_allowlist", "BINARY_ALLOWLIST.json"),
-    ):
+    # Policy files by their path in the lab; None when the file does not exist.
+    policy: dict[str, str | None] = {}
+    for key, default in POLICY_FILES:
         name = spec.get(key, default)
         problem = path_problem(name)
         target = None
@@ -272,13 +387,14 @@ def load_release_list(
             continue
         if os.path.lexists(target) and not target.is_file():
             bad(list_rel, f"{key} {name!r} is not a regular file")
-        policy[key] = target if target.is_file() else None
+        policy[key] = f"{template_dir}/{name}" if target.is_file() else None
 
     lab_only = spec.get("lab_only", [])
     if not isinstance(lab_only, list) or any(path_problem(n) for n in lab_only):
         bad(list_rel, "lab_only must be a list of safe relative paths")
         lab_only = []
     lab_only_sources = {f"{template_dir}/{n}" for n in lab_only} | {list_rel}
+    lab_only_sources |= {rel for rel in policy.values() if rel}
 
     optional = spec.get("optional_imports", [])
     if not isinstance(optional, list) or not all(
@@ -338,11 +454,23 @@ def load_release_list(
             bad(path, f"source {source!r} is a lab-only file and never ships")
             continue
         valid.append({**entry, "_source": source, "_abs": abs_source})
-    for key, path in seen.items():
-        parts = key.split("/")
+    # Folders too: `Docs/a.md` and `docs/b.md` land in one folder on Windows and in two on Linux.
+    spellings: dict[str, str] = {}
+    for key, path in sorted(seen.items()):
+        parts = path.split("/")
         for j in range(1, len(parts)):
-            if "/".join(parts[:j]) in seen:
-                bad(path, f"{seen['/'.join(parts[:j])]!r} is listed as a file and as its folder")
+            prefix = "/".join(parts[:j])
+            if _portable_key(prefix) in seen:
+                bad(path, f"{seen[_portable_key(prefix)]!r} is listed as a file and as its folder")
+                break
+            other = spellings.setdefault(_portable_key(prefix), prefix)
+            if other != prefix:
+                bad(
+                    path,
+                    f"its folder {prefix!r} collides with {other!r} (paths must differ on a "
+                    "case-insensitive file system)",
+                )
+                break
     return {
         **spec,
         "files": valid,
@@ -352,6 +480,7 @@ def load_release_list(
         "_template_abs": template_abs,
         "_policy": policy,
         "_list_rel": list_rel,
+        "_list_sha256": _sha256_bytes(raw),
     }
 
 
@@ -361,12 +490,22 @@ def check_template_coverage(spec: dict[str, Any], lab_root: Path, result: BuildR
     root = spec["_template_abs"]
     sources = {e["_source"] for e in spec["files"]}
     lab_only = {f"{template_dir}/{name}" for name in spec["lab_only"]}
+    # The list and its policy files never ship, whether lab_only names them or not.
+    policy_files = {spec["_list_rel"], *(rel for rel in spec["_policy"].values() if rel)}
     for name in sorted(lab_only):
         if not (lab_root / name).is_file():
             result.issues.append(
                 Issue("lab-only", name, "declared lab_only but not found", severity="warning")
             )
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+    def walk_error(exc: OSError) -> None:
+        where = Path(exc.filename) if exc.filename else root
+        rel = (
+            where.relative_to(lab_root).as_posix() if where.is_relative_to(lab_root) else str(where)
+        )
+        result.issues.append(Issue("unreadable", rel, f"cannot be listed ({exc.strerror or exc})"))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error, followlinks=False):
         for name in sorted([*dirnames, *filenames]):
             path = Path(dirpath) / name
             if _is_link(path):
@@ -386,7 +525,7 @@ def check_template_coverage(spec: dict[str, Any], lab_root: Path, result: BuildR
             if _is_link(path):
                 continue
             rel = path.relative_to(lab_root).as_posix()
-            if rel not in sources and rel not in lab_only:
+            if rel not in sources and rel not in lab_only and rel not in policy_files:
                 result.issues.append(
                     Issue(
                         "unlisted-template-file",
@@ -450,32 +589,52 @@ def lab_snapshot(lab_root: Path) -> dict[str, Any] | None:
     return {"commit": head.strip(), "dirty": bool(changed), "blobs": blobs, "changed": changed}
 
 
-def _copy_stream(read: Any, dest: Path) -> tuple[str, int]:
-    """Create `dest` (never overwrite) from the `read(n)` callable; return (sha256, bytes)."""
-    h = hashlib.sha256()
-    size = 0
-    with dest.open("xb") as fout:
-        for chunk in iter(lambda: read(1 << 20), b""):
-            fout.write(chunk)
-            h.update(chunk)
-            size += len(chunk)
-    return h.hexdigest(), size
+def _object_id(data: bytes, length: int) -> str:
+    """The git object id of a blob with these bytes, in a SHA-1 (40) or SHA-256 (64) repository."""
+    header = b"blob %d\0" % len(data)
+    algo = hashlib.sha1 if length == 40 else hashlib.sha256
+    return algo(header + data).hexdigest()
 
 
-def _copy_blob(lab_root: Path, oid: str, dest: Path) -> tuple[str, int]:
-    """Write the committed bytes of blob `oid` to `dest`: no checkout filters or line-ending
-    conversion, so a release built on Windows ships the same bytes as one built on Linux."""
-    with subprocess.Popen(
-        ["git", "--no-optional-locks", "cat-file", "blob", oid],
-        cwd=str(lab_root),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    ) as proc:
-        assert proc.stdout is not None
-        digest = _copy_stream(proc.stdout.read, dest)
-        if proc.wait(timeout=120) != 0:
-            raise OSError(f"git cat-file blob {oid} failed")
-    return digest
+def _blob_bytes(lab_root: Path, oid: str, limit: int = MAX_SHIP_BYTES) -> bytes:
+    """The committed bytes of blob `oid`: no checkout filters or line-ending conversion, so a
+    release built on Windows ships the same bytes as one built on Linux. The size is read first,
+    and the bytes read must hash to the object id itself, so a short or failed read is an error."""
+    size_text = _git(lab_root, "cat-file", "-s", oid)
+    if size_text is None or not size_text.strip().isdigit():
+        raise OSError(f"cannot read the size of blob {oid[:12]}")
+    size = int(size_text.strip())
+    if size > limit:
+        raise OSError(f"blob {oid[:12]} is {size:,} bytes, over the {limit:,}-byte limit")
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "cat-file", "blob", oid],
+            cwd=str(lab_root),
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError(f"git cat-file blob {oid[:12]} failed ({exc})") from exc
+    data = proc.stdout
+    if proc.returncode != 0 or len(data) != size or _object_id(data, len(oid)) != oid:
+        raise OSError(f"blob {oid[:12]} could not be read in full")
+    return data
+
+
+def _write_bytes_new(dest: Path, data: bytes) -> None:
+    """Create `dest` with `data`, mode 644; never overwrite a file or follow a link."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(dest, flags, 0o644)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.chmod(dest, 0o644)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -497,9 +656,9 @@ def copy_files(
     snapshot: dict[str, Any] | None,
     lab_root: Path,
 ) -> None:
-    """Copy every listed file into `staging`. Scaffold builds copy the working copy. Final builds
-    copy the blob committed at the lab's HEAD, and refuse a source whose working copy differs from
-    it, so that what tee reviews is what ships."""
+    """Copy every listed file into `staging`, mode 644. Scaffold builds copy the working copy. Final
+    builds copy the blob committed at the lab's HEAD, and refuse a source whose working copy differs
+    from it, so that what tee reviews is what ships."""
     for entry in spec["files"]:
         path, source, src = entry["path"], entry["_source"], entry["_abs"]
         pending = entry.get("pending")
@@ -529,20 +688,24 @@ def copy_files(
                             )
                         )
                         continue
-                    digest, size = _copy_blob(lab_root, head[1], dest)
+                    data = _blob_bytes(lab_root, head[1])
                 else:
-                    with src.open("rb") as fin:
-                        digest, size = _copy_stream(fin.read, dest)
+                    data = _read_limited(src)
+                _write_bytes_new(dest, data)
             except FileExistsError:
                 result.issues.append(
                     Issue("collision", path, "another listed path already wrote this file")
                 )
                 continue
+            except OSError as exc:
+                result.issues.append(Issue("unreadable", path, f"{source}: {exc}"))
+                continue
             record: dict[str, Any] = {
                 "path": path,
                 "source": source,
-                "sha256": digest,
-                "bytes": size,
+                "sha256": _sha256_bytes(data),
+                "bytes": len(data),
+                "mode": SHIP_MODE,
                 "copied_from": "HEAD" if result.final else "working copy",
             }
             if snapshot is not None:
@@ -586,9 +749,16 @@ def copy_files(
 
 
 def tree_inventory(tree: Path) -> dict[str, str]:
-    """Every regular file under `tree` with its SHA-256; links and other entries as markers."""
+    """Every regular file under `tree` with its SHA-256; links, other entries and folders that
+    cannot be listed as markers, so that nothing in the tree goes unaccounted for."""
     out: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(tree, followlinks=False):
+
+    def walk_error(exc: OSError) -> None:
+        where = Path(exc.filename) if exc.filename else tree
+        rel = where.relative_to(tree).as_posix() if where.is_relative_to(tree) else str(where)
+        out[rel or "."] = "(unreadable)"
+
+    for dirpath, dirnames, filenames in os.walk(tree, onerror=walk_error, followlinks=False):
         for name in [*dirnames, *filenames]:
             path = Path(dirpath) / name
             rel = path.relative_to(tree).as_posix()
@@ -617,7 +787,15 @@ class ImportRef:
 def _names_import_error(expr: ast.AST) -> bool:
     names = {n.id for n in ast.walk(expr) if isinstance(n, ast.Name)}
     names |= {n.attr for n in ast.walk(expr) if isinstance(n, ast.Attribute)}
-    return bool(names & {"ImportError", "ModuleNotFoundError"})
+    return bool(names & {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
+
+
+def _falls_back(handler: ast.ExceptHandler) -> bool:
+    """A handler that catches ImportError and carries on. One that raises (`except ImportError:
+    raise SystemExit(...)`) leaves the import required, not optional."""
+    if handler.type is not None and not _names_import_error(handler.type):
+        return False
+    return not any(isinstance(stmt, ast.Raise) for stmt in handler.body)
 
 
 class _ImportCollector(ast.NodeVisitor):
@@ -656,7 +834,7 @@ class _ImportCollector(ast.NodeVisitor):
             self.generic_visit(node)
 
     def visit_Try(self, node: ast.Try) -> None:
-        if any(h.type is not None and _names_import_error(h.type) for h in node.handlers):
+        if any(_falls_back(h) for h in node.handlers):
             self._under("guarded", node.body)
             for part in (node.handlers, node.orelse, node.finalbody):
                 for child in part:
@@ -685,12 +863,13 @@ class _ImportCollector(ast.NodeVisitor):
 
 
 def declared_distributions(pyproject: Path) -> tuple[set[str], set[str], dict[str, str]]:
-    """(runtime dependencies, those plus the test extra, where every other declared name lives)."""
+    """(runtime dependencies, those plus the test extra, where every other declared name lives).
+    A table of the wrong type counts as empty: the embargo check reports the malformed file."""
     if not pyproject.is_file():
         return set(), set(), {}
     try:
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        data = tomllib.loads(_read_limited(pyproject, MAX_PARSE_BYTES).decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError):
         return set(), set(), {}
 
     def names(reqs: Any) -> set[str]:
@@ -701,10 +880,13 @@ def declared_distributions(pyproject: Path) -> tuple[set[str], set[str], dict[st
                 out.add(_normalize_dist(m.group(1)))
         return out
 
-    project = data.get("project", {}) if isinstance(data.get("project"), dict) else {}
+    def table(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    project = table(data.get("project"))
     runtime = names(project.get("dependencies", []))
-    extras = project.get("optional-dependencies") or {}
-    groups = data.get("dependency-groups") or {}
+    extras = table(project.get("optional-dependencies"))
+    groups = table(data.get("dependency-groups"))
     test = runtime | names(extras.get(TEST_EXTRA, [])) | names(groups.get(TEST_EXTRA, []))
     elsewhere: dict[str, str] = {}
     for label, table in (("extra", extras), ("dependency group", groups)):
@@ -766,9 +948,12 @@ def check_imports(tree: Path, spec: dict[str, Any], result: BuildResult, lab_roo
     for py in sorted(tree.rglob("*.py")):
         rel = py.relative_to(tree).as_posix()
         try:
-            source = py.read_text(encoding="utf-8")
+            source = _read_limited(py, MAX_PARSE_BYTES).decode("utf-8")
         except UnicodeDecodeError:
             result.issues.append(Issue("syntax", rel, "not UTF-8 text"))
+            continue
+        except OSError as exc:
+            result.issues.append(Issue("syntax", rel, f"not parsed for its imports: {exc}"))
             continue
         try:
             parsed = ast.parse(source, filename=rel)
@@ -843,15 +1028,144 @@ def check_imports(tree: Path, spec: dict[str, Any], result: BuildResult, lab_roo
 
 
 # ---------------------------------------------------------------------------------------------
-# The build
+# Policy: waivers, binary allowlist and release sign-offs
 # ---------------------------------------------------------------------------------------------
 
 
-def _file_record(path: Path | None, lab_root: Path) -> dict[str, str] | None:
-    if path is None or not path.is_file():
+class PolicyError(ValueError):
+    """A malformed policy file."""
+
+
+def parse_signoffs(raw: Any, source: str) -> list[dict[str, Any]]:
+    """The release sign-offs: release questions no automatic check can answer, each one approved
+    by tee with the evidence named. ValueError when the file is malformed."""
+    entries = raw.get("signoffs") if isinstance(raw, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise PolicyError(f"{source}: 'signoffs' must be a non-empty list")
+    seen: set[str] = set()
+    for i, entry in enumerate(entries):
+        where = f"{source}: sign-off {i}"
+        if not isinstance(entry, dict):
+            raise PolicyError(f"{where} is not an object")
+        unknown = sorted(set(entry) - SIGNOFF_KEYS)
+        if unknown:
+            raise PolicyError(f"{where} has unknown keys {unknown}")
+        for key in ("id", "question", "approved_by"):
+            if not isinstance(entry.get(key), str) or not entry[key].strip():
+                raise PolicyError(f"{where} needs a non-empty string {key!r}")
+        for key in ("evidence", "note"):
+            if key in entry and not isinstance(entry[key], str):
+                raise PolicyError(f"{where}: {key} must be a string")
+        if entry["id"] in seen:
+            raise PolicyError(f"{where}: id {entry['id']!r} is used twice")
+        seen.add(entry["id"])
+    return entries
+
+
+def load_policy(
+    spec: dict[str, Any], reader: LabReader, checker: Any, result: BuildResult
+) -> dict[str, Any]:
+    """The waivers, the binary allowlist and the sign-offs, each parsed from the exact bytes whose
+    digest the receipt records."""
+    parsers = {
+        "waivers": checker.parse_waivers,
+        "binary_allowlist": checker.parse_binary_allowlist,
+        "signoffs": parse_signoffs,
+    }
+    policy: dict[str, Any] = {"waivers": [], "binary_allowlist": {}, "signoffs": None}
+    records: dict[str, dict[str, str] | None] = {}
+    for key, _default in POLICY_FILES:
+        rel = spec["_policy"][key]
+        records[key] = None
+        if rel is None:
+            continue
+        data = reader.read(rel, f"{key.replace('_', ' ')} file")
+        if data is None:
+            continue
+        try:
+            policy[key] = parsers[key](checker._parse_json_bytes(data, rel), rel)
+        except ValueError as exc:
+            result.issues.append(Issue("bad-policy", rel, str(exc)))
+            continue
+        records[key] = {"path": rel, "sha256": _sha256_bytes(data)}
+    policy["records"] = records
+    return policy
+
+
+def check_signoffs(
+    spec: dict[str, Any], signoffs: list[dict[str, Any]] | None, result: BuildResult, checker: Any
+) -> None:
+    """Each release sign-off needs tee's dated approval and its evidence: open ones are listed
+    while scaffolding and are errors with --final."""
+    if signoffs is None:
+        name = f"{spec['_template_dir']}/{spec.get('signoffs', 'RELEASE_SIGNOFFS.json')}"
+        result.issues.append(
+            Issue(
+                "signoff",
+                name,
+                "no release sign-offs file: the release questions no check can answer must be "
+                "approved there",
+                severity="error" if result.final else "warning",
+            )
+        )
+        return
+    for entry in signoffs:
+        approver = entry["approved_by"].strip()
+        pending = approver.lower().startswith("pending")
+        approved = not pending and checker.APPROVAL_RE.fullmatch(approver) is not None
+        evidence = str(entry.get("evidence") or "").strip()
+        if approved and evidence:
+            continue
+        missing = "an approval that reads '<name>, <YYYY-MM-DD>'" if not approved else "evidence"
+        result.open_signoffs.append(
+            {"id": entry["id"], "question": entry["question"], "approved_by": approver}
+        )
+        if result.final:
+            result.issues.append(
+                Issue("signoff", entry["id"], f"needs {missing}: {entry['question']}")
+            )
+
+
+def code_record(
+    path: Path,
+    what: str,
+    lab_root: Path,
+    snapshot: dict[str, Any] | None,
+    result: BuildResult,
+) -> dict[str, str] | None:
+    """The receipt record of the running embargo check or builder. A final build must run the code
+    committed at the lab's HEAD (line ends aside, which git converts on Windows); the receipt
+    records the committed blob's digest, which the release-day check verifies."""
+    rel = _lab_rel(lab_root, path)
+    try:
+        data = _read_limited(path)
+    except OSError as exc:
+        result.issues.append(Issue("uncommitted-input", str(path), f"the {what}: {exc}"))
         return None
-    rel = path.relative_to(lab_root).as_posix() if path.is_relative_to(lab_root) else str(path)
-    return {"path": rel, "sha256": _sha256(path)}
+    if not result.final:
+        return {"path": rel or str(path), "sha256": _sha256_bytes(data)}
+    head = _committed(snapshot, rel) if rel else None
+    blob = None
+    if head is not None:
+        try:
+            blob = _blob_bytes(lab_root, head[1])
+        except OSError:
+            blob = None
+    if blob is None or _lf(blob) != _lf(data):
+        result.issues.append(
+            Issue(
+                "uncommitted-input",
+                rel or str(path),
+                f"the {what} must be committed unchanged at the lab's HEAD for a final build",
+            )
+        )
+        return None
+    return {"path": rel, "sha256": _sha256_bytes(blob)}
+
+
+# ---------------------------------------------------------------------------------------------
+# The build
+# ---------------------------------------------------------------------------------------------
 
 
 def _write_new(path: Path, text: str) -> None:
@@ -866,11 +1180,18 @@ def receipt_path_for(tree: Path) -> Path:
     return tree.with_name(tree.name + ".build_receipt.json")
 
 
+def inventory_digest(files: Sequence[dict[str, Any]]) -> str:
+    """The digest of the sorted `path<TAB>sha256` lines of the shipped files, as the release-day
+    check computes it from the receipt."""
+    lines = "".join(f"{f['path']}\t{f['sha256']}\n" for f in sorted(files, key=lambda f: f["path"]))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
 def build(
     out: Path,
     *,
     lab_root: Path = LAB_ROOT,
-    list_path: Path = DEFAULT_LIST,
+    list_path: Path | None = None,
     final: bool = False,
     run_embargo: bool = True,
     private_corpus: Sequence[Path] = (),
@@ -884,10 +1205,14 @@ def build(
             "--final needs --private-corpus for each private document kept outside the lab "
             "(the research ledger, the research index, the current-state file)"
         )
+    # Absolute, so that the receipt names them the same way whatever folder the build runs from.
+    private_corpus = [Path(os.path.abspath(p)) for p in private_corpus]
     for extra in private_corpus:
-        if not Path(extra).exists():
+        if not extra.exists():
             raise FileNotFoundError(f"--private-corpus {extra} does not exist")
     lab_root = Path(lab_root).resolve(strict=True)
+    if list_path is None:  # the list of the lab being built, not of the lab this script sits in
+        list_path = lab_root / TEMPLATE_DIR_NAME / "RELEASE_FILES.json"
     out = Path(os.path.abspath(out))
     if os.path.lexists(out):
         raise FileExistsError(f"{out} already exists; builds never reuse or overwrite a folder")
@@ -895,8 +1220,13 @@ def build(
         raise FileExistsError(
             f"{receipt_path_for(out)} already exists; receipts are never overwritten"
         )
-    if summary_md is not None and Path(os.path.abspath(summary_md)).is_relative_to(out):
-        raise ValueError("--summary-md must be outside the release tree")
+    checker = load_checker()
+    if summary_md is not None:
+        problem = checker.report_target_problem(summary_md, out)
+        if problem:
+            raise ValueError(
+                f"--summary-md must be a single regular file outside the release tree: {problem}"
+            )
 
     result = BuildResult(out=str(out), final=final)
     snapshot = lab_snapshot(lab_root)
@@ -904,39 +1234,22 @@ def build(
         result.issues.append(
             Issue("lab-state", str(lab_root), "final builds need the lab's git history")
         )
-    spec = load_release_list(list_path, lab_root, result)
+    reader = LabReader(lab_root, snapshot, final, result)
+    spec = load_release_list(list_path, lab_root, result, reader)
+    policy: dict[str, Any] = {}
+    inputs: dict[str, dict[str, str] | None] = {}
     if spec is not None:
         check_template_coverage(spec, lab_root, result)
+        policy = load_policy(spec, reader, checker, result)
+        inputs = {
+            "release_list": {"path": spec["_list_rel"], "sha256": spec["_list_sha256"]},
+            **policy["records"],
+            "checker": code_record(CHECKER_PATH, "embargo check", lab_root, snapshot, result),
+            "builder": code_record(BUILDER_PATH, "builder", lab_root, snapshot, result),
+        }
     if spec is None or result.errors:
         # Fail before anything is written.
-        _append_summary(summary_md, result, None, redact)
-        return result, None
-
-    inputs = {
-        "release_list": lab_root / spec["_list_rel"],
-        "waivers": spec["_policy"]["waivers"],
-        "binary_allowlist": spec["_policy"]["binary_allowlist"],
-        "checker": CHECKER_PATH,
-        "builder": BUILDER_PATH,
-    }
-    if final:
-        # The rules that decide what ships must be the committed ones, not local edits.
-        for name, path in inputs.items():
-            if path is None:
-                continue
-            real = Path(os.path.realpath(path))
-            rel = real.relative_to(lab_root).as_posix() if real.is_relative_to(lab_root) else None
-            if rel is None or _committed(snapshot, rel) is None:
-                result.issues.append(
-                    Issue(
-                        "uncommitted-input",
-                        rel or str(path),
-                        f"the {name.replace('_', ' ')} must be committed unchanged at the lab's "
-                        "HEAD for a final build",
-                    )
-                )
-    if result.errors:
-        _append_summary(summary_md, result, None, redact)
+        _write_summary(summary_md, result, None, redact, checker, out)
         return result, None
 
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -944,27 +1257,21 @@ def build(
     os.chmod(staging, 0o755)  # mkdtemp makes it private; the release tree is meant to be read
     copy_files(spec, staging, result, snapshot, lab_root)
     check_imports(staging, spec, result, lab_root)
+    check_signoffs(spec, policy["signoffs"], result, checker)
 
-    checker = load_checker()
     report = None
-    corpus_files: list[dict[str, str] | None] = []
+    corpus = None
     if run_embargo:
-        corpus = checker.discover_private_corpus(lab_root, [Path(p) for p in private_corpus])
-        corpus_files = [_file_record(Path(src), lab_root) for src in corpus.sources]
-        for skipped in corpus.skipped:
-            result.issues.append(
-                Issue(
-                    "private-corpus",
-                    skipped,
-                    "a private document the check could not read",
-                    severity="error" if final else "warning",
-                )
-            )
+        # Every lab document that does not ship is private, marked or not; the files that ship
+        # and the build's own policy files are left out.
+        exclude = [e["_source"] for e in spec["files"]]
+        exclude += [rec["path"] for rec in inputs.values() if rec]
+        corpus = checker.discover_private_corpus(lab_root, private_corpus, exclude=exclude)
         report = checker.check_tree(
             staging,
             final=final,
-            waivers=checker.load_waivers(spec["_policy"]["waivers"]),
-            binary_allowlist=checker.load_binary_allowlist(spec["_policy"]["binary_allowlist"]),
+            waivers=policy["waivers"],
+            binary_allowlist=policy["binary_allowlist"],
             private_corpus=corpus,
             lab_root=lab_root,
             use_git=False,
@@ -991,14 +1298,11 @@ def build(
 
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     dest = out if result.ok else out.with_name(f"{out.name}.REJECTED-{stamp}")
-    if os.path.lexists(dest):
+    if os.path.lexists(dest) or os.path.lexists(receipt_path_for(dest)):
         raise FileExistsError(f"{dest} appeared during the build; the staged tree is {staging}")
-    os.rename(staging, dest)
     result.tree = str(dest)
-
-    inventory_lines = "".join(f"{p}\t{h}\n" for p, h in sorted(found.items()))
     receipt = {
-        "schema": "vesuvius_submission_build_receipt/v2",
+        "schema": checker.RECEIPT_SCHEMA,
         "created_utc": datetime.now(UTC).isoformat(),
         "mode": "final" if final else "scaffold",
         "ok": result.ok,
@@ -1008,73 +1312,119 @@ def build(
             "commit": snapshot["commit"] if snapshot else None,
             "dirty": snapshot["dirty"] if snapshot else None,
         },
-        "inputs": {name: _file_record(path, lab_root) for name, path in inputs.items()},
-        "private_corpus": corpus_files,
+        "inputs": inputs,
+        "private_corpus": corpus.records if corpus is not None else [],
         "files": result.shipped,
-        "inventory_sha256": hashlib.sha256(inventory_lines.encode("utf-8")).hexdigest(),
+        "inventory_sha256": inventory_digest(result.shipped),
         "pending": result.pending,
+        "open_signoffs": result.open_signoffs,
         "issues": [asdict(i) for i in result.issues],
         "embargo_checked": report is not None,
         "embargo": report.to_json() if report is not None else None,
     }
+    # The summary and the receipt are written before the tree is moved into place, so that a
+    # promoted tree always has its receipt and nothing is written into it afterwards.
+    _write_summary(summary_md, result, report, redact, checker, out, staging, dest)
     _write_new(receipt_path_for(dest), json.dumps(receipt, indent=2) + "\n")
-    _append_summary(summary_md, result, report, redact)
+    try:
+        os.rename(staging, dest)
+    except OSError as exc:
+        raise OSError(
+            f"the receipt {receipt_path_for(dest)} is written, but the tree could not be moved "
+            f"from {staging} to {dest}: {exc}"
+        ) from exc
     return result, report
 
 
-def _append_summary(
-    summary_md: Path | None, result: BuildResult, report: Any, redact: bool
+def _write_summary(
+    summary_md: Path | None,
+    result: BuildResult,
+    report: Any,
+    redact: bool,
+    checker: Any,
+    *forbidden: Path,
 ) -> None:
+    """Append the Markdown summary: never through a link, into a file with another name, or inside
+    the tree being built."""
     if summary_md is None:
         return
-    with Path(summary_md).open("a", encoding="utf-8") as fh:
-        fh.write(format_build_markdown(result))
+    problem = checker.report_target_problem(summary_md, *forbidden)
+    if problem:
+        raise ValueError(f"--summary-md: {problem}")
+    with checker.open_report(Path(summary_md), append=True) as fh:
+        fh.write(format_build_markdown(result, redact=redact))
         if report is not None:
             fh.write("\n")
-            fh.write(load_checker().format_summary_markdown(report, redact=redact))
+            fh.write(checker.format_summary_markdown(report, redact=redact))
 
 
-def format_build(result: BuildResult) -> str:
+def _redactor(redact: bool) -> Any:
+    if not redact:
+        return lambda text: text
+    return load_checker()._redact_text
+
+
+def format_build(result: BuildResult, *, redact: bool = False) -> str:
+    r = _redactor(redact)
     where = result.tree or "(nothing written)"
     lines = [
         (
-            f"Built {len(result.shipped)} files into {where} "
+            f"Built {len(result.shipped)} files into {r(where)} "
             f"({'final' if result.final else 'scaffold'} mode)."
         )
     ]
     if result.tree and result.tree != result.out:
-        lines.append(f"The build failed, so the tree was kept at {result.tree}, not {result.out}.")
+        lines.append(
+            f"The build failed, so the tree was kept at {r(result.tree)}, not {r(result.out)}."
+        )
     if result.pending:
         lines.append(f"\nOPEN SLOTS ({len(result.pending)}): listed, not built yet")
         for p in result.pending:
             owner = f" [{p['owner']}]" if p.get("owner") else ""
-            lines.append(f"  {p['path']}{owner}: {p['pending']}")
+            lines.append(f"  {r(p['path'])}{r(owner)}: {r(p['pending'])}")
+    if result.open_signoffs:
+        lines.append(
+            f"\nOPEN SIGN-OFFS ({len(result.open_signoffs)}): tee approves each before release"
+        )
+        lines.extend(f"  {r(o['id'])}: {r(o['question'])}" for o in result.open_signoffs)
     for title, items in (("BUILD ERRORS", result.errors), ("BUILD WARNINGS", result.warnings)):
         if items:
             lines.append(f"\n{title} ({len(items)})")
-            lines.extend(f"  [{i.kind}] {i.path}: {i.message}" for i in items)
+            lines.extend(f"  [{i.kind}] {r(i.path)}: {r(i.message)}" for i in items)
     return "\n".join(lines) + "\n"
 
 
-def format_build_markdown(result: BuildResult) -> str:
+def format_build_markdown(result: BuildResult, *, redact: bool = False) -> str:
+    r = _redactor(redact)
+
+    def cell(text: str) -> str:
+        return r(text).replace("|", "\\|").replace("\n", " ")
+
     lines = [
         (
             f"### Submission build: {len(result.shipped)} files shipped, "
-            f"{len(result.pending)} open slots, {len(result.errors)} build errors, "
-            f"{len(result.warnings)} build warnings"
+            f"{len(result.pending)} open slots, {len(result.open_signoffs)} open sign-offs, "
+            f"{len(result.errors)} build errors, {len(result.warnings)} build warnings"
         ),
         "",
     ]
     if result.pending:
         lines += ["| Open slot | Owner | Waiting on |", "|---|---|---|"]
         lines += [
-            f"| `{p['path']}` | {p.get('owner', '')} | {p['pending']} |" for p in result.pending
+            f"| `{cell(p['path'])}` | {cell(p.get('owner', ''))} | {cell(p['pending'])} |"
+            for p in result.pending
         ]
+        lines.append("")
+    if result.open_signoffs:
+        lines += ["| Open sign-off | Question |", "|---|---|"]
+        lines += [f"| `{cell(o['id'])}` | {cell(o['question'])} |" for o in result.open_signoffs]
         lines.append("")
     issues = [*result.errors, *result.warnings]
     if issues:
         lines += ["| Severity | Kind | Where | Detail |", "|---|---|---|---|"]
-        lines += [f"| {i.severity} | {i.kind} | `{i.path}` | {i.message} |" for i in issues]
+        lines += [
+            f"| {i.severity} | {i.kind} | `{cell(i.path)}` | {cell(i.message)} |" for i in issues
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -1083,7 +1433,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--out", type=Path, required=True, help="output folder; must not exist yet")
-    ap.add_argument("--list", type=Path, default=DEFAULT_LIST, help="release file list (JSON)")
+    ap.add_argument(
+        "--list",
+        type=Path,
+        help=f"release file list (JSON); default: {TEMPLATE_DIR_NAME}/RELEASE_FILES.json in the lab",
+    )
     ap.add_argument("--lab-root", type=Path, default=LAB_ROOT, help="lab repository root")
     ap.add_argument("--final", action="store_true", help="release day: open slots are errors")
     ap.add_argument(
@@ -1119,12 +1473,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(format_build(result), end="")
+    print(format_build(result, redact=args.redact), end="")
     if report is not None:
         print()
         print(load_checker().format_report(report, redact=args.redact), end="")
     if result.tree:
-        print(f"\nReceipt: {receipt_path_for(Path(result.tree))}")
+        receipt = receipt_path_for(Path(result.tree))
+        print(f"\nReceipt: {receipt}\nReceipt SHA-256: {_sha256(receipt)}")
     return 0 if result.ok else 1
 
 

@@ -1,10 +1,12 @@
 # Reproducibility check: install the hashed CPU environment in a fresh virtual environment, install
 # this repository, and run the test suite in strict mode (every release file present, no
-# placeholder left, end-to-end CPU inference on a tiny synthetic volume). Uses no secrets and no GPU.
+# placeholder left, no test skipped, end-to-end CPU inference on a tiny synthetic volume). Uses no
+# secrets and no GPU. Runs once per change: on pull requests, and on pushes to main.
 name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
