@@ -29,6 +29,7 @@ def cat() -> ModuleType:
     [
         ("prize_3d_ink_2027", "3D Ink ($150K, current)"),
         ("stage0_20261203", "3D Ink ($150K, current)"),
+        ("stage1_prep_20261204", "3D Ink ($150K, current)"),
         ("trackb-grown-patches-read-20261127", "Surface tools and known-answer checks"),
         ("lead-expand-pherc0826-ct17-20261128", "First Letters: growing, screening and reading"),
         ("fast_triage_wave9_20261129", "First Letters: blind review waves"),
@@ -39,6 +40,7 @@ def cat() -> ModuleType:
         ("p1-stress-census-20261126-c14ea4c", "Relief3D, Phase 1 and audits (24 to 26 Nov)"),
         ("stage1_v6_neon_audit_20261123", "Stage 1, HerculeX, U5 and early hunts (21 to 24 Nov)"),
         ("drive-mirror-20261124", "Records, reports and operations"),
+        ("_archive_nov21_30", "Records, reports and operations"),
         ("something-new", "Other"),
     ],
 )

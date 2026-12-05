@@ -42,7 +42,7 @@ CITING_DOCS: tuple[tuple[str, str], ...] = (
 
 # First match wins. Order the groups from current work to old work.
 TRACKS: tuple[tuple[str, str], ...] = (
-    ("3D Ink ($150K, current)", r"^(prize_3d_ink|stage0_|council_)"),
+    ("3D Ink ($150K, current)", r"^(prize_3d_ink|stage0_|stage1_prep|council_)"),
     (
         "Surface tools and known-answer checks",
         r"^(track-b|trackb|surface-volumes|surface-eng|cpu-reader-parity)",
@@ -83,7 +83,7 @@ TRACKS: tuple[tuple[str, str], ...] = (
     ),
     (
         "Records, reports and operations",
-        r"^(plates-|project-history|evidence-backup|drive-mirror|fleet_|campaign_ops|__pycache__)",
+        r"^(plates-|project-history|evidence-backup|drive-mirror|fleet_|campaign_ops|__pycache__|_archive)",
     ),
 )
 OTHER = "Other"
