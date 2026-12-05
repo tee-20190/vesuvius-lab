@@ -6,7 +6,7 @@ Our mission is to decipher every Herculaneum scroll and share reliable readings 
 
 1. Read [README.md](README.md), then [NOW.md](NOW.md) (the current state and open decisions), then [research/FINDINGS.md](research/FINDINGS.md) (what we know, and what is ruled out). Read [PLAN.md](PLAN.md) before planning work, and [docs/FRONTIER_ARSENAL.md](docs/FRONTIER_ARSENAL.md) (private) before planning compute, councils, API batch jobs, Drive or CPU offloading, or Discord intelligence work.
 2. The current focus is the $150K 3D Ink Detection Prize (deadline 10 January 2027), then the $20K Monthly Progress Prizes.
-3. When you verify a result, a dead end, a blocker, a decision or a deliverable, record it in the same change: append one line to [research/ledger.jsonl](research/ledger.jsonl) (use `supersedes` to retire an entry it contradicts, or `corrects` to flag one point in an entry that otherwise stands), run `uv run python scripts/render_research_index.py`, and update NOW.md if the state changed. Merge to `main` as in section 2a.
+3. When you verify a result, a dead end, a blocker, a decision or a deliverable, record it in the same change: append one line to [research/ledger.jsonl](research/ledger.jsonl) (use `supersedes` to retire an entry it contradicts, or `corrects` to flag one point in an entry that otherwise stands), run `uv run python scripts/render_research_index.py`, and update NOW.md if the state changed. The change reaches `main` only through a pull request (section 2a).
 4. The old state files on `D:` (`CURRENT_STATE.md`, `RESEARCH_INDEX.md`, `RESEARCH_LEDGER.jsonl`) are superseded. Do not write to them.
 5. Ledger entries and documents marked `PRIVATE_INTERNAL`, and the documents built from them (NOW.md, PLAN.md, `research/`, `docs/`), never go into a public repository (such as `vesuvius-dec-open-source/`) or an external web chat. A public release is built from an explicit list of files.
 6. Keep this file within 60 lines and NOW.md within 70. History belongs in the ledger, not in either.
@@ -32,12 +32,12 @@ Our mission is to decipher every Herculaneum scroll and share reliable readings 
 
 ## 2a. Branches and GitHub
 
-- `main` is the trunk. It always holds the current state and plan (NOW.md, PLAN.md), these rules and the current production code. Start every session on `main`.
-- Never switch the shared checkout's branch. Work on a short-lived branch in a worktree: `git worktree add -b <agent>/<topic> .git/<agent>-worktrees/<topic> main`.
-- Checks before merging (no merge commits and no history rewrites on `main`):
+- `main` is the trunk. It always holds the current state and plan (NOW.md, PLAN.md), these rules and the current production code. Start every session on `main`, brought up to date with `git pull --ff-only origin main`.
+- Never switch the shared checkout's branch. Work on a short-lived branch in a worktree (`git worktree add -b <agent>/<topic> .git/<agent>-worktrees/<topic> main`), push it to `origin` and open a pull request from it. Never delete a branch, merged or not; remove a worktree only with a plain `git worktree remove`, never `--force`.
+- Checks before a pull request is reviewed or merged (`main` gets no merge commits and no history rewrites):
   - Documents only (`*.md`, plus `research/ledger.jsonl` and the generated `research/INDEX.md` and `docs/outputs-catalog.md`): `git diff --name-only`, `uv run --no-sync ruff check .`, and `uv run python scripts/render_research_index.py --check`. No pytest.
   - Code: the author runs `uv run ruff check .`, `uv run pytest tests/test_stage1_runner.py -q`, the targeted module tests, and the full `torch-env` `pytest -q` once on the branch tip. The auditor checks the diff, ruff, `test_stage1_runner.py` and the targeted tests, and reruns the full suite only for changes to shared core modules (`villa_reader.py`, `ct_sampling.py`, `diverse_models.py`) or real merge conflicts, never for a trivial rebase of unrelated files.
-- After every audited fast-forward merge onto `main`: fast-forward `lead/v1-herculex-and-hunt` to `main` (until the older Colab scripts that use it are retired), push both to `origin` (`tee-20190/vesuvius-lab`), and remove the merged worktree and branch.
+- **Changes reach `main` only through a pull request** on `origin` (`tee-20190/vesuvius-lab`). Never push to `main`, and never merge or fast-forward a branch into it yourself, even for a one-line or documents-only change. Before it goes to tee, each pull request gets an independent review by a different model (Codex, an Antigravity Gemini session or a separate Claude session), posted on the pull request with the author's response. It merges only on tee's say-so, with "Squash and merge". After it merges, fast-forward `lead/v1-herculex-and-hunt` to the new `main` and push that branch, until the older Colab scripts that use it are retired.
 
 ## 3. Who does what
 

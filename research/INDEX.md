@@ -2,7 +2,7 @@
 
 _Generated from [ledger.jsonl](ledger.jsonl) by `scripts/render_research_index.py`. Do not edit by hand: append to the ledger and run the script._
 
-71 entries from 2026-11-30 to 2026-12-05: 60 current and 11 superseded. 43 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
+72 entries from 2026-11-30 to 2026-12-05: 61 current and 11 superseded. 44 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
 
 For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
@@ -10,7 +10,7 @@ For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
 1. [Dead ends: do not repeat](#dead-ends-do-not-repeat) (15)
 2. [Results that held up](#results-that-held-up) (26)
-3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (10)
+3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (11)
 4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (8)
 5. [Open ideas, not yet tested](#open-ideas-not-yet-tested) (1)
 6. [Superseded entries](#superseded-entries) (11)
@@ -600,6 +600,7 @@ Problems found, and limits we must respect.
 |---|---|---|---|
 | [EXP-20261205-MAIN-039](#EXP-20261205-MAIN-039) | 2026-12-05 | infra_ops | Colab Ultra ops traps from Phase 1B: top-tier 503 streaks, 100 MiB upload parts failing, numcodecs missing on GPU VMs, Git-Bash path mangling of WSL colab calls; brain backup verified on Drive |
 | [EXP-20261205-MAIN-038](#EXP-20261205-MAIN-038) | 2026-12-05 | prize_3d_ink | Phase 1B Clean Stage-1 PairedFaceStudent3D Baseline (A100-40GB, 160 updates, 10.66 CU): NULL RESULT - raw/EMA/soup at chance cross-scroll, below constant on same-scroll val, ink loss flat, no PHerc0846B stroke localization |
+| [EXP-20261205-CLAUDE-009](#EXP-20261205-CLAUDE-009) | 2026-12-05 | strategy_governance | Changes reach main only through a pull request: never a direct push, fast-forward or local merge; each pull request gets an independent review by a different model, posted on it, and merges only on tee's say-so with Squash and merge; branches are never deleted |
 | [EXP-20261205-CLAUDE-008](#EXP-20261205-CLAUDE-008) | 2026-12-05 | prize_3d_ink | Correction: MAIN-037's baseline command sets no update cap and no metering run; a Stage 1 receipt without the new check fields may come from an interrupted run as well as from older code; and the final model must retrain from what is submitted, including the training data the repository links |
 | [EXP-20261205-CLAUDE-007](#EXP-20261205-CLAUDE-007) | 2026-12-05 | prize_3d_ink | docs/prize-rules.md now carries the $150K rules it lacked, re-read live on 5 December: the model may be run on the reserved regions during development, the final model must retrain reproducibly from what is submitted, scoring favours ink kept to one sheet in a thin slab around the recto, blending overlapping crops is the only step that may look past a crop, other scans of a reserved region are reserved too, the form asks for one GitHub repository that links all required training data, and the EduceLab Data License bars redistribution without written approval |
 | [EXP-20261205-CLAUDE-004](#EXP-20261205-CLAUDE-004) | 2026-12-05 | prize_3d_ink | Three things to settle before or in the Stage 1 baseline: the job has no compute cap, the sampler gives one zero-ink PHerc0009B piece 12.5% of all draws, and 60 of the 160 training pieces are oriented on the geometry witness alone |
@@ -639,6 +640,18 @@ Problems found, and limits we must respect.
   - `D:\vesuvius_data\outputs\stage1_baseline_20261205\visual_probe_0846b\VISUAL_PROBE_RECEIPT.json`
   - `D:\vesuvius_data\outputs\stage1_baseline_20261205\visual_probe_0846b\panel_recto_verso_air_reference.png`
   - `G:\My Drive\vesuvius_stage1_bank_20261203\stage1_baseline_v1_results.tar.gz`
+
+<a id="EXP-20261205-CLAUDE-009"></a>
+
+### EXP-20261205-CLAUDE-009: Changes reach main only through a pull request: never a direct push, fast-forward or local merge; each pull request gets an independent review by a different model, posted on it, and merges only on tee's say-so with Squash and merge; branches are never deleted
+
+- **Date:** 2026-12-05 · **Track:** strategy_governance · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (branch claude/project-thread-5i51o4), on tee's go-ahead
+- **Key metrics:** tee gave the go-ahead on 5 December, by voice through the project coordinator (project chat, 5 December), after the GitHub sync audit asked whether everything should reach main only through a pull request. It is in force once this change merges on tee's say-so. On 5 December main moved three times by direct push: Phase 1A by Gemini with no pull request (1d2ed4a, MAIN-037), pull request 2 as a fast-forward push after its reviews (27f2309, CLAUDE-006), and Workstream C as a fast-forward push with no pull request (edaec25, MAIN-040). The old AGENTS.md section 2a told sessions to fast-forward main, push it and remove the merged worktree and branch. GitHub cannot enforce the rule on this private repository on the free plan: on 5 December its rulesets API answered HTTP 403 (upgrade to GitHub Pro) and main had no branch protection. AGENTS.md stays at 60 lines.
+- **Rule it set:** Never push to main, and never merge or fast-forward a branch into it yourself. Open a pull request on origin, get an independent review by a different model (Codex, an Antigravity Gemini session or a separate Claude session) posted on it with the author's response, and merge only on tee's say-so with Squash and merge. Start each session with git pull --ff-only origin main. Never delete a branch, and remove a worktree only with a plain git worktree remove, never --force. After a merge, fast-forward lead/v1-herculex-and-hunt to the new main and push it while older Colab scripts still use it.
+- **Evidence:**
+  - `AGENTS.md`
+  - `docs/code-map.md`
 
 <a id="EXP-20261205-CLAUDE-008"></a>
 

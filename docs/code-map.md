@@ -77,8 +77,8 @@ Training, optimizer and data-loader code belongs to Gemini and Codex (see [AGENT
 
 | Branch | State | Suggestion |
 |---|---|---|
-| `claude/project-thread-vqlr3a` | This reorganization, pull request 1, with `main` merged in up to `edaec25` | Squash and merge after tee's review, then delete |
-| `claude/project-thread-k6gb9k` | The Stage 1 wiring checks, pull request 2, merged into `main` as `27f2309` on 5 December; its worktree and local branch were removed that day, and the branch is still on GitHub | Delete it on GitHub when tee agrees |
+| `claude/project-thread-vqlr3a` | This reorganization, pull request 1, with `main` merged in up to `edaec25` | Squash and merge after tee's review, and keep the branch |
+| `claude/project-thread-k6gb9k` | The Stage 1 wiring checks, pull request 2, merged into `main` as `27f2309` on 5 December; its worktree and local branch were removed that day, and the branch is still on GitHub | Nothing to do; it stays, since branches are never deleted ([AGENTS.md](../AGENTS.md) section 2a) |
 | `claude/project-thread-dels4k` | Workstream C (z-ROI inference, the training-region manifest, the DINOVOL v3 gate), merged into `main` as `edaec25` on 5 December; worktree and branch removed, kept by the local tag `archive/claude-project-thread-dels4k-20261205` (MAIN-040) | Nothing to do |
 | `claude/project-thread-c1t41l` | The release scaffold, pull request 3, open; its independent review asked for fixes | Merge after the fixes and tee's review |
 | `claude/project-thread-58ppbr` | The blind panel packager, in progress, no pull request yet | Review it when its pull request opens |
