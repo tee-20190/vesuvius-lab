@@ -122,6 +122,11 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
 def _build_arms(args: argparse.Namespace, data_root: Path) -> list[Any]:
     arms: list[Any] = []
+    ckpt_cache = (
+        None
+        if args.no_checkpoint_cache
+        else (Path(args.checkpoint_cache_dir) if args.checkpoint_cache_dir else data_root / "cache" / "ink3d_blind_check" / "paired_face_volumes")
+    )
     for item in args.checkpoint or []:
         name, sep, path = item.partition("=")
         if not sep:
@@ -136,6 +141,7 @@ def _build_arms(args: argparse.Namespace, data_root: Path) -> list[Any]:
                 stride=args.stride,
                 soft_gate=args.soft_gate,
                 use_bf16=args.bf16,
+                cache_dir=ckpt_cache,
             )
         )
     if args.arm_t:
@@ -244,6 +250,12 @@ def main(argv: list[str] | None = None) -> int:
     render.add_argument("--arm-t-stride", type=int, default=128)
     render.add_argument("--arm-t-cache-dir", default=None)
     render.add_argument("--no-arm-t-cache", action="store_true")
+    render.add_argument(
+        "--checkpoint-cache-dir",
+        default=None,
+        help="default: <data_root>/cache/ink3d_blind_check/paired_face_volumes (a stopped render resumes from it)",
+    )
+    render.add_argument("--no-checkpoint-cache", action="store_true")
     render.add_argument("--crop-size", type=int, default=None, help="default: the checkpoint's crop_size_infer")
     render.add_argument("--core-size", type=int, default=None, help="default: the checkpoint's core_size_infer")
     render.add_argument("--stride", type=int, default=None, help="default: the checkpoint's stride_infer")
@@ -274,4 +286,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import faulthandler
+
+    # A native crash in a long CPU render (exit 139 / access violation) then prints the Python stack.
+    if not faulthandler.is_enabled():
+        faulthandler.enable()
     raise SystemExit(main())

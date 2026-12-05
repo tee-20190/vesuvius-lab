@@ -59,6 +59,7 @@ import secrets
 import subprocess
 import sys
 import time
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -1160,8 +1161,17 @@ def assert_checkpoint_not_banned(path: Path | str, sha256: str) -> None:
         raise fw.HoldoutViolationError(f"BANNED $150K CHECKPOINT SHA: {path} ({str(sha256)[:12]})")
 
 
+PAIRED_FACE_CACHE_VERSION = "paired_face_v1"
+
+
 class PairedFaceArm:
-    """A Stage 1 ``PairedFaceStudent3D`` checkpoint run through ``predict_z_roi_paired_face`` (``ink`` output)."""
+    """A Stage 1 ``PairedFaceStudent3D`` checkpoint run through ``predict_z_roi_paired_face`` (``ink`` output).
+
+    With ``cache_dir`` each predicted volume is kept as float32 (with its forward-pass count) in one
+    ``.npz`` file, keyed by the checkpoint SHA, every setting that decides the output, device type, torch
+    version, pitch and CT bytes, so a render that stops part-way resumes without repeating finished
+    forward passes, and a hit returns exactly what the miss computed.
+    """
 
     kind = "paired_face"
 
@@ -1176,6 +1186,7 @@ class PairedFaceArm:
         stride: int | None = None,
         soft_gate: bool | None = None,
         use_bf16: bool = False,
+        cache_dir: Path | str | None = None,
     ) -> None:
         from vesuvius_lab import ink3d_stage1_trainer as s1
 
@@ -1197,6 +1208,8 @@ class PairedFaceArm:
         self.soft_gate = bool(cfg.get("soft_gate_eval", False) if soft_gate is None else soft_gate)
         self.use_bf16 = bool(use_bf16)
         self.settings_source = "override" if any(v is not None for v in (crop_size, core_size, stride, soft_gate)) else "checkpoint_config"
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.cache_events: list[dict[str, Any]] = []
         self.last_effective: dict[str, int] = {}
         self._forward_calls = 0
         self.model.register_forward_hook(self._count_forward)
@@ -1237,12 +1250,68 @@ class PairedFaceArm:
                 "context_margin_vx": self.context_margin_vx,
                 "last_effective": self.last_effective,
             },
+            "cache_dir": str(self.cache_dir) if self.cache_dir else None,
+            "cache_version": PAIRED_FACE_CACHE_VERSION,
+            "cache_events": self.cache_events,
         }
+
+    def _cache_ident(self, ct_zyx: np.ndarray, pitch_um: float, eff: Mapping[str, int]) -> dict[str, Any]:
+        import torch
+
+        return {
+            "version": PAIRED_FACE_CACHE_VERSION,
+            "checkpoint_sha256": self.meta["sha256"],
+            "inference": {
+                **{k: int(v) for k, v in eff.items()},
+                "soft_gate": self.soft_gate,
+                "use_bf16": self.use_bf16,
+                "output_key": "ink",
+                "apply_narrow_writeout": True,
+                "strict_single_crop": True,
+                "output_dtype": "float32",
+            },
+            "device_type": "cuda" if "cuda" in self.device else "cpu",
+            "torch": str(torch.__version__),
+            "pitch_um": round(float(pitch_um), 4),
+            "ct_shape": list(ct_zyx.shape),
+            "ct_dtype": str(ct_zyx.dtype),
+            "ct_sha256": hashlib.sha256(np.ascontiguousarray(ct_zyx).tobytes()).hexdigest(),
+        }
+
+    def _cache_path(self, ident: Mapping[str, Any]) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        digest = hashlib.sha256(json.dumps(ident, sort_keys=True).encode("utf-8")).hexdigest()
+        return self.cache_dir / f"{PAIRED_FACE_CACHE_VERSION}_{digest[:32]}.npz"
+
+    @staticmethod
+    def _read_cache(cache: Path, ident: Mapping[str, Any], shape: Sequence[int]) -> tuple[np.ndarray, int] | None:
+        """The cached volume and its forward-pass count, or None when the file does not hold this ident."""
+        try:
+            with np.load(cache, allow_pickle=False) as npz:
+                if str(npz["ident"]) != json.dumps(ident, sort_keys=True):
+                    return None
+                vol = np.ascontiguousarray(npz["volume"])
+                passes = int(npz["forward_passes"])
+        except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile):
+            return None
+        if vol.shape != tuple(shape) or vol.dtype != np.float32:
+            return None
+        return vol, passes
 
     def predict(self, ct_zyx: np.ndarray, pitch_um: float) -> np.ndarray:
         from vesuvius_lab import ink3d_paired_face as pf
 
         eff = self.effective(ct_zyx.shape)
+        ident = self._cache_ident(ct_zyx, pitch_um, eff) if self.cache_dir is not None else {}
+        cache = self._cache_path(ident) if ident else None
+        if cache is not None and cache.is_file():
+            hit = self._read_cache(cache, ident, ct_zyx.shape)
+            if hit is not None:
+                vol, passes = hit
+                self.last_effective = {**eff, "forward_passes": passes}
+                self.cache_events.append({"cache": str(cache), "hit": True, "ct_sha256": ident["ct_sha256"]})
+                return vol
         before = self._forward_calls
         out = pf.predict_z_roi_paired_face(
             self.model,
@@ -1258,8 +1327,16 @@ class PairedFaceArm:
             device=self.device,
             use_bf16=self.use_bf16,
         )
-        self.last_effective = {**eff, "forward_passes": self._forward_calls - before}
-        return out
+        vol32 = np.ascontiguousarray(np.asarray(out, dtype=np.float32))
+        passes = self._forward_calls - before
+        self.last_effective = {**eff, "forward_passes": passes}
+        if cache is not None:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(cache.name + f".{os.getpid()}.part.npz")
+            np.savez(tmp, volume=vol32, forward_passes=np.int64(passes), ident=np.array(json.dumps(ident, sort_keys=True)))
+            tmp.replace(cache)
+            self.cache_events.append({"cache": str(cache), "hit": False, "ct_sha256": ident["ct_sha256"]})
+        return vol32
 
 
 ARM_T_CACHE_VERSION = "arm_t_v2"
