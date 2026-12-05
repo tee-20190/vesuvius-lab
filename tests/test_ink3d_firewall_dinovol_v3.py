@@ -45,14 +45,37 @@ def test_default_blocks_each_broad_release_by_name_and_by_bytes(firewall: fw.Hol
         firewall.assert_checkpoint_allowed_150k("opaque_teacher.pt", sha256=fw.BROAD_DINOVOL_FILE_SHA256[model])
 
 
-def test_v3_opt_in_admits_only_the_pinned_781k_bytes(firewall: fw.HoldoutFirewall) -> None:
+def _stand_in_v3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: list[str]) -> tuple[list[Path], str]:
+    """Small files standing in for the 781k release (the real one is 1+ GB): the pinned SHA is patched to theirs."""
+    blob = b"stand-in for the pinned v3 781k checkpoint bytes"
+    paths = []
+    for i, name in enumerate(names):
+        p = tmp_path / f"copy{i}" / name
+        p.parent.mkdir(parents=True)
+        p.write_bytes(blob)
+        paths.append(p)
+    sha = fw.sha256_file(paths[0])
+    monkeypatch.setitem(fw.BROAD_DINOVOL_FILE_SHA256, V3, sha)
+    return paths, sha
+
+
+def test_v3_opt_in_admits_only_the_pinned_781k_bytes(
+    firewall: fw.HoldoutFirewall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the pinned SHA on the caller's word alone never earns the exemption: the bytes must be hashed here
     for name in [*_names(firewall, V3), "renamed_backbone.pt"]:
-        rec = firewall.assert_checkpoint_allowed_150k(name, sha256=V3_SHA, allow_exempt_dinovol_v3=True)
-        assert rec["name"] == "g256_compassrope_qknorm_step_781000"
-        assert rec["sha256"] == V3_SHA
-        assert rec["sha256_source"] == "caller_supplied"
-        assert rec["source"] == name
-        assert rec["exempt_under_pr2836"] is True
+        with pytest.raises(fw.HoldoutViolationError, match="EXEMPT DINOVOL V3 NEEDS THE FILE"):
+            firewall.assert_checkpoint_allowed_150k(name, sha256=V3_SHA, allow_exempt_dinovol_v3=True)
+    fname = firewall.broad_dinovol_specs[V3]["filename"]
+    paths, sha = _stand_in_v3(tmp_path, monkeypatch, [fname, fname.upper(), "renamed_backbone.pt"])
+    for p in paths:
+        for supplied in (None, sha, sha.upper()):
+            rec = firewall.assert_checkpoint_allowed_150k(p, sha256=supplied, allow_exempt_dinovol_v3=True)
+            assert rec["name"] == "g256_compassrope_qknorm_step_781000"
+            assert rec["sha256"] == sha
+            assert rec["sha256_source"] == "file"
+            assert rec["source"] == str(p)
+            assert rec["exempt_under_pr2836"] is True
         assert rec["zero_exposure"] is False
         assert rec["hf_model"] == V3
         assert rec["hf_revision"] == "b84d07080a77ae12a76df6bd3e5a46a6e302b0ae"
@@ -135,13 +158,18 @@ def test_receipts_say_whether_the_sha_was_hashed_from_the_file(
     assert rec["sha256_source"] == "caller_supplied"
 
 
-def test_legacy_broad_flag_keeps_its_old_meaning(firewall: fw.HoldoutFirewall) -> None:
+def test_legacy_broad_flag_keeps_its_old_meaning(
+    firewall: fw.HoldoutFirewall, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # allow_exempt_broad_dinovol skips the name block only; no broad release is on the allowlist, so all stay refused
     for model, sha in fw.BROAD_DINOVOL_FILE_SHA256.items():
         with pytest.raises(fw.HoldoutViolationError, match="UNVERIFIED \\$150K CHECKPOINT SHA"):
             firewall.assert_checkpoint_allowed_150k(model, sha256=sha, allow_exempt_broad_dinovol=True)
-    # both flags together still admit the pinned 781k through the v3 path
-    rec = firewall.assert_checkpoint_allowed_150k(
-        V3, sha256=V3_SHA, allow_exempt_broad_dinovol=True, allow_exempt_dinovol_v3=True
-    )
-    assert rec["exempt_under_pr2836"] is True
+    # both flags together go through the v3 path: the pinned SHA alone is refused, the hashed file admitted
+    with pytest.raises(fw.HoldoutViolationError, match="EXEMPT DINOVOL V3 NEEDS THE FILE"):
+        firewall.assert_checkpoint_allowed_150k(
+            V3, sha256=V3_SHA, allow_exempt_broad_dinovol=True, allow_exempt_dinovol_v3=True
+        )
+    (path,), _sha = _stand_in_v3(tmp_path, monkeypatch, ["renamed_backbone.pt"])
+    rec = firewall.assert_checkpoint_allowed_150k(path, allow_exempt_broad_dinovol=True, allow_exempt_dinovol_v3=True)
+    assert rec["exempt_under_pr2836"] is True and rec["sha256_source"] == "file"

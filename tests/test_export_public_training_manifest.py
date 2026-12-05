@@ -190,16 +190,32 @@ def test_export_refuses_leaks_unknown_sources_overwrites_and_other_holdout_manif
     bank = _bank(firewall)
     bank["records"][0]["kind"] = "ink PRIVATE_INTERNAL"
     _refused(tmp_path, bank, firewall, "plain identifier")
-    # free-text fields that pass the typed checks still go through the leak scan
+    # bank-level fields are typed before anything is exported: free text and objects never reach the manifest
     for field, value in (
         ("schema", "ka3d_bank built in /content/arm_s_bank"),
-        ("created_utc", "2026-12-05 from /tmp/bank"),
-        ("teacher_sha256s", ["data:text/plain;base64,AAAA"]),
         ("schema", "built by someone@example.org"),
+        ("schema", None),
+        ("created_utc", "2026-12-05 from /tmp/bank"),
+        ("created_utc", 20261205),
+        ("teacher_sha256s", ["data:text/plain;base64,AAAA"]),
+        ("teacher_sha256s", "a" * 64),
+        ("safety_moat_voxels", {"note": "unreleased run notes", "ct": [1, 2, 3, 4]}),
+        ("safety_moat_voxels", True),
+        ("safety_moat_voxels", -1),
+        ("all_shards_det1_signed", "yes"),
+        ("allow_gp_lower", "false"),
+        ("allow_pherc1447_lower", 1),
+        ("segment_recto_signs", {"PHercParis4-20231012184424": 0}),
+        ("segment_recto_signs", {"see /content/notes": 1}),
+        ("scroll_volume_det3d", ["PHercParis4"]),
+        ("scroll_volume_det3d", {"PHercParis4": "+1"}),
     ):
         bank = _bank(firewall)
         bank[field] = value
-        _refused(tmp_path, bank, firewall, "leak scan")
+        _refused(tmp_path, bank, firewall, f"bank {field}")
+    bank = _bank(firewall)
+    bank["records"] = [bank["records"][0], "shards/donor_train_0002.npz"]
+    _refused(tmp_path, bank, firewall, "not objects")
     bank = _bank(firewall)
     bank["records"][0]["segment_id"] = "PHercParis4-unlisted"
     _refused(tmp_path, bank, firewall, "not in the public segment registry")
@@ -215,6 +231,25 @@ def test_export_refuses_leaks_unknown_sources_overwrites_and_other_holdout_manif
     assert ex.leak_scan("see https://scrollprize.org/data") == []
     assert ex.leak_scan("/home/someone/x") == ["home path"]
     assert ex.leak_scan("a@b.org") == ["email address"]
+    assert ex.leak_scan("built in /content/arm_s_bank") == ["colab vm path"]
+    assert ex.leak_scan("from /tmp/bank") == ["temp path"]
+    assert ex.leak_scan("data:text/plain;base64,AAAA") == ["data uri"]
+
+
+def test_export_types_and_normalises_the_bank_header(tmp_path: Path, firewall: fw.HoldoutFirewall) -> None:
+    bank = _bank(firewall)
+    bank["created_utc"] = "2026-12-05T05:19:03Z"
+    bank["teacher_sha256s"] = ["AB" * 32]
+    bank["segment_recto_signs"]["PHerc0139-w040"] = 1.0
+    del bank["all_shards_det1_signed"], bank["safety_moat_voxels"]
+    ex.export(_write(tmp_path, bank), tmp_path / "hdr", firewall=firewall)
+    man = json.loads((tmp_path / "hdr" / ex.JSON_NAME).read_text(encoding="utf-8"))
+    src = man["source_bank"]
+    assert src["schema"] == "ka3d_arm_s_shard_bank_v2_1_det1" and src["created_utc"] == "2026-12-05T05:19:03+00:00"
+    assert src["teacher_sha256s"] == ["ab" * 32] and src["all_shards_det1_signed"] is None
+    assert man["firewall_proof"]["bank_declared_safety_moat_voxels"] is None
+    segs = {s["segment_id"]: s for s in man["segments"]}
+    assert segs["PHerc0139-w040"]["recto_normal_sign"] == 1 and isinstance(segs["PHerc0139-w040"]["recto_normal_sign"], int)
 
 
 @pytest.mark.parametrize(

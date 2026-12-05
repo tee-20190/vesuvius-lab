@@ -12,13 +12,14 @@ Volumes (`open_volume`): a local path, an `http(s)://` URL or an anonymous `s3:/
   whose CRC32C is checked; codecs `bytes`, `gzip`, `zstd`, `blosc`, `crc32c`, and `vc-delta3d` (the
   organizers' `.vcd3d.zarr` volumes) when the `vc-delta3d` package is installed;
 - an OME-Zarr group, whose first multiscales dataset (its full-resolution level; else `0`) is read, and
-  whose multiscales axes must be `[z, y, x]`.
-The voxel pitch a volume states (OME scale in micrometres, else the `-<pitch>um-` of its name scaled by the
-level's OME scale) comes from `volume_pitch_from_metadata`.
+  whose multiscales axes must be `[z, y, x]`; an array opened by its own path is looked up in the group above it.
+The voxel pitch a volume states (an OME scale in length units, else the `-<pitch>um` of its `.zarr` store name
+scaled by the level's OME scale) comes from `volume_pitch_from_metadata`; anisotropic scales are refused.
 Only `uint8` volumes are read, and the CT is the only input: no mesh, no transform.
 
-`OmeZarrU8Writer` writes a chunked `uint8` OME-Zarr v2 of the volume's full level-0 shape, so output voxel
-`[z, y, x]` is CT voxel `[z, y, x]`; voxels outside the ROI, and air tiles, stay 0.
+`OmeZarrU8Writer` writes a chunked `uint8` OME-Zarr v2 of the input array's full shape, so output voxel
+`[z, y, x]` is CT voxel `[z, y, x]` (with the input level's OME axes and transforms when it has them); voxels
+outside the ROI, and air tiles, stay 0.
 
 Air skipping: a tile whose whole crop has `max <= air_max_u8` gets no forward pass; its owned block stays 0.
 Strict single-crop tiling streams in constant memory. Overlap blending (`strict_single_crop=False`) sums
@@ -54,6 +55,8 @@ EMPTY_SHARD_ENTRY = 0xFFFFFFFFFFFFFFFF
 RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 # A server that ignores a Range header answers with the whole object; accept that only for small objects.
 MAX_IGNORED_RANGE_BYTES = 64 << 20
+MAX_WHOLE_OBJECT_BYTES = 1 << 30  # metadata and plain chunks; a bigger body is refused while it streams
+MAX_OBJECT_BYTES = 1 << 50  # sizes above this (1 PiB) in a Content-Range are refused as impossible
 AIR_SKIP_PARITY_NOTE = (
     "an air tile (whole crop max <= air_max_u8) gets no forward pass and its owned block stays 0, so the output "
     "equals predict_z_roi_paired_face on the same ROI exactly only with air skipping off (air_max_u8 None, "
@@ -244,10 +247,11 @@ class _HttpStore:
         """GET a whole object, bytes `[start, start + length)` of it, or its last `suffix` bytes.
 
         Returns the bytes and the object's total size (None when the server does not say), or None when the
-        object does not exist. Bodies are streamed, sent without content coding, and checked against the
-        Range asked for: a 206 must carry the exact `Content-Range`, and a 200 to a range request (a server that
+        object does not exist. The status, the content coding (identity only) and the `Content-Range` are checked
+        before any body byte is read, and the body is read raw with a hard size bound: a 206 must carry exactly the
+        range asked for, a 206 to a request without a Range is refused, and a 200 to a range request (a server that
         ignored the header) is accepted only up to `MAX_IGNORED_RANGE_BYTES`. Transport errors, retryable HTTP
-        statuses and bodies shorter than their own headers are retried with paced backoff.
+        statuses and bodies shorter than their headers are retried with paced backoff.
         """
         import httpx
 
@@ -273,59 +277,61 @@ class _HttpStore:
                     if status in RETRYABLE_HTTP_STATUS:
                         problem = f"HTTP {status}"
                         continue
-                    if status not in (200, 206):
-                        raise VolumeReadError(f"GET {url} returned HTTP {status}")
-                    if status == 200 and "Range" in headers:
-                        clen = str(resp.headers.get("content-length") or "")
-                        if not clen.isdigit() or int(clen) > MAX_IGNORED_RANGE_BYTES:
-                            raise VolumeReadError(
-                                f"GET {url} ignored the Range header and answered with the whole object "
-                                f"({clen or 'unknown'} bytes; limit {MAX_IGNORED_RANGE_BYTES}): refusing to download it"
-                            )
-                    content_range = resp.headers.get("content-range") if status == 206 else None
-                    body = resp.read()
+                    limit, expect, total = self._plan_body(url, status, resp.headers, start, length, suffix)
+                    body = self._read_bounded(url, resp, limit)
             except httpx.TransportError as exc:
                 problem = f"{type(exc).__name__}: {exc}"
                 continue
-            try:
-                out = self._check_body(url, status, content_range, body, start=start, length=length, suffix=suffix)
-            except _RetryableRead as exc:
-                problem = str(exc)
+            if expect is not None and len(body) != expect:
+                problem = f"GET {url}: the headers promised {expect} bytes but {len(body)} arrived"
                 continue
             with self._lock:
                 self.requests += 1
                 self.bytes_read += len(body)
-            return out
+            if status == 206 or (start is None and suffix is None):
+                return body, (total if status == 206 else len(body))
+            return self._cut_whole_object(url, body, start=start, length=length, suffix=suffix)
         raise VolumeReadError(f"GET {url} failed after {self._max_retries + 1} attempts: {problem}")
 
     @staticmethod
-    def _check_body(
+    def _plan_body(
         url: str,
         status: int,
-        content_range: str | None,
-        body: bytes,
-        *,
+        headers: Any,
         start: int | None,
         length: int | None,
         suffix: int | None,
-    ) -> tuple[bytes, int | None]:
-        n = len(body)
-        if start is None and suffix is None:
-            return body, n
-        if status == 200:  # the server ignored the Range header: cut the range out of the (small) whole object
-            if suffix is not None:
-                if n < int(suffix):
-                    raise VolumeReadError(f"GET {url}: the object has {n} bytes, fewer than the last {suffix} asked for")
-                return body[n - int(suffix) :], n
-            assert start is not None and length is not None
-            if int(start) + int(length) > n:
-                raise VolumeReadError(f"GET {url}: bytes {start}..{int(start) + int(length)} lie beyond its {n} bytes")
-            return body[int(start) : int(start) + int(length)], n
-        m = _CONTENT_RANGE.match(content_range or "")
+    ) -> tuple[int, int | None, int | None]:
+        """Check a response's head before its body is read: the byte bound, the exact length the body must have
+        (from Content-Range, or Content-Length on a 200; None when neither says) and the object's total size (None
+        when unknown or not a 206)."""
+        ranged = start is not None or suffix is not None
+        if status not in (200, 206):
+            raise VolumeReadError(f"GET {url} returned HTTP {status}")
+        if status == 206 and not ranged:
+            raise VolumeReadError(f"GET {url} answered a whole-object request with a partial response (206)")
+        coding = str(headers.get("content-encoding") or "identity").strip().lower()
+        if coding not in ("identity", ""):
+            raise VolumeReadError(f"GET {url} sent Content-Encoding {coding!r}; only identity was asked for")
+        if status == 200:
+            clen = str(headers.get("content-length") or "").strip()
+            if not ranged:
+                if clen.isdigit() and int(clen) > MAX_WHOLE_OBJECT_BYTES:
+                    raise VolumeReadError(f"GET {url}: a {clen}-byte object is over the {MAX_WHOLE_OBJECT_BYTES} limit")
+                return MAX_WHOLE_OBJECT_BYTES, (int(clen) if clen.isdigit() else None), None
+            if not clen.isdigit() or int(clen) > MAX_IGNORED_RANGE_BYTES:
+                raise VolumeReadError(
+                    f"GET {url} ignored the Range header and answered with the whole object "
+                    f"({clen or 'unknown'} bytes; limit {MAX_IGNORED_RANGE_BYTES}): refusing to download it"
+                )
+            return MAX_IGNORED_RANGE_BYTES, int(clen), None
+        m = _CONTENT_RANGE.match(str(headers.get("content-range") or ""))
         if m is None:
-            raise VolumeReadError(f"GET {url}: HTTP 206 without a single-range Content-Range ({content_range!r})")
+            raise VolumeReadError(f"GET {url}: HTTP 206 without a single-range Content-Range ({headers.get('content-range')!r})")
         first, last = int(m.group(1)), int(m.group(2))
         total = None if m.group(3) == "*" else int(m.group(3))
+        if first > last or (total is not None and not last < total <= MAX_OBJECT_BYTES):
+            raise VolumeReadError(f"GET {url}: impossible Content-Range {m.group(0).strip()!r}")
         if suffix is not None:
             if total is None:
                 raise VolumeReadError(f"GET {url}: the server did not report the object's size for a suffix range")
@@ -337,9 +343,40 @@ class _HttpStore:
             want = (int(start), int(start) + int(length) - 1)
         if (first, last) != want:
             raise VolumeReadError(f"GET {url}: asked for bytes {want[0]}-{want[1]}, the server sent {first}-{last}")
-        if n != last - first + 1:
-            raise _RetryableRead(f"GET {url}: Content-Range {first}-{last} but {n} body bytes")
-        return body, total
+        return last - first + 1, last - first + 1, total
+
+    @staticmethod
+    def _read_bounded(url: str, resp: Any, limit: int) -> bytes:
+        """The raw (undecoded) body, refused as soon as it grows past `limit` bytes."""
+        import httpx
+
+        buf = bytearray()
+        try:
+            for piece in resp.iter_raw():
+                buf += piece
+                if len(buf) > limit:
+                    raise VolumeReadError(f"GET {url}: the body grew past the {limit} bytes it may have")
+        except httpx.StreamConsumed:
+            # a response built in memory with its body already loaded (httpx.MockTransport): nothing streams
+            buf = bytearray(resp.content)
+            if len(buf) > limit:
+                raise VolumeReadError(f"GET {url}: the body grew past the {limit} bytes it may have") from None
+        return bytes(buf)
+
+    @staticmethod
+    def _cut_whole_object(
+        url: str, body: bytes, *, start: int | None, length: int | None, suffix: int | None
+    ) -> tuple[bytes, int]:
+        """The range asked for, cut out of a (small) whole object a server sent instead."""
+        n = len(body)
+        if suffix is not None:
+            if n < int(suffix):
+                raise VolumeReadError(f"GET {url}: the object has {n} bytes, fewer than the last {suffix} asked for")
+            return body[n - int(suffix) :], n
+        assert start is not None and length is not None
+        if int(start) + int(length) > n:
+            raise VolumeReadError(f"GET {url}: bytes {start}..{int(start) + int(length)} lie beyond its {n} bytes")
+        return body[int(start) : int(start) + int(length)], n
 
     def get(self, key: str, *, probe: bool = False) -> bytes | None:
         got = self._fetch(key, probe=probe)
@@ -717,6 +754,8 @@ class ZarrVolume:
         hi = int(size) - int(index_bytes) if self._index_at_end else int(size)
         if hi < lo:
             raise VolumeFormatError(f"shard {key}: {size} bytes cannot hold its {index_bytes}-byte index")
+        if hi > MAX_OBJECT_BYTES:
+            raise VolumeFormatError(f"shard {key}: a size of {size} bytes is not plausible")
         o, nb = offs[live], nbs[live]
         lo_u, hi_u = np.uint64(lo), np.uint64(hi)
         bad = (nb == 0) | (o < lo_u) | (o > hi_u)
@@ -906,29 +945,87 @@ def _probe_array(store: _LocalStore | _HttpStore, prefix: str) -> tuple[str, byt
     return None
 
 
-_MICROMETER_UNITS = frozenset({"micrometer", "micrometre", "micron", "um", "µm"})
+# Length units of OME axes, in micrometres; voxel-count "units" mean no physical scale is stated.
+_UNIT_UM: dict[str, float] = {
+    "angstrom": 1e-4,
+    "nanometer": 1e-3,
+    "nanometre": 1e-3,
+    "nm": 1e-3,
+    "micrometer": 1.0,
+    "micrometre": 1.0,
+    "micron": 1.0,
+    "um": 1.0,
+    "µm": 1.0,
+    "μm": 1.0,
+    "millimeter": 1e3,
+    "millimetre": 1e3,
+    "mm": 1e3,
+    "centimeter": 1e4,
+    "centimetre": 1e4,
+    "cm": 1e4,
+    "meter": 1e6,
+    "metre": 1e6,
+    "m": 1e6,
+}
+_VOXEL_UNITS = frozenset({"pixel", "voxel", "px", "vx"})
 
 
-def _scale_of(node: dict[str, Any]) -> list[float] | None:
-    for t in node.get("coordinateTransformations") or []:
-        if isinstance(t, dict) and t.get("type") == "scale" and isinstance(t.get("scale"), list):
-            return [float(v) for v in t["scale"]]
-    return None
+def _finite_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and bool(np.isfinite(float(v)))
+
+
+def _transforms(node: dict[str, Any], where: str) -> list[dict[str, Any]] | None:
+    """A checked copy of a node's OME `coordinateTransformations`: 3-axis `scale` / `translation`, or `identity`."""
+    raw = node.get("coordinateTransformations")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise VolumeFormatError(f"{where}: coordinateTransformations is not a list")
+    out: list[dict[str, Any]] = []
+    for t in raw:
+        kind = t.get("type") if isinstance(t, dict) else None
+        if kind == "identity":
+            out.append({"type": "identity"})
+            continue
+        vals = t.get(kind) if kind in ("scale", "translation") else None
+        if not (isinstance(vals, list) and len(vals) == 3 and all(_finite_number(v) for v in vals)):
+            raise VolumeFormatError(
+                f"{where}: unsupported coordinate transformation {t!r} (this reader takes 3-axis scale, translation "
+                "or identity)"
+            )
+        out.append({"type": kind, kind: [float(v) for v in vals]})
+    return out
+
+
+def _scale_of(transforms: list[dict[str, Any]] | None) -> list[float] | None:
+    """The product of the `scale` entries of checked transforms (None when there is none)."""
+    scale: list[float] | None = None
+    for t in transforms or []:
+        if t["type"] == "scale":
+            scale = list(t["scale"]) if scale is None else [a * b for a, b in zip(scale, t["scale"])]
+    return scale
 
 
 def read_group_multiscales(store: _LocalStore | _HttpStore) -> dict[str, Any] | None:
     """The first OME `multiscales` entry of the group at the store root (Zarr v2 `.zattrs`, or v3 `zarr.json`
-    attributes, plain or under `ome`): axes, units and each dataset's path and scale. Refuses non-zyx axes."""
+    attributes, plain or under `ome`), or None when there is none.
+
+    Returns its axes, units, multiscales-level transforms (`transforms`) and each dataset's path, checked transforms
+    and effective scale (dataset scale times the multiscales-level scale). Non-zyx axes and transforms other than
+    3-axis scale, translation or identity are refused (VolumeFormatError)."""
     attrs: Any = None
-    raw = store.get(".zattrs", probe=True)
-    if raw is not None:
-        attrs = json.loads(raw)
-    else:
-        raw = store.get("zarr.json", probe=True)
+    try:
+        raw = store.get(".zattrs", probe=True)
         if raw is not None:
-            meta = json.loads(raw)
-            if meta.get("node_type") == "group":
-                attrs = meta.get("attributes") or {}
+            attrs = json.loads(raw)
+        else:
+            raw = store.get("zarr.json", probe=True)
+            if raw is not None:
+                meta = json.loads(raw)
+                if isinstance(meta, dict) and meta.get("node_type") == "group":
+                    attrs = meta.get("attributes") or {}
+    except ValueError as exc:
+        raise VolumeFormatError(f"{store.describe()}: group metadata is not JSON ({exc})") from exc
     if not isinstance(attrs, dict):
         return None
     ms = attrs.get("multiscales") or (attrs.get("ome") or {}).get("multiscales")
@@ -945,14 +1042,60 @@ def read_group_multiscales(store: _LocalStore | _HttpStore) -> dict[str, Any] | 
             raise VolumeFormatError(f"OME multiscales axes {axes} are not [z, y, x]: this reader reads zyx volumes only")
         got = [a.get("unit") if isinstance(a, dict) else None for a in entry["axes"]]
         units = None if all(u is None for u in got) else [None if u is None else str(u) for u in got]
-    outer = _scale_of(entry)
+    outer = _transforms(entry, "OME multiscales")
+    outer_scale = _scale_of(outer)
     out = []
     for d in datasets:
-        s = _scale_of(d)
-        if s is not None and outer is not None and len(outer) == len(s):
-            s = [a * b for a, b in zip(s, outer)]
-        out.append({"path": str(d["path"]).strip("/"), "scale": s})
-    return {"axes": axes, "units": units, "datasets": out}
+        path = str(d["path"]).strip("/")
+        tr = _transforms(d, f"OME dataset {path!r}")
+        s = _scale_of(tr)
+        if s is not None and outer_scale is not None:
+            s = [a * b for a, b in zip(s, outer_scale)]
+        out.append({"path": path, "scale": s, "transforms": tr})
+    return {"axes": axes, "units": units, "transforms": outer, "datasets": out}
+
+
+def _zarr_store_parts(location: str) -> tuple[str | None, str]:
+    """The innermost `.zarr` path segment of `location` (the volume's store name) and the path below it."""
+    parts = [p for p in str(location).strip().replace("\\", "/").split("/")]
+    hits = [i for i, p in enumerate(parts) if p.lower().endswith(".zarr")]
+    if not hits:
+        return None, ""
+    return parts[hits[-1]], "/".join(p for p in parts[hits[-1] + 1 :] if p)
+
+
+def _parent_locations(location: str) -> list[tuple[str, str]]:
+    """The groups above an array opened directly, nearest first, with the array's path relative to each: up to
+    the volume's `.zarr` store (included), or the one parent when the location names no `.zarr` store."""
+    loc = str(location).strip()
+    url = "://" in loc
+    if loc.startswith("file://"):
+        loc, url = loc.removeprefix("file://"), False
+    parts = loc.rstrip("/").split("/") if url else list(Path(loc).parts)
+    floor = 3 if url else 1  # keep scheme://host, or the path's anchor
+    store_name, below = _zarr_store_parts(loc)
+    depth = len([p for p in below.split("/") if p]) if store_name is not None else 1
+    out = []
+    for up in range(1, depth + 1):
+        if len(parts) - up < floor:
+            break
+        head, tail = parts[: len(parts) - up], parts[len(parts) - up :]
+        parent = "/".join(head) if url else str(Path(*head))
+        out.append((parent, "/".join(tail)))
+    return out
+
+
+def _parent_multiscales(location: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The OME multiscales of the nearest group above an array opened directly, and the array's path in it."""
+    for parent, rel in _parent_locations(location):
+        store = _open_store(parent, max_connections=4)
+        try:
+            ms = read_group_multiscales(store)
+        finally:
+            store.close()
+        if ms is not None:
+            return ms, rel
+    return None, None
 
 
 def open_volume(
@@ -965,8 +1108,11 @@ def open_volume(
     """Open the `uint8` Zarr array at `location`, or a level of the (OME-)Zarr group there.
 
     `level` None reads the group's first OME multiscales dataset (its full-resolution level), or `0` when the
-    group has no multiscales; a group whose multiscales axes are not `[z, y, x]` is refused. The level read and
-    the group's multiscales are kept on the volume (`level`, `multiscales`) and in `describe()`.
+    group has no multiscales; a group whose multiscales axes are not `[z, y, x]` is refused. An array opened
+    directly is looked up in the OME multiscales of the group above it (up to its `.zarr` store), so a level opened
+    by its own path keeps its scale and the group's axis check. The level read (its path in that group) and the
+    group's multiscales are kept on the volume (`level`, `multiscales`, with `level_index` the level's place among
+    the datasets, None when it is not one of them) and in `describe()`.
     """
     store = _open_store(location, max_connections=max(32, 2 * int(workers)))
     try:
@@ -974,12 +1120,17 @@ def open_volume(
         found = _probe_array(store, "")
         array_path = ""
         multiscales = None
+        level_name: str | None = None
         if found is None:
             multiscales = read_group_multiscales(store)
             if lvl is None:
                 lvl = multiscales["datasets"][0]["path"] if multiscales else "0"
             found = _probe_array(store, lvl)
-            array_path = lvl
+            array_path = level_name = lvl
+        else:
+            if lvl is not None:
+                raise VolumeFormatError(f"{location} is an array, not a group: a level ({lvl!r}) does not apply to it")
+            multiscales, level_name = _parent_multiscales(location)
         if found is None:
             raise VolumeFormatError(f"no Zarr v2 .zarray or v3 zarr.json array at {location} or at its level {lvl!r}")
         key, raw = found
@@ -992,10 +1143,10 @@ def open_volume(
             cache_bytes=cache_bytes,
             workers=workers,
         )
-        vol.level = array_path or None
+        vol.level = level_name
         if multiscales is not None:
             paths = [d["path"] for d in multiscales["datasets"]]
-            vol.multiscales = {**multiscales, "level_index": paths.index(array_path) if array_path in paths else None}
+            vol.multiscales = {**multiscales, "level_index": paths.index(level_name) if level_name in paths else None}
         return vol
     except BaseException:
         store.close()
@@ -1006,30 +1157,62 @@ _NAME_PITCH = re.compile(r"-(\d+(?:\.\d+)?)um(?=[-._]|$)")
 
 
 def pitch_from_name(location: str) -> float | None:
-    """The `<pitch>um` in a volume's path (`.../20250728140407-9.362um-1.2m-113keV-masked.zarr`): the last one."""
-    hits: list[float] = []
-    for part in str(location).replace("\\", "/").split("/"):
-        hits += [float(m.group(1)) for m in _NAME_PITCH.finditer(part)]
+    """The `<pitch>um` in a volume's store name, the innermost `.zarr` segment of its path
+    (`20250728140407-9.362um-1.2m-113keV-masked.zarr`): the last one there. Other path segments are not read."""
+    name, _below = _zarr_store_parts(location)
+    if name is None:
+        return None
+    hits = [float(m.group(1)) for m in _NAME_PITCH.finditer(name)]
     return hits[-1] if hits else None
 
 
-def volume_pitch_from_metadata(vol: Any) -> dict[str, Any] | None:
-    """The voxel pitch (um) of the array read, as the volume itself states it, or None when it does not.
+def _isotropic(values: Sequence[float], what: str) -> float:
+    vals = [float(v) for v in values]
+    if not vals or not all(np.isfinite(v) and v > 0 for v in vals) or max(vals) > min(vals) * (1 + 1e-6):
+        raise VolumeFormatError(f"{what} {vals} is not isotropic and positive: this reader handles isotropic volumes only")
+    return vals[0]
 
-    OME multiscales scales in micrometres give it directly. Otherwise the `-<pitch>um-` of the volume's name
-    (the scan's full-resolution pitch) is used, times the level's OME scale over the first dataset's; a level
-    whose relation to the full-resolution array is unknown, or an anisotropic scale, gives None.
+
+def _physical_units(units: Sequence[str | None] | None) -> tuple[list[float], str] | None:
+    """Micrometres per unit of each axis, and the unit's name; None when the axes state no length unit."""
+    if not units:
+        return None
+    names = [None if u is None else str(u).strip().lower() for u in units]
+    if all(n is None or n in _VOXEL_UNITS for n in names):
+        return None
+    if any(n is None for n in names):
+        raise VolumeFormatError(f"OME axes units {list(units)} are set on some axes only")
+    unknown = [n for n in names if n not in _UNIT_UM]
+    if unknown:
+        raise VolumeFormatError(f"OME axes units {list(units)}: {unknown} are not lengths this reader converts")
+    return [_UNIT_UM[n] for n in names], "/".join(sorted(set(names)))
+
+
+def volume_pitch_from_metadata(vol: Any) -> dict[str, Any] | None:
+    """The isotropic voxel pitch (um) of the array read, as the volume itself states it; None when it states none.
+
+    OME axes with length units give it directly (converted to micrometres). Without them, the `-<pitch>um` of the
+    volume's store name (its full-resolution pitch) is used, times the level's OME scale over the first dataset's;
+    with no multiscales at all, only for an array at the store root or at `0`. A level whose relation to the
+    full-resolution array is unknown gives None. Stated metadata that cannot be used is an error, never "not
+    stated": an anisotropic or non-positive scale, units on some axes only, or units that are not lengths raise
+    VolumeFormatError.
     """
     ms = getattr(vol, "multiscales", None)
     location = str(getattr(vol, "location", ""))
     idx = ms.get("level_index") if ms else None
-    if ms and idx is not None:
-        scale = ms["datasets"][idx]["scale"]
-        units = ms.get("units")
-        if scale and units and all(u is not None and u.lower() in _MICROMETER_UNITS for u in units):
-            if len(set(scale)) == 1 and scale[0] > 0:
-                return {"pitch_um": float(scale[0]), "source": "OME multiscales scale in micrometres"}
-            return None
+    if ms:
+        phys = _physical_units(ms.get("units"))
+        if phys is not None:
+            if idx is None:
+                return None  # the array is not one of the group's datasets: its scale is unknown
+            per_unit, unit = phys
+            scale = ms["datasets"][idx]["scale"]
+            if scale is None:
+                raise VolumeFormatError(f"OME axes are in {unit} but dataset {ms['datasets'][idx]['path']!r} has no scale")
+            pitch = _isotropic([s * f for s, f in zip(scale, per_unit)], "OME voxel scale (um)")
+            src = f"OME multiscales scale in {unit}" + ("" if all(f == 1.0 for f in per_unit) else ", in micrometres")
+            return {"pitch_um": pitch, "source": src}
     name = pitch_from_name(location)
     if name is None or not name > 0:
         return None
@@ -1037,16 +1220,19 @@ def volume_pitch_from_metadata(vol: Any) -> dict[str, Any] | None:
         if idx is None:
             return None
         s, s0 = ms["datasets"][idx]["scale"], ms["datasets"][0]["scale"]
+        if s0 is not None:
+            _isotropic(s0, "OME level-0 scale")
         if idx == 0:
             factor = 1.0
-        elif s and s0 and len(set(s)) == 1 and len(set(s0)) == 1 and s0[0] > 0:
-            factor = float(s[0]) / float(s0[0])
-        else:
+        elif s is None or s0 is None:
             return None
+        else:
+            factor = _isotropic([a / b for a, b in zip(s, s0)], f"OME scale of level {ms['datasets'][idx]['path']!r} over level 0")
     else:
         # no group metadata: the name's pitch is trusted only for a plainly full-resolution array
-        tail = location.replace("\\", "/").rstrip("/").split("/")[-1]
-        if getattr(vol, "level", None) not in (None, "0") or (tail.isdigit() and tail != "0"):
+        _store, below = _zarr_store_parts(location)
+        sub = "/".join(p for p in (below, getattr(vol, "array_path", "") or "") if p)
+        if sub not in ("", "0"):
             return None
         factor = 1.0
     source = "volume name" if factor == 1.0 else f"volume name x OME level scale {factor:g}"
@@ -1123,7 +1309,13 @@ def quantize_u8(block: np.ndarray) -> tuple[np.ndarray, int]:
 
 
 class OmeZarrU8Writer:
-    """A level-0-aligned `uint8` OME-Zarr v2 group at `path` with one array `0` of the volume's full shape."""
+    """A `uint8` OME-Zarr v2 group at `path` with one array `0` of the input array's shape, voxel-aligned with it.
+
+    With `source_multiscales` (the input volume's `multiscales`, with `level_index` set) the output carries the
+    input level's axes, units and coordinate transformations (scale and translation, dataset and multiscales
+    level) verbatim, so it overlays the CT exactly. Otherwise its scale is `pitch_um` micrometres per voxel (or one
+    voxel when no pitch is given). The pitch, when known, is also kept in the `vesuvius_lab_zroi` attributes.
+    """
 
     def __init__(
         self,
@@ -1133,6 +1325,7 @@ class OmeZarrU8Writer:
         chunks: Sequence[int] = (128, 128, 128),
         attrs: dict[str, Any] | None = None,
         pitch_um: float | None = None,
+        source_multiscales: dict[str, Any] | None = None,
     ) -> None:
         import zarr
         from numcodecs import Blosc
@@ -1143,20 +1336,38 @@ class OmeZarrU8Writer:
         if pitch_um is not None and not (np.isfinite(float(pitch_um)) and float(pitch_um) > 0):
             raise ValueError(f"pitch_um={pitch_um!r} is not a positive finite number")
         self.pitch_um = None if pitch_um is None else float(pitch_um)
-        # OME scale in micrometres when the pitch is known, else in voxels (no unit)
-        unit = {"unit": "micrometer"} if self.pitch_um is not None else {}
-        scale = [self.pitch_um or 1.0] * 3
+        src = source_multiscales
+        idx = src.get("level_index") if src else None
+        if src is not None and idx is not None:
+            level = src["datasets"][idx]
+            units = list(src.get("units") or [None, None, None])
+            self.axes = [{"name": a, "type": "space", **({"unit": u} if u else {})} for a, u in zip("zyx", units)]
+            self.transforms = [dict(t) for t in level.get("transforms") or [{"type": "scale", "scale": [1.0] * 3}]]
+            self.outer_transforms = [dict(t) for t in src["transforms"]] if src.get("transforms") else None
+            self.transforms_from = f"input level {level['path']!r} (axes, units and transforms copied)"
+        else:
+            unit = {"unit": "micrometer"} if self.pitch_um is not None else {}
+            self.axes = [{"name": a, "type": "space", **unit} for a in ("z", "y", "x")]
+            self.transforms = [{"type": "scale", "scale": [self.pitch_um or 1.0] * 3}]
+            self.outer_transforms = None
+            self.transforms_from = (
+                f"{self.pitch_um} micrometer per voxel" if self.pitch_um is not None else "1 voxel (pitch not given)"
+            )
+        entry: dict[str, Any] = {
+            "version": "0.4",
+            "name": "ink",
+            "axes": self.axes,
+            "datasets": [{"path": "0", "coordinateTransformations": self.transforms}],
+        }
+        if self.outer_transforms:
+            entry["coordinateTransformations"] = self.outer_transforms
         root = zarr.open_group(str(self.path), mode="w-")
-        root.attrs["multiscales"] = [
-            {
-                "version": "0.4",
-                "name": "ink",
-                "axes": [{"name": a, "type": "space", **unit} for a in ("z", "y", "x")],
-                "datasets": [{"path": "0", "coordinateTransformations": [{"type": "scale", "scale": scale}]}],
-            }
-        ]
-        if attrs:
-            root.attrs["vesuvius_lab_zroi"] = attrs
+        root.attrs["multiscales"] = [entry]
+        zattrs = dict(attrs or {})
+        if self.pitch_um is not None:
+            zattrs["pitch_um"] = self.pitch_um
+        if zattrs:
+            root.attrs["vesuvius_lab_zroi"] = zattrs
         self.compressor = Blosc(cname="zstd", clevel=3, shuffle=Blosc.BITSHUFFLE)
         self.array = root.create_dataset(
             "0",
@@ -1181,10 +1392,12 @@ class OmeZarrU8Writer:
         return {
             "path": str(self.path),
             "array": "0",
-            "format": "OME-Zarr v2 (zarr v2 array), level-0 aligned",
-            "ome_scale": (
-                f"{self.pitch_um} micrometer per voxel" if self.pitch_um is not None else "1 voxel (pitch not given)"
-            ),
+            "format": "OME-Zarr v2 (zarr v2 array), voxel-aligned with the input array",
+            "ome_scale": self.transforms_from,
+            "ome_axes": self.axes,
+            "ome_coordinate_transformations": self.transforms,
+            "ome_multiscales_coordinate_transformations": self.outer_transforms,
+            "pitch_um": self.pitch_um,
             "shape_zyx": list(self.array.shape),
             "chunks_zyx": list(self.array.chunks),
             "dtype": "uint8",

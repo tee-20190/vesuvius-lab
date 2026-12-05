@@ -4,7 +4,8 @@ Reads an `arm_s_bank_manifest.json` and writes two files: `PUBLIC_TRAINING_DATA_
 `TRAINING_REGIONS.md`. They say where every shard came from (public volume URL, native L0 [z, y, x] crop origin,
 size, recto normal sign, shard SHA-256), how to fetch the CT and rebuild a shard, and prove with HoldoutFirewall that
 no record touches a reserved top third or a sealed or excluded scroll. They hold no CT bytes, no local or VM paths and
-no internal notes; a leak scan refuses to write them otherwise. The 2023 EduceLab DLS scans (PHercParis4, PHerc1667,
+no internal notes: every exported bank and record field is type-checked (identifiers, numbers, signs, digests, an ISO
+timestamp), and a leak scan of the finished text refuses to write them otherwise. The 2023 EduceLab DLS scans (PHercParis4, PHerc1667,
 Frag1 / PHercParis2Fr47) are pointer-only: their terms forbid redistributing the data, so fetch them from the source.
 
 usage: python scripts/export_public_training_manifest.py --bank-manifest arm_s_bank_manifest.json --out-dir DIR
@@ -19,6 +20,7 @@ import math
 import re
 import sys
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +74,8 @@ _ID_FIELDS: dict[str, re.Pattern[str]] = {
 }
 _SHARD_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# Stage-1 shard bank schemas (`ka3d_arm_s_shard_bank_v2`, `..._v2_1_det1`, ...): nothing else is exported as one.
+_BANK_SCHEMA = re.compile(r"^ka3d_arm_s_shard_bank_v[0-9][0-9a-z_]{0,40}$")
 
 LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("internal tag", re.compile(r"PRIVATE_INTERNAL", re.IGNORECASE)),
@@ -155,6 +159,63 @@ def validate_record(rec: dict[str, Any]) -> None:
         raise bad("bytes", "a positive integer")
     if not (isinstance(rec.get("sha256"), str) and _SHA256.match(str(rec["sha256"]).lower())):
         raise bad("sha256", "64 hex digits")
+
+
+def _bank_bool(bank: dict[str, Any], field: str) -> bool | None:
+    v = bank.get(field)
+    if v is not None and not isinstance(v, bool):
+        raise ExportError(f"bank {field}={v!r} is not true, false or absent")
+    return v
+
+
+def _bank_signs(bank: dict[str, Any], field: str, key: re.Pattern[str]) -> dict[str, int]:
+    raw = bank.get(field)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ExportError(f"bank {field} is not a mapping")
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not key.match(k):
+            raise ExportError(f"bank {field} key {k!r} is not a plain identifier")
+        if not _is_num(v) or float(v) not in (-1.0, 1.0):
+            raise ExportError(f"bank {field}[{k}]={v!r} is not +1 or -1")
+        out[k] = int(v)
+    return out
+
+
+def bank_header(bank: dict[str, Any]) -> dict[str, Any]:
+    """The bank-level fields the export uses, typed: a public manifest never copies a bank value as it stands."""
+    schema = bank.get("schema")
+    if not isinstance(schema, str) or not _BANK_SCHEMA.match(schema):
+        raise ExportError(f"bank schema {schema!r} is not a Stage-1 shard bank schema ({_BANK_SCHEMA.pattern})")
+    created = bank.get("created_utc")
+    created_iso = None
+    if created is not None:
+        if not isinstance(created, str) or len(created) > 40:
+            raise ExportError(f"bank created_utc={created!r} is not an ISO 8601 timestamp")
+        try:
+            created_iso = datetime.fromisoformat(created).isoformat()
+        except ValueError as exc:
+            raise ExportError(f"bank created_utc={created!r} is not an ISO 8601 timestamp") from exc
+    teachers = bank.get("teacher_sha256s")
+    teachers = [] if teachers is None else teachers
+    if not isinstance(teachers, list) or not all(isinstance(t, str) and _SHA256.match(t.lower()) for t in teachers):
+        raise ExportError(f"bank teacher_sha256s={teachers!r} is not a list of SHA-256 digests")
+    moat = bank.get("safety_moat_voxels")
+    if moat is not None and not (_is_int(moat) and moat >= 0):
+        raise ExportError(f"bank safety_moat_voxels={moat!r} is not a non-negative integer")
+    return {
+        "schema": schema,
+        "created_utc": created_iso,
+        "teacher_sha256s": [t.lower() for t in teachers],
+        "all_shards_det1_signed": _bank_bool(bank, "all_shards_det1_signed"),
+        "safety_moat_voxels": moat,
+        "allow_gp_lower": bool(_bank_bool(bank, "allow_gp_lower")),
+        "allow_pherc1447_lower": bool(_bank_bool(bank, "allow_pherc1447_lower")),
+        "segment_recto_signs": _bank_signs(bank, "segment_recto_signs", _ID_FIELDS["segment_id"]),
+        "scroll_volume_det3d": _bank_signs(bank, "scroll_volume_det3d", _ID_FIELDS["physical_parent"]),
+    }
 
 
 def _segment_registry() -> dict[str, ds.DonorSegmentSpec]:
@@ -284,8 +345,9 @@ def _record_proof(
 def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, firewall: fw.HoldoutFirewall) -> dict:
     """The public manifest for a bank manifest, after every record passes the firewall (raises otherwise)."""
     records = bank.get("records") or []
-    if not records:
-        raise ExportError("bank manifest has no records")
+    if not records or not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+        raise ExportError("bank manifest has no records, or records that are not objects")
+    header = bank_header(bank)
     if bank.get("holdout_manifest_sha256") != firewall.manifest_sha256:
         raise ExportError(
             f"bank was built against holdout manifest {bank.get('holdout_manifest_sha256')!r}, "
@@ -298,12 +360,12 @@ def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, fi
         for r in records
         if r.get("split") == "eval"
     )
-    allow_gp_lower = bool(bank.get("allow_gp_lower", False))
-    allow_pherc1447_lower = bool(bank.get("allow_pherc1447_lower", False))
+    allow_gp_lower = header["allow_gp_lower"]
+    allow_pherc1447_lower = header["allow_pherc1447_lower"]
     registry = _segment_registry()
     sources = _volume_sources()
-    recto_signs = bank.get("segment_recto_signs") or {}
-    det3d = bank.get("scroll_volume_det3d") or {}
+    recto_signs = header["segment_recto_signs"]
+    det3d = header["scroll_volume_det3d"]
 
     for rec in records:
         validate_record(rec)
@@ -400,12 +462,12 @@ def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, fi
         "schema": SCHEMA,
         "exporter": EXPORTER,
         "source_bank": {
-            "schema": bank.get("schema"),
+            "schema": header["schema"],
             "manifest_sha256": bank_manifest_sha256,
-            "created_utc": bank.get("created_utc"),
+            "created_utc": header["created_utc"],
             "n_shards": len(out_records),
-            "all_shards_det1_signed": bank.get("all_shards_det1_signed"),
-            "teacher_sha256s": list(bank.get("teacher_sha256s") or []),
+            "all_shards_det1_signed": header["all_shards_det1_signed"],
+            "teacher_sha256s": header["teacher_sha256s"],
         },
         "contains_ct_bytes": False,
         "coordinates": "native L0 voxel [z, y, x] crop origins in the listed volume, unless the volume frame says otherwise",
@@ -418,7 +480,7 @@ def build_public_manifest(bank: dict[str, Any], *, bank_manifest_sha256: str, fi
         "firewall_proof": {
             "holdout_manifest_sha256": firewall.manifest_sha256,
             "safety_moat_voxels": int(fw.SAFETY_MOAT_VOXELS),
-            "bank_declared_safety_moat_voxels": bank.get("safety_moat_voxels"),
+            "bank_declared_safety_moat_voxels": header["safety_moat_voxels"],
             "records_checked": len(out_records),
             "gp_records": len(gp_margins),
             "reserved_third_overlap_slices": 0,

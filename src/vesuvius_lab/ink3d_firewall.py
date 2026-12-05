@@ -485,7 +485,8 @@ class HoldoutFirewall:
 
         The three broad DINOVOL releases are blocked by default, matched by model id, repo leaf, Hugging Face file
         name or pinned file SHA-256. `allow_exempt_dinovol_v3=True` admits exactly one of them, the v3 781k
-        checkpoint, and only when its bytes match the pinned SHA-256; the receipt then says `exempt_under_pr2836`
+        checkpoint, and only when `name_or_path` is a file whose bytes hash here to the pinned SHA-256 (a
+        caller-supplied SHA-256 never earns the exemption); the receipt then says `exempt_under_pr2836`
         and marks the scrolls on which its results are not leave-scroll-out. `allow_exempt_broad_dinovol` keeps its
         old meaning (it skips the name block only; nothing outside the allowlist passes through it). Every receipt
         says whether its SHA-256 was hashed from the file (`sha256_source: "file"`) or taken on the caller's word
@@ -537,6 +538,12 @@ class HoldoutFirewall:
                     raise HoldoutViolationError(
                         f"EXEMPT DINOVOL V3 SHA MISMATCH: {raw_str!r} ({resolved_sha[:12]}) is not the pinned "
                         f"{EXEMPT_DINOVOL_V3_MODEL} file ({pinned[:12]}); only those exact bytes are exempt"
+                    )
+                if sha_source != "file":
+                    raise HoldoutViolationError(
+                        f"EXEMPT DINOVOL V3 NEEDS THE FILE: {raw_str!r} is not a checkpoint file on disk, and the "
+                        "exemption is granted only to bytes hashed here, never to a caller-supplied SHA-256; pass the "
+                        "path of the downloaded file"
                     )
                 return self._exempt_dinovol_v3_receipt(raw_str, resolved_sha, sha_source)
             if not allow_exempt_broad_dinovol:

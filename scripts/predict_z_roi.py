@@ -3,7 +3,10 @@
 
 Streams the CT from a local, HTTPS or anonymous S3 OME-Zarr v2 / Zarr v3 volume (`.vcd3d.zarr` needs the
 `vc-delta3d` package), runs `<= 256^3` (`<= 2.5 mm`) crops with the checkpoint's frozen inference settings, and
-writes `<out-dir>/zroi_pred.zarr` (uint8 OME-Zarr aligned with level 0) and `<out-dir>/ZROI_RUN_RECEIPT.json`.
+writes `<out-dir>/zroi_pred.zarr` (uint8 OME-Zarr voxel-aligned with the full-resolution CT array read, with its
+OME axes and transforms) and `<out-dir>/ZROI_RUN_RECEIPT.json`. Both are written in a staging directory next to
+`<out-dir>` and moved into place only after the receipt is written; a failed run leaves `<out-dir>` untouched and
+keeps its partial output, with `ZROI_RUN_FAILED.json`, in `.<out-dir name>.failed-<time>-<pid>` beside it.
 
     python scripts/predict_z_roi.py \
       --volume s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr \
@@ -16,10 +19,11 @@ Tiles whose whole crop is at most `--air-max-u8` (default 16; -1 turns it off) g
 The CT volume and the checkpoint are the only inputs: no mesh, no transform. PHerc0841 is refused unless
 `--locked-final-eval-0841` is passed for the one locked final evaluation.
 
-Voxel pitch: a Grand Prize volume's comes from the holdout manifest; any other volume's from `--pitch-um`, else
-from the volume itself (`-<pitch>um-` in its name, scaled by the OME scale of the level read). A pitch that
-disagrees with the one the volume states is refused. The whole tile plan (crop legality, core, stride, blend
-memory) is checked before anything is written.
+Voxel pitch: a Grand Prize volume's comes from the holdout manifest; any other volume's from the volume itself
+(an OME scale in length units, else the `-<pitch>um` of its `.zarr` store name scaled by the OME scale of the level
+read), else from `--pitch-um`. When the volume states a pitch, that pitch is used and `--pitch-um` is only checked
+against it; anisotropic scales and a downsampled level of an OME group are refused. The whole tile plan (crop
+legality, core, stride, blend memory) is checked before anything is written.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import platform
 import subprocess
 import sys
@@ -38,6 +43,8 @@ from typing import Any
 
 from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import ink3d_zroi_stream as zs
+
+FAILED_NAME = "ZROI_RUN_FAILED.json"
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -72,7 +79,10 @@ def build_parser() -> argparse.ArgumentParser:
         ap.add_argument(f"--{axis}-end", type=int, default=None, help=f"ROI {axis} end, exclusive (default: volume edge)")
     ap.add_argument("--scroll-id", default=None, help="scroll of the volume (default: from the manifest or the path)")
     ap.add_argument(
-        "--pitch-um", type=float, default=None, help="voxel pitch (default: GP manifest, else the volume's own metadata)"
+        "--pitch-um",
+        type=float,
+        default=None,
+        help="voxel pitch in um: required when the volume states none, else only checked against what it states",
     )
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--strict-single-crop", dest="strict", action="store_true", default=True)
@@ -133,7 +143,18 @@ def _resolve_volume(args: argparse.Namespace, firewall: fw.HoldoutFirewall, vol:
     if gp and parent != firewall.resolve_physical_parent(gp["scroll_id"]):
         raise SystemExit(f"--scroll-id {scroll_id} (parent {parent}) disagrees with the volume's scroll {gp['scroll_id']}")
     firewall.assert_not_sealed(parent, context="z-ROI inference", allow_locked_final_eval_0841=locked)
-    stated = zs.volume_pitch_from_metadata(vol)
+    ms = getattr(vol, "multiscales", None)
+    if ms is not None and ms.get("level_index") not in (0, None):
+        raise SystemExit(
+            f"{args.volume} level {vol.level!r} is dataset {ms['level_index']} of the group's OME multiscales, a "
+            "downsampled level: this CLI predicts on the full-resolution level (the group's first dataset)"
+        )
+    try:
+        stated = zs.volume_pitch_from_metadata(vol)
+    except zs.VolumeFormatError as exc:
+        raise SystemExit(f"the volume's voxel scale cannot be used: {exc}") from exc
+    if args.pitch_um is not None and not (math.isfinite(float(args.pitch_um)) and float(args.pitch_um) > 0):
+        raise SystemExit(f"--pitch-um {args.pitch_um!r} is not a positive finite number")
     if gp:
         if list(vol.shape) != gp["shape_zyx_L0"]:
             raise SystemExit(
@@ -142,14 +163,17 @@ def _resolve_volume(args: argparse.Namespace, firewall: fw.HoldoutFirewall, vol:
         pitch, source = float(gp["pitch_um"]), "Grand Prize holdout manifest"
         if args.pitch_um is not None and abs(float(args.pitch_um) - pitch) > 1e-6:
             raise SystemExit(f"--pitch-um {args.pitch_um} disagrees with the manifest pitch {pitch}")
+    elif stated is not None:
+        # what the volume states is used for the crop legality check; --pitch-um only has to agree with it
+        pitch, source = float(stated["pitch_um"]), str(stated["source"])
+        if args.pitch_um is not None and not math.isclose(float(args.pitch_um), pitch, rel_tol=1e-3):
+            raise SystemExit(f"--pitch-um {args.pitch_um} disagrees with the {pitch} um the volume states ({source})")
     elif args.pitch_um is not None:
         pitch, source = float(args.pitch_um), "--pitch-um"
-    elif stated is not None:
-        pitch, source = float(stated["pitch_um"]), str(stated["source"])
     else:
         raise SystemExit(
-            "the volume does not state its voxel pitch (no micrometre OME scale, no '-<pitch>um-' in its name, or a "
-            "level whose scale is unknown): pass --pitch-um"
+            "the volume does not state its voxel pitch (no OME scale in length units, no '-<pitch>um' in its .zarr "
+            "store name, or a level whose scale is unknown): pass --pitch-um"
         )
     if not (math.isfinite(pitch) and pitch > 0):
         raise SystemExit(f"voxel pitch {pitch!r} um is not a positive finite number")
@@ -168,13 +192,48 @@ def _resolve_volume(args: argparse.Namespace, firewall: fw.HoldoutFirewall, vol:
     }
 
 
+def _keep_failed_run(staging: Path, out_dir: Path, stamp: str, exc: BaseException) -> None:
+    """Keep a failed run's partial output beside `out_dir` (nothing is deleted), with what went wrong."""
+    failed = out_dir.parent / f".{out_dir.name}.failed-{stamp}"
+    note = {
+        "failed_utc": datetime.now(UTC).isoformat(),
+        "error": f"{type(exc).__name__}: {exc}",
+        "out_dir": str(out_dir),
+        "out_dir_untouched": True,
+        "partial_output": zs.ZROI_OUTPUT_NAME,
+    }
+    try:
+        (staging / FAILED_NAME).write_text(json.dumps(note, indent=2), encoding="utf-8")
+        staging.rename(failed)
+        print(f"[zroi] run failed: {out_dir} is untouched; partial output kept in {failed}", file=sys.stderr, flush=True)
+    except OSError as err:
+        print(f"[zroi] run failed: partial output left in {staging} ({err})", file=sys.stderr, flush=True)
+
+
+def _publish(staging: Path, out_dir: Path) -> None:
+    """Move a finished run (prediction and receipt together) into `out_dir` with one rename."""
+    if out_dir.exists():
+        if not out_dir.is_dir() or any(out_dir.iterdir()):
+            raise SystemExit(f"{out_dir} was filled during the run; the finished output stays in {staging}")
+        out_dir.rmdir()  # the empty directory given as --out-dir is replaced by the finished one
+    try:
+        staging.rename(out_dir)
+    except OSError as exc:
+        raise SystemExit(f"could not move the finished output from {staging} to {out_dir}: {exc}") from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     t0 = time.time()
     if not args.plan_only and (args.checkpoint is None or args.out_dir is None):
         raise SystemExit("--checkpoint and --out-dir are required unless --plan-only")
     out_dir = None if args.out_dir is None else Path(args.out_dir)
-    if not args.plan_only and out_dir is not None and out_dir.exists() and any(out_dir.iterdir()):
+    if (
+        not args.plan_only
+        and out_dir is not None
+        and out_dir.exists()
+        and (not out_dir.is_dir() or any(out_dir.iterdir()))
+    ):
         raise SystemExit(f"{out_dir} is not empty; z-ROI outputs are never overwritten")
     firewall = fw.HoldoutFirewall()
     vol = zs.open_volume(args.volume, level=args.level, cache_bytes=int(args.cache_gib * (1 << 30)), workers=args.workers)
@@ -274,83 +333,98 @@ def main(argv: list[str] | None = None) -> int:
             use_bf16=bool(args.bf16),
             air_max_u8=air,
         )
-        out_dir.mkdir(parents=True, exist_ok=True)
-        writer = zs.OmeZarrU8Writer(
-            out_dir / zs.ZROI_OUTPUT_NAME,
-            vol.shape,
-            chunks=(args.out_chunk,) * 3,
-            attrs={
-                "roi_low_zyx": list(lo),
-                "roi_high_zyx": list(hi),
-                "source": args.volume,
+        # everything is written in a staging directory beside out_dir and moved into place once the receipt is
+        # written: out_dir never holds a partial run, and a failed run keeps its output under a .failed name
+        stamp = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
+        staging = out_dir.parent / f".{out_dir.name}.staging-{stamp}"
+        staging.mkdir(parents=True)
+        try:
+            writer = zs.OmeZarrU8Writer(
+                staging / zs.ZROI_OUTPUT_NAME,
+                vol.shape,
+                chunks=(args.out_chunk,) * 3,
+                attrs={
+                    "roi_low_zyx": list(lo),
+                    "roi_high_zyx": list(hi),
+                    "source": args.volume,
+                    "frozen_config_sha256": frozen_sha,
+                },
+                pitch_um=ident["pitch_um"],
+                source_multiscales=getattr(vol, "multiscales", None),
+            )
+            stats = zs.stream_predict_zroi(
+                model,
+                vol,
+                writer,
+                roi_low=lo,
+                roi_high=hi,
+                pitch_um=ident["pitch_um"],
+                crop_size=crop,
+                core_size=core,
+                stride=stride,
+                taper_vx=16,
+                strict_single_crop=bool(args.strict),
+                apply_narrow_writeout=True,
+                soft_gate=soft_gate,
+                output_key="ink",
+                device=device,
+                use_bf16=bool(args.bf16),
+                air_max_u8=air,
+                max_blend_bytes=int(args.max_blend_gib * (1 << 30)),
+                progress_every=int(args.progress_every),
+                log=lambda line: print(line, flush=True),
+            )
+            repo = Path(__file__).resolve().parents[1]
+            src = repo / "src" / "vesuvius_lab"
+            receipt = {
+                "schema": zs.ZROI_RECEIPT_SCHEMA,
+                "created_utc": datetime.now(UTC).isoformat(),
+                "inputs": {
+                    "ct_volume": vol.describe(),
+                    "checkpoint": str(args.checkpoint),
+                    "meshes": [],
+                    "transforms": [],
+                },
+                "scroll_id": ident["scroll_id"],
+                "physical_parent": ident["physical_parent"],
+                "gp_volume": ident["gp"],
+                "reserved_third": zs.reserved_third_overlap(ident["gp"], lo[0], hi[0]),
+                "pitch_um": ident["pitch_um"],
+                "pitch_source": ident["pitch_source"],
+                "volume_stated_pitch": ident["volume_stated_pitch"],
+                "firewall": {
+                    "holdout_manifest_sha256": firewall.manifest_sha256,
+                    "crop_legal": f"{crop}^3 voxels x {ident['pitch_um']} um = {crop * ident['pitch_um']:.1f} um <= 2500 um",
+                    "sealed_check": "passed" if not args.locked_final_eval_0841 else "PHerc0841 locked final evaluation",
+                },
+                "weights_sha256": meta["sha256"],
+                "checkpoint_variant": meta.get("variant"),
+                "checkpoint_step": meta.get("step"),
+                "frozen_config": frozen,
                 "frozen_config_sha256": frozen_sha,
-            },
-            pitch_um=ident["pitch_um"],
-        )
-        stats = zs.stream_predict_zroi(
-            model,
-            vol,
-            writer,
-            roi_low=lo,
-            roi_high=hi,
-            pitch_um=ident["pitch_um"],
-            crop_size=crop,
-            core_size=core,
-            stride=stride,
-            taper_vx=16,
-            strict_single_crop=bool(args.strict),
-            apply_narrow_writeout=True,
-            soft_gate=soft_gate,
-            output_key="ink",
-            device=device,
-            use_bf16=bool(args.bf16),
-            air_max_u8=air,
-            max_blend_bytes=int(args.max_blend_gib * (1 << 30)),
-            progress_every=int(args.progress_every),
-            log=lambda line: print(line, flush=True),
-        )
-        repo = Path(__file__).resolve().parents[1]
-        src = repo / "src" / "vesuvius_lab"
-        receipt = {
-            "schema": zs.ZROI_RECEIPT_SCHEMA,
-            "created_utc": datetime.now(UTC).isoformat(),
-            "inputs": {
-                "ct_volume": vol.describe(),
-                "checkpoint": str(args.checkpoint),
-                "meshes": [],
-                "transforms": [],
-            },
-            "scroll_id": ident["scroll_id"],
-            "physical_parent": ident["physical_parent"],
-            "gp_volume": ident["gp"],
-            "reserved_third": zs.reserved_third_overlap(ident["gp"], lo[0], hi[0]),
-            "pitch_um": ident["pitch_um"],
-            "pitch_source": ident["pitch_source"],
-            "volume_stated_pitch": ident["volume_stated_pitch"],
-            "firewall": {
-                "holdout_manifest_sha256": firewall.manifest_sha256,
-                "crop_legal": f"{crop}^3 voxels x {ident['pitch_um']} um = {crop * ident['pitch_um']:.1f} um <= 2500 um",
-                "sealed_check": "passed" if not args.locked_final_eval_0841 else "PHerc0841 locked final evaluation",
-            },
-            "weights_sha256": meta["sha256"],
-            "checkpoint_variant": meta.get("variant"),
-            "checkpoint_step": meta.get("step"),
-            "frozen_config": frozen,
-            "frozen_config_sha256": frozen_sha,
-            "device": device,
-            **stats,
-            "volume_io": vol.stats(),
-            "output": writer.describe(),
-            "code": {
-                "git_commit": _git_commit(repo),
-                "ink3d_zroi_stream_sha256": _file_sha256(src / "ink3d_zroi_stream.py"),
-                "ink3d_paired_face_sha256": _file_sha256(src / "ink3d_paired_face.py"),
-                "predict_z_roi_sha256": _file_sha256(Path(__file__).resolve()),
-            },
-            "platform": {"python": sys.version.split()[0], "machine": platform.machine(), "torch": torch.__version__},
-            "run_wall_s": round(time.time() - t0, 3),
-        }
-        (out_dir / zs.ZROI_RECEIPT_NAME).write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+                "device": device,
+                **stats,
+                "volume_io": vol.stats(),
+                "output": {**writer.describe(), "path": str(out_dir / zs.ZROI_OUTPUT_NAME)},
+                "output_alignment": (
+                    f"voxel [z, y, x] of {zs.ZROI_OUTPUT_NAME}/0 is voxel [z, y, x] of {args.volume}"
+                    + (f" (level {vol.level})" if getattr(vol, "level", None) else "")
+                ),
+                "publication": "written in a staging directory beside out_dir, then moved into place after this receipt",
+                "code": {
+                    "git_commit": _git_commit(repo),
+                    "ink3d_zroi_stream_sha256": _file_sha256(src / "ink3d_zroi_stream.py"),
+                    "ink3d_paired_face_sha256": _file_sha256(src / "ink3d_paired_face.py"),
+                    "predict_z_roi_sha256": _file_sha256(Path(__file__).resolve()),
+                },
+                "platform": {"python": sys.version.split()[0], "machine": platform.machine(), "torch": torch.__version__},
+                "run_wall_s": round(time.time() - t0, 3),
+            }
+            (staging / zs.ZROI_RECEIPT_NAME).write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        except BaseException as exc:
+            _keep_failed_run(staging, out_dir, stamp, exc)
+            raise
+        _publish(staging, out_dir)
         print(
             f"[zroi] done: {stats['tiles_inferred']} inferred + {stats['tiles_skipped_air']} air of "
             f"{stats['tiles_total']} tiles, {stats['ms_per_inferred_tile']} ms/tile, wall {stats['wall_s']} s -> {out_dir}"

@@ -1,9 +1,9 @@
-"""Streaming z-ROI predictor: chunked readers (Zarr v2, sharded Zarr v3), writer, tile plan, and parity with
-`predict_z_roi_paired_face`, air skipping and the `predict_z_roi.py` CLI."""
+"""Streaming z-ROI predictor without torch: chunked readers (Zarr v2, sharded Zarr v3, HTTP), OME metadata and
+pitch, writer, tile plan, and the `predict_z_roi.py` CLI up to the model (`--plan-only`). The torch tests are in
+`test_torch_zroi_stream.py`."""
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import sys
@@ -13,10 +13,8 @@ import numpy as np
 import pytest
 
 from vesuvius_lab import ink3d_firewall as fw
-from vesuvius_lab import ink3d_paired_face as pf
 from vesuvius_lab import ink3d_zroi_stream as zs
 
-HAS_TORCH = importlib.util.find_spec("torch") is not None
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -315,185 +313,12 @@ def test_plan_partitions_axes_and_writer_quantizes_without_overwrite(tmp_path: P
         zs.OmeZarrU8Writer(tmp_path / "out.zarr", (10, 12, 14))
 
 
-# ---------------------------------------------------------------------------------------------------------
-# streaming predictor (torch)
-# ---------------------------------------------------------------------------------------------------------
-
-
-def _small_model(seed: int = 7):
-    import torch
-
-    torch.manual_seed(seed)
-    model = pf.build_paired_face_student_3d(widths=(8, 16, 16, 24, 32))
-    model.eval()
-    return model
-
-
-@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
-@pytest.mark.parametrize(
-    ("strict", "core", "stride", "roi"),
-    [
-        (True, 16, 16, ((5, 3, 2), (70, 60, 47))),
-        (True, 24, 12, ((0, 0, 0), (52, 47, 64))),
-        (True, 16, 16, ((10, 30, 4), (30, 50, 60))),  # ROI thinner than a crop on two axes: edge padding
-        (False, 16, 12, ((5, 3, 2), (70, 60, 47))),
-    ],
-)
-def test_streamed_roi_equals_in_memory_predictor(tmp_path: Path, strict: bool, core: int, stride: int, roi) -> None:
-    import zarr
-
-    model = _small_model()
-    arr = _rand_volume((80, 64, 64), seed=21)
-    z = zarr.open(str(tmp_path / "v.zarr"), mode="w", shape=arr.shape, chunks=(16, 16, 16), dtype="u1", compressor=None)
-    z[:] = arr
-    lo, hi = roi
-    want = pf.predict_z_roi_paired_face(
-        model, arr[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]], crop_size=32, core_size=core, stride=stride,
-        taper_vx=4, pitch_um=9.362, strict_single_crop=strict,
-    )
-    for vol in (zs.ArrayVolume(arr), zs.open_volume(str(tmp_path / "v.zarr"), cache_bytes=1 << 22, workers=4)):
-        mem = zs.MemoryWriter(lo, hi)
-        stats = zs.stream_predict_zroi(
-            model, vol, mem, roi_low=lo, roi_high=hi, pitch_um=9.362, crop_size=32, core_size=core, stride=stride,
-            taper_vx=4, strict_single_crop=strict, air_max_u8=None,
-        )
-        vol.close()
-        assert stats["tiles_inferred"] == stats["tiles_total"] and stats["tiles_skipped_air"] == 0
-        assert mem.array.shape == want.shape
-        if strict:
-            assert np.array_equal(mem.array, want)
-        else:
-            np.testing.assert_allclose(mem.array, want, rtol=0, atol=1e-6)
-
-
-@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
-def test_air_tiles_skip_the_forward_pass_and_stay_zero() -> None:
-    model = _small_model(seed=3)
-    rng = np.random.default_rng(4)
-    arr = rng.integers(0, 12, size=(64, 64, 96), dtype=np.uint8)  # air: max <= 16
-    arr[:, :, 60:] = rng.integers(90, 220, size=(64, 64, 36), dtype=np.uint8)  # papyrus on the far x side
-    lo, hi = (0, 0, 0), arr.shape
-    full = pf.predict_z_roi_paired_face(model, arr, crop_size=32, core_size=16, stride=16, pitch_um=9.362)
-    plan = zs.plan_zroi(arr.shape, crop_size=32, core_size=16, stride=16, pitch_um=9.362)
-    want = full.copy()
-    n_air = 0
-    zs_, ys_, xs_ = plan["starts"]
-    for zi, z0 in enumerate(zs_):
-        for yi, y0 in enumerate(ys_):
-            for xi, x0 in enumerate(xs_):
-                if int(arr[z0 : z0 + 32, y0 : y0 + 32, x0 : x0 + 32].max()) <= 16:
-                    n_air += 1
-                    (rz0, rz1, _), (ry0, ry1, _), (rx0, rx1, _) = (
-                        plan["plans"][0][zi], plan["plans"][1][yi], plan["plans"][2][xi],
-                    )
-                    want[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] = 0.0
-    assert 0 < n_air < plan["tiles_total"]
-    mem = zs.MemoryWriter(lo, hi)
-    stats = zs.stream_predict_zroi(
-        model, zs.ArrayVolume(arr), mem, roi_low=lo, roi_high=hi, pitch_um=9.362, crop_size=32, core_size=16,
-        stride=16, air_max_u8=16,
-    )
-    assert stats["tiles_skipped_air"] == n_air and stats["tiles_inferred"] == plan["tiles_total"] - n_air
-    assert np.array_equal(mem.array, want)
-    # blend mode treats a skipped tile as predicting 0 and still normalizes by every tile's weight
-    mem_b = zs.MemoryWriter(lo, hi)
-    zs.stream_predict_zroi(
-        model, zs.ArrayVolume(arr), mem_b, roi_low=lo, roi_high=hi, pitch_um=9.362, crop_size=32, core_size=16,
-        stride=12, taper_vx=4, strict_single_crop=False, air_max_u8=16,
-    )
-    assert np.isfinite(mem_b.array).all() and float(mem_b.array[:, :, :8].max()) == 0.0
-    with pytest.raises(ValueError, match="in memory"):
-        zs.stream_predict_zroi(
-            model, zs.ArrayVolume(arr), mem_b, roi_low=lo, roi_high=hi, pitch_um=9.362, crop_size=32,
-            core_size=16, stride=12, strict_single_crop=False, max_blend_bytes=1024,
-        )
-
-
-def _save_checkpoint(path: Path, model, *, crop: int = 32, core: int = 16, stride: int = 16) -> str:
-    import torch
-
-    from vesuvius_lab import ink3d_stage1_trainer as st1
-
-    torch.save(
-        {
-            "schema": st1.STAGE1_CHECKPOINT_SCHEMA,
-            "variant": "ema",
-            "step": 3,
-            "model_kwargs": st1.paired_face_model_kwargs(model),
-            "state_dict": model.state_dict(),
-            "config": {"crop_size_infer": crop, "core_size_infer": core, "stride_infer": stride, "soft_gate_eval": False},
-        },
-        path,
-    )
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def _load_cli():
     spec = importlib.util.spec_from_file_location("predict_z_roi_cli", REPO / "scripts" / "predict_z_roi.py")
     mod = importlib.util.module_from_spec(spec)
     sys.modules["predict_z_roi_cli"] = mod
     spec.loader.exec_module(mod)
     return mod
-
-
-@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
-def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(tmp_path: Path) -> None:
-    import zarr
-
-    cli = _load_cli()
-    model = _small_model(seed=12)
-    ckpt = tmp_path / "paired_face_ema.pth"
-    sha = _save_checkpoint(ckpt, model)
-    arr = _rand_volume((60, 48, 50), seed=31)
-    arr[:, :, :40] = 3  # an air slab: the tiles starting at x=0 see only air
-    vol_path = tmp_path / "PHercTEST" / "volume.zarr"
-    root = zarr.open_group(str(vol_path), mode="w")
-    lvl = root.create_dataset("0", shape=arr.shape, chunks=(16, 16, 16), dtype="u1", dimension_separator="/")
-    lvl[:] = arr
-    out = tmp_path / "run"
-    rc = cli.main(
-        ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--checkpoint-sha256", sha, "--out-dir", str(out),
-         "--pitch-um", "9.362", "--z-start", "4", "--z-end", "56", "--device", "cpu", "--workers", "2",
-         "--progress-every", "0"]
-    )
-    assert rc == 0
-    rec = json.loads((out / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))
-    for key in ("tiles_total", "tiles_skipped_air", "tiles_inferred", "ms_per_inferred_tile", "weights_sha256"):
-        assert key in rec, key
-    assert rec["weights_sha256"] == sha and rec["scroll_id"] == "PHercTEST" and rec["gp_volume"] is None
-    assert rec["inputs"]["meshes"] == [] and rec["inputs"]["transforms"] == []
-    assert rec["tiles_inferred"] + rec["tiles_skipped_air"] == rec["tiles_total"] and rec["tiles_skipped_air"] > 0
-    assert rec["frozen_config"]["stride"] == 16 and rec["frozen_config"]["tiling"] == "strict_single_crop"
-    assert len(rec["frozen_config_sha256"]) == 64
-
-    want = np.zeros(arr.shape, dtype=np.float32)
-    full = pf.predict_z_roi_paired_face(model, arr[4:56], crop_size=32, core_size=16, stride=16, pitch_um=9.362)
-    plan = zs.plan_zroi((52, 48, 50), crop_size=32, core_size=16, stride=16, pitch_um=9.362)
-    sub = arr[4:56]
-    for zi, z0 in enumerate(plan["starts"][0]):
-        for yi, y0 in enumerate(plan["starts"][1]):
-            for xi, x0 in enumerate(plan["starts"][2]):
-                if int(sub[z0 : z0 + 32, y0 : y0 + 32, x0 : x0 + 32].max()) <= 16:
-                    (rz0, rz1, _), (ry0, ry1, _), (rx0, rx1, _) = (
-                        plan["plans"][0][zi], plan["plans"][1][yi], plan["plans"][2][xi],
-                    )
-                    full[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] = 0.0
-    want[4:56] = full
-    got = zarr.open_group(str(out / zs.ZROI_OUTPUT_NAME), mode="r")["0"][:]
-    assert got.shape == arr.shape and got.dtype == np.uint8
-    assert np.array_equal(got, zs.quantize_u8(want)[0])
-
-    # a second run into the same directory is refused, and PHerc0841 stays sealed before anything loads
-    with pytest.raises(SystemExit, match="not empty"):
-        cli.main(["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(out), "--pitch-um", "9.362"])
-    with pytest.raises(fw.HoldoutViolationError, match="SEALED"):
-        cli.main(
-            ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(tmp_path / "x"),
-             "--pitch-um", "9.362", "--scroll-id", "PHerc0841"]
-        )
-    assert not (tmp_path / "x").exists()
-    plan_rc = cli.main(["--volume", str(vol_path), "--pitch-um", "9.362", "--plan-only"])
-    assert plan_rc == 0
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -510,6 +335,14 @@ def _http_store(handler, **kw):
     return zs._HttpStore("https://example.test/vol.zarr", client=client, sleep=lambda _s: None, **kw)
 
 
+def _streamed(status: int, body: bytes, headers: dict | None = None, *, content_length: int | None = None):
+    """A response whose body streams (it is not loaded when built), as from a real server."""
+    import httpx
+
+    h = {"Content-Length": str(len(body) if content_length is None else content_length), **(headers or {})}
+    return httpx.Response(status, headers=h, stream=httpx.ByteStream(body))
+
+
 def _range_handler(data: bytes = DATA, *, calls: list | None = None, mode: str = "ok", fail_first: int = 0):
     import httpx
 
@@ -521,7 +354,7 @@ def _range_handler(data: bytes = DATA, *, calls: list | None = None, mode: str =
             calls.append(dict(request.headers))
         if state["n"] <= fail_first:
             if mode == "truncate":
-                return httpx.Response(206, content=data[:10], headers={"Content-Range": f"bytes 0-99/{len(data)}"})
+                return _streamed(206, data[:10], {"Content-Range": f"bytes 0-99/{len(data)}"}, content_length=100)
             return httpx.Response(503)
         if request.url.path.endswith("missing"):
             return httpx.Response(404)
@@ -529,7 +362,7 @@ def _range_handler(data: bytes = DATA, *, calls: list | None = None, mode: str =
             return httpx.Response(403)
         rng = request.headers.get("range")
         if rng is None or mode == "ignore_range":
-            return httpx.Response(200, content=data)
+            return _streamed(200, data)
         spec = rng.split("=", 1)[1]
         if spec.startswith("-"):
             first, last = max(0, len(data) - int(spec[1:])), len(data) - 1
@@ -540,8 +373,8 @@ def _range_handler(data: bytes = DATA, *, calls: list | None = None, mode: str =
             first += 1
         headers = {} if mode == "no_content_range" else {"Content-Range": f"bytes {first}-{last}/{len(data)}"}
         if mode == "truncate_always":
-            return httpx.Response(206, content=data[first : first + 3], headers=headers)
-        return httpx.Response(206, content=data[first : last + 1], headers=headers)
+            return _streamed(206, data[first : first + 3], headers, content_length=last - first + 1)
+        return _streamed(206, data[first : last + 1], headers)
 
     return handler
 
@@ -672,14 +505,23 @@ def test_pitch_comes_from_the_volume_name_or_micrometre_ome_scale(tmp_path: Path
         got = zs.volume_pitch_from_metadata(vol)
         assert got["pitch_um"] == pytest.approx(18.724) and "OME level scale 2" in got["source"]
     with zs.open_volume(str(named / "0")) as vol:  # the full-resolution array itself
+        assert vol.level == "0" and vol.multiscales["level_index"] == 0
         assert zs.volume_pitch_from_metadata(vol)["pitch_um"] == pytest.approx(9.362)
-    with zs.open_volume(str(named / "1")) as vol:  # a lower level opened directly: its scale is unknown
-        assert zs.volume_pitch_from_metadata(vol) is None
+    with zs.open_volume(str(named / "1")) as vol:  # a lower level opened by its own path: the group above says 2x
+        assert vol.level == "1" and vol.multiscales["level_index"] == 1
+        assert zs.volume_pitch_from_metadata(vol)["pitch_um"] == pytest.approx(18.724)
+    with pytest.raises(zs.VolumeFormatError, match="does not apply"):
+        zs.open_volume(str(named / "0"), level="1")
     um = tmp_path / "plain.zarr"
     _ome_group(um, arr, unit="micrometer", scale0=7.91)
     with zs.open_volume(str(um), level="1") as vol:
         got = zs.volume_pitch_from_metadata(vol)
-        assert got["pitch_um"] == pytest.approx(15.82) and "micrometres" in got["source"]
+        assert got["pitch_um"] == pytest.approx(15.82) and got["source"] == "OME multiscales scale in micrometer"
+    nm = tmp_path / "nano.zarr"
+    _ome_group(nm, arr, unit="nanometer", scale0=7910.0)
+    with zs.open_volume(str(nm)) as vol:
+        got = zs.volume_pitch_from_metadata(vol)
+        assert got["pitch_um"] == pytest.approx(7.91) and "in micrometres" in got["source"]
     _ome_group(tmp_path / "anon.zarr", arr)
     with zs.open_volume(str(tmp_path / "anon.zarr")) as vol:
         assert zs.volume_pitch_from_metadata(vol) is None
@@ -698,7 +540,8 @@ def test_gp_shape_match_writer_scale_overlap_bound_and_bad_pitch(tmp_path: Path)
     ms = zarr.open_group(str(tmp_path / "o.zarr"), mode="r").attrs["multiscales"][0]
     assert ms["axes"][0]["unit"] == "micrometer"
     assert ms["datasets"][0]["coordinateTransformations"][0]["scale"] == [9.362] * 3
-    assert w.describe()["ome_scale"] == "9.362 micrometer per voxel"
+    assert w.describe()["ome_scale"] == "9.362 micrometer per voxel" and w.describe()["pitch_um"] == 9.362
+    assert zarr.open_group(str(tmp_path / "o.zarr"), mode="r").attrs["vesuvius_lab_zroi"]["pitch_um"] == 9.362
     with pytest.raises(ValueError, match="positive finite"):
         zs.OmeZarrU8Writer(tmp_path / "bad.zarr", (8, 8, 8), pitch_um=float("nan"))
 
@@ -775,26 +618,168 @@ def test_cli_treats_a_copy_of_a_gp_volume_as_that_volume(tmp_path: Path, capsys:
         cli.main(["--volume", str(copy), "--plan-only", "--pitch-um", "7.91", *roi])
 
 
-@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
-def test_cli_checks_the_checkpoint_plan_before_creating_the_output(tmp_path: Path) -> None:
+# ---------------------------------------------------------------------------------------------------------
+# review round 2: response heads checked before bodies, store-name pitch, stated pitch authoritative,
+# levels opened by path, output transforms, staged publication
+# ---------------------------------------------------------------------------------------------------------
+
+
+def test_http_store_checks_the_head_before_reading_the_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gzip
+
+    import httpx
+
+    class Recording(httpx.SyncByteStream):
+        def __init__(self, body: bytes) -> None:
+            self.body, self.read = body, False
+
+        def __iter__(self):
+            self.read = True
+            yield self.body
+
+    def store_for(status: int, headers: dict, body: bytes = b"", *, stream=None):
+        sent = stream or httpx.ByteStream(body)
+        return _http_store(lambda _r: httpx.Response(status, headers=headers, stream=sent))
+
+    # a range that ends past the object's own declared end, and an object size no store can have
+    with pytest.raises(zs.VolumeReadError, match="impossible Content-Range"):
+        store_for(206, {"Content-Range": "bytes 16-19/16"}, DATA[:4]).get_range("a", 16, 4)
+    with pytest.raises(zs.VolumeReadError, match="impossible Content-Range"):
+        store_for(206, {"Content-Range": f"bytes 0-19/{2**64}"}, DATA[:20]).read_shard_index("a", 20, at_end=False)
+    # a 1 GiB range declared for a 4-byte request is refused before any of its body is read
+    big = Recording(b"x" * 4)
+    with pytest.raises(zs.VolumeReadError, match="asked for bytes 0-3"):
+        store_for(206, {"Content-Range": "bytes 0-1073741823/1073741824"}, stream=big).get_range("a", 0, 4)
+    assert big.read is False
+    # an unsolicited 206 to a whole-object GET, and a coded body when identity was asked for
+    with pytest.raises(zs.VolumeReadError, match="partial response"):
+        store_for(206, {"Content-Range": "bytes 0-3/1024"}, DATA[:4]).get("a")
+    coded = gzip.compress(DATA[:8])
+    with pytest.raises(zs.VolumeReadError, match="Content-Encoding"):
+        store_for(206, {"Content-Range": "bytes 0-7/1024", "Content-Encoding": "gzip"}, coded).get_range("a", 0, 8)
+    # a body longer than its Content-Range is cut off while it streams
+    with pytest.raises(zs.VolumeReadError, match="grew past"):
+        store_for(206, {"Content-Range": "bytes 0-3/1024"}, DATA[:100]).get_range("a", 0, 4)
+    # whole objects: over the limit by Content-Length (not read), or by growing past it while streaming
+    monkeypatch.setattr(zs, "MAX_WHOLE_OBJECT_BYTES", 512)
+    huge = Recording(DATA)
+    with pytest.raises(zs.VolumeReadError, match="over the 512"):
+        store_for(200, {"Content-Length": "1024"}, stream=huge).get("a")
+    assert huge.read is False
+    with pytest.raises(zs.VolumeReadError, match="grew past"):
+        store_for(200, {}, DATA).get("a")
+    # a body shorter than its Content-Length is retried, then refused
+    with pytest.raises(zs.VolumeReadError, match="promised 300 bytes"):
+        _http_store(lambda _r: _streamed(200, DATA[:100], content_length=300), max_retries=1).get("a")
+    # an in-memory response whose body was loaded when it was built still reads
+    assert _http_store(lambda _r: httpx.Response(200, content=DATA[:256])).get("a") == DATA[:256]
+
+
+def test_shard_sizes_no_store_can_have_are_refused(tmp_path: Path) -> None:
+    arr = _rand_volume((16, 16, 16), seed=13)
+    _write_v3_sharded(tmp_path / "v.zarr", arr, shard=(16, 16, 16), inner=(8, 8, 8))
+    with zs.open_volume(str(tmp_path / "v.zarr")) as vol:
+        index = np.array([[0, 10]] * 8, dtype=np.uint64)
+        with pytest.raises(zs.VolumeFormatError, match="not plausible"):
+            vol._check_shard_index("c/0/0/0", index, 2**64 + 132, 132)
+
+
+def test_pitch_comes_only_from_the_store_name_and_unusable_scales_are_refused(tmp_path: Path) -> None:
     import zarr
 
+    assert zs.pitch_from_name("/archive-9um-run/PHercTEST/scan.zarr") is None
+    assert zs.pitch_from_name("/archive-9um-run/PHercTEST/scan-7.91um.zarr/0") == 7.91
+    assert zs.pitch_from_name("https://h.test/b-8um-x/vol-9.362um-1.2m.zarr/s1") == 9.362
+    assert zs.pitch_from_name("/data/scan-9.362um-test/0") is None  # no .zarr store name
+    arr = _rand_volume((16, 16, 16), seed=5)
+    plain = tmp_path / "PHercTEST" / "scan-9.362um-test.zarr"  # a group without OME multiscales
+    root = zarr.open_group(str(plain), mode="w")
+    for name in ("0", "s1"):
+        root.create_dataset(name, shape=arr.shape, chunks=(8, 8, 8), dtype="u1", dimension_separator="/")[:] = arr
+    with zs.open_volume(str(plain)) as vol:
+        assert zs.volume_pitch_from_metadata(vol)["pitch_um"] == pytest.approx(9.362)
+    with zs.open_volume(str(plain / "0")) as vol:
+        assert zs.volume_pitch_from_metadata(vol)["pitch_um"] == pytest.approx(9.362)
+    for level_path, level in ((plain / "s1", None), (plain, "s1")):  # any other level: its scale is unknown
+        with zs.open_volume(str(level_path), level=level) as vol:
+            assert vol.multiscales is None and zs.volume_pitch_from_metadata(vol) is None
+
+    def ome(name: str, *, axes: list, scale0: list, extra: list | None = None) -> Path:
+        g = _ome_group(tmp_path / name, arr)
+        ms = g.attrs["multiscales"][0]
+        ms["axes"] = axes
+        ms["datasets"][0]["coordinateTransformations"] = [{"type": "scale", "scale": scale0}, *(extra or [])]
+        g.attrs["multiscales"] = [ms]
+        return tmp_path / name
+
+    um = [{"name": a, "type": "space", "unit": "micrometer"} for a in "zyx"]
+    for path, match in (
+        (ome("aniso.zarr", axes=um, scale0=[12.0, 9.0, 9.0]), "isotropic"),
+        (ome("zero.zarr", axes=um, scale0=[0.0, 0.0, 0.0]), "isotropic"),
+        (ome("partial.zarr", axes=[um[0], {"name": "y"}, {"name": "x"}], scale0=[9.0] * 3), "some axes only"),
+        (ome("time.zarr", axes=[{"name": a, "unit": "second"} for a in "zyx"], scale0=[9.0] * 3), "not lengths"),
+    ):
+        with zs.open_volume(str(path)) as vol, pytest.raises(zs.VolumeFormatError, match=match):
+            zs.volume_pitch_from_metadata(vol)
+    px = ome("vx-9.362um-x.zarr", axes=[{"name": a, "unit": "pixel"} for a in "zyx"], scale0=[1.0] * 3)
+    with zs.open_volume(str(px)) as vol:  # voxel units state no physical scale: the store name does
+        assert zs.volume_pitch_from_metadata(vol)["source"] == "volume name"
+    bad = ome("affine.zarr", axes=um, scale0=[9.0] * 3, extra=[{"type": "affine", "affine": [[1, 0, 0, 0]] * 3}])
+    with pytest.raises(zs.VolumeFormatError, match="unsupported coordinate transformation"):
+        zs.open_volume(str(bad))
+
+
+def test_writer_carries_the_input_levels_axes_and_transforms(tmp_path: Path) -> None:
+    import zarr
+
+    arr = _rand_volume((16, 16, 16), seed=9)
+    g = _ome_group(tmp_path / "t.zarr", arr, unit="micrometer", scale0=9.0)
+    ms = g.attrs["multiscales"][0]
+    ms["datasets"][0]["coordinateTransformations"].append({"type": "translation", "translation": [100, 200, 300]})
+    ms["coordinateTransformations"] = [{"type": "scale", "scale": [1, 1, 1]}]
+    g.attrs["multiscales"] = [ms]
+    with zs.open_volume(str(tmp_path / "t.zarr")) as vol:
+        w = zs.OmeZarrU8Writer(
+            tmp_path / "o.zarr", vol.shape, chunks=(8, 8, 8), pitch_um=9.0, source_multiscales=vol.multiscales
+        )
+    out = zarr.open_group(str(tmp_path / "o.zarr"), mode="r").attrs["multiscales"][0]
+    assert out["datasets"][0]["coordinateTransformations"] == [
+        {"type": "scale", "scale": [9.0, 9.0, 9.0]},
+        {"type": "translation", "translation": [100.0, 200.0, 300.0]},
+    ]
+    assert out["coordinateTransformations"] == [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]
+    assert [a["unit"] for a in out["axes"]] == ["micrometer"] * 3 and "copied" in w.describe()["ome_scale"]
+    assert w.describe()["format"].endswith("voxel-aligned with the input array")
+
+
+def test_cli_uses_the_pitch_the_volume_states_and_reads_only_full_resolution(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     cli = _load_cli()
-    ckpt = tmp_path / "paired_face_ema.pth"
-    _save_checkpoint(ckpt, _small_model(seed=3))
-    vol_path = tmp_path / "PHercTEST" / "volume.zarr"
-    root = zarr.open_group(str(vol_path), mode="w")
-    root.create_dataset("0", shape=(40, 40, 40), chunks=(16, 16, 16), dtype="u1", dimension_separator="/")
-    out = tmp_path / "never"
-    with pytest.raises(SystemExit, match="tile plan refused"):
-        cli.main(
-            ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(out), "--pitch-um", "9.362",
-             "--stride", "20", "--device", "cpu"]
-        )
-    with pytest.raises(SystemExit, match="blend"):
-        cli.main(
-            ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--out-dir", str(out), "--pitch-um", "9.362",
-             "--cosine-overlap-blend", "--stride", "12", "--max-blend-gib", "0.0000001", "--device", "cpu"]
-        )
-    assert not out.exists()
-    assert cli.main(["--volume", str(vol_path), "--checkpoint", str(ckpt), "--pitch-um", "9.362", "--plan-only"]) == 0
+    arr = _rand_volume((40, 40, 40), seed=23)
+    g = tmp_path / "PHercTEST" / "ome.zarr"
+    _ome_group(g, arr, unit="micrometer", scale0=9.77)
+    # 256 x 9.77 um is 2.501 mm: a --pitch-um that agrees within tolerance cannot shrink the crop under the limit
+    with pytest.raises(fw.HoldoutViolationError, match="CROP LIMIT"):
+        cli.main(["--volume", str(g), "--plan-only", "--pitch-um", "9.765"])
+    with pytest.raises(SystemExit, match="disagrees with the 9.77"):
+        cli.main(["--volume", str(g), "--plan-only", "--pitch-um", "9.0"])
+    ok = tmp_path / "PHercTEST" / "ok.zarr"
+    _ome_group(ok, arr, unit="micrometer", scale0=9.362)
+    assert cli.main(["--volume", str(ok), "--plan-only", "--pitch-um", "9.36"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["pitch_um"] == pytest.approx(9.362) and out["pitch_source"] == "OME multiscales scale in micrometer"
+    for argv in (["--volume", str(ok), "--level", "1"], ["--volume", str(ok / "1")]):
+        with pytest.raises(SystemExit, match="downsampled level"):
+            cli.main([*argv, "--plan-only", "--pitch-um", "18.724"])
+    assert cli.main(["--volume", str(ok / "0"), "--plan-only"]) == 0  # level 0 by its own path
+    assert json.loads(capsys.readouterr().out)["pitch_um"] == pytest.approx(9.362)
+    aniso = tmp_path / "PHercTEST" / "aniso.zarr"
+    a = _ome_group(aniso, arr, unit="micrometer", scale0=9.0)
+    ms = a.attrs["multiscales"][0]
+    ms["datasets"][0]["coordinateTransformations"] = [{"type": "scale", "scale": [12.0, 9.0, 9.0]}]
+    a.attrs["multiscales"] = [ms]
+    with pytest.raises(SystemExit, match="cannot be used"):
+        cli.main(["--volume", str(aniso), "--plan-only", "--pitch-um", "9.0"])
+
+
