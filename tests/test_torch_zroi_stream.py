@@ -1,6 +1,7 @@
 """Streaming z-ROI predictor with torch: parity of the streamed ROI with `predict_z_roi_paired_face`, air
-skipping, and full `predict_z_roi.py` runs (plan checked before output, staged publication, receipt, the submitted
-configuration from WEIGHTS.json on a whole volume and a z-ROI, and crop locality and size through the CLI).
+skipping, and full `predict_z_roi.py` runs from a staged copy of the release layout (plan checked before output,
+staged publication, receipt, the submitted configuration from the release's WEIGHTS.json on a whole volume and a
+z-ROI from the command line, and crop locality and size through the CLI).
 
 Kept apart from `test_ink3d_zroi_stream.py` (no torch) under the `test_torch_` prefix, like the repository's other
 torch tests, so the lazy-torch checks that run earlier in a full session still see torch unloaded."""
@@ -10,6 +11,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -133,6 +137,7 @@ def test_air_tiles_skip_the_forward_pass_and_stay_zero() -> None:
 
 def _write_weights_json(path: Path, sha: str, frozen_sha: str, name: str = "ema") -> Path:
     entry = {"name": name, "sha256": sha, "frozen_inference_config_sha256": frozen_sha}
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"weights": [entry]}), encoding="utf-8")
     return path
 
@@ -143,7 +148,7 @@ def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(
 ) -> None:
     import zarr
 
-    cli = _load_cli()
+    cli = _load_cli(tmp_path)
     model = _small_model(seed=12)
     ckpt = tmp_path / "paired_face_ema.pth"
     sha = _save_checkpoint(ckpt, model)
@@ -155,12 +160,13 @@ def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(
     lvl[:] = arr
     argv = ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--checkpoint-sha256", sha, "--pitch-um", "9.362",
             "--z-start", "4", "--z-end", "56", "--device", "cpu", "--workers", "2", "--progress-every", "0"]
-    # the config hash a WEIGHTS.json entry records, from a plan-only run of the same settings
+    # the config hash a WEIGHTS.json entry records, from a plan-only run of the same settings, goes into the
+    # release's own WEIGHTS.json
     assert cli.main([*argv, "--plan-only", "--allow-unsubmitted-config"]) == 0
     frozen_sha = json.loads(capsys.readouterr().out)["frozen_config_sha256"]
-    weights = _write_weights_json(tmp_path / "WEIGHTS.json", sha, frozen_sha)
+    weights = _write_weights_json(tmp_path / "release" / "WEIGHTS.json", sha, frozen_sha)
     out = tmp_path / "run"
-    rc = cli.main([*argv, "--out-dir", str(out), "--weights-json", str(weights)])
+    rc = cli.main([*argv, "--out-dir", str(out)])
     assert rc == 0
     rec = json.loads((out / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))
     for key in ("tiles_total", "tiles_skipped_air", "tiles_inferred", "ms_per_inferred_tile", "weights_sha256"):
@@ -172,6 +178,7 @@ def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(
     assert rec["tiles_inferred"] + rec["tiles_skipped_air"] == rec["tiles_total"] and rec["tiles_skipped_air"] > 0
     assert rec["frozen_config"]["stride"] == 16 and rec["frozen_config"]["tiling"] == "strict_single_crop"
     assert rec["frozen_config_sha256"] == frozen_sha and rec["submission_check"]["status"] == "verified"
+    assert rec["submission_check"]["weights_json"] == str(weights.resolve())
 
     want = np.zeros(arr.shape, dtype=np.float32)
     full = pf.predict_z_roi_paired_face(model, arr[4:56], crop_size=32, core_size=16, stride=16, pitch_um=9.362)
@@ -201,7 +208,7 @@ def test_predict_z_roi_cli_writes_aligned_uint8_zarr_and_receipt(
 def test_cli_checks_the_checkpoint_plan_before_creating_the_output(tmp_path: Path) -> None:
     import zarr
 
-    cli = _load_cli()
+    cli = _load_cli(tmp_path)
     ckpt = tmp_path / "paired_face_ema.pth"
     _save_checkpoint(ckpt, _small_model(seed=3))
     vol_path = tmp_path / "PHercTEST" / "volume.zarr"
@@ -227,7 +234,7 @@ def test_cli_checks_the_checkpoint_plan_before_creating_the_output(tmp_path: Pat
 def test_cli_publishes_only_finished_runs_and_keeps_failed_ones(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import zarr
 
-    cli = _load_cli()
+    cli = _load_cli(tmp_path)
     ckpt = tmp_path / "paired_face_ema.pth"
     _save_checkpoint(ckpt, _small_model(seed=5))
     arr = _rand_volume((40, 40, 40), seed=41)
@@ -278,30 +285,48 @@ def _plain_volume(path: Path, arr: np.ndarray) -> Path:
 def test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing_else(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import torch
     import zarr
 
-    cli = _load_cli()
+    cli = _load_cli(tmp_path)
+    release = tmp_path / "release"
     ckpt = tmp_path / "paired_face_ema.pth"
     sha = _save_checkpoint(ckpt, _small_model(seed=8))
     arr = _rand_volume((40, 36, 44), seed=51)
     vol_path = _plain_volume(tmp_path / "unnamed" / "volume.zarr", arr)
     base = ["--volume", str(vol_path), "--checkpoint", str(ckpt), "--pitch-um", "9.362", "--device", "cpu",
             "--workers", "2", "--progress-every", "0"]
+    # a release without its WEIGHTS.json has no submitted configuration
+    with pytest.raises(SystemExit, match="no WEIGHTS.json"):
+        cli.main([*base, "--plan-only"])
     assert cli.main([*base, "--plan-only", "--allow-unsubmitted-config"]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["scroll_id"] is None and plan["submission_check"]["status"] == cli.NOT_SUBMITTED
-    weights = _write_weights_json(tmp_path / "WEIGHTS.json", sha, plan["frozen_config_sha256"])
-    submitted = [*base, "--weights-json", str(weights)]
-    assert cli.main([*submitted, "--plan-only"]) == 0
+    weights = _write_weights_json(release / "WEIGHTS.json", sha, plan["frozen_config_sha256"])
+    assert cli.main([*base, "--plan-only"]) == 0
     assert json.loads(capsys.readouterr().out)["submission_check"]["status"] == "verified"
 
-    # the submitted whole-volume and z-ROI commands, with the same settings
+    # the submitted whole-volume and z-ROI commands, run as judges run them: the release's script from the command
+    # line with the same settings, checked against the release's WEIGHTS.json
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(zs.__file__).resolve().parents[1]), str(Path(torch.__file__).resolve().parents[1]),
+         env.get("PYTHONPATH", "")]
+    )
     roi = ["--z-start", "6", "--z-end", "30", "--y-start", "3", "--x-end", "40"]
     for name, extra in (("whole", []), ("zroi", roi)):
-        assert cli.main([*submitted, *extra, "--out-dir", str(tmp_path / name)]) == 0
+        run = subprocess.run(
+            [sys.executable, str(release / "scripts" / "predict_z_roi.py"), *base, *extra,
+             "--out-dir", str(tmp_path / name)],
+            capture_output=True, text=True, env=env, cwd=tmp_path, timeout=600, check=False,
+        )
+        assert run.returncode == 0, run.stderr[-3000:]
+        assert "[zroi] WARNING" not in run.stderr
         rec = json.loads((tmp_path / name / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))
         check = rec["submission_check"]
         assert check["status"] == "verified" and check["listed_as"] == ["ema"] and check["problem"] is None
+        assert check["weights_json"] == str(weights.resolve())
+        assert check["weights_json_sha256"] == hashlib.sha256(weights.read_bytes()).hexdigest()
         assert rec["frozen_config_sha256"] == check["run_frozen_config_sha256"] == plan["frozen_config_sha256"]
         assert rec["scroll_id"] is None and rec["volume_policy"] is None
     whole = zarr.open_group(str(tmp_path / "whole" / zs.ZROI_OUTPUT_NAME), mode="r")["0"][:]
@@ -310,20 +335,23 @@ def test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing
     assert int(part[:6].max()) == 0 and int(part[30:].max()) == 0 and int(part[6:30, 3:, :40].max()) > 0
 
     # a switch that changes the frozen config, another checkpoint, an entry without its hash, no readable
-    # WEIGHTS.json: each is refused before anything is written
+    # WEIGHTS.json: each is refused before anything is written, and an unlisted checkpoint before it is loaded
     other = tmp_path / "paired_face_other.pth"
     _save_checkpoint(other, _small_model(seed=9))
+    junk = tmp_path / "not_a_checkpoint.pth"
+    junk.write_bytes(b"not a checkpoint")
     placeholder = tmp_path / "PLACEHOLDER.json"
     placeholder.write_text(
         json.dumps({"weights": [{"sha256": sha, "frozen_inference_config_sha256": "[[PLACEHOLDER: config hash]]"}]}),
         encoding="utf-8",
     )
     refused = (
-        ([*submitted, "--air-max-u8", "-1"], "hashes to"),
-        ([*submitted, "--stride", "8"], "hashes to"),
-        ([*submitted, "--bf16"], "hashes to"),
-        ([*submitted, "--cosine-overlap-blend", "--stride", "12"], "hashes to"),
-        ([*submitted, "--checkpoint", str(other)], "not one of the weights"),
+        ([*base, "--air-max-u8", "-1"], "hashes to"),
+        ([*base, "--stride", "8"], "hashes to"),
+        ([*base, "--bf16"], "hashes to"),
+        ([*base, "--cosine-overlap-blend", "--stride", "12"], "hashes to"),
+        ([*base, "--checkpoint", str(other)], "not one of the weights"),
+        ([*base, "--checkpoint", str(junk)], "not one of the weights"),
         ([*base, "--weights-json", str(placeholder)], "without a frozen_inference_config_sha256"),
         ([*base, "--weights-json", str(tmp_path / "missing.json")], "cannot be read"),
     )
@@ -333,10 +361,21 @@ def test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing
             cli.main([*argv, "--out-dir", str(out)])
         assert not out.exists() and not list(tmp_path.glob(f".refused{i}.*"))
 
+    # another WEIGHTS.json that lists a changed config runs it, but never as the submitted configuration
+    assert cli.main([*base, "--air-max-u8", "-1", "--plan-only", "--allow-unsubmitted-config"]) == 0
+    changed_sha = json.loads(capsys.readouterr().out)["frozen_config_sha256"]
+    assert changed_sha != plan["frozen_config_sha256"]
+    alt = _write_weights_json(tmp_path / "elsewhere" / "WEIGHTS.json", sha, changed_sha)
+    out = tmp_path / "changed"
+    assert cli.main([*base, "--air-max-u8", "-1", "--weights-json", str(alt), "--out-dir", str(out)]) == 0
+    check = json.loads((out / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))["submission_check"]
+    assert check["status"] == cli.GIVEN_WEIGHTS_JSON_ONLY and check["status"] != "verified"
+    assert check["weights_json"] == str(alt) and check["checked_against"] == "--weights-json"
+    assert "not a verified submitted configuration" in capsys.readouterr().err
+
     # run anyway on request: the receipt and the log say it is not the submitted configuration
-    capsys.readouterr()
     out = tmp_path / "anyway"
-    assert cli.main([*submitted, "--air-max-u8", "-1", "--allow-unsubmitted-config", "--out-dir", str(out)]) == 0
+    assert cli.main([*base, "--air-max-u8", "-1", "--allow-unsubmitted-config", "--out-dir", str(out)]) == 0
     check = json.loads((out / zs.ZROI_RECEIPT_NAME).read_text(encoding="utf-8"))["submission_check"]
     assert check["status"] == cli.NOT_SUBMITTED and check["run_anyway_flag"] is True and "hashes to" in check["problem"]
     assert "WARNING" in capsys.readouterr().err
@@ -346,7 +385,7 @@ def test_cli_runs_the_submitted_config_on_a_whole_volume_and_a_z_roi_and_nothing
 def test_cli_output_depends_only_on_the_ct_inside_its_crop_and_the_crop_size_is_checked(tmp_path: Path) -> None:
     import zarr
 
-    cli = _load_cli()
+    cli = _load_cli(tmp_path)
     ckpt = tmp_path / "paired_face_ema.pth"
     _save_checkpoint(ckpt, _small_model(seed=10))  # crop 32, core 16, stride 16
     a = _rand_volume((80, 40, 40), seed=61)

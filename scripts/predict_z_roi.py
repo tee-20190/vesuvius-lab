@@ -26,12 +26,14 @@ anisotropic scales and a downsampled level of an OME group are refused. `--scrol
 the scroll in the receipt. The whole tile plan (crop legality, core, stride, blend memory) is checked before
 anything is written.
 
-Submitted configuration: the checkpoint must be one of the weights listed in WEIGHTS.json (`--weights-json`,
-default: the WEIGHTS.json at the top of this repository), and the run's frozen inference config (the checkpoint's
-own settings with `--stride`, the tiling mode, `--bf16` and `--air-max-u8`) must hash to the
-`frozen_inference_config_sha256` listed with it. A run that is not a submitted configuration is refused before
-anything is written, unless `--allow-unsubmitted-config` is passed; its receipt then says so.
-`--plan-only --checkpoint <weights> --allow-unsubmitted-config` prints the hash a WEIGHTS.json entry records.
+Submitted configuration: the checkpoint must be one of the weights listed in the WEIGHTS.json at the top of this
+repository, and the run's frozen inference config (the checkpoint's own settings with `--stride`, the tiling mode,
+`--bf16` and `--air-max-u8`) must hash to the `frozen_inference_config_sha256` listed with it; the receipt's
+`submission_check` then says `verified`. A run that is not a submitted configuration is refused before anything is
+written (an unlisted checkpoint before it is loaded), unless `--allow-unsubmitted-config` is passed; its receipt
+then says so. `--weights-json` checks a run against another file instead: a run that matches it is never
+`verified`, its receipt names the file, and the log warns. `--plan-only --checkpoint <weights>
+--allow-unsubmitted-config` prints the hash a WEIGHTS.json entry records.
 """
 
 from __future__ import annotations
@@ -58,6 +60,8 @@ FAILED_NAME = "ZROI_RUN_FAILED.json"
 WEIGHTS_JSON_NAME = "WEIGHTS.json"
 # the lab's own checkout keeps a lab entry point beside this script; it is not part of the public release
 LAB_ENTRY_POINT_NAME = "lab_predict_z_roi.py"
+VERIFIED = "verified"
+GIVEN_WEIGHTS_JSON_ONLY = "matches --weights-json, not the repository's WEIGHTS.json"
 NOT_SUBMITTED = "not the submitted configuration"
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -84,6 +88,55 @@ def default_weights_json() -> Path | None:
     """The WEIGHTS.json at the top of the repository this script is in (the public release has one), if any."""
     p = Path(__file__).resolve().parents[1] / WEIGHTS_JSON_NAME
     return p if p.is_file() else None
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def weights_json_for_run(given: Path | None) -> tuple[Path | None, bool]:
+    """The WEIGHTS.json a run is checked against, and whether it is the repository's own: only that one can make a
+    run `verified`. `given` (`--weights-json`) replaces it unless it is the same file."""
+    repo = default_weights_json()
+    if given is None:
+        return repo, repo is not None
+    if repo is not None and _same_file(Path(given), repo):
+        return repo, True
+    return Path(given), False
+
+
+def read_weights_json(path: Path | None, *, repository: bool) -> dict[str, Any]:
+    """WEIGHTS.json, read once: the bytes that are parsed are the bytes whose SHA-256 the receipt records."""
+    manifest: dict[str, Any] = {
+        "path": None if path is None else str(path),
+        "repository": bool(repository),
+        "sha256": None,
+        "entries": None,
+        "problem": None,
+    }
+    if path is None:
+        manifest["problem"] = "there is no WEIGHTS.json to check this run against (this repository has none)"
+        return manifest
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        manifest["problem"] = f"{path} cannot be read ({exc})"
+        return manifest
+    manifest["sha256"] = hashlib.sha256(raw).hexdigest()
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        manifest["problem"] = f"{path} cannot be read as JSON ({exc})"
+        return manifest
+    entries = doc.get("weights") if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        manifest["problem"] = f"{path} has no 'weights' list"
+    else:
+        manifest["entries"] = entries
+    return manifest
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -126,8 +179,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--weights-json",
         type=Path,
         default=None,
-        help="the submission's WEIGHTS.json (default: the one at the top of this repository): the checkpoint must be "
-        "listed there and the run's frozen inference config must hash to the value listed with it",
+        help="check the run against this file instead of the WEIGHTS.json at the top of this repository; a run that "
+        "matches another file is not a verified submitted configuration, and its receipt says so",
     )
     ap.add_argument(
         "--allow-unsubmitted-config",
@@ -140,13 +193,13 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _describe_volume(args: argparse.Namespace, firewall: fw.HoldoutFirewall, vol: Any) -> dict[str, Any]:
-    """What is known about `vol`: its scroll (as named, if at all), its Grand Prize volume and its voxel pitch.
+def _identify_volume(args: argparse.Namespace, firewall: fw.HoldoutFirewall, vol: Any) -> dict[str, Any]:
+    """What `vol` is said to be: its scroll (as named, if at all) and its Grand Prize volume by location.
 
-    Nothing about the scroll is required or refused: `--scroll-id` only names it. Refused are a pitch that
-    contradicts what the volume or the holdout manifest states, a Grand Prize location whose array has another
-    shape, and a downsampled level."""
-    path_scroll = zs.infer_scroll_id(args.volume)
+    Nothing about the scroll is required or refused: `--scroll-id` only names it. A volume kept elsewhere with a
+    Grand Prize volume's level-0 shape is only noted, never taken to be that volume. A downsampled level is refused."""
+    path_scrolls = zs.scroll_ids_in_path(args.volume)
+    path_scroll = path_scrolls[0] if path_scrolls else None
     gp = zs.match_gp_volume(args.volume, firewall)
     if args.scroll_id:
         scroll_id, scroll_source = str(args.scroll_id), "--scroll-id"
@@ -156,15 +209,39 @@ def _describe_volume(args: argparse.Namespace, firewall: fw.HoldoutFirewall, vol
         scroll_id, scroll_source = path_scroll, "volume path"
     else:
         scroll_id, scroll_source = None, None
-    other_names = sorted({s for s in (path_scroll, gp["scroll_id"] if gp else None) if s and s != scroll_id})
-    # a volume kept elsewhere with a Grand Prize volume's level-0 shape is only noted, never taken to be that volume
-    shape_match = [] if gp is not None else zs.match_gp_shape(vol.shape, firewall)
+    named = {*path_scrolls, gp["scroll_id"] if gp else None}
     ms = getattr(vol, "multiscales", None)
     if ms is not None and ms.get("level_index") not in (0, None):
         raise SystemExit(
             f"{args.volume} level {vol.level!r} is dataset {ms['level_index']} of the group's OME multiscales, a "
             "downsampled level: this CLI predicts on the full-resolution level (the group's first dataset)"
         )
+    return {
+        "gp": gp,
+        "gp_shape_match": [] if gp is not None else zs.match_gp_shape(vol.shape, firewall),
+        "scroll_id": scroll_id,
+        "scroll_id_source": scroll_source,
+        "scroll_id_in_path": path_scroll,
+        "other_scroll_names": sorted(s for s in named if s and s != scroll_id),
+    }
+
+
+def _as_gp_copy(ident: dict[str, Any], gp: dict[str, Any]) -> dict[str, Any]:
+    """`ident` for a volume found by shape only that a volume check names as Grand Prize volume `gp` (a copy of it
+    kept elsewhere): the run then uses that volume's manifest pitch and reports its reserved third."""
+    out = {**ident, "gp": gp}
+    if out["scroll_id"] is None:
+        out["scroll_id"] = gp["scroll_id"]
+        out["scroll_id_source"] = "Grand Prize holdout manifest (volume shape, named by the volume check)"
+    elif gp["scroll_id"] != out["scroll_id"]:
+        out["other_scroll_names"] = sorted({*out["other_scroll_names"], gp["scroll_id"]})
+    return out
+
+
+def _resolve_pitch(args: argparse.Namespace, vol: Any, gp: dict[str, Any] | None) -> dict[str, Any]:
+    """The voxel pitch of `vol`: a Grand Prize volume's from the holdout manifest, else what the volume states, else
+    `--pitch-um`. Refused are a pitch that contradicts what the volume or the manifest states, and a Grand Prize
+    volume whose array has another shape."""
     try:
         stated = zs.volume_pitch_from_metadata(vol)
     except zs.VolumeFormatError as exc:
@@ -198,67 +275,54 @@ def _describe_volume(args: argparse.Namespace, firewall: fw.HoldoutFirewall, vol
             f"voxel pitch {pitch} um ({source}) disagrees with the {stated['pitch_um']} um the volume states "
             f"({stated['source']})"
         )
-    return {
-        "gp": gp,
-        "gp_shape_match": shape_match,
-        "scroll_id": scroll_id,
-        "scroll_id_source": scroll_source,
-        "scroll_id_in_path": path_scroll,
-        "other_scroll_names": other_names,
-        "pitch_um": pitch,
-        "pitch_source": source,
-        "volume_stated_pitch": stated,
-    }
+    return {"pitch_um": pitch, "pitch_source": source, "volume_stated_pitch": stated}
 
 
 def check_submitted_config(
-    weights_json: Path | None, *, weights_sha256: str, frozen_config_sha256: str, allow: bool
+    manifest: dict[str, Any], *, weights_sha256: str, frozen_config_sha256: str | None, allow: bool
 ) -> dict[str, Any]:
     """Whether this run is a submitted configuration, and what was compared.
 
-    It is when its checkpoint is listed in WEIGHTS.json and its frozen inference config hashes to a
-    `frozen_inference_config_sha256` listed with that checkpoint. A run that is not is refused (`SystemExit`)
-    unless `allow`; the returned record then says what differs."""
-    problem: str | None = None
+    `manifest` is a WEIGHTS.json as `read_weights_json` read it. The run matches it when its checkpoint is listed
+    there and its frozen inference config hashes to a `frozen_inference_config_sha256` listed with that checkpoint
+    (`frozen_config_sha256=None` checks the listing only, before the checkpoint loads). Only a match with the
+    repository's own WEIGHTS.json is `verified`. A run that does not match is refused (`SystemExit`) unless `allow`;
+    the returned record then says what differs."""
+    where = manifest["path"]
+    problem: str | None = manifest["problem"]
     names: list[str] = []
     listed: list[str] = []
-    if weights_json is None:
-        problem = "there is no WEIGHTS.json to check this run against (pass --weights-json)"
+    if problem is None:
+        mine = [
+            e
+            for e in manifest["entries"]
+            if isinstance(e, dict) and str(e.get("sha256", "")).strip().lower() == weights_sha256.lower()
+        ]
+        names = [str(e.get("name")) for e in mine]
+        listed = [
+            h
+            for h in (str(e.get("frozen_inference_config_sha256", "")).strip().lower() for e in mine)
+            if _SHA256_HEX.fullmatch(h)
+        ]
+        if not mine:
+            problem = f"checkpoint SHA-256 {weights_sha256} is not one of the weights listed in {where}"
+        elif not listed:
+            problem = f"{where} lists this checkpoint without a frozen_inference_config_sha256"
+        elif frozen_config_sha256 is not None and frozen_config_sha256 not in listed:
+            problem = (
+                f"this run's frozen inference config hashes to {frozen_config_sha256}, not to the "
+                f"{' or '.join(listed)} listed for this checkpoint in {where}: the checkpoint's settings, "
+                "--stride, the tiling mode, --bf16 or --air-max-u8 differ from the submitted run"
+            )
+    if problem is not None:
+        status = NOT_SUBMITTED
     else:
-        doc: Any = None
-        try:
-            doc = json.loads(Path(weights_json).read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            problem = f"{weights_json} cannot be read as JSON ({exc})"
-        entries = doc.get("weights") if isinstance(doc, dict) else None
-        if problem is None and not isinstance(entries, list):
-            problem = f"{weights_json} has no 'weights' list"
-        elif problem is None:
-            mine = [
-                e
-                for e in entries
-                if isinstance(e, dict) and str(e.get("sha256", "")).strip().lower() == weights_sha256.lower()
-            ]
-            names = [str(e.get("name")) for e in mine]
-            listed = [
-                h
-                for h in (str(e.get("frozen_inference_config_sha256", "")).strip().lower() for e in mine)
-                if _SHA256_HEX.fullmatch(h)
-            ]
-            if not mine:
-                problem = f"checkpoint SHA-256 {weights_sha256} is not one of the weights listed in {weights_json}"
-            elif not listed:
-                problem = f"{weights_json} lists this checkpoint without a frozen_inference_config_sha256"
-            elif frozen_config_sha256 not in listed:
-                problem = (
-                    f"this run's frozen inference config hashes to {frozen_config_sha256}, not to the "
-                    f"{' or '.join(listed)} listed for this checkpoint in {weights_json}: the checkpoint's settings, "
-                    "--stride, the tiling mode, --bf16 or --air-max-u8 differ from the submitted run"
-                )
+        status = VERIFIED if manifest["repository"] else GIVEN_WEIGHTS_JSON_ONLY
     record = {
-        "status": "verified" if problem is None else NOT_SUBMITTED,
-        "weights_json": None if weights_json is None else str(weights_json),
-        "weights_json_sha256": None if weights_json is None else _file_sha256(Path(weights_json)),
+        "status": status,
+        "checked_against": "the repository's WEIGHTS.json" if manifest["repository"] else "--weights-json",
+        "weights_json": where,
+        "weights_json_sha256": manifest["sha256"],
         "weights_sha256": weights_sha256,
         "listed_as": names,
         "submitted_frozen_config_sha256": listed,
@@ -307,11 +371,18 @@ def _publish(staging: Path, out_dir: Path) -> None:
 def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str, Any] | None] | None = None) -> int:
     """Run the CLI on `argv`.
 
-    `volume_check`, when given, is called with keyword arguments `args`, `vol`, `ident` (what `_describe_volume`
-    found), `roi` (`(low, high)`) and `firewall` after the volume is opened and before the checkpoint loads or
-    anything is written. It may refuse the run by raising; what it returns is recorded as the receipt's
-    `volume_policy`. The command line passes none."""
+    `volume_check`, when given, is called with keyword arguments `args`, `vol`, `ident` (what `_identify_volume`
+    found), `roi` (`(low, high)`) and `firewall` after the volume is opened and before its pitch is resolved, the
+    checkpoint loads or anything is written. It may refuse the run by raising; what it returns is recorded as the
+    receipt's `volume_policy`. When it names a Grand Prize volume (`gp_volume`) for a volume found by shape only, the
+    run treats the volume as that one: its manifest pitch and its reserved third. The command line passes none.
+
+    In a checkout with the lab's entry point beside this script (the lab's own; the release has none), a run without
+    a `volume_check` is refused, imported or not, so that the lab's holdout policy covers every run there."""
     args = build_parser().parse_args(argv)
+    lab = lab_entry_point()
+    if lab is not None and volume_check is None:
+        raise SystemExit(f"in this checkout, run {lab}: it applies the lab's holdout policy and then runs this CLI")
     t0 = time.time()
     if not args.plan_only and (args.checkpoint is None or args.out_dir is None):
         raise SystemExit("--checkpoint and --out-dir are required unless --plan-only")
@@ -323,11 +394,12 @@ def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str,
         and (not out_dir.is_dir() or any(out_dir.iterdir()))
     ):
         raise SystemExit(f"{out_dir} is not empty; z-ROI outputs are never overwritten")
-    weights_json = args.weights_json if args.weights_json is not None else default_weights_json()
+    manifest_path, is_repository = weights_json_for_run(args.weights_json)
+    manifest = read_weights_json(manifest_path, repository=is_repository)
     firewall = fw.HoldoutFirewall()
     vol = zs.open_volume(args.volume, level=args.level, cache_bytes=int(args.cache_gib * (1 << 30)), workers=args.workers)
     try:
-        ident = _describe_volume(args, firewall, vol)
+        ident = _identify_volume(args, firewall, vol)
         lo, hi = zs.zroi_box_from_args(
             vol.shape,
             z_start=args.z_start,
@@ -340,12 +412,20 @@ def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str,
         policy = None
         if volume_check is not None:
             policy = volume_check(args=args, vol=vol, ident=ident, roi=(lo, hi), firewall=firewall)
+            named_gp = (policy or {}).get("gp_volume")
+            if ident["gp"] is None and named_gp is not None:
+                ident = _as_gp_copy(ident, named_gp)
+        ident.update(_resolve_pitch(args, vol, ident["gp"]))
         air = None if args.air_max_u8 is not None and args.air_max_u8 < 0 else args.air_max_u8
 
         model = meta = torch = None
         device = "cpu"
         ckpt_cfg: dict[str, Any] = {}
         if args.checkpoint is not None:
+            # an unlisted checkpoint is refused before it loads; its config hash is compared once it is loaded
+            listed_sha = _file_sha256(Path(args.checkpoint))
+            if listed_sha is not None and not args.allow_unsubmitted_config:
+                check_submitted_config(manifest, weights_sha256=listed_sha, frozen_config_sha256=None, allow=False)
             import torch
 
             from vesuvius_lab import ink3d_stage1_trainer as st1
@@ -382,7 +462,7 @@ def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str,
                 air_max_u8=air,
             )
             submission = check_submitted_config(
-                weights_json,
+                manifest,
                 weights_sha256=str(meta["sha256"]),
                 frozen_config_sha256=frozen_sha,
                 allow=bool(args.allow_unsubmitted_config),
@@ -447,8 +527,15 @@ def main(argv: list[str] | None = None, *, volume_check: Callable[..., dict[str,
 
         assert model is not None and meta is not None and torch is not None and out_dir is not None
         assert frozen is not None and frozen_sha is not None and submission is not None
-        if submission["status"] != "verified":
+        if submission["status"] == NOT_SUBMITTED:
             print(f"[zroi] WARNING: {NOT_SUBMITTED}: {submission['problem']}", file=sys.stderr, flush=True)
+        elif submission["status"] != VERIFIED:
+            print(
+                f"[zroi] WARNING: not a verified submitted configuration: the run {submission['status']} "
+                f"({submission['weights_json']})",
+                file=sys.stderr,
+                flush=True,
+            )
         # everything is written in a staging directory beside out_dir and moved into place once the receipt is
         # written: out_dir never holds a partial run, and a failed run keeps its output under a .failed name
         stamp = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
@@ -561,9 +648,4 @@ def lab_entry_point() -> Path | None:
 
 
 if __name__ == "__main__":
-    # In the lab's own checkout, command-line runs go through its entry point so that its holdout policy covers every
-    # run there. The public release does not contain that entry point, so this never applies to it.
-    _lab = lab_entry_point()
-    if _lab is not None and not {"-h", "--help"} & set(sys.argv[1:]):
-        raise SystemExit(f"in this checkout, run {_lab}: it applies the lab's holdout policy and then runs this CLI")
     raise SystemExit(main())

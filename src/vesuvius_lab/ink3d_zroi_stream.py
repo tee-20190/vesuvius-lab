@@ -1248,12 +1248,19 @@ def volume_pitch_from_metadata(vol: Any) -> dict[str, Any] | None:
 _SCROLL_SEGMENT = re.compile(r"^PHerc[0-9A-Za-z]+$")
 
 
+def scroll_ids_in_path(location: str) -> list[str]:
+    """Every path segment of `location` shaped like a scroll ID (`PHerc0139`, `PHercParis4`), in order, once each."""
+    found: list[str] = []
+    for part in str(location).replace("\\", "/").split("/"):
+        if _SCROLL_SEGMENT.match(part) and part not in found:
+            found.append(part)
+    return found
+
+
 def infer_scroll_id(location: str) -> str | None:
     """The first path segment of `location` shaped like a scroll ID (`PHerc0139`, `PHercParis4`), if any."""
-    for part in str(location).replace("\\", "/").split("/"):
-        if _SCROLL_SEGMENT.match(part):
-            return part
-    return None
+    found = scroll_ids_in_path(location)
+    return found[0] if found else None
 
 
 def _gp_entry(entry: dict[str, Any], *, matched_by: str, matched_base: str | None) -> dict[str, Any]:
