@@ -23,6 +23,7 @@ Torch is imported lazily inside functions/builders so importing `vesuvius_lab` s
 
 from __future__ import annotations
 
+import contextlib
 import math
 from typing import Any
 
@@ -637,6 +638,108 @@ def _grid_starts(length: int, crop: int, stride: int) -> list[int]:
     return starts
 
 
+# The tile plan and the per-crop forward pass below are shared by `predict_z_roi_paired_face` (a ROI held in
+# memory) and `ink3d_zroi_stream.stream_predict_zroi` (a ROI streamed from a chunked volume), so both give
+# the same prediction for the same voxels.
+
+
+def validate_zroi_tiling(crop_size: int, core_size: int, stride: int, pitch_um: float) -> int:
+    """Check a z-ROI tiling (crop legal under the prize rule, even core margin, `0 < stride <= core`); return the margin."""
+    fw.HoldoutFirewall().assert_inference_crop_legal((int(crop_size), int(crop_size), int(crop_size)), float(pitch_um))
+    if core_size <= 0 or core_size > crop_size or (crop_size - core_size) % 2 != 0:
+        raise ValueError(f"core_size={core_size} must be in (0, crop_size={crop_size}] with even margin")
+    if int(stride) <= 0 or int(stride) > int(core_size):
+        raise ValueError(
+            f"stride={stride} must satisfy 0 < stride <= core_size={core_size} to guarantee zero uncovered tile gaps"
+        )
+    return (int(crop_size) - int(core_size)) // 2
+
+
+def zroi_axis_starts(length: int, crop_size: int, stride: int, offset: int = 0) -> list[int]:
+    """Tile starts along one axis of `length` voxels (padded to at least `crop_size`), optionally grid-shifted."""
+    crop = int(crop_size)
+    step = int(stride)
+    if length <= crop:
+        return [0]
+    base = _grid_starts(length, crop, step)
+    if int(offset) == 0:
+        return base
+    shifted = [0]
+    pos = int(offset) % step
+    while pos < length - crop:
+        if pos not in shifted:
+            shifted.append(pos)
+        pos += step
+    if (length - crop) not in shifted:
+        shifted.append(length - crop)
+    return sorted(shifted)
+
+
+def zroi_voronoi_ranges(starts: list[int], length: int, crop_size: int) -> list[tuple[int, int]]:
+    """Crop-local spans `[mid(prev, cur), mid(cur, next))` each tile owns under strict single-crop tiling."""
+    crop = int(crop_size)
+    n = len(starts)
+    ranges: list[tuple[int, int]] = []
+    for idx, s0 in enumerate(starts):
+        o0 = 0 if idx == 0 else (starts[idx - 1] + s0 + crop) // 2
+        o1 = length if idx == n - 1 else (s0 + starts[idx + 1] + crop) // 2
+        ranges.append((o0 - s0, o1 - s0))
+    return ranges
+
+
+def zroi_axis_plan(
+    length: int,
+    starts: list[int],
+    *,
+    crop_size: int,
+    margin: int,
+    taper_vx: int,
+    strict_single_crop: bool,
+) -> list[tuple[int, int, np.ndarray]]:
+    """For each tile along one axis: the crop-local span `[r0, r1)` it writes and its 1D blend weight.
+
+    Strict single-crop: the Voronoi span, weight 1. Overlap blend: the tile core (reaching the volume edge at the
+    first and last tile) under a flat-top cosine window."""
+    if strict_single_crop:
+        return [
+            (r0, r1, np.ones(r1 - r0, dtype=np.float32))
+            for r0, r1 in zroi_voronoi_ranges(starts, length, crop_size)
+        ]
+    plan: list[tuple[int, int, np.ndarray]] = []
+    crop = int(crop_size)
+    for s0 in starts:
+        r0 = 0 if s0 == 0 else int(margin)
+        r1 = crop if (s0 + crop) >= length else (crop - int(margin))
+        plan.append((r0, r1, make_core_cosine_window_1d(r1 - r0, taper_vx)))
+    return plan
+
+
+def forward_crop_paired_face(
+    model,
+    crop_zyx: np.ndarray,
+    *,
+    output_key: str = "ink",
+    apply_narrow_writeout: bool = True,
+    soft_gate: bool = False,
+    device: str = "cpu",
+    use_bf16: bool = False,
+) -> np.ndarray:
+    """One no-grad forward pass on one float32 CT crop `[D, H, W]`; returns `out[output_key][0, 0]` as float32."""
+    torch, _, _ = _require_torch()
+    t = torch.from_numpy(crop_zyx[None, None, ...]).to(device=device, dtype=torch.float32)
+    amp_ctx = (
+        torch.autocast(device_type="cuda" if "cuda" in str(device) else "cpu", dtype=torch.bfloat16)
+        if use_bf16
+        else contextlib.nullcontext()
+    )
+    with torch.no_grad(), amp_ctx:
+        if soft_gate:
+            out_d = model(t, apply_narrow_writeout=apply_narrow_writeout, soft_gate=True)
+        else:
+            out_d = model(t, apply_narrow_writeout=apply_narrow_writeout)
+    return out_d[output_key].float().cpu().numpy()[0, 0]
+
+
 def predict_z_roi_paired_face(
     model,
     raw_ct_zyx: np.ndarray,
@@ -665,15 +768,8 @@ def predict_z_roi_paired_face(
     halo and ZERO cross-crop receptive-field expansion from overlap blending.
     Set `strict_single_crop=False` only for non-prize overlap-blended diagnostics.
     """
-    torch, _, _ = _require_torch()
-    fw.HoldoutFirewall().assert_inference_crop_legal((int(crop_size), int(crop_size), int(crop_size)), float(pitch_um))
-    if core_size <= 0 or core_size > crop_size or (crop_size - core_size) % 2 != 0:
-        raise ValueError(f"core_size={core_size} must be in (0, crop_size={crop_size}] with even margin")
-    if int(stride) <= 0 or int(stride) > int(core_size):
-        raise ValueError(
-            f"stride={stride} must satisfy 0 < stride <= core_size={core_size} to guarantee zero uncovered tile gaps"
-        )
-    margin = (int(crop_size) - int(core_size)) // 2
+    _require_torch()
+    margin = validate_zroi_tiling(int(crop_size), int(core_size), int(stride), float(pitch_um))
 
     arr = np.asarray(raw_ct_zyx, dtype=np.float32)
     if arr.ndim != 3:
@@ -685,90 +781,47 @@ def predict_z_roi_paired_face(
     work = np.pad(arr, ((0, pd), (0, ph), (0, pw)), mode="edge") if (pd or ph or pw) else arr
     wd, wh, ww = work.shape
 
-    def _axis_starts(length: int, off: int) -> list[int]:
-        if length <= crop_size:
-            return [0]
-        base = _grid_starts(length, int(crop_size), int(stride))
-        if off == 0:
-            return base
-        shifted = [0]
-        pos = int(off) % int(stride)
-        while pos < length - crop_size:
-            if pos not in shifted:
-                shifted.append(pos)
-            pos += int(stride)
-        if (length - crop_size) not in shifted:
-            shifted.append(length - crop_size)
-        return sorted(shifted)
-
-    def _voronoi_ranges(starts: list[int], length: int) -> list[tuple[int, int]]:
-        n = len(starts)
-        ranges: list[tuple[int, int]] = []
-        for idx, s0 in enumerate(starts):
-            oz0 = 0 if idx == 0 else (starts[idx - 1] + s0 + crop_size) // 2
-            oz1 = length if idx == n - 1 else (s0 + starts[idx + 1] + crop_size) // 2
-            ranges.append((oz0 - s0, oz1 - s0))
-        return ranges
-
-    zs = _axis_starts(wd, int(grid_origin_offset[0]))
-    ys = _axis_starts(wh, int(grid_origin_offset[1]))
-    xs = _axis_starts(ww, int(grid_origin_offset[2]))
-    z_ranges = _voronoi_ranges(zs, wd) if strict_single_crop else None
-    y_ranges = _voronoi_ranges(ys, wh) if strict_single_crop else None
-    x_ranges = _voronoi_ranges(xs, ww) if strict_single_crop else None
+    zs = zroi_axis_starts(wd, int(crop_size), int(stride), int(grid_origin_offset[0]))
+    ys = zroi_axis_starts(wh, int(crop_size), int(stride), int(grid_origin_offset[1]))
+    xs = zroi_axis_starts(ww, int(crop_size), int(stride), int(grid_origin_offset[2]))
+    plan_kw = {
+        "crop_size": int(crop_size),
+        "margin": margin,
+        "taper_vx": int(taper_vx),
+        "strict_single_crop": bool(strict_single_crop),
+    }
+    z_plan = zroi_axis_plan(wd, zs, **plan_kw)
+    y_plan = zroi_axis_plan(wh, ys, **plan_kw)
+    x_plan = zroi_axis_plan(ww, xs, **plan_kw)
 
     num = np.zeros((wd, wh, ww), dtype=np.float32)
     den = np.zeros((wd, wh, ww), dtype=np.float32)
 
     model.eval()
-    amp_ctx = (
-        torch.autocast(device_type="cuda" if "cuda" in str(device) else "cpu", dtype=torch.bfloat16)
-        if use_bf16
-        else torch.no_grad()
-    )
-
-    with torch.no_grad():
-        for zi, z0 in enumerate(zs):
-            if strict_single_crop and z_ranges is not None:
-                rz0, rz1 = z_ranges[zi]
-                wz = np.ones(rz1 - rz0, dtype=np.float32)
-            else:
-                rz0 = 0 if z0 == 0 else margin
-                rz1 = crop_size if (z0 + crop_size) >= wd else (crop_size - margin)
-                wz = make_core_cosine_window_1d(rz1 - rz0, taper_vx)
-            for yi, y0 in enumerate(ys):
-                if strict_single_crop and y_ranges is not None:
-                    ry0, ry1 = y_ranges[yi]
-                    wy = np.ones(ry1 - ry0, dtype=np.float32)
+    for zi, z0 in enumerate(zs):
+        rz0, rz1, wz = z_plan[zi]
+        for yi, y0 in enumerate(ys):
+            ry0, ry1, wy = y_plan[yi]
+            for xi, x0 in enumerate(xs):
+                rx0, rx1, wx = x_plan[xi]
+                crop = work[z0 : z0 + crop_size, y0 : y0 + crop_size, x0 : x0 + crop_size]
+                pred_full = forward_crop_paired_face(
+                    model,
+                    crop,
+                    output_key=output_key,
+                    apply_narrow_writeout=apply_narrow_writeout,
+                    soft_gate=soft_gate,
+                    device=device,
+                    use_bf16=use_bf16,
+                )
+                sub_pred = pred_full[rz0:rz1, ry0:ry1, rx0:rx1]
+                if strict_single_crop:
+                    num[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] = sub_pred
+                    den[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += 1.0
                 else:
-                    ry0 = 0 if y0 == 0 else margin
-                    ry1 = crop_size if (y0 + crop_size) >= wh else (crop_size - margin)
-                    wy = make_core_cosine_window_1d(ry1 - ry0, taper_vx)
-                for xi, x0 in enumerate(xs):
-                    if strict_single_crop and x_ranges is not None:
-                        rx0, rx1 = x_ranges[xi]
-                        wx = np.ones(rx1 - rx0, dtype=np.float32)
-                    else:
-                        rx0 = 0 if x0 == 0 else margin
-                        rx1 = crop_size if (x0 + crop_size) >= ww else (crop_size - margin)
-                        wx = make_core_cosine_window_1d(rx1 - rx0, taper_vx)
-
-                    crop = work[z0 : z0 + crop_size, y0 : y0 + crop_size, x0 : x0 + crop_size]
-                    t = torch.from_numpy(crop[None, None, ...]).to(device=device, dtype=torch.float32)
-                    with amp_ctx:
-                        if soft_gate:
-                            out_d = model(t, apply_narrow_writeout=apply_narrow_writeout, soft_gate=True)
-                        else:
-                            out_d = model(t, apply_narrow_writeout=apply_narrow_writeout)
-                    pred_full = out_d[output_key].float().cpu().numpy()[0, 0]
-                    sub_pred = pred_full[rz0:rz1, ry0:ry1, rx0:rx1]
-                    if strict_single_crop:
-                        num[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] = sub_pred
-                        den[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += 1.0
-                    else:
-                        w3 = wz[:, None, None] * wy[None, :, None] * wx[None, None, :]
-                        num[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += w3 * sub_pred
-                        den[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += w3
+                    w3 = wz[:, None, None] * wy[None, :, None] * wx[None, None, :]
+                    num[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += w3 * sub_pred
+                    den[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += w3
 
     min_den = float(den[:d, :h, :w].min())
     if min_den <= 0.0:
