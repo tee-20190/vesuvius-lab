@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,22 @@ ALLOWED_150K_TEACHER_SHAS: dict[str, str] = {
     "reader-v4": "d3bf96b910916d0a9653aaaf11d6033cbc17b3db32c0130a56084917fab8fecb",
     "dinovol_v2_ps8_with_paris4_352500": "e041ca870dd2570f8a44d1dd26db1197b3f74121f62023bc774fbc9d40e51a59",
 }
+
+# File SHA-256 of each broad DINOVOL checkpoint named in checkpoint_provenance.broad_dinovol: the Hugging Face LFS
+# oid of that file at the pinned revision (read from the public tree API on 2026-12-05). All three saw every one of
+# the 13 listed GP volumes, so all three stay blocked by default and are also recognised by these bytes when renamed.
+BROAD_DINOVOL_FILE_SHA256: dict[str, str] = {
+    "scrollprize/dinovol_8um_ps192_102126": "2354c493f050070e17ea0cda5cd3c1a6ebdde19a70a9c28bc9d368b80faabb86",
+    "scrollprize/dinovol_ps8_9.6um_101626": "875306424046f69ac2767b1447ea99f9dbc6a9c7d28147d8a03ce0346e00dd77",
+    "scrollprize/g256_compassrope_qknorm_step_781000": "63f87d6217e3fbb5534dd4d941ed2676ab6d5fe00b9dccbca5f682a5c6b1749b",
+}
+
+# The one broad DINOVOL release the opt-in `allow_exempt_dinovol_v3` admits: the v3 CompassRoPE 781k checkpoint, used
+# under the prize's exception for official DINOVOL releases (PR #2836 arms). It is never zero-exposure and never
+# leave-scroll-out clean on these scrolls, so held-out AP measured with it is not unseen-scroll generalisation.
+EXEMPT_DINOVOL_V3_MODEL = "scrollprize/g256_compassrope_qknorm_step_781000"
+EXEMPT_DINOVOL_V3_NOT_LEAVE_SCROLL_OUT: tuple[str, ...] = ("PHerc0139", "PHerc0814", "PHerc0306B", "PHerc0841")
+EXEMPT_DINOVOL_V3_INK_SUPERVISED_ON: tuple[str, ...] = ("PHerc1447", "PHerc0841", "PHerc0846B")  # models_3d card note
 
 BANNED_150K_CHECKPOINT_TOKENS: tuple[str, ...] = (
     "atlas-mini-h",
@@ -202,6 +219,9 @@ class HoldoutFirewall:
         self.broad_dinovol_models = frozenset(
             str(m["model"]) for m in (ckpt_prov.get("broad_dinovol") or [])
         )
+        self.broad_dinovol_specs: dict[str, dict[str, Any]] = {
+            str(m["model"]): dict(m) for m in (ckpt_prov.get("broad_dinovol") or [])
+        }
 
     def resolve_physical_parent(self, scroll_id: str, hf_row_path: str | None = None) -> str:
         """Resolve true physical parent scroll, normalizing aliases and correcting 74 misfiled HF rows."""
@@ -442,7 +462,12 @@ class HoldoutFirewall:
                 f"PRIZE CROP LIMIT VIOLATION: crop max_dim={max_dim} vx > max_voxels={int(max_voxels)} "
                 "(<=256^3 Stage-0 guard; 384 raw-CT padding banned)"
             )
-        phys_um = float(max_dim) * float(pitch_um)
+        pitch = float(pitch_um)
+        if not math.isfinite(pitch) or pitch <= 0.0:
+            raise HoldoutViolationError(
+                f"PRIZE CROP LIMIT UNCHECKABLE: voxel pitch {pitch_um!r} um is not a positive finite number"
+            )
+        phys_um = float(max_dim) * pitch
         if phys_um > MAX_PRIZE_CROP_UM + 1e-6:
             raise HoldoutViolationError(
                 f"PRIZE CROP LIMIT VIOLATION: {max_dim} vx * {pitch_um} um = {phys_um:.2f} um > {MAX_PRIZE_CROP_UM} um"
@@ -454,8 +479,18 @@ class HoldoutFirewall:
         *,
         sha256: str | None = None,
         allow_exempt_broad_dinovol: bool = False,
-    ) -> dict[str, str]:
-        """Enforce Phase B $150K checkpoint provenance banlist & verified SHA-256 allowlist."""
+        allow_exempt_dinovol_v3: bool = False,
+    ) -> dict[str, Any]:
+        """Enforce Phase B $150K checkpoint provenance banlist & verified SHA-256 allowlist.
+
+        The three broad DINOVOL releases are blocked by default, matched by model id, repo leaf, Hugging Face file
+        name or pinned file SHA-256. `allow_exempt_dinovol_v3=True` admits exactly one of them, the v3 781k
+        checkpoint, and only when `name_or_path` is a file whose bytes hash here to the pinned SHA-256 (a
+        caller-supplied SHA-256 never earns the exemption); the receipt then says `exempt_under_pr2836`
+        and marks the scrolls on which its results are not leave-scroll-out. `allow_exempt_broad_dinovol` keeps its
+        old meaning (it skips the name block only; nothing outside the allowlist passes through it). Every receipt
+        says whether its SHA-256 was hashed from the file (`sha256_source: "file"`) or taken on the caller's word
+        (`"caller_supplied"`, when no file exists at `name_or_path`)."""
         raw_str = str(name_or_path).strip()
         low = raw_str.lower()
         for tok in BANNED_150K_CHECKPOINT_TOKENS:
@@ -463,19 +498,18 @@ class HoldoutFirewall:
                 raise HoldoutViolationError(
                     f"BANNED $150K CHECKPOINT: {raw_str!r} matches forbidden asset token {tok!r}"
                 )
-        if not allow_exempt_broad_dinovol:
-            for broad in self.broad_dinovol_models:
-                broad_leaf = broad.split("/")[-1].lower()
-                if broad.lower() in low or broad_leaf in low:
-                    raise HoldoutViolationError(
-                        f"BROAD DINOVOL BLOCKED IN BLIND PILOT: {raw_str!r} matches GP-exposed {broad!r} "
-                        "(pass allow_exempt_broad_dinovol=True only for explicitly non-blind PR #2836 arms)"
-                    )
+        named_broad = self._broad_dinovol_by_name(low)
+        v3_opt_in = bool(allow_exempt_dinovol_v3)
+        v3_by_name = v3_opt_in and named_broad == EXEMPT_DINOVOL_V3_MODEL
+        if named_broad is not None and not allow_exempt_broad_dinovol and not v3_by_name:
+            self._refuse_broad_dinovol(raw_str, named_broad, v3_opt_in)  # cheap name block, before any hashing
 
         supplied_sha = sha256.strip().lower() if sha256 else None
         p = Path(raw_str)
         resolved_sha: str | None = None
+        sha_source = "caller_supplied"
         if p.is_file():
+            sha_source = "file"
             disk_sha = sha256_file(p).lower()
             if supplied_sha is not None and supplied_sha != disk_sha:
                 raise HoldoutViolationError(
@@ -495,13 +529,82 @@ class HoldoutFirewall:
             raise HoldoutViolationError(
                 f"BANNED $150K CHECKPOINT SHA: {raw_str!r} ({resolved_sha[:12]}) is in BANNED_150K_CHECKPOINT_SHAS"
             )
+        sha_broad = next((m for m, s in BROAD_DINOVOL_FILE_SHA256.items() if s == resolved_sha), None)
+        broad = named_broad or sha_broad
+        if broad is not None:
+            if v3_opt_in and broad == EXEMPT_DINOVOL_V3_MODEL:
+                pinned = BROAD_DINOVOL_FILE_SHA256[EXEMPT_DINOVOL_V3_MODEL]
+                if resolved_sha != pinned:
+                    raise HoldoutViolationError(
+                        f"EXEMPT DINOVOL V3 SHA MISMATCH: {raw_str!r} ({resolved_sha[:12]}) is not the pinned "
+                        f"{EXEMPT_DINOVOL_V3_MODEL} file ({pinned[:12]}); only those exact bytes are exempt"
+                    )
+                if sha_source != "file":
+                    raise HoldoutViolationError(
+                        f"EXEMPT DINOVOL V3 NEEDS THE FILE: {raw_str!r} is not a checkpoint file on disk, and the "
+                        "exemption is granted only to bytes hashed here, never to a caller-supplied SHA-256; pass the "
+                        "path of the downloaded file"
+                    )
+                return self._exempt_dinovol_v3_receipt(raw_str, resolved_sha, sha_source)
+            if not allow_exempt_broad_dinovol:
+                self._refuse_broad_dinovol(raw_str, broad, v3_opt_in)
         for canonical_name, allowed_sha in ALLOWED_150K_TEACHER_SHAS.items():
             if resolved_sha == allowed_sha:
-                return {"name": canonical_name, "sha256": resolved_sha, "source": raw_str}
+                return {
+                    "name": canonical_name,
+                    "sha256": resolved_sha,
+                    "sha256_source": sha_source,
+                    "source": raw_str,
+                    "exempt_under_pr2836": False,
+                }
         raise HoldoutViolationError(
             f"UNVERIFIED $150K CHECKPOINT SHA: {raw_str!r} ({resolved_sha[:12]}) is not in "
             f"ALLOWED_150K_TEACHER_SHAS ({sorted(ALLOWED_150K_TEACHER_SHAS)})"
         )
+
+    def _broad_dinovol_by_name(self, low: str) -> str | None:
+        """The broad DINOVOL model a lower-cased name or path names: its model id, repo leaf or pinned file name."""
+        for model in sorted(self.broad_dinovol_models):
+            leaf = model.split("/")[-1].lower()
+            fname = str((self.broad_dinovol_specs.get(model) or {}).get("filename") or "").lower()
+            if model.lower() in low or leaf in low or (fname and fname in low):
+                return model
+        return None
+
+    def _refuse_broad_dinovol(self, raw_str: str, model: str, v3_opt_in: bool) -> None:
+        if model == EXEMPT_DINOVOL_V3_MODEL:
+            hint = "pass allow_exempt_dinovol_v3=True (--allow-exempt-dinovol-v3) only for non-blind PR #2836 arms"
+        elif v3_opt_in:
+            hint = f"allow_exempt_dinovol_v3 admits only {EXEMPT_DINOVOL_V3_MODEL}, not this release"
+        else:
+            hint = f"no flag admits it; allow_exempt_dinovol_v3 covers only {EXEMPT_DINOVOL_V3_MODEL}"
+        raise HoldoutViolationError(
+            f"BROAD DINOVOL BLOCKED IN BLIND PILOT: {raw_str!r} matches GP-exposed {model!r} ({hint})"
+        )
+
+    def _exempt_dinovol_v3_receipt(self, raw_str: str, resolved_sha: str, sha_source: str) -> dict[str, Any]:
+        spec = self.broad_dinovol_specs.get(EXEMPT_DINOVOL_V3_MODEL) or {}
+        not_clean = "/".join(EXEMPT_DINOVOL_V3_NOT_LEAVE_SCROLL_OUT)
+        return {
+            "name": EXEMPT_DINOVOL_V3_MODEL.split("/")[-1],
+            "sha256": resolved_sha,
+            "sha256_source": sha_source,
+            "source": raw_str,
+            "exempt_under_pr2836": True,
+            "zero_exposure": False,
+            "hf_model": EXEMPT_DINOVOL_V3_MODEL,
+            "hf_revision": spec.get("revision"),
+            "hf_filename": spec.get("filename"),
+            "manifest_data_pkl_sha256": spec.get("data_pkl_sha256"),
+            "matched_listed_gp_volume_ids": spec.get("matched_listed_volume_ids"),
+            "ink_supervised_on": list(EXEMPT_DINOVOL_V3_INK_SUPERVISED_ON),
+            "leave_scroll_out_clean": {sid: False for sid in EXEMPT_DINOVOL_V3_NOT_LEAVE_SCROLL_OUT},
+            "claim_rule": (
+                "Allowed under the prize exception for official DINOVOL releases. Its pretraining saw every listed "
+                f"GP volume, so held-out AP on {not_clean} from any model that uses it is never reported as "
+                "unseen-scroll generalisation."
+            ),
+        }
 
     def check_teacher_ancestry(self, teacher_ids: list[str], eval_scroll: str) -> dict[str, Any]:
         """Pure metadata query reporting whether any teacher has ancestry exposure to `eval_scroll`."""
