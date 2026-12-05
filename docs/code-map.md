@@ -8,7 +8,9 @@ What each part of the code is for, and which parts the current campaign uses. No
 
 | Module | What it does |
 |---|---|
-| `ink3d_paired_face.py` | The Stage 1 model: the compact paired-face 3D student and its geometry field (Phase B design). Not yet wired into any trainer; only synthetic tests run it (checked 4 December) |
+| `ink3d_paired_face.py` | The Stage 1 model: the compact paired-face 3D student and its geometry field (Phase B design) |
+| `ink3d_stage1_trainer.py` | Its trainer (on `main` since 5 December, `1d2ed4a`): the multi-head loss, a sampler balanced across physical scrolls, 90-degree rotations only (det = +1), EMA and checkpoint soup, the clean dev scorecard with PHerc0139-w045 reported apart. Pull request 2 adds checkpoint reload, a real-gradient audit and per-piece draw counts |
+| `ink3d_orientation_audit.py` | Decides which way each bank segment's surface normal must point (the written face), from two witnesses: the mesh geometry and the reader-v3 depth response |
 | `ink3d_arm_t.py` | Arm T: ink inference inside one raw crop, with no mesh and no training |
 | `ink3d_arm_s_data.py` | Builds the compact training shards on CPU machines (the Stage 1 bank) |
 | `ink3d_dataset.py` | Crop cache, surface-to-volume label rasterizer, slab evaluator |
@@ -51,7 +53,10 @@ What each part of the code is for, and which parts the current campaign uses. No
 
 | Script | Status |
 |---|---|
-| `colab_pipeline/job_ka3d_build_bank.py`, `job_ka3d_arm_t.py`, `job_ink3d_pilot.py` | Current: build the bank, run Arm T, run the 3D pilot on Colab. The pilot job is the one that loads the Stage 1 bank, and it trains the older V1/V2 model (`ink3d_model.py`) |
+| `colab_pipeline/job_stage1_paired_face.py` | Current: trains the Stage 1 paired-face model on the signed bank on Colab, then evaluates it (`--dry-test` runs it on synthetic data on CPU). With pull request 2, every run also reloads its saved checkpoints and records whether they match |
+| `verify_and_sign_stage1_bank.py`, `colab_pipeline/colab_bank_transfer.py` | Current: sign the Stage 1 bank (each piece's normal toward the written face, det = +1), and move large archives in FAT32-safe parts with SHA-256 checks |
+| `colab_pipeline/job_ka3d_build_bank.py`, `job_ka3d_arm_t.py`, `job_ink3d_pilot.py` | Current: build the bank, run Arm T, run the older 3D pilot (the V1/V2 model, `ink3d_model.py`) on Colab. With pull request 2, `job_ink3d_pilot.py --pilot-version paired_face` hands over to the Stage 1 job, and the older versions refuse a signed bank |
+| `stage1_cpu_wiring_check.py` | With pull request 2: the 0-CU CPU check that a real bank piece feeds its targets, every head gets a real gradient, and saved checkpoints reload bit for bit |
 | `run_stage0_diagnostics.py` | Current: Stage 0 diagnostics and control panel freeze |
 | `colab_pipeline/colab_driver.py` | Current: starts Colab jobs and checks SHA-256 before extracting or stopping |
 | `run_frontier_council.py`, `sync_vesuvius_intel.py` | Current: the council and the Discord database |
@@ -65,17 +70,18 @@ Training, optimizer and data-loader code belongs to Gemini and Codex (see [AGENT
 
 ## Branches
 
-`main` is the trunk and holds everything current; `lead/v1-herculex-and-hunt` is kept equal to it for older Colab scripts. On the night of 4 December another session's cleanup removed every other local worktree and branch. Checked 5 December 2026:
+`main` is the trunk and holds everything current; `lead/v1-herculex-and-hunt` is kept equal to it for older Colab scripts. On the night of 4 December Gemini's cleanup (MAIN-037) removed every other local worktree and branch, and on 5 December it merged its own branch into `main` (`1d2ed4a`). Checked 5 December 2026:
 
 | Branch | State | Suggestion |
 |---|---|---|
-| `claude/project-thread-vqlr3a` | This reorganization, pull request 1; on GitHub only (its local worktree was removed) | Merge after review, then delete |
-| `antigravity/stage1-prep-and-hygiene` | No commits beyond `main`; its worktree (`.git/antigravity-worktrees/stage1-prep-and-hygiene`) holds uncommitted Stage 1 work: a paired-face trainer, an orientation audit, firewall and bank edits, and edits to README.md and DIRECTION.md | Its owner commits it; whichever of it and this reorganization lands second needs a merge |
-| `carbon/relief3d-engine` | Deleted on 4 December; its 3 commits (Relief3D engine, 25 Nov) are kept only by the local tag `archive/carbon-relief3d-engine` | Push the tag to GitHub, or tee decides to drop it |
-| `codex/paris4-title-replay` | Deleted on 4 December; its 2 commits (Paris 4 detector check, 25 Nov) are kept only by the local tag `archive/codex-paris4-title-replay` | The same |
-| `sprint3/pherc1203-unwrap` | Deleted on 4 December; its commit (PHerc1203 polar unwrapper, 22 Nov) is kept only by the local tag `archive/sprint3-pherc1203-unwrap` | The same |
+| `claude/project-thread-vqlr3a` | This reorganization, pull request 1, with `main` merged in on 5 December | Merge after review, then delete |
+| `claude/project-thread-k6gb9k` | The Stage 1 wiring checks, pull request 2, based on `main` at `1d2ed4a` | Merge after Codex's audit and tee's review, then delete |
+| `antigravity/stage1-prep-and-hygiene` | Merged into `main` as `1d2ed4a` on 5 December, then deleted | Nothing to do |
+| `carbon/relief3d-engine` | Deleted on 4 December; its 3 commits (Relief3D engine, 25 Nov) are kept by the local tag `archive/carbon-relief3d-engine` and in the git bundle below | Push the tag to GitHub, or tee decides to drop it |
+| `codex/paris4-title-replay` | Deleted on 4 December; its 2 commits (Paris 4 detector check, 25 Nov) are kept by the local tag `archive/codex-paris4-title-replay` and in the bundle | The same |
+| `sprint3/pherc1203-unwrap` | Deleted on 4 December; its commit (PHerc1203 polar unwrapper, 22 Nov) is kept by the local tag `archive/sprint3-pherc1203-unwrap` and in the bundle | The same |
 | `claude/funny-elion-1352ab`, `codex/hx5-awarded-surface`, `codex/nov24-prize-and-evidence-audit`, `codex/surface-continuity-audit`, `codex/u5-paired-ct-surfaces` | Deleted on 4 December with their worktrees; nothing lost, since each change is on `main` (checked with `git cherry` before the deletion) | Nothing to do |
 | `u5-ceiling-step1` worktree | Removed on 4 December; the untracked folder it held is gone | Nothing to do |
-| `origin/sprint3b/herculex-pilot` | Fully merged; on GitHub only | Delete on GitHub |
+| `origin/sprint3b/herculex-pilot` | Fully merged; deleted from GitHub by Gemini's cleanup | Nothing to do |
 
-Pushing the archive tags, or deleting anything on GitHub, needs tee's go.
+The bundle is `D:\vesuvius_data\cache\git_archive_bundles_20261204\historical_nov22_25_branches.bundle` (with `ARCHIVE_MANIFEST.json`): it holds the three deleted branches above and `main` as of `3162a0d`, and its branch heads match the archive tags (checked 5 December). It lives only on `D:`. Pushing the archive tags, or deleting anything on GitHub, needs tee's go.

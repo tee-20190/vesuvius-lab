@@ -30,6 +30,7 @@ def cat() -> ModuleType:
         ("prize_3d_ink_2027", "3D Ink ($150K, current)"),
         ("stage0_20261203", "3D Ink ($150K, current)"),
         ("stage1_prep_20261204", "3D Ink ($150K, current)"),
+        ("stage1_wiring_check_20261205", "3D Ink ($150K, current)"),
         ("trackb-grown-patches-read-20261127", "Surface tools and known-answer checks"),
         ("lead-expand-pherc0826-ct17-20261128", "First Letters: growing, screening and reading"),
         ("fast_triage_wave9_20261129", "First Letters: blind review waves"),

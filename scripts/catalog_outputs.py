@@ -37,12 +37,12 @@ CITING_DOCS: tuple[tuple[str, str], ...] = (
     ("research/FINDINGS.md", "findings"),
     ("docs/data-map.md", "data-map"),
     ("docs/history/2026-11-21_to_11-27_detailed.md", "history"),
-    ("docs/archive/DIRECTION_2026-11-21_to_12-02.md", "direction"),
+    ("docs/archive/DIRECTION_2026-11-21_to_12-04.md", "direction"),
 )
 
 # First match wins. Order the groups from current work to old work.
 TRACKS: tuple[tuple[str, str], ...] = (
-    ("3D Ink ($150K, current)", r"^(prize_3d_ink|stage0_|stage1_prep|council_)"),
+    ("3D Ink ($150K, current)", r"^(prize_3d_ink|stage0_|stage1_prep|stage1_wiring|council_)"),
     (
         "Surface tools and known-answer checks",
         r"^(track-b|trackb|surface-volumes|surface-eng|cpu-reader-parity)",

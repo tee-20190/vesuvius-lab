@@ -14,8 +14,9 @@ Implements the unanimous blind-council architecture (`EXP-20261203-MAIN-032`):
    native `1-vx` spacing via exact Catmull-Rom cubic interpolation at 5 outward normal taps
    `(-2, -1, 0, +1, +2)` + 4 parity-even tangent taps on BOTH predicted faces.
 5. Deterministic unique-owner narrow writeout (`<= +/-2.0 vx` cosine band) with calibrated
-   abstention (`0.0` on unresolved fused contacts) + stride-160 (`192^3` core, `32-vx` context)
-   deterministic cosine overlap blending (`predict_z_roi_paired_face`).
+   abstention (`0.0` on unresolved fused contacts) + strict single-crop Voronoi stride-192
+   (`192^3` disjoint owned core inside `256^3` / `<= 2.5 mm` crops, `32-vx` context halo)
+   via `predict_z_roi_paired_face`.
 
 Torch is imported lazily inside functions/builders so importing `vesuvius_lab` stays torch-free.
 """
@@ -62,15 +63,24 @@ def normalize_crop_otsu_p1_p99(ct_raw):
         if vmax - vmin <= 1e-6:
             outs.append(torch.zeros_like(vol))
             continue
+        # Exclude saturated uint8 255 bright inclusions BEFORE computing Otsu threshold so bright
+        # mineral blobs cannot drag the Otsu split above papyrus and force fallback to vmax=255.
+        otsu_pool = finite
+        if vmax >= 254.5:
+            unsat = finite[finite < 254.5]
+            if unsat.numel() >= 64 and float((unsat.max() - unsat.min()).item()) > 1e-6:
+                otsu_pool = unsat
+        pmin = float(otsu_pool.min().item())
+        pmax = float(otsu_pool.max().item())
         # Exact 64-bin Otsu threshold strictly inside this single crop
         n_bins = 64
-        hist = torch.histc(finite, bins=n_bins, min=vmin, max=vmax).double()
+        hist = torch.histc(otsu_pool, bins=n_bins, min=pmin, max=pmax).double()
         total = float(hist.sum().item())
         if total <= 0.0:
             outs.append(torch.zeros_like(vol))
             continue
         prob = hist / total
-        edges = torch.linspace(vmin, vmax, steps=n_bins + 1, device=hist.device, dtype=torch.float64)
+        edges = torch.linspace(pmin, pmax, steps=n_bins + 1, device=hist.device, dtype=torch.float64)
         centers = 0.5 * (edges[:-1] + edges[1:])
         omega = torch.cumsum(prob, dim=0)
         mu = torch.cumsum(prob * centers, dim=0)
@@ -81,11 +91,14 @@ def normalize_crop_otsu_p1_p99(ct_raw):
         best_idx = int(torch.argmax(sigma_b2).item())
         # Upper edge of winning low-class bin strictly separates low air bin (e.g. bin 0 zeros) from foreground!
         otsu_thr = float(edges[best_idx + 1].item())
-        fg = finite[finite > otsu_thr]
-        sel = fg if fg.numel() >= 64 else finite
+        fg = otsu_pool[otsu_pool > otsu_thr]
+        sel = fg if fg.numel() >= 64 else otsu_pool
         q = torch.quantile(sel, sel.new_tensor([0.01, 0.99]))
         lo, hi = q[0], q[1]
         if float((hi - lo).item()) <= 1e-6 and sel is fg:
+            q = torch.quantile(otsu_pool, otsu_pool.new_tensor([0.01, 0.99]))
+            lo, hi = q[0], q[1]
+        if float((hi - lo).item()) <= 1e-6 and otsu_pool is not finite:
             q = torch.quantile(finite, finite.new_tensor([0.01, 0.99]))
             lo, hi = q[0], q[1]
         if float((hi - lo).item()) <= 1e-6:
@@ -216,6 +229,7 @@ def writeout_narrow_recto_band(
     max_band_vx: float = 2.0,
     mid_sheet_thresh: float = 0.5,
     resolvability_thresh: float = 0.5,
+    soft_gate: bool = False,
 ):
     """Deterministic unique-owner narrow recto writeout (`<= +/-2.0 vx` cosine band) with calibrated abstention.
 
@@ -255,8 +269,10 @@ def writeout_narrow_recto_band(
     dom_axis = torch.argmax(n_xyz.abs(), dim=1, keepdim=True)  # 0=x, 1=y, 2=z (invariant under n -> -n)
     nbr_max = torch.where(dom_axis == 0, max_x, torch.where(dom_axis == 1, max_y, max_z))
 
-    is_anchor = (p_mid >= float(mid_sheet_thresh)) & (p_mid >= nbr_max - 1e-6)
-    is_resolvable = (p_res >= float(resolvability_thresh)) & (~is_side_tie)
+    eff_mid_thr = float(mid_sheet_thresh)
+    eff_res_thr = float(resolvability_thresh)
+    is_anchor = (p_mid >= eff_mid_thr) & (p_mid >= nbr_max - 1e-6)
+    is_resolvable = (p_res >= eff_res_thr) & (~is_side_tie)
     active = is_anchor & is_resolvable
     abstained = is_anchor & (~is_resolvable)
 
@@ -317,6 +333,10 @@ def writeout_narrow_recto_band(
         dy_v = recto_dir_xyz[bi, 1, act_idx[:, 0], act_idx[:, 1], act_idx[:, 2]]
         dz_v = recto_dir_xyz[bi, 2, act_idx[:, 0], act_idx[:, 1], act_idx[:, 2]]
         ink_v = recto_prob[bi, 0, act_idx[:, 0], act_idx[:, 1], act_idx[:, 2]]
+        if soft_gate:
+            p_res_a = p_res[bi, 0, act_idx[:, 0], act_idx[:, 1], act_idx[:, 2]]
+            p_mid_a = p_mid[bi, 0, act_idx[:, 0], act_idx[:, 1], act_idx[:, 2]]
+            ink_v = ink_v * p_res_a * p_mid_a
         l_p, d_p, r_p, v_p = _emit_candidates(
             az + off_v * dz_v, ay + off_v * dy_v, ax + off_v * dx_v, dz_v, dy_v, dx_v, ink_v, res_flag=1
         )
@@ -383,6 +403,7 @@ def build_paired_face_student_3d(
     withhold_ink_head: bool = False,
     use_grad_checkpoint: bool = False,
     appearance_channels: int = 8,
+    separate_ink_decoder: bool = False,
 ):
     """Build the Phase B `CONVERGED_GO` Compact Paired-Face 3D GroupNorm Student (or `rvsf-9um` geometry-only)."""
     torch, nn, F = _require_torch()
@@ -418,6 +439,7 @@ def build_paired_face_student_3d(
             self.withhold_ink_head = bool(withhold_ink_head)
             self.use_grad_checkpoint = bool(use_grad_checkpoint)
             self.appearance_channels = app_ch
+            self.separate_ink_decoder = bool(separate_ink_decoder) and (not self.withhold_ink_head)
 
             # Lossless 2^3 pack yields 8 channels at D/2 resolution
             self.stem = nn.Sequential(
@@ -443,10 +465,32 @@ def build_paired_face_student_3d(
                 nn.GroupNorm(8, 16),
                 nn.SiLU(),
             )
+            if self.separate_ink_decoder:
+                self.dec_ink = nn.ModuleList(
+                    [DepthwiseResidual3D(chs[i + 1] + chs[i], chs[i]) for i in range(3, -1, -1)]
+                )
+                self.pre_unpack_ink = nn.Sequential(
+                    nn.Conv3d(chs[0], 128, 1, bias=False),
+                    nn.GroupNorm(8, 128),
+                    nn.SiLU(),
+                )
+                self.native_refine_ink = nn.Sequential(
+                    nn.Conv3d(16, 16, 3, padding=1, groups=16, bias=False),
+                    nn.Conv3d(16, 16, 1, bias=False),
+                    nn.GroupNorm(8, 16),
+                    nn.SiLU(),
+                )
+            else:
+                self.dec_ink = None
+                self.pre_unpack_ink = None
+                self.native_refine_ink = None
+
             # Geometry heads (rvsf-9um)
             self.mid_sheet_head = nn.Conv3d(16, 1, 1)
             self.axis_head = nn.Conv3d(16, 3, 1)
             self.face_offsets_head = nn.Conv3d(16, 2, 1)
+            # Initialize face offsets near 1.50 vx (~14 um physical sheet half-thickness): 0.5 + 3.5*sigmoid(-0.9163) = 1.50
+            nn.init.constant_(self.face_offsets_head.bias, -0.9162907)
             self.recto_side_head = nn.Conv3d(16, 1, 1)
             self.resolvability_head = nn.Conv3d(16, 1, 1)
             self.layer_count_head = nn.Conv3d(16, 1, 1)
@@ -478,6 +522,7 @@ def build_paired_face_student_3d(
             apply_narrow_writeout: bool = False,
             max_band_vx: float = 2.0,
             resolvability_thresh: float = 0.5,
+            soft_gate: bool = False,
         ) -> dict[str, Any]:
             if ct_raw.ndim != 5 or ct_raw.shape[1] != 1:
                 raise ValueError(f"Expected [B, 1, D, H, W] raw CT tensor, got {tuple(ct_raw.shape)}")
@@ -501,11 +546,21 @@ def build_paired_face_student_3d(
                 elif idx == 3:
                     enc_feats["enc_16"] = f  # 16^3 when input is 256^3
 
+            f_bot = f
             for block, skip in zip(self.dec, reversed(skips), strict=True):
                 up = F.interpolate(f, size=skip.shape[-3:], mode="trilinear", align_corners=False)
                 f = self._run(block, torch.cat((up, skip), dim=1))
 
             native_f = self.native_refine(depth_to_space_3d_2x(self.pre_unpack(f)))
+            if self.separate_ink_decoder:
+                assert self.dec_ink is not None and self.pre_unpack_ink is not None and self.native_refine_ink is not None
+                fi = f_bot
+                for block, skip in zip(self.dec_ink, reversed(skips), strict=True):
+                    up_i = F.interpolate(fi, size=skip.shape[-3:], mode="trilinear", align_corners=False)
+                    fi = self._run(block, torch.cat((up_i, skip), dim=1))
+                native_ink_f = self.native_refine_ink(depth_to_space_3d_2x(self.pre_unpack_ink(fi)))
+            else:
+                native_ink_f = native_f
 
             mid_sheet_logit = self.mid_sheet_head(native_f).float()
             axis_xyz = F.normalize(self.axis_head(native_f).float(), dim=1, eps=1e-6)
@@ -513,7 +568,7 @@ def build_paired_face_student_3d(
             recto_side_logit = self.recto_side_head(native_f).float()
             resolvability_logit = self.resolvability_head(native_f).float()
             layer_count_logit = self.layer_count_head(native_f).float()
-            appearance = self.appearance_head(native_f).float()
+            appearance = self.appearance_head(native_ink_f).float()
 
             out: dict[str, Any] = {
                 "mid_sheet_logit": mid_sheet_logit,
@@ -549,6 +604,7 @@ def build_paired_face_student_3d(
                         logit_minus,
                         max_band_vx=max_band_vx,
                         resolvability_thresh=resolvability_thresh,
+                        soft_gate=soft_gate,
                     )
                     out["ink"] = ink_band
                     out["writeout_stats"] = wo_stats
@@ -587,23 +643,27 @@ def predict_z_roi_paired_face(
     *,
     crop_size: int = 256,
     core_size: int = 192,
-    stride: int = 160,
+    stride: int = 192,
     taper_vx: int = 16,
     pitch_um: float = 9.362,
     output_key: str = "ink",
     apply_narrow_writeout: bool = True,
+    soft_gate: bool = False,
+    strict_single_crop: bool = True,
     device: str = "cpu",
     use_bf16: bool = False,
     grid_origin_offset: tuple[int, int, int] = (0, 0, 0),
 ) -> np.ndarray:
-    """Deterministic stride-160 (`192^3` retained core, `32-vx` context) cosine overlap blender.
+    """Deterministic `<= 256^3` (`<= 2.5 mm`) tiled z-ROI predictor with strict single-crop locality.
 
     Enforces `HoldoutFirewall.assert_inference_crop_legal` (`<= 256^3` and `<= 2.5 mm`),
     `0 < stride <= core_size` (zero uncovered tile gaps), and defaults `apply_narrow_writeout=True`
-    so production `$150K` inference uses narrow recto-band writeout + unresolved-contact abstention.
-    At interior crop faces, discards the outer `(crop_size - core_size) // 2` context halo; at
-    physical volume boundaries, extends retention cleanly to the volume face so zero voxels are dropped.
-    Evaluated abstentions (`0.0`) remain included in the denominator so overlap averages stay calibrated.
+    and `strict_single_crop=True`.
+    When `strict_single_crop=True` (mandatory for `$150K` 3D Ink compliance), each axis is partitioned
+    into disjoint Voronoi tile ownership spans `[mid(prev, cur), mid(cur, next))` so EVERY output
+    voxel depends on **EXACTLY ONE** `<= 256^3` (`<= 2.5 mm`) crop with `>= margin` interior context
+    halo and ZERO cross-crop receptive-field expansion from overlap blending.
+    Set `strict_single_crop=False` only for non-prize overlap-blended diagnostics.
     """
     torch, _, _ = _require_torch()
     fw.HoldoutFirewall().assert_inference_crop_legal((int(crop_size), int(crop_size), int(crop_size)), float(pitch_um))
@@ -641,9 +701,21 @@ def predict_z_roi_paired_face(
             shifted.append(length - crop_size)
         return sorted(shifted)
 
+    def _voronoi_ranges(starts: list[int], length: int) -> list[tuple[int, int]]:
+        n = len(starts)
+        ranges: list[tuple[int, int]] = []
+        for idx, s0 in enumerate(starts):
+            oz0 = 0 if idx == 0 else (starts[idx - 1] + s0 + crop_size) // 2
+            oz1 = length if idx == n - 1 else (s0 + starts[idx + 1] + crop_size) // 2
+            ranges.append((oz0 - s0, oz1 - s0))
+        return ranges
+
     zs = _axis_starts(wd, int(grid_origin_offset[0]))
     ys = _axis_starts(wh, int(grid_origin_offset[1]))
     xs = _axis_starts(ww, int(grid_origin_offset[2]))
+    z_ranges = _voronoi_ranges(zs, wd) if strict_single_crop else None
+    y_ranges = _voronoi_ranges(ys, wh) if strict_single_crop else None
+    x_ranges = _voronoi_ranges(xs, ww) if strict_single_crop else None
 
     num = np.zeros((wd, wh, ww), dtype=np.float32)
     den = np.zeros((wd, wh, ww), dtype=np.float32)
@@ -656,28 +728,47 @@ def predict_z_roi_paired_face(
     )
 
     with torch.no_grad():
-        for z0 in zs:
-            rz0 = 0 if z0 == 0 else margin
-            rz1 = crop_size if (z0 + crop_size) >= wd else (crop_size - margin)
-            wz = make_core_cosine_window_1d(rz1 - rz0, taper_vx)
-            for y0 in ys:
-                ry0 = 0 if y0 == 0 else margin
-                ry1 = crop_size if (y0 + crop_size) >= wh else (crop_size - margin)
-                wy = make_core_cosine_window_1d(ry1 - ry0, taper_vx)
-                for x0 in xs:
-                    rx0 = 0 if x0 == 0 else margin
-                    rx1 = crop_size if (x0 + crop_size) >= ww else (crop_size - margin)
-                    wx = make_core_cosine_window_1d(rx1 - rx0, taper_vx)
+        for zi, z0 in enumerate(zs):
+            if strict_single_crop and z_ranges is not None:
+                rz0, rz1 = z_ranges[zi]
+                wz = np.ones(rz1 - rz0, dtype=np.float32)
+            else:
+                rz0 = 0 if z0 == 0 else margin
+                rz1 = crop_size if (z0 + crop_size) >= wd else (crop_size - margin)
+                wz = make_core_cosine_window_1d(rz1 - rz0, taper_vx)
+            for yi, y0 in enumerate(ys):
+                if strict_single_crop and y_ranges is not None:
+                    ry0, ry1 = y_ranges[yi]
+                    wy = np.ones(ry1 - ry0, dtype=np.float32)
+                else:
+                    ry0 = 0 if y0 == 0 else margin
+                    ry1 = crop_size if (y0 + crop_size) >= wh else (crop_size - margin)
+                    wy = make_core_cosine_window_1d(ry1 - ry0, taper_vx)
+                for xi, x0 in enumerate(xs):
+                    if strict_single_crop and x_ranges is not None:
+                        rx0, rx1 = x_ranges[xi]
+                        wx = np.ones(rx1 - rx0, dtype=np.float32)
+                    else:
+                        rx0 = 0 if x0 == 0 else margin
+                        rx1 = crop_size if (x0 + crop_size) >= ww else (crop_size - margin)
+                        wx = make_core_cosine_window_1d(rx1 - rx0, taper_vx)
 
                     crop = work[z0 : z0 + crop_size, y0 : y0 + crop_size, x0 : x0 + crop_size]
                     t = torch.from_numpy(crop[None, None, ...]).to(device=device, dtype=torch.float32)
                     with amp_ctx:
-                        out_d = model(t, apply_narrow_writeout=apply_narrow_writeout)
+                        if soft_gate:
+                            out_d = model(t, apply_narrow_writeout=apply_narrow_writeout, soft_gate=True)
+                        else:
+                            out_d = model(t, apply_narrow_writeout=apply_narrow_writeout)
                     pred_full = out_d[output_key].float().cpu().numpy()[0, 0]
                     sub_pred = pred_full[rz0:rz1, ry0:ry1, rx0:rx1]
-                    w3 = wz[:, None, None] * wy[None, :, None] * wx[None, None, :]
-                    num[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += w3 * sub_pred
-                    den[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += w3
+                    if strict_single_crop:
+                        num[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] = sub_pred
+                        den[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += 1.0
+                    else:
+                        w3 = wz[:, None, None] * wy[None, :, None] * wx[None, None, :]
+                        num[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += w3 * sub_pred
+                        den[z0 + rz0 : z0 + rz1, y0 + ry0 : y0 + ry1, x0 + rx0 : x0 + rx1] += w3
 
     min_den = float(den[:d, :h, :w].min())
     if min_den <= 0.0:
@@ -685,4 +776,100 @@ def predict_z_roi_paired_face(
             f"predict_z_roi_paired_face detected uncovered tile gap voxels (min_den={min_den}) "
             f"for shape={(d, h, w)} crop={crop_size} core={core_size} stride={stride} offset={grid_origin_offset}"
         )
+    if strict_single_crop:
+        max_den = float(den[:d, :h, :w].max())
+        if max_den > 1.0 + 1e-6:
+            raise RuntimeError(f"strict_single_crop invariant violated: max_den={max_den} > 1.0")
+        return num[:d, :h, :w].astype(np.float32)
     return (num[:d, :h, :w] / den[:d, :h, :w]).astype(np.float32)
+
+
+def assert_single_crop_locality_invariance(
+    model,
+    *,
+    crop_size: int = 32,
+    core_size: int | None = None,
+    stride: int | None = None,
+    pitch_um: float = 9.362,
+    device: str = "cpu",
+    atol: float = 1e-6,
+    apply_narrow_writeout: bool = True,
+    soft_gate: bool = False,
+) -> dict[str, Any]:
+    """Verify strict <=2.5 mm single-crop locality BOTH on `model()` AND end-to-end through `predict_z_roi_paired_face`."""
+    torch, _, _ = _require_torch()
+    c = int(crop_size)
+    core = int(core_size) if core_size is not None else max(16, c - 8)
+    st = int(stride) if stride is not None else core
+    fw.HoldoutFirewall().assert_inference_crop_legal((c, c, c), float(pitch_um))
+    rng = np.random.default_rng(20261204)
+    inner = rng.integers(25, 220, size=(c, c, c), dtype=np.uint8).astype(np.float32)
+
+    # 1. End-to-end multi-tile `predict_z_roi_paired_face` locality proof:
+    #    Place `inner` at [0:c, 0:c, 0:c] inside a larger multi-tile volume `(c + st)` where ALL voxels
+    #    outside `[0:c, 0:c, 0:c]` are 0.0 vs 255.0. Under strict single-crop Voronoi ownership, tile 0's
+    #    entire owned sub-cube `[0:owned_end]^3` (where owned_end = (0 + st + c) // 2) MUST be invariant!
+    big_n = c + st
+    owned_end = (st + c) // 2
+    vol_dark = np.zeros((big_n, big_n, big_n), dtype=np.float32)
+    vol_bright = np.full((big_n, big_n, big_n), 255.0, dtype=np.float32)
+    vol_dark[:c, :c, :c] = inner
+    vol_bright[:c, :c, :c] = inner
+
+    p_dark = predict_z_roi_paired_face(
+        model,
+        vol_dark,
+        crop_size=c,
+        core_size=core,
+        stride=st,
+        pitch_um=pitch_um,
+        apply_narrow_writeout=apply_narrow_writeout,
+        soft_gate=soft_gate,
+        strict_single_crop=True,
+        device=device,
+    )
+    p_bright = predict_z_roi_paired_face(
+        model,
+        vol_bright,
+        crop_size=c,
+        core_size=core,
+        stride=st,
+        pitch_um=pitch_um,
+        apply_narrow_writeout=apply_narrow_writeout,
+        soft_gate=soft_gate,
+        strict_single_crop=True,
+        device=device,
+    )
+    diff_tiler = float(
+        np.max(np.abs(p_dark[:owned_end, :owned_end, :owned_end] - p_bright[:owned_end, :owned_end, :owned_end]))
+    )
+
+    # 2. Batch-neighbor invariance (comparing identical B=2 dispatch with 0.0 vs 250.0 neighbor so
+    #    pure B=1 vs B=2 GEMM rounding jitter never masks real cross-batch coupling like BatchNorm!)
+    model.eval()
+    with torch.no_grad():
+        t1 = torch.from_numpy(inner[None, None]).to(device=device)
+        kw: dict[str, Any] = {"apply_narrow_writeout": apply_narrow_writeout}
+        if soft_gate:
+            kw["soft_gate"] = True
+        p_pair_dark = model(torch.cat([t1, torch.zeros_like(t1)], dim=0), **kw)["ink"][:1].float().cpu().numpy()
+        p_pair_bright = model(torch.cat([t1, torch.full_like(t1, 250.0)], dim=0), **kw)["ink"][:1].float().cpu().numpy()
+
+    diff_batch = float(np.max(np.abs(p_pair_dark - p_pair_bright)))
+    max_diff = max(diff_tiler, diff_batch)
+    if max_diff > float(atol):
+        raise AssertionError(
+            f"Single-crop locality invariance failed: diff_tiler={diff_tiler:.3e}, diff_batch={diff_batch:.3e} > atol={atol:.3e}"
+        )
+    return {
+        "passed": True,
+        "crop_size": c,
+        "core_size": core,
+        "stride": st,
+        "strict_single_crop": True,
+        "pitch_um": float(pitch_um),
+        "physical_mm": round(c * float(pitch_um) / 1000.0, 4),
+        "diff_tiler": diff_tiler,
+        "diff_batch": diff_batch,
+        "max_abs_diff": max_diff,
+    }

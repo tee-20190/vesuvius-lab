@@ -1,6 +1,6 @@
 # History
 
-What the project did, day by day, from the start on 21 November 2026. For 21 to 27 November the full account, with every experiment, correction and decision, is [2026-11-21_to_11-27_detailed.md](2026-11-21_to_11-27_detailed.md) (the former `HISTORY.md`). From 30 November each result is a ledger entry in [research/INDEX.md](../../research/INDEX.md). The plan of record for 21 November to 2 December is archived in [docs/archive](../archive/DIRECTION_2026-11-21_to_12-02.md).
+What the project did, day by day, from the start on 21 November 2026. For 21 to 27 November the full account, with every experiment, correction and decision, is [2026-11-21_to_11-27_detailed.md](2026-11-21_to_11-27_detailed.md) (the former `HISTORY.md`). From 30 November each result is a ledger entry in [research/INDEX.md](../../research/INDEX.md). The plan of record for 21 November to 4 December is archived in [docs/archive](../archive/DIRECTION_2026-11-21_to_12-04.md).
 
 ## In one paragraph
 

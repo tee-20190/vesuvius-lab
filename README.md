@@ -1,6 +1,6 @@
 # vesuvius-lab
 
-We are trying to read the carbonized Herculaneum scrolls from X-ray CT scans, and to share every reading openly with the evidence behind it. Until 10 January 2027 everything here points at one target: the **$150K 3D Ink Detection Prize**.
+We are trying to read the carbonized Herculaneum scrolls from X-ray CT scans, and to share every reading openly with the evidence behind it. Until 10 January 2027 everything here points at one target: the **$150K 3D Ink Detection Prize**. The model for it is a 3D network, `PairedFaceStudent3D`, that looks for ink directly inside a raw CT crop, with no traced surface; its trainer is `src/vesuvius_lab/ink3d_stage1_trainer.py`.
 
 ## Start here
 
@@ -38,6 +38,7 @@ uv run vesuvius-lab catalog --save              # index the scrolls on AWS Open 
 uv run vesuvius-lab inspect PHerc0125           # volumes, resolutions, surface predictions
 uv run vesuvius-lab prize-check PHerc1203 20250820131727 --track grand_prize
 uv run vesuvius-lab torch-env | Invoke-Expression   # wire the CPU PyTorch cached on D:
+uv run --no-sync python scripts/colab_pipeline/job_stage1_paired_face.py --dry-test   # the Stage 1 trainer on synthetic data, CPU
 uv run pytest -q                                # the full suite takes about 6.5 minutes
 ```
 

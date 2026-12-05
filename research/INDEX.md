@@ -2,18 +2,18 @@
 
 _Generated from [ledger.jsonl](ledger.jsonl) by `scripts/render_research_index.py`. Do not edit by hand: append to the ledger and run the script._
 
-61 entries from 2026-11-30 to 2026-12-05: 52 current and 9 superseded. 33 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
+64 entries from 2026-11-30 to 2026-12-05: 54 current and 10 superseded. 36 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
 
 For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
 ## Contents
 
 1. [Dead ends: do not repeat](#dead-ends-do-not-repeat) (15)
-2. [Results that held up](#results-that-held-up) (25)
+2. [Results that held up](#results-that-held-up) (26)
 3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (6)
-4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (5)
+4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (6)
 5. [Open ideas, not yet tested](#open-ideas-not-yet-tested) (1)
-6. [Superseded entries](#superseded-entries) (9)
+6. [Superseded entries](#superseded-entries) (10)
 
 ## Dead ends: do not repeat
 
@@ -225,6 +225,7 @@ Verified results we build on.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261204-MAIN-037](#EXP-20261204-MAIN-037) | 2026-12-05 | prize_3d_ink | Phase 0 Repo Reset + Phase 1A (0.00 GPU CU, main@1d2ed4a): 208/208 det=+1 Signed Stage-1 Bank (60 Reversed Paris4 Shards Fixed), Firewall Reconciliation & PairedFaceStudent3D Trainer Verified |
 | [EXP-20261204-MAIN-036](#EXP-20261204-MAIN-036) | 2026-12-04 | strategy_governance | 100%-Coverage 90-Day Discord Synthesis (11,899/11,899 Msgs, 0.00 GPU CU) & Direct Delta Audit Catching 4 Live Stage-1/Dec-$20K Risks |
 | [EXP-20261203-MAIN-035](#EXP-20261203-MAIN-035) | 2026-12-04 | strategy_governance | Full 90-Day Sanctioned Vesuvius Discord History Sweep (11,899 Unique Messages, 258/258 Threads, 0 Missing Fields) & Unified FTS5 Source of Truth |
 | [EXP-20261203-MAIN-034](#EXP-20261203-MAIN-034) | 2026-12-03 | ink3d_stage0_and_bank_staging | Stage-0 0-GPU-CU Falsification Complete + 75x Fast 256^3 Rasterizer + Verified 208-Shard (3.04 GiB) Stage-1 Bank Built on CPU-hm (0.52 CU) & Mirrored to 30 TB Drive |
@@ -250,6 +251,22 @@ Verified results we build on.
 | [EXP-20261130-009](#EXP-20261130-009) | 2026-11-30 | orientation_physics | Multi-turn (>=360 deg) public spiral-chirality law |
 | [EXP-20261130-008](#EXP-20261130-008) | 2026-11-30 | geometry_unwrapping | Pure-geometry 2x3 adversarial multi-patch seam stitcher on real PHerc1667 |
 | [EXP-20261130-007](#EXP-20261130-007) | 2026-11-30 | geometry_unwrapping | Pure-SciPy MIT ARAP isometric flattener on real PHerc1667 (743,972 nodes) |
+
+<a id="EXP-20261204-MAIN-037"></a>
+
+### EXP-20261204-MAIN-037: Phase 0 Repo Reset + Phase 1A (0.00 GPU CU, main@1d2ed4a): 208/208 det=+1 Signed Stage-1 Bank (60 Reversed Paris4 Shards Fixed), Firewall Reconciliation & PairedFaceStudent3D Trainer Verified
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Lead Owner (Antigravity / Gemini 4 Neon) + Clean-Room GPT-6.2 Sol Audit
+- **Key metrics:** Owner Locks A/B/C ratified (Lock A: Skip Dec to protect polarity/abstention IP; Lock B: sequenced Stage-1 inside <=50 CU cap, 49.48 CU left; Lock C: Stage-2 offline exempt g256_compassrope_qknorm_step_781000 & Radon/FBP Paris4 gated behind Stage-1 dev). Phase 0 hygiene (0.00 CU): archived 3 Nov 22-25 unmerged branches + main into verified bundle f9d4a31d, removed all 9 stale worktrees/branches + merged remote origin/sprint3b/herculex-pilot, archived 19 unreferenced root/outputs files to _archive_nov21_30/, promoted FAT32-safe <4 GiB streaming split/reassemble helper to scripts/colab_pipeline/colab_bank_transfer.py, synced DIRECTION.md & README.md. Phase 1A.1-1A.3 shipped & ff-merged main@1d2ed4a (lead/v1-herculex-and-hunt == origin, 0 drift, ruff=0, lazy-torch 60/60 PASS, full 54-module CPU PyTorch pytest 100% PASS): (1) Reconciled ink3d_firewall.py (PHerc0841 100% sealed, PHerc1447 lower-2/3 explicit opt-in + L0 pre-flip halo moat >=32 vx forbidden to shrink, PHerc0343P->PHerc0343 alias, check_teacher_ancestry pure metadata) + normal_oriented=True in build_blank_scroll_blocks; (2) 12-segment physical recto-normal audit (PHerc0846B calibrated inward==forward: rad=0.7844, r3 fwd=0.246 vs rev=0.0) caught ALL 3 PHercParis4 segments (60 shards = 37.5% of non-Frag1 train pool!) having REVERSED (-1) normals while all other scrolls are +1 inward (volume_det3d=+1); signed & repacked 208/208 shards det=+1 (192/192 mesh-backed shards incl. 20 PHerc0257 blanks >=405,391 signed normal vox; 3.038 GiB FAT32-safe tar SHA 0d7a82e8..., manifest SHA 05978570...; mirrored to 30 TB Drive folder 1VnD9pysb5lqYGaGthZJh2XHqdn35FLVY, tar ID 1dZPkU5lQIqfrEJ7Qywr2mWzEgtwFjuYq, manifest 1jNGVscXgdANv-srzkgqDZnzEgGTeKnX5, receipt 1w1qiKMkULOwc7YH-WDC-2WLRp2L2pjTB, sentinel 1-3UowwBXGOn8H_YeKZfLN2h3j_xWM7gw); (3) Built ink3d_stage1_trainer.py + job_stage1_paired_face.py (parent-balanced sampler excluding Frag1, strict SO(3) det=+1 XY-rot90 no Z-flip, gauge-equivariant loss incl. exact s_dot==0 tie invariance, FP32 EMA + soup, w045-separated clean dev scorecard); (4) Triaged hermetic GPT-6.2 Sol medium diff audit (12 findings): rejected Bucket-2 PHerc0846B calibration objection, fixed all 11 Bucket-1 defects incl. strict single-crop Voronoi stride-192 tiling (<=2.397 mm <=2.5 mm, 1.73x faster, eliminating 3.895 mm overlap-blend union), pre-Otsu 255 saturation exclusion, threshold-honoring soft_gate, centerline BrierNNPU + PU-consistent l_soft, w045-isolated anti_bleed_summary, firewall seal/bounds/split-leak enforcement, and tar SHA cache invalidation; (5) 4-update real-shard CPU smoke PASS (CPU_REAL_SHARD_SMOKE_RECEIPT.json: 110/110 tensors updated, skipped_frag1=1, loss 2.469->2.326, locality diff_tiler=0.0 diff_batch=0.0, eval_clean & anti_bleed == [w040, w044]).
+- **Rule it set:** Phase 0 + Phase 1A are CLOSED at 0.00 GPU CU (main@1d2ed4a, 0 drift). Next single action = Phase 1B Clean Stage-1 GPU Baseline (<=12-15 CU of 49.48 CU cap on G4/H100/A100 ONLY, NEVER --high-mem on G4/H100/L4): run scripts/colab_pipeline/job_stage1_paired_face.py --require-top-tier-gpu --bf16 against det=+1 bank 1dZPkU5lQIqfrEJ7Qywr2mWzEgtwFjuYq (SHA 0d7a82e8..., minus Frag1, parent-balanced, strict single-crop stride-192, EMA/soup), then Phase 1C isolated 1-variable A/Bs (+0343/+0500P2 & +/-1667; split dec_ink + centerline BrierNNPU; det=+1 90-deg verso negatives). Keep Dec skipped, PHerc0306B strictly blind control, and PHerc0841 100% sealed for ONE locked final eval (Dec 30-31).
+- **Evidence:**
+  - `D:\vesuvius_data\cache\stage1_bank_20261204_det1\ALL_STAGE1_BANK_DET1_DONE`
+  - `D:\vesuvius_data\cache\stage1_bank_20261204_det1\ORIENTATION_AUDIT_RECEIPT.json`
+  - `D:\vesuvius_data\cache\stage1_bank_20261204_det1\arm_s_bank_manifest.json`
+  - `D:\vesuvius_data\outputs\stage1_prep_20261204\CPU_REAL_SHARD_SMOKE_RECEIPT.json`
+  - `D:\vesuvius_data\cache\git_archive_bundles_20261204\ARCHIVE_MANIFEST.json`
+  - `C:\vesuvius_readers\stage1_prep_audit_20261204\sol_audit.md`
 
 <a id="EXP-20261204-MAIN-036"></a>
 
@@ -580,12 +597,28 @@ Problems found, and limits we must respect.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261205-CLAUDE-004](#EXP-20261205-CLAUDE-004) | 2026-12-05 | prize_3d_ink | Three things to settle before or in the Stage 1 baseline: the job has no compute cap, the sampler gives one zero-ink PHerc0009B piece 12.5% of all draws, and 60 of the 160 training pieces are oriented on the geometry witness alone |
 | [EXP-20261205-CLAUDE-002](#EXP-20261205-CLAUDE-002) | 2026-12-05 | prize_3d_ink | Correction: argus-v3-ik-clean is banned for the $150K prize, so the teacher lists in MAIN-019, MAIN-020, MAIN-021 and MAIN-028 are out of date on that point; reader-v3 and reader-v4 stay cleared |
-| [EXP-20261205-CLAUDE-001](#EXP-20261205-CLAUDE-001) | 2026-12-05 | prize_3d_ink | Stage 1 is not runnable as planned: the bank trainer builds the older V1/V2 model, and the 172 unknown-handedness bank pieces come from five scans that include every evaluation and validation piece |
 | [EXP-20261202-MAIN-020](#EXP-20261202-MAIN-020) | 2026-12-02 | compliance_lineage | $150K 3D Ink Teacher Provenance Audit: All 5 Fine-Tuned HN Checkpoints TAINTED; All 4 Stock Base Models 100% CLEAN |
 | [EXP-20261130-023](#EXP-20261130-023) | 2026-11-30 | grand_prize_geometry | Slit-ARAP curvature floor discovery on 743,972-node PHerc1667: distributed roughness (18,239 rad abs vs 10.5 rad net) |
 | [EXP-20261130-012](#EXP-20261130-012) | 2026-11-30 | compliance_lineage | 2027 $1M Grand Prize target list & 53-repo native-only lineage census |
 | [EXP-20261130-011](#EXP-20261130-011) | 2026-11-30 | orientation_physics | Systemic det=-1 horizontal mirror-reversal on 59.4% of VC3D patches |
+
+<a id="EXP-20261205-CLAUDE-004"></a>
+
+### EXP-20261205-CLAUDE-004: Three things to settle before or in the Stage 1 baseline: the job has no compute cap, the sampler gives one zero-ink PHerc0009B piece 12.5% of all draws, and 60 of the 160 training pieces are oriented on the geometry witness alone
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (read at main 1d2ed4a while building pull request 2; the first Codex review raised points 2 and 3 independently)
+- **Supersedes:** [EXP-20261205-CLAUDE-001](#EXP-20261205-CLAUDE-001)
+- **Key metrics:** (1) scripts/colab_pipeline/job_stage1_paired_face.py runs every --max-updates (default 800, each 4 micro-steps of 192^3 crops) whatever an update costs; colab_driver.py timeouts apply per command, so nothing stops a run at 15 CU, and seconds per update on a GPU have never been measured (the pilot job's rates: H100 15, G4 14, A100 12 CU an hour). (2) The sampler draws half the micro-steps from each pool and the physical parent uniformly within a pool. In the signed bank's 160 included training pieces the positive pools are PHerc0009B 19, PHerc0814 20, PHerc1667 34, PHercParis4 57, and the negative pools PHerc0009B 1, PHerc0257 20, PHerc1667 6, PHercParis4 3. The single zero-ink PHerc0009B piece (donor_train_0034) is its scroll's whole negative pool, so it gets 1/2 x 1/4 = 12.50% of draws (a uniform share is 0.62%). (3) ORIENTATION_AUDIT_RECEIPT.json lists three disagreements: PHercParis4-20231210121321 (reader-v3 average AP gap +0.028), PHerc1667-20240304144031 (no AP recorded) and PHerc1667-20240304161941 (-0.017); in each the reader-v3 witness points the other way on weak evidence and the applied sign follows the geometry witness (both geometry measures agree). These segments hold 60 of the 160 pieces and 37.28% of expected draws. The applied signs match the audit's choices (checked). 0 CU.
+- **Rule it set:** Meter first: about 20 updates on the chosen GPU, then set --max-updates to fit the 15 CU baseline cap and record seconds per update; 15 CU is a cap, not an estimate. Report the baseline with the PHerc0009B zero-ink piece and the three geometry-only segments broken out (the receipt counts draws per piece once pull request 2 is merged). Rebalancing the sampler or re-checking those orientations is the trainer owners' call, before or after the baseline; do not change either silently.
+- **Evidence:**
+  - `scripts/colab_pipeline/job_stage1_paired_face.py`
+  - `src/vesuvius_lab/ink3d_stage1_trainer.py`
+  - `src/vesuvius_lab/ink3d_orientation_audit.py`
+  - `D:\vesuvius_data\cache\stage1_bank_20261204_det1\ORIENTATION_AUDIT_RECEIPT.json`
+  - `D:\vesuvius_data\cache\stage1_bank_20261204_det1\arm_s_bank_manifest.json`
 
 <a id="EXP-20261205-CLAUDE-002"></a>
 
@@ -598,20 +631,6 @@ Problems found, and limits we must respect.
 - **Rule it set:** For the $150K prize use only the teachers in ALLOWED_150K_TEACHER_SHAS; read argus-v3-ik-clean in MAIN-019, MAIN-020, MAIN-021 and MAIN-028 as out of date. Quote MAIN-034, not MAIN-028, for renderer numbers made with cleared teachers. Everything else in those entries stands.
 - **Evidence:**
   - `src/vesuvius_lab/ink3d_firewall.py`
-
-<a id="EXP-20261205-CLAUDE-001"></a>
-
-### EXP-20261205-CLAUDE-001: Stage 1 is not runnable as planned: the bank trainer builds the older V1/V2 model, and the 172 unknown-handedness bank pieces come from five scans that include every evaluation and validation piece
-
-- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
-- **By:** Claude Code (records check at main 3162a0d; first raised by a separate records audit on 2026-12-04)
-- **Key metrics:** scripts/colab_pipeline/job_ink3d_pilot.py, the only job that reads arm_s_bank_manifest.json (--prebuilt-bank-dir), imports ink3d_model and calls m3d.build_crop_ink_3d (CropInk3D) at lines 135, 695, 767 and 775; src/vesuvius_lab/ink3d_paired_face.py (PairedFaceStudent3D) is imported only by tests/test_torch_ink3d_stage0.py; no file named *paired* under D:/vesuvius_data outputs, checkpoints or cache (depth 4). Bank manifest: 172 of 208 records have handedness_det=null (140 train, 8 val_same_scroll, 24 eval), from five volumes: PHercParis4 20230205180739 (60 train), PHerc1667 20231117161658 (40 train), PHerc0009B 20250521125136 (20 train), PHerc0139 20250728140407 (24 eval), PHerc0814 20250804134230 (20 train, 8 val). Only PHercParis2Fr47 (16) and PHerc0257 (20) have handedness_det=1. 0 CU.
-- **Rule it set:** Before any Stage 1 GPU spend: wire PairedFaceStudent3D into the bank trainer and prove on CPU that a real bank piece supplies its targets, its heads receive gradients, and a saved checkpoint reloads to identical predictions. Resolve handedness for the five scans, PHerc0139 and PHerc0814 first, or keep their pieces out of orientation-dependent comparisons. Meter the baseline's real cost in its first minutes: 15 CU is a cap, not an estimate.
-- **Evidence:**
-  - `scripts/colab_pipeline/job_ink3d_pilot.py`
-  - `src/vesuvius_lab/ink3d_paired_face.py`
-  - `tests/test_torch_ink3d_stage0.py`
-  - `D:\vesuvius_data\cache\stage1_bank_20261203\arm_s_bank_manifest.json`
 
 <a id="EXP-20261202-MAIN-020"></a>
 
@@ -666,11 +685,29 @@ Code and packages that were built and checked.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261205-CLAUDE-003](#EXP-20261205-CLAUDE-003) | 2026-12-05 | prize_3d_ink | Stage 1 wiring checks pass on real bank pieces at full model width: a real piece feeds the ink targets, every loss term reaches its own head, and the raw, EMA and soup checkpoints reload bit for bit (pull request 2, not yet on main) |
 | [EXP-20261203-MAIN-031](#EXP-20261203-MAIN-031) | 2026-12-03 | strategy_governance | All 4 CLIs Updated + Two-Tier Frontier Council Runner (main@8391ff5: Opus/Sol/Neon Medium Default + Permission-Gated Apex CLI) & Unanchored Phase B Brief |
 | [EXP-20261203-MAIN-030](#EXP-20261203-MAIN-030) | 2026-12-03 | strategy_governance | Sanctioned Vesuvius Discord + ScrollPrize/villa FTS5 Intelligence Engine (334 Discord + 149 GitHub Items) & Live Dec 2-3 Organizer Blueprints |
 | [EXP-20261203-MAIN-029](#EXP-20261203-MAIN-029) | 2026-12-03 | strategy_governance | Complete $500/mo Frontier Arsenal Audit (Google AI Ultra 20x + Claude Ultra $200 + OpenAI Pro 100) & 4-Engine Synthesis Architecture |
 | [EXP-20261130-MAIN-010](#EXP-20261130-MAIN-010) | 2026-12-01 | dec_progress_prize | Entry B live VC3D-17502fd shakedown fixes: normal-grid cache layout, Colab MPLBACKEND & CT-gated pick_seed |
 | [EXP-20261130-MAIN-006](#EXP-20261130-MAIN-006) | 2026-11-30 | infra_velocity | Colab Ultra velocity stack: --high-mem guard, wrap-seam AABB 4x S3 fix & breakeven top-tier retry |
+
+<a id="EXP-20261205-CLAUDE-003"></a>
+
+### EXP-20261205-CLAUDE-003: Stage 1 wiring checks pass on real bank pieces at full model width: a real piece feeds the ink targets, every loss term reaches its own head, and the raw, EMA and soup checkpoints reload bit for bit (pull request 2, not yet on main)
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** DELIVERABLE_READY · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (branch claude/project-thread-k6gb9k, pull request 2; two Codex CLI second-opinion reviews)
+- **Supersedes:** [EXP-20261205-CLAUDE-001](#EXP-20261205-CLAUDE-001)
+- **Key metrics:** scripts/stage1_cpu_wiring_check.py at commit 9d01d90 (clean tree), receipt schema vesuvius_stage1_cpu_wiring_check/v3, torch 2.10.0+cpu, widths 32/48/80/128/192, 64^3 crops, seed 20261205, 11 pieces copied and SHA-verified from the signed bank stage1_bank_20261204_det1 (mini manifest 62d80536, holdout manifest 5ba6f0d5). Check 1 (targets fed): on all 7 training pieces the job draws from (PHerc0814, PHerc1667, PHercParis4 ink and blank, PHerc0009B ink and blank, the PHerc0257 window-scale blank; the Frag1 piece and the 3 eval/val pieces left out as the job leaves them out) the ink term supervises 11,985 to 84,116 voxels, none outside the ink mask and none once the mask is cleared; on the 6 pieces with ink labels every supervised voxel's face-logit gradient changes when the labels flip; the first crop sufficed on every piece. Check 2 (heads get gradients): all 9 loss terms reach their intended heads on 7 of 7 pieces, counting only supervised terms; 13 of 13 top-level modules reached; 110 of 110 tensors non-zero on every piece; 0 non-finite. Check 3 (reload): raw_final, ema and soup reload with identical state dicts (dtype, shape and value, compared as saved and after loading) and maximum output difference 0.0 (checkpoint SHA-256 9e4f0d8f, bc59daa8, c42741e2). Training gradient audit over 3 CPU updates: 110/110 trainable tensors had a finite, non-zero gradient (weight decay alone moves untrained weights, so the smoke test's 110/110 updated could not show this). 638 s wall, 0 CU. Earlier runs on e66b16e and 1fde062 also passed. tests/test_torch_stage1_wiring.py: 36 pass, each check paired with a fault it must catch (changed tensor, wrong dtype, dropped, reshaped or NaN output, head cut off, loss ignoring the labels or the mask, crop with nothing to supervise, non-finite gradient, missing checkpoint record, selector spellings, signed-bank markers, unsigned banks that must pass). The full suite on 9d01d90 failed one test: the old pilot job's guard counted canonicalized_det1, which the compact shard writer sets for any scan of known handedness (36 pieces of the unsigned 3 December bank carry it), so it refused an unsigned synthetic bank; 88a4e0c counts recto_normal_sign_applied, which only the signing step writes (checked on both real manifests). Full suite on 88a4e0c: 1,107 passed, 0 failed. Two Codex CLI reviews (merge after fixes): every finding checked against the code; all that held up fixed except the deep copy of the 1.4 MB live model, kept on purpose. Also in the pull request: job_ink3d_pilot.py --pilot-version paired_face hands over to the Stage 1 job, and the older pilot versions refuse a signed bank.
+- **Rule it set:** Merge pull request 2 before the Stage 1 baseline, so the baseline's receipt carries checkpoint_reload_passed, the gradient audit and per-piece draw counts. Treat a run whose reload check or gradient audit fails as unscored. Re-run scripts/stage1_cpu_wiring_check.py (0 CU, about 10 minutes on CPU) after any change to the Stage 1 loss, heads, sampler or checkpoint format. CLAUDE-001's blockers are closed: MAIN-037 put the paired-face trainer on main and signed the bank (det=+1), and these checks prove the wiring on CPU; its metering rule and the orientation caveat continue in CLAUDE-004.
+- **Evidence:**
+  - `scripts/stage1_cpu_wiring_check.py`
+  - `tests/test_torch_stage1_wiring.py`
+  - `src/vesuvius_lab/ink3d_stage1_trainer.py`
+  - `scripts/colab_pipeline/job_stage1_paired_face.py`
+  - `scripts/colab_pipeline/job_ink3d_pilot.py`
+  - `D:\vesuvius_data\outputs\stage1_wiring_check_20261205\run_v3\CPU_WIRING_CHECK_RECEIPT.json`
 
 <a id="EXP-20261203-MAIN-031"></a>
 
@@ -762,6 +799,21 @@ Proposed experiments with no result yet.
 ## Superseded entries
 
 Kept for the record. Each was replaced by the entry named; read that one instead.
+
+<a id="EXP-20261205-CLAUDE-001"></a>
+
+### EXP-20261205-CLAUDE-001: Stage 1 is not runnable as planned: the bank trainer builds the older V1/V2 model, and the 172 unknown-handedness bank pieces come from five scans that include every evaluation and validation piece
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (records check at main 3162a0d; first raised by a separate records audit on 2026-12-04)
+- **Superseded by:** [EXP-20261205-CLAUDE-003](#EXP-20261205-CLAUDE-003), [EXP-20261205-CLAUDE-004](#EXP-20261205-CLAUDE-004)
+- **Key metrics:** scripts/colab_pipeline/job_ink3d_pilot.py, the only job that reads arm_s_bank_manifest.json (--prebuilt-bank-dir), imports ink3d_model and calls m3d.build_crop_ink_3d (CropInk3D) at lines 135, 695, 767 and 775; src/vesuvius_lab/ink3d_paired_face.py (PairedFaceStudent3D) is imported only by tests/test_torch_ink3d_stage0.py; no file named *paired* under D:/vesuvius_data outputs, checkpoints or cache (depth 4). Bank manifest: 172 of 208 records have handedness_det=null (140 train, 8 val_same_scroll, 24 eval), from five volumes: PHercParis4 20230205180739 (60 train), PHerc1667 20231117161658 (40 train), PHerc0009B 20250521125136 (20 train), PHerc0139 20250728140407 (24 eval), PHerc0814 20250804134230 (20 train, 8 val). Only PHercParis2Fr47 (16) and PHerc0257 (20) have handedness_det=1. 0 CU.
+- **Rule it set:** Before any Stage 1 GPU spend: wire PairedFaceStudent3D into the bank trainer and prove on CPU that a real bank piece supplies its targets, its heads receive gradients, and a saved checkpoint reloads to identical predictions. Resolve handedness for the five scans, PHerc0139 and PHerc0814 first, or keep their pieces out of orientation-dependent comparisons. Meter the baseline's real cost in its first minutes: 15 CU is a cap, not an estimate.
+- **Evidence:**
+  - `scripts/colab_pipeline/job_ink3d_pilot.py`
+  - `src/vesuvius_lab/ink3d_paired_face.py`
+  - `tests/test_torch_ink3d_stage0.py`
+  - `D:\vesuvius_data\cache\stage1_bank_20261203\arm_s_bank_manifest.json`
 
 <a id="EXP-20261202-MAIN-027"></a>
 

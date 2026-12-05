@@ -14,27 +14,38 @@ This project intentionally levels up beyond 2D terrestrial LiDAR detection (`DIS
 
 ---
 
-## Current Campaign State & Strategy (Updated `2026-12-02` — READ FIRST)
+## Current Campaign State & Strategy (Updated `2026-12-04` — READ FIRST)
 
-> **Fresh-Session Startup Contract:** Read ONLY (1) `AGENTS.md` (+ auto-loaded `GEMINI.md`), (2) `D:\vesuvius_data\outputs\RESEARCH_INDEX.md`, and (3) `D:\vesuvius_data\outputs\CURRENT_STATE.md`. Everything below this section (`2026-11-21` through `2026-11-29`) is historical archive.
+> **Fresh-Session Startup Contract:** Read ONLY (1) `AGENTS.md` (+ auto-loaded `GEMINI.md`), (2) `D:\vesuvius_data\outputs\RESEARCH_INDEX.md`, and (3) `D:\vesuvius_data\outputs\CURRENT_STATE.md`; consult `docs/FRONTIER_ARSENAL.md` (`PRIVATE_INTERNAL`) for compute/CLI routing. Everything below the Repository Module Map (`2026-11-21` through `2026-11-29`) is historical archive.
 
-1. **PRIMARY #1 SPRINT — `$150,000` 3D Ink Detection Prize (Deadline `2027-01-10 23:59 PT`):**
-   - **Goal:** Detect ink directly in raw `<= 2.5 mm` 3D CT cubes with **zero external mesh/segmentation**, revealing `>= 10` consecutive legible letters across `>= 5` of the 13 Grand Prize scrolls.
-   - **Official Organizer Rulings Verified on Discord (`2026-12-01..02`, `Paul` & `sean`, `MAIN-019`):**
-     - Pretrained community surface/ink model components outside reserved regions are allowed **without retraining**; **`reader-v3` (`ea405417`) & `reader-v4` (`d3bf96b9`) explicitly cleared (`"yes"`)**.
-     - Reserved third = highest-z coordinates in the zarr, matching `configs/gp_top_third_holdout.json` (`5ba6f0d537d8`, `floor(2*Z/3)`) **13/13 exact**. Any model or prediction touching a GP-13 top third is strictly disallowed.
-   - **Teacher Provenance Firewall (`TEACHER_PROVENANCE_AUDIT.json`, `51e3e5ab`, `MAIN-020`):**
-     - **BANNED for `$150K 3D Ink`:** All 5 fine-tuned HN checkpoints (`argus_v2_step800`, `r3_v2_step600`, `argus_q4_v2_s500`, `r3_q4_v1_s500`, `v8in_q4_s500`) touched forbidden top-thirds on `PHerc0813`/`PHerc0358`.
-     - **100% CLEAN & CLEARED:** Stock `reader-v3` (`ea405417`), `reader-v4` (`d3bf96b9`), `argus-v3-ik-clean` (`6d1d0ebe`), `ink-8um-v8in` (`d89166b4`), official-exempt `DINOVOL v3`, and freshly trained `< z_holdout_min` models (`allow_gp_lower=True`, `PHerc1447` lower 2/3 `z < 16,198` open; `PHerc0841` stays 100% sealed internal holdout).
-   - **Current Technical State (`main@36a8552+`):**
-     - **V2.0 (`15.8M` `160^3` GroupNorm ResUNet + analytic custom-autograd Catmull-Rom, `MAIN-024`):** First real cross-scroll raw-3D signal on unseen `PHerc0139-w040` (`AP=0.6765`, `+0.213` lift, `15.3/40.9 GB` VRAM, `locality=0.0`); `h*k` multiplicative product permanently retired (`use_surface_product=False`).
-     - **`KA-3D Arm T` ("Teacher-in-the-Crop", `src/vesuvius_lab/ink3d_arm_t.py`, `MAIN-025`/`MAIN-027`):** Zero training, zero external mesh, `256^3` (`2.40 mm`), Paul-cleared stock teachers ONLY (`~12.1 CU` A100, `6ee18ba0`, `locality=0.0`): **`PHerc0846B_apanta` `AP=0.7359` (`+0.525` lift, `r=+0.678`, `Dice=0.659`)** and GP scroll **`PHerc0211_crop1711` `AP=0.3262` (`4.12x` prev, `r=+0.303`, `+48 um` halved to `0.166`)**. Honest visual check: localization is dead-on, but raw `max_4` orientation pooling + `s_stride=4` + `256px` context creates blurry blobs over a `~0.34` grey floor -> sharpening via polarity contrast / `s_stride=2` / `384` reflect padding AND training `1:1`-voxel native 3D **`KA-3D Arm S`**.
-     - **`KA-3D Arm S` Decoupled Native 3D Engine (`ink3d_arm_s_data.py`, `job_ka3d_build_bank.py`, `job_ink3d_pilot.py`):** Pre-builds compact `uint8/int8` `.npz` shard bank off-GPU on `CPU-hm` (`Frag1` continuous optical IR degraded `3.24 -> 9.362 um` + `PHerc0257` lower-2/3 real blank sheets `z <= 11,669 < 12,581` + real scroll blocks + matched-brightness paired ranking loss), then trains on top-tier `G4`/`H100`/`A100` at `>= 85%` pure GPU utilization.
-2. **CLOSED / PARKED TRACKS (DO NOT REPEAT):**
-   - **First Letters Waves 1–15 = CLOSED (`MAIN-026`):** `0/15` waves promoted (`0/184` negative controls across `Claude + Codex`); `PHerc0483B` Wave-15 clean hard kill (`0/5` `2+2`); `PHerc1545` Wave-14 stopped (`20` pending in Nov 26 FLP queue; only 5 `$50K` FLP prizes remain). Zero Wave-16 chases until a genuinely crisp 3D detector proves readable letters on known passages.
-   - **Dec `$20K` Progress Prize Entries A & B = CLEAN DROP (`MAIN-011`, `MAIN-018`):** Both caught pre-release by isolated 2-Family Blind Review (`0` public pushes, `0` reputation damage). Keep the **2-Family Blind Release Firewall** permanent.
+1. **LOCKED #1 SPRINT — `$150,000` 3D Ink Detection Prize (`2027-01-10 23:59 PT` — Target Jan 8–9 Public Release):**
+   - **Goal:** Detect carbon ink directly inside raw `<= 2.5 mm` (`<= 256^3`) 3D CT crops with **zero external mesh/segmentation**, revealing `>= 10` consecutive legible Greek/Latin letters across `>= 5` of the `13` Grand Prize scroll highest-z thirds (`floor(2*Z/3)` per `configs/gp_top_third_holdout.json` SHA `5ba6f0d537d8`).
+   - **Submission Mechanics (`34_prizes.md` + `PR #2836`, verified `MAIN-032`/`036`):** Judges execute our submitted `z-ROI` inference script + weights on AWS `H100`/`L40`/`L4` (24 GB VRAM; BF16/FP16, zero Blackwell-only FP4). Code, weights, and training data must be publicly released under an open license **by `2027-01-10 23:59 PT`** (target Jan 8–9 buffer). Official HF `scrollprize` `DINOVOL` checkpoints are explicitly exempt (`PR #2836`); `reader-v3`, `reader-v4`, `m7`, and `surface-recto_3dunet` are organizer-cleared; our 5 GP-tainted First Letters HN checkpoints (`argus_v2_step800`, `r3_v2_step600`, `*_q4_*`) remain **STRICTLY BANNED** from `$150K`.
+   - **Holdout & Control Discipline (`ink3d_firewall.py`):** **`PHerc0841` = 100% SEALED** for ONE locked final quantitative evaluation (Dec 30–31); **`PHerc0846B`, `PHerc0211`, `PHerc0306B` (15-letter N. Bodill `ΤΟΔΙΑΥΤΟΑΙΡΕΤΟΝ`), and `PHerc0841`** are whole-scroll excluded from training (`PHerc0846A` conditionally excluded); **`PHerc1447`** lower-2/3 (`z + halo < 16,198 - 32` in canonical native L0 coords) requires explicit opt-in; **`PHerc0343P -> PHerc0343`** aliased to the same physical parent.
+   - **Locked Architecture (`PairedFaceStudent3D`, Phase B Unanimous `CONVERGED_GO`, `MAIN-032`/`034`/`037`):**
+     - `S0-POLARITY` permanently locked **`LEARNED_RESOLVABILITY_AND_ABSTENTION_ONLY`** (structure-tensor face gates scored `0.477–0.556` chance); `S0-RENDERER` proved 2.5D foliation splatting yields diffuse blobs (`wrong_face_m28_ratio = 0.80–0.96`).
+     - Compact GroupNorm 3D CNN (`src/vesuvius_lab/ink3d_paired_face.py`) with crop-local Otsu `[p1, p99]` normalization (excluding saturated `255` inclusions), `2^3` space-to-depth pack/unpack, paired-face raw-CT Catmull-Rom anchor MLP, and deterministic narrow recto-band writeout (`<= ±2 vx`, soft-gated + unresolved contact abstention).
+     - Trained via gauge-equivariant loss, physical-parent uniform sampling (excluding legacy DLS `Frag1` by default), strict `SO(3)` `det=+1` XY rotations (NO Z-flip / NO Z↔XY swap), step-scaled FP32 EMA + uniform checkpoint soup (`src/vesuvius_lab/ink3d_stage1_trainer.py`, `scripts/colab_pipeline/job_stage1_paired_face.py`), evaluated on clean cross-scroll `PHerc0139-w040/w044` + `PHerc0814-val` (with `PHerc0139-w045` seam-fill reported separately).
+   - **Owner-Locked Execution Sequence (`MAIN-037`, `<= 50.0 CU` Stage-0+1 cap, `49.48 CU` remaining of `3,272.21 CU` banked + `2,000 CU/mo`):**
+     - **Phase 1A (`0.00 GPU CU`, COMPLETE):** Repo/worktree cleanup, firewall reconciliation, 0-CU per-segment physical recto-normal signing of all `208` compact shards (`det=+1`), and CPU-verified + `GPT-6.2 Sol`-audited `job_stage1_paired_face.py`.
+     - **Phase 1B (`<= 12–15 CU` on `G4`/`H100`/`A100`):** Clean Stage-1 baseline (`PairedFaceStudent3D` minus `Frag1` + EMA/soup).
+     - **Phase 1C (`<= 30 CU`):** Isolated 1-variable-at-a-time A/Bs (`+0343/+0500P2/+0125` & `+/-1667`; separate `dec_ink` + 3-px centerline `BrierNNPU`; `det=+1`-gated 90°-verso negatives).
+     - **Stage-2 (`Dec 16–28`, gated on Stage-1 dev pass):** Scale winning Stage-1 recipe + isolated A/B of offline exempt `g256_compassrope_qknorm_step_781000` distillation (`0` runtime ViT) & 2D Radon/FBP ESRF `Paris4` -> **Dec 30–31** freeze + ONE `PHerc0841` eval -> **Jan 2–4** `L4` (24 GB) dry-run -> **Jan 8–9** public open-license release.
+2. **LOCKED DECEMBER `$20K` POSTURE — Option C (SKIP DECEMBER `$20K`, `MAIN-036`/`037`):**
+   - Skip standalone December `$20K` Monthly Progress submission (`rvsf-9um`) to avoid leaking signed-polarity/abstention IP to active `$150K` rivals (`@KLAVIS`, `@Prodigle`, `@Jason`, `@Chase`) and avoid head-on collision with Dec 3 geometry releases (`Atlas-Aff18`, `recto-field-snap v2.0.3`). Our Jan 8–9 open-source `$150K` 3D Ink release naturally competes in **January `$20K`**.
+3. **CLOSED / PARKED / SHELF-READY TRACKS (DO NOT REPEAT):**
+   - **First Letters Waves 1–15 = CLOSED (`MAIN-026`):** `0/15` waves promoted (`0/184` negative controls across `Claude + Codex`); `PHerc0813` remains the sole top-clarity `0`-pending dual FL+GP scroll if 3D Ink reveals crisp strokes.
    - **Title Prize (`PHerc. Paris. 4`) = CLEAN-PARK (`MAIN-007`, `020`).**
-   - **Scratch `732K` `96^3` 3D U-Nets (`V1`/`V1.1`) = FALSIFIED (`MAIN-021`).**
+   - **2027 `$1M` Grand Prize Geometry (`2027-06-25`) = SHELF-READY:** Pure-SciPy `arap_flatten.py`, `winding_solver.py`, Ambrosio-Tortorelli Engine A foliation, `>=360°` chirality law, and `<=8h` queueing proof banked for post-Jan-10 execution.
+
+### Repository Module Map (`src/vesuvius_lab/` & `scripts/`)
+
+| Layer | Status | Modules & Entrypoints |
+|---|---|---|
+| **Active `$150K` 3D Ink Engine** | **LIVE PRIMARY** | `ink3d_paired_face.py`, `ink3d_stage1_trainer.py`, `ink3d_firewall.py`, `ink3d_orientation_audit.py`, `ink3d_arm_s_data.py`, `ink3d_arm_t.py`, `ink3d_dataset.py`, `ink3d_model.py`, `ink3d_pilot.py`, `ink3d_physics.py`; `scripts/colab_pipeline/job_stage1_paired_face.py`, `job_ka3d_build_bank.py`, `job_ka3d_arm_t.py`, `colab_bank_transfer.py`, `scripts/verify_and_sign_stage1_bank.py`, `scripts/run_stage0_diagnostics.py` |
+| **Governance, Intel & Colab Ops** | **LIVE CORE** | `discord_intel.py`, `frontier_council.py`; `scripts/sync_vesuvius_intel.py`, `scripts/run_frontier_council.py`, `scripts/colab_pipeline/colab_driver.py` |
+| **Shared Primitives & Custody** | **LIVE SHARED** | `tifxyz.py`, `ct_sampling.py`, `storage.py`, `prizes.py`, `catalog.py`, `stream.py`, `cli.py`, `fast_blind.py`, `reader_pack_v2.py`, `blind_review.py` |
+| **Parked FL / 2.5D / Early Benchmarks** | **PARKED / FROZEN** | `villa_reader.py` (stock 2.5D teacher loader), `surface_growth.py`, `metal_detector.py`, `paris4_title_hunt.py`, `stress_bench.py`, `ct_quality.py`, `models_3d.py`, plus Nov 21–25 frozen benchmark modules (`stage1.py`, `herculex_*`, `retrieval_eval.py`, `hunter.py`, etc.) retained for regression coverage |
 
 ---
 

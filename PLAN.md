@@ -1,6 +1,6 @@
 # Plan to 10 January 2027
 
-_Written 4 December 2026 by Claude from the 3 December council design (MAIN-032, MAIN-034) and the 4 December synthesis milestones (MAIN-036, section 7). Change it only when a gate, a date or the goal changes, and log the change at the bottom. Private, like everything in this repository._
+_Written 4 December 2026 by Claude from the 3 December council design (MAIN-032, MAIN-034) and the 4 December synthesis milestones (MAIN-036, section 7); updated 5 December after Phase 1A landed on `main` (MAIN-037). Change it only when a gate, a date or the goal changes, and log the change at the bottom. Private, like everything in this repository._
 
 ## The goal
 
@@ -25,7 +25,7 @@ What we already know (details in [research/FINDINGS.md](research/FINDINGS.md)):
 - Tiny 3D networks trained from scratch on a few dozen blocks memorize and fail (V1 and V1.1, chance level).
 - Hand-made rules for which face carries the writing do not work at 9 µm (chance level), so the model must learn it.
 
-The Stage 1 model (the paired-face 3D student) is built to close exactly the gap between "ink in the right place" and "strokes you can read". It exists in code (`src/vesuvius_lab/ink3d_paired_face.py`) and passes synthetic tests, but no committed script trains it and no run of it is recorded: the job that loads the Stage 1 bank (`scripts/colab_pipeline/job_ink3d_pilot.py`) still builds the older V1/V2 model (checked 4 December). Gemini started a trainer for it on 5 December, not yet committed.
+The Stage 1 model (the paired-face 3D student, `src/vesuvius_lab/ink3d_paired_face.py`) is built to close exactly the gap between "ink in the right place" and "strokes you can read". Since 5 December it has a trainer and a Colab job on `main` (`src/vesuvius_lab/ink3d_stage1_trainer.py`, `scripts/colab_pipeline/job_stage1_paired_face.py`), and short CPU checks on real bank pieces pass (MAIN-037; pull request 2 adds checkpoint reload and a real-gradient audit). It has not had a real training run yet.
 
 ## Milestones
 
@@ -33,8 +33,8 @@ The dates follow the synthesis, with the first two steps moved by up to two days
 
 | Dates | Milestone | Done when | Owner | Compute |
 |---|---|---|---|---|
-| 5 to 7 Dec | **Decisions and the correctness PR** (wire the paired-face model into the bank trainer, with a CPU check; handedness for the five scans behind the 172 unknown bank pieces; the w045 seam fill; firewall alias and halo check; equal-FPR and anti-bleed checks; panel renders for every run) | tee's go is given; Codex signs off; tests pass | tee, Gemini, Codex | 0 |
-| 6 to 8 Dec | **Stage 1 baseline** on the existing bank, without Frag1, with EMA weight averaging | Scored on the clean dev split, frozen panels read blind; stop rule applied; the 1,024-tile timing benchmark run (150 ms a tile or less, MAIN-034) | Gemini, Codex | 15 CU or less |
+| 5 to 7 Dec | **Decisions and the correctness PR.** Mostly done on 5 December: Phase 1A (MAIN-037, `1d2ed4a`) put the paired-face trainer on `main`, signed the bank (scan handedness and which face is written), added the firewall alias and halo, the equal-FPR and anti-bleed scores, and kept w045 apart; pull request 2 adds the CPU check that checkpoints reload and every head gets a real gradient. Still open: panel renders for every run | tee's go is given; Codex signs off; tests pass | tee, Gemini, Codex, Claude | 0 |
+| 6 to 8 Dec | **Stage 1 baseline** on the signed bank, without Frag1, with EMA weight averaging and soup; a short metering run first, because the job has no compute cap of its own | Scored on the clean dev split, frozen panels read blind; stop rule applied; the 1,024-tile timing benchmark run (150 ms a tile or less, MAIN-034) | Gemini, Codex | 15 CU or less |
 | 8 to 15 Dec | **Single-change tests**: donor swaps (+0343, +0500P2, with and without 1667), split ink decoder with centreline loss, back-face negatives, no teacher against the offline e041ca87 teacher (MAIN-034) | Each change kept only if the dev score and the blind read both improve | Gemini, Codex | 30 CU or less |
 | 16 to 28 Dec | **Stage 2 scale-up**: the best Stage 1 model scaled up; the exempt DINOVOL 781k teacher and Paris 4 Radon reconstruction tested against it | Two model families, reading blind, see crisp strokes on the frozen PHerc0846B, PHerc0306B and PHerc0211 panels | Gemini, Codex, blind readers | Set at Gate 3 |
 | 30 to 31 Dec | **Freeze**: final weights hashed; the one PHerc0841 evaluation; dependency check for the upstream `transforms` removal | Weights and the evaluation logged with hashes | Gemini, Codex | small |
@@ -44,9 +44,9 @@ The dates follow the synthesis, with the first two steps moved by up to two days
 
 ## Gates and budget
 
-- **Gate 1, Stage 1:** waiting on tee (see [NOW.md](NOW.md)). Inside the Stage 0+1 cap of 50 CU, of which 0.52 is spent: baseline 15 CU or less, single-change tests 30 CU or less.
-- **Gate 2, December $20K:** waiting on tee. Recommended: skip.
-- **Gate 3, Stage 2:** opens only when Stage 1 clears its dev gate. Its budget is set then.
+- **Gate 1, Stage 1:** recorded as approved in MAIN-037 ("Owner Lock B": Stage 1 as one sequence inside the cap); tee to confirm (see [NOW.md](NOW.md)). Inside the Stage 0+1 cap of 50 CU, of which 0.52 is spent: baseline 15 CU or less, single-change tests 30 CU or less.
+- **Gate 2, December $20K:** recorded as skipped in MAIN-037 ("Owner Lock A"); tee to confirm.
+- **Gate 3, Stage 2:** opens only when Stage 1 clears its dev gate ("Owner Lock C" in MAIN-037). Its budget is set then.
 - **Compute bank:** about 3,272 CU, plus 2,000 a month. Top-tier GPUs only (G4, H100, A100); CPU-only work (crop banks, surface growth) runs on CPU high-memory machines, never on GPU machines. See [AGENTS.md](AGENTS.md) section 1.
 - **The council** (blind Claude and Codex both voting go) is required before any single campaign of 25 CU or more, and before any $20K Progress Prize build.
 
@@ -63,8 +63,8 @@ Why legibility first: the judges score letters, not pixels. Arm T scores 0.736 a
 | Risk | What we do about it |
 |---|---|
 | The output stays blurry | Blind legibility from the first run, and the stop rule after the baseline |
-| The paired-face model has never been trained; the bank trainer builds the older model | First item of the correctness PR, with a CPU check (a real bank piece feeds its targets, its heads get gradients, a saved checkpoint reloads to the same predictions) before any GPU spend; meter the real cost in the baseline's first minutes |
-| Handedness unknown for 172 of 208 bank pieces, from five scans, including every evaluation and validation piece | Correctness PR, before any training; PHerc0139 (evaluation) and PHerc0814 (validation) first |
+| The paired-face model has only had a 4-update smoke test, and the Stage 1 job has no compute cap: it runs all 800 updates whatever they cost | The CPU wiring check (pull request 2) before any GPU spend; a metering run of about 20 updates first, then `--max-updates` sized to the 15 CU cap |
+| The bank's orientation rests on the geometry witness alone for three training segments (60 of 160 pieces, about 37% of draws), and the sampler gives one zero-ink PHerc0009B piece 12.5% of draws (CLAUDE-004) | The trainer's owners decide before or after the baseline; the receipt now counts draws per piece, so the baseline can report those pieces apart |
 | Training data is mostly old 54 keV scans (116 of 176 training pieces), and Frag1 shows no transfer | Baseline drops Frag1; donor swaps are tested one at a time |
 | Leakage from reserved regions or PHerc0841 | Firewall in code, a coordinate manifest for every training region, Codex audit |
 | The D: drive fails | Mirror to Drive, then repair (NOW.md, D4); the research ledger now lives in git |
@@ -96,4 +96,6 @@ Other prizes stay open until 25 June 2027: First Letters ($50K per scroll, 5 lef
 | 3 Dec | Stage 0 approved; December geometry release approved; 50 CU cap for Stage 0+1 | tee | MAIN-034 |
 | 4 Dec | Synthesis recommends skipping December $20K (awaiting tee) | lead | MAIN-036 |
 | 5 Dec | Plan corrected after two second-opinion reviews of the reorganization: MAIN-034's no-teacher test and 1,024-tile timing benchmark restored (left out by mistake), the council rule for $20K builds, and the L4 caveat | Claude | pull request 1 |
-| | _Record tee's answers to D1 to D4 here_ | | |
+| 5 Dec | "Owner Locks" A, B and C (skip December $20K; Stage 1 as one sequence inside 50 CU; Stage 2 after Stage 1's dev gate) recorded as ratified; tee's own words not on record | lead (Gemini) recorded it; tee to confirm | MAIN-037 |
+| 5 Dec | Phase 1A merged into `main` and pushed (`1d2ed4a`) without a pull request | lead (Gemini) | MAIN-037 |
+| | _Record tee's answers to D1 to D6 here_ | | |
