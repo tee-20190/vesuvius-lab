@@ -1,0 +1,62 @@
+# Now
+
+_Updated Friday 4 December 2026, 23:00 EST. This page replaces `D:\vesuvius_data\outputs\CURRENT_STATE.md` as the one place for the current state. Keep it true: see the last section._
+
+**In one line:** Stage 0 of the $150K 3D Ink campaign is finished and the Stage 1 training data is built. Nothing is running, and nothing will until you make the three decisions below. The deadline is **Sunday 10 January 2027, 11:59 pm Pacific** (2:59 am Monday in New York), 37 days from now.
+
+## Waiting on you
+
+| | Decision | Recommendation | Why it matters |
+|---|---|---|---|
+| **D1** | Start Stage 1 | **Yes, as one standing approval** for the whole sequence inside the 45 compute units (CU) left in the cap: correctness fixes first (0 CU), then one baseline run (15 CU or less), then single-change tests (30 CU or less). Add one stop rule: if the baseline is not visibly sharper than today's blurry output on the known passages, stop and re-plan. | No model is training. Every day spent waiting comes out of the 37. A standing go inside a hard cap means the agents do not wait on a relay between steps. |
+| **D2** | December $20K Progress Prize | **Skip it.** | You approved a geometry-only release for 10 to 12 December on 3 December. The case for keeping it: $20K is real money, past winners were surface and unwrapping tools like this one, and part of it is built. The case for skipping, which wins in my view: three strong surface tools were posted on 2 to 4 December, our own blind review dropped both earlier December entries, the release could hand rivals part of our 3D ink method a month before the deadline, and the same engineers are needed for Stage 1 that week. The January release competes for January's $20K anyway. |
+| **D3** | Stage 2 (the exempt DINOVOL 781k teacher, and the Paris 4 Radon reconstruction) | **Queue it behind Stage 1**, with its own budget set when Stage 1's results are in. | Keeps the bigger, costlier experiments from starting before we know what the baseline does. |
+| **D4** | Back up and repair the D: drive | **Yes, this weekend.** I can start the Drive mirror on your word; the repair needs you. | Windows has reported D: as "Full Repair Needed" since 25 November. It is the only copy of most results: 52 GB written since the last mirror on 27 November is on D: alone (checked 4 December). See [docs/data-map.md](docs/data-map.md#backup-and-repair). |
+
+**To give the go**, paste this to the lead (Gemini) session, edited to your choices:
+
+> Gate 1 approved as one sequence inside 45 CU: the 0-CU correctness PR, then the Stage 1 baseline (15 CU or less), then single-change A/B tests (30 CU or less). Stop and report if the baseline is not visibly sharper than Arm T on the known passages. Gate 2: skip December $20K. Gate 3: queue Stage 2 after Stage 1's dev gate.
+
+## Where we are
+
+- **The target.** The [$150K 3D Ink Detection Prize](docs/prize-rules.md): read text from raw CT crops no bigger than 2.5 mm, with no segmentation or mesh. To win outright, a method must produce 10 or more consecutive legible letters in at least 5 of the 13 reserved regions (the top third of each Grand Prize scroll). Nobody has done it. Partial awards are possible.
+- **What works already.**
+  - With zero training and no mesh, our "Arm T" method finds ink in the right place on the known PHerc0846B passage (average precision 0.736) and on a Grand Prize scroll crop (PHerc0211, 0.326). The output is blurry blobs nobody could read. ([MAIN-028](research/INDEX.md))
+  - A trained 3D network (V2.0) scored 0.677 on a PHerc0139 window it never saw: the first real signal across scrolls from raw 3D. ([MAIN-024](research/INDEX.md))
+- **Stage 0 closed on 3 December at zero GPU cost.** Frozen known-answer panels (PHerc0846B "ΑΠΑΝΤΑ", PHerc0306B with 15 letters kept blind, a PHerc0211 crop, 24 blank negatives). Hand-made rules for telling the writing face from the back failed (chance level), so the model must learn it and may abstain. A 208-piece (3.04 GiB) training bank is built and copied to Google Drive. ([MAIN-034](research/INDEX.md))
+- **A 90-day read of the community Discord** (11,899 messages) found no rule that blocks the plan, and four problems to fix before training. ([MAIN-036](research/INDEX.md), report at `D:\vesuvius_data\discord_intel\synthesis_90d_20261204\MASTER_90D_SYNTHESIS_REPORT.md`)
+- **Budget.** 0.52 of the 50 CU Stage 0+1 cap spent. About 3,272 CU banked, plus 2,000 a month. No machines running.
+- **Closed, and why.** The First Letters hunt is closed until a sharper detector can read known passages: over 3,300 cm² of surface grown on the 17 eligible scrolls, 15 blind review waves, several leads with strokes both readers agreed on, no legible letters, and 0 false calls in 184 blind controls. Both December entries were dropped by our own blind review. Paris 4 is parked. See [research/FINDINGS.md](research/FINDINGS.md#ruled-out).
+
+## Next, in order
+
+| # | Step | Owner | Cost | Done when |
+|---|---|---|---|---|
+| 1 | Your decisions D1 to D3 | tee | 0 | You have pasted the go (above) |
+| 2 | **Correctness PR.** (a) Work out the scan handedness for the 172 of 208 bank pieces where it is unknown (140 train, 8 validation, 24 evaluation), or leave those out of orientation-dependent comparisons. (b) Mask or drop the 8 PHerc0139-w045 evaluation pieces, whose labels have seam fill. (c) Firewall: add the PHerc0343P alias, and check that every caller passes native, pre-flip z including the halo. (d) The equal-false-positive-rate and anti-bleed checks from the synthesis. (e) My addition: render the frozen known-answer panels for every run, so each run can be read blind. | Gemini builds, Codex audits | 0 CU | Codex signs off and the tests pass |
+| 3 | **Stage 1 baseline.** The paired-face 3D model on the existing bank, without Frag1, with weight averaging (EMA). | Gemini, Codex audits | 15 CU or less | Scored on the clean dev split, and the panels read blind by two model families |
+| 4 | **Single-change tests**, one at a time: donor swaps, a split ink decoder with centreline loss, back-face negatives. | Gemini | 30 CU or less | Each change kept only if the dev score and the blind read both improve |
+| 5 | **Back up, then repair D:** run the Drive mirror, then `chkdsk D: /f` from an admin prompt. | tee (Claude can start the mirror) | 0 | Mirror log shows no errors; Windows reports D: healthy |
+
+Checked by Claude on 4 December, so these need no more work: no code in `src/`, `scripts/` or `tests/` reads `volume.properties.transforms` (removed upstream after 31 December). The firewall already blocks PHerc0841 from training and opens PHerc1447's lower part only behind two explicit flags ([ink3d_firewall.py:230](src/vesuvius_lab/ink3d_firewall.py)); the synthesis calls the seal "inverted", which overstates it, but item 2c still stands.
+
+## Why this is worth doing
+
+- **The bar is concrete and still open.** Ten letters in five regions. Organizer staff said on 2 and 3 December that no 3D ink model has yet carried over from Paris 4 to another 9 µm scroll.
+- **The hard half is half-done.** Our zero-training method already puts ink in the right place inside a raw crop. The gap is sharpness, blobs into strokes, and that is exactly what Stage 1 trains for.
+- **The reading side works.** Our pipeline reproduced the awarded PHerc0846B letters from a surface we grew ourselves ([the picture page](https://claude.ai/artifact/StQbGohDV4qMWxGtYPV1Pe)), and our blind readers made no false calls in 184 controls.
+- **Compute is not the constraint.** Stage 1 needs 45 CU or less; about 3,272 are banked.
+- **It ends in open code either way.** The prize requires releasing code, weights and data, so whatever we reach by January becomes a tool the whole field can use to read these scrolls.
+
+## Who does what
+
+- **Gemini (Antigravity)** leads, builds the engine and all training code, and runs Colab.
+- **Codex** audits every change and every result before it counts.
+- **Claude** reads blind, critiques, and writes documents and non-ML tools. Claude does not touch training code.
+- **tee** decides the gates, and relays between sessions.
+
+## Keeping this page true
+
+- Any session that changes the state edits this page in place, on a branch merged to `main`, and keeps it to one screen of decisions plus one table of next steps.
+- Record each verified result, dead end or decision as one line in [research/ledger.jsonl](research/ledger.jsonl), then run `uv run python scripts/render_research_index.py`. The [plan](PLAN.md) changes only when a gate or date changes.
+- Do not grow this page into a log. History goes in the ledger.
