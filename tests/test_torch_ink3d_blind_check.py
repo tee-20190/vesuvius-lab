@@ -1,21 +1,30 @@
-"""Torch tests for the blind check packager: a real Stage 1 checkpoint through PairedFaceArm."""
+"""Torch tests for the blind check packager: a real Stage 1 checkpoint through PairedFaceArm.
+
+torch (and the modules that load it) are imported inside the tests, never at module level: pytest
+imports every test module before running any test, and the suite's lazy-torch checks assert that
+torch is not yet in ``sys.modules``.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 
 import numpy as np
 import pytest
 
-torch = pytest.importorskip("torch")
-
 from vesuvius_lab import ink3d_blind_check as bc
 from vesuvius_lab import ink3d_firewall as fw
-from vesuvius_lab import ink3d_paired_face as pf
-from vesuvius_lab import ink3d_stage1_trainer as s1
+
+pytestmark = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch required")
 
 
 def _save_checkpoint(path, *, variant: str, config: dict) -> None:
+    import torch
+
+    from vesuvius_lab import ink3d_paired_face as pf
+    from vesuvius_lab import ink3d_stage1_trainer as s1
+
     widths = (8, 8, 16, 16, 16)
     torch.manual_seed(0)
     model = pf.build_paired_face_student_3d(widths=widths)
