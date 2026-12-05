@@ -2,7 +2,7 @@
 
 _Generated from [ledger.jsonl](ledger.jsonl) by `scripts/render_research_index.py`. Do not edit by hand: append to the ledger and run the script._
 
-65 entries from 2026-11-30 to 2026-12-05: 54 current and 11 superseded. 37 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
+67 entries from 2026-11-30 to 2026-12-05: 56 current and 11 superseded. 39 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
 
 For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
@@ -10,8 +10,8 @@ For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
 1. [Dead ends: do not repeat](#dead-ends-do-not-repeat) (15)
 2. [Results that held up](#results-that-held-up) (26)
-3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (6)
-4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (6)
+3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (7)
+4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (7)
 5. [Open ideas, not yet tested](#open-ideas-not-yet-tested) (1)
 6. [Superseded entries](#superseded-entries) (11)
 
@@ -597,12 +597,25 @@ Problems found, and limits we must respect.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261205-CLAUDE-007](#EXP-20261205-CLAUDE-007) | 2026-12-05 | prize_3d_ink | docs/prize-rules.md now carries the $150K rules it lacked, re-read live on 5 December: the model may be run on the reserved regions during development, the final model must retrain reproducibly from what is submitted, scoring favours ink kept to one sheet in a thin slab around the recto, blending overlapping crops is the only step that may look past a crop, other scans of a reserved region are reserved too, the form asks for one GitHub repository that links all required training data, and the EduceLab Data License bars redistribution without written approval |
 | [EXP-20261205-CLAUDE-004](#EXP-20261205-CLAUDE-004) | 2026-12-05 | prize_3d_ink | Three things to settle before or in the Stage 1 baseline: the job has no compute cap, the sampler gives one zero-ink PHerc0009B piece 12.5% of all draws, and 60 of the 160 training pieces are oriented on the geometry witness alone |
 | [EXP-20261205-CLAUDE-002](#EXP-20261205-CLAUDE-002) | 2026-12-05 | prize_3d_ink | Correction: argus-v3-ik-clean is banned for the $150K prize, so the teacher lists in MAIN-019, MAIN-020, MAIN-021 and MAIN-028 are out of date on that point; reader-v3 and reader-v4 stay cleared |
 | [EXP-20261202-MAIN-020](#EXP-20261202-MAIN-020) | 2026-12-02 | compliance_lineage | $150K 3D Ink Teacher Provenance Audit: All 5 Fine-Tuned HN Checkpoints TAINTED; All 4 Stock Base Models 100% CLEAN |
 | [EXP-20261130-023](#EXP-20261130-023) | 2026-11-30 | grand_prize_geometry | Slit-ARAP curvature floor discovery on 743,972-node PHerc1667: distributed roughness (18,239 rad abs vs 10.5 rad net) |
 | [EXP-20261130-012](#EXP-20261130-012) | 2026-11-30 | compliance_lineage | 2027 $1M Grand Prize target list & 53-repo native-only lineage census |
 | [EXP-20261130-011](#EXP-20261130-011) | 2026-11-30 | orientation_physics | Systemic det=-1 horizontal mirror-reversal on 59.4% of VC3D patches |
+
+<a id="EXP-20261205-CLAUDE-007"></a>
+
+### EXP-20261205-CLAUDE-007: docs/prize-rules.md now carries the $150K rules it lacked, re-read live on 5 December: the model may be run on the reserved regions during development, the final model must retrain reproducibly from what is submitted, scoring favours ink kept to one sheet in a thin slab around the recto, blending overlapping crops is the only step that may look past a crop, other scans of a reserved region are reserved too, the form asks for one GitHub repository that links all required training data, and the EduceLab Data License bars redistribution without written approval
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (branch claude/project-thread-vqlr3a, pull request 1)
+- **Key metrics:** Re-read live on 5 December 2026: the 3D Ink Detection Prize section and the Terms and Conditions on scrollprize.org/prizes, the submission form's questions (read only; all required: email, full name, team name, a link to a GitHub repository covering model, training and inference that must link all required training data, and acceptance of the terms) and dl.ash2txt.org/LICENSE.txt. The wording matched the same-day rules audit (the Claude Doc linked from NOW.md D6) on all seven points; the page also allows predicting intermediate quantities from the same crop and limits post-processing to the crop, now noted too. In code, the Stage 1 job's bank check (assert_outside_reserved_top_third in src/vesuvius_lab/ink3d_firewall.py) accepts a Grand Prize scroll's records only from its listed volume, so other scans of those scrolls stay out of training. Nothing was sent to the organizers and nothing was submitted.
+- **Rule it set:** Read docs/prize-rules.md before any release or submission step, and re-read the live page before relying on a detail. Two release risks follow. Training data drawn from EduceLab-licensed volumes cannot be published as crops without written approval from Vesuvius Challenge, so settle the release form (labels, coordinates and a script that fetches the official volumes, or the organizers' approval) by mid-December; asking the organizers is tee's call (NOW.md D6). The final model must retrain from the submitted repository alone, so its seeds, configs and bank recipe must be pinned there. The prize allows running the model on the reserved regions during development; the project's own blind rule does not, and changing that is also D6.
+- **Evidence:**
+  - `docs/prize-rules.md`
+  - `src/vesuvius_lab/ink3d_firewall.py`
 
 <a id="EXP-20261205-CLAUDE-004"></a>
 
@@ -685,12 +698,27 @@ Code and packages that were built and checked.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261205-CLAUDE-006](#EXP-20261205-CLAUDE-006) | 2026-12-05 | prize_3d_ink | The Stage 1 wiring checks are on main: pull request 2 merged on 5 December as a fast-forward to 27f2309, so a Stage 1 run launched from main reloads its checkpoints, audits its gradients and checks its bank against the reserved top third before unpacking it |
 | [EXP-20261205-CLAUDE-005](#EXP-20261205-CLAUDE-005) | 2026-12-05 | prize_3d_ink | Stage 1 wiring checks, tightened after four review rounds, pass on real bank pieces at full model width: crops trace back to their shard voxels, the ink gradient matches the loss's own formula, each loss term's gradient lands on the voxels it supervises, checkpoints reload byte for byte, and the bank is checked against the reserved top third before it is unpacked (pull request 2, not yet on main) |
 | [EXP-20261203-MAIN-031](#EXP-20261203-MAIN-031) | 2026-12-03 | strategy_governance | All 4 CLIs Updated + Two-Tier Frontier Council Runner (main@8391ff5: Opus/Sol/Neon Medium Default + Permission-Gated Apex CLI) & Unanchored Phase B Brief |
 | [EXP-20261203-MAIN-030](#EXP-20261203-MAIN-030) | 2026-12-03 | strategy_governance | Sanctioned Vesuvius Discord + ScrollPrize/villa FTS5 Intelligence Engine (334 Discord + 149 GitHub Items) & Live Dec 2-3 Organizer Blueprints |
 | [EXP-20261203-MAIN-029](#EXP-20261203-MAIN-029) | 2026-12-03 | strategy_governance | Complete $500/mo Frontier Arsenal Audit (Google AI Ultra 20x + Claude Ultra $200 + OpenAI Pro 100) & 4-Engine Synthesis Architecture |
 | [EXP-20261130-MAIN-010](#EXP-20261130-MAIN-010) | 2026-12-01 | dec_progress_prize | Entry B live VC3D-17502fd shakedown fixes: normal-grid cache layout, Colab MPLBACKEND & CT-gated pick_seed |
 | [EXP-20261130-MAIN-006](#EXP-20261130-MAIN-006) | 2026-11-30 | infra_velocity | Colab Ultra velocity stack: --high-mem guard, wrap-seam AABB 4x S3 fix & breakeven top-tier retry |
+
+<a id="EXP-20261205-CLAUDE-006"></a>
+
+### EXP-20261205-CLAUDE-006: The Stage 1 wiring checks are on main: pull request 2 merged on 5 December as a fast-forward to 27f2309, so a Stage 1 run launched from main reloads its checkpoints, audits its gradients and checks its bank against the reserved top third before unpacking it
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** DELIVERABLE_READY · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (branch claude/project-thread-k6gb9k, pull request 2)
+- **Key metrics:** origin/main fast-forwarded from 1d2ed4a (Phase 1A) to 27f2309 at 15:58 UTC on 5 December, adding the six commits of pull request 2; lead/v1-herculex-and-hunt is at 27f2309 too. 27f2309 is the commit CLAUDE-005 verified: the full test suite passed (1,181 passed, 0 failed, run just before a last edit that changed only a docstring), and the real-bank CPU check passed on a clean tree at 27f2309 (receipt run_v5, all_passed).
+- **Rule it set:** Launch Stage 1 runs from main at 27f2309 or later. A Stage 1 receipt without checkpoint_reload_passed, the gradient audit and the bank manifest's SHA-256 came from older code: do not score it (CLAUDE-005).
+- **Evidence:**
+  - `scripts/stage1_cpu_wiring_check.py`
+  - `src/vesuvius_lab/ink3d_stage1_trainer.py`
+  - `scripts/colab_pipeline/job_stage1_paired_face.py`
+  - `tests/test_torch_stage1_wiring.py`
 
 <a id="EXP-20261205-CLAUDE-005"></a>
 
