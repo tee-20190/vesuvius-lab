@@ -1,0 +1,56 @@
+# 3D Ink submission: build the public tree, install its hashed CPU environment in a fresh virtual
+# environment, install the tree, and run the release's own tests, as a judge would on a clean
+# machine. Several minutes (CPU PyTorch), so pull requests run it only when the release files
+# change; pushes to main also run it when shipped code changes.
+name: release reproducibility
+
+on:
+  pull_request:
+    paths:
+      - "vesuvius-3d-ink-submission/**"
+      - "scripts/build_submission_package.py"
+      - ".github/workflows/release-reproducibility.yml"
+  push:
+    branches: [main]
+    paths:
+      - "vesuvius-3d-ink-submission/**"
+      - "scripts/build_submission_package.py"
+      - ".github/workflows/release-reproducibility.yml"
+      - "src/vesuvius_lab/**"
+      - "configs/gp_top_third_holdout.json"
+      - "scripts/predict_z_roi.py"
+      - "scripts/colab_pipeline/job_stage1_paired_face.py"
+      - "tests/test_torch_ink3d_stage0.py"
+      - "tests/test_ink3d_zroi_stream.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-reproducibility-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build the public tree
+        run: >-
+          python scripts/build_submission_package.py
+          --out "$RUNNER_TEMP/release" --no-embargo-check
+      - name: Install the pinned CPU environment in a fresh virtual environment
+        working-directory: ${{ runner.temp }}/release
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --require-hashes --no-deps -r requirements/cpu.txt
+          .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .venv/bin/python -m pip check
+      - name: Run the release's own tests
+        working-directory: ${{ runner.temp }}/release
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider
