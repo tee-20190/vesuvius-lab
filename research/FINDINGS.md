@@ -1,12 +1,12 @@
 # Findings
 
-What the project has learned, in plain words, one line per finding. Each line links to its full entry in [INDEX.md](INDEX.md), which has the exact numbers, the rule it set and the evidence paths on `D:`. Where a line here and its entry differ, the entry wins. Lines marked _Note (Claude, 4 Dec)_ are cross-checks added while writing this page, not part of the entry.
+What the project has learned, in plain words, one line per finding. Each line links to its full entry in [INDEX.md](INDEX.md), which has the exact numbers, the rule it set and the evidence paths on `D:`. Where a line here and its entry differ, the entry wins. Lines marked _Note (Claude, 4 Dec)_ are cross-checks added while writing this page, not part of the entry. This page is private, like the entries it summarizes.
 
-_Written 4 December 2026 from [ledger.jsonl](ledger.jsonl) (all 51 current entries appear below) and, for 21 to 29 November, from [docs/history](../docs/history/README.md)._
+_Written 4 December 2026, updated 5 December, from [ledger.jsonl](ledger.jsonl) (all 52 current entries appear below) and, for 21 to 29 November, from [docs/history](../docs/history/README.md)._
 
 ## The ten that matter most now
 
-1. **Ink can be found inside a raw crop with no training, but only as blobs.** Arm T reached AP 0.7359 on the known PHerc0846B passage and 0.3262 on a Grand Prize crop, and the output is unreadable. ([MAIN-028](INDEX.md#EXP-20261202-MAIN-028))
+1. **Ink can be found inside a raw crop with no training, but only as blobs.** Arm T reached AP 0.7359 on the known PHerc0846B passage and 0.3262 on a Grand Prize crop, and the output is unreadable. ([MAIN-028](INDEX.md#EXP-20261202-MAIN-028)) Stage 0's renderer test, with only the two cleared teachers, also found the ink (AP 0.7358 and 0.8462) and also gave diffuse clouds. ([MAIN-034](INDEX.md#EXP-20261203-MAIN-034))
 2. **A trained 3D network carries signal to an unseen scroll.** V2.0: AP 0.6765 on PHerc0139-w040. ([MAIN-024](INDEX.md#EXP-20261202-MAIN-024))
 3. **Tiny 3D networks trained from scratch on a few dozen blocks memorize them and fail.** ([MAIN-021](INDEX.md#EXP-20261202-MAIN-021))
 4. **Which face carries the writing must be learned.** Hand-made face tests scored at chance at 9 µm. ([MAIN-034](INDEX.md#EXP-20261203-MAIN-034))
@@ -23,7 +23,7 @@ _Written 4 December 2026 from [ledger.jsonl](ledger.jsonl) (all 51 current entri
 
 - Stage 0 is closed at zero GPU cost: frozen known-answer panels, face tests at chance (so the face is learned, with abstention), and the 208-piece, 3.04 GiB Stage 1 bank built for 0.52 CU and copied to Drive. ([MAIN-034](INDEX.md#EXP-20261203-MAIN-034))
 - The Phase B design (paired-face 3D student, z-range submission mechanics, a pilot capped at 50 CU) got a unanimous go from both blind council families. ([MAIN-032](INDEX.md#EXP-20261203-MAIN-032))
-- Arm T on a full A100 run (about 12.1 CU, no training, no mesh): AP 0.7359 on PHerc0846B, up 0.525; AP 0.3262 on PHerc0211_crop1711, 4.1 times the previous; blurry. Its PHerc0211 shuffled-z control is a bug and must not be cited. ([MAIN-028](INDEX.md#EXP-20261202-MAIN-028)) _Note (Claude, 4 Dec): its teachers were reader-v3, reader-v4 and argus-v3-ik-clean; the last is now excluded, so rerun without it before quoting these numbers for the prize method._
+- Arm T on a full A100 run (about 12.1 CU, no training, no mesh): AP 0.7359 on PHerc0846B, up 0.525; AP 0.3262 on PHerc0211_crop1711, 4.1 times the previous; blurry. Its PHerc0211 shuffled-z control is a bug and must not be cited. ([MAIN-028](INDEX.md#EXP-20261202-MAIN-028)) _Note (Claude, 4 and 5 Dec): its teachers were reader-v3, reader-v4 and argus-v3-ik-clean, and the last is now banned ([CLAUDE-002](INDEX.md#EXP-20261205-CLAUDE-002)). Stage 0's renderer test used only reader-v3 and reader-v4: AP 0.7358 on PHerc0846B and 0.8462 on the PHerc0211 crop, still diffuse ([MAIN-034](INDEX.md#EXP-20261203-MAIN-034)). Quote those for the prize method._
 - Arm T's first CPU proof on one PHerc0846B cube: a sheet fitted inside the crop matched the awarded mesh closely and reached AP 0.8212 on that cube, with zero compute units. ([MAIN-025](INDEX.md#EXP-20261202-MAIN-025))
 - V2.0 (15.8M-parameter 3D ResUNet on 160³ crops, 20.6 CU): AP 0.6765 on unseen PHerc0139-w040; over all of PHerc0139 only 0.5009, and w045 got worse (−0.0743). Multiplying surface by ink (h*k) was dropped for good. ([MAIN-024](INDEX.md#EXP-20261202-MAIN-024))
 - A zero-label physics decomposition, with no trained weights, separates ink weakly: pixel AUC 0.6366 on the PHerc0846B passage, 0.7115 at a coarser scale. ([017](INDEX.md#EXP-20261130-017))
@@ -40,9 +40,10 @@ _Written 4 December 2026 from [ledger.jsonl](ledger.jsonl) (all 51 current entri
 
 **Constraints and open questions**
 
-- The paired-face Stage 1 model has never been trained. The job that loads the Stage 1 bank still builds the older V1/V2 model, so wiring the new model in, and proving it on CPU, comes before any Stage 1 run. ([CLAUDE-001](INDEX.md#EXP-20261205-CLAUDE-001))
+- No committed script trains the paired-face Stage 1 model, and no run of it is recorded. The job that loads the Stage 1 bank still builds the older V1/V2 model, so wiring the new model in, and proving it on CPU, comes before any Stage 1 run. ([CLAUDE-001](INDEX.md#EXP-20261205-CLAUDE-001))
+- argus-v3-ik-clean is banned for the $150K prize (MAIN-032's rule and `ink3d_firewall.py`), so the teacher lists in MAIN-019, MAIN-020, MAIN-021 and MAIN-028 are out of date on that point; reader-v3 and reader-v4 stay cleared. ([CLAUDE-002](INDEX.md#EXP-20261205-CLAUDE-002))
 - Organizer rulings, 1 to 2 December: the $150K rules; community models trained outside the reserved regions may be used without retraining; reader-v3 and reader-v4 cleared. ([MAIN-019](INDEX.md#EXP-20261202-MAIN-019))
-- The five fine-tuned hard-negative checkpoints are tainted for the $150K prize; the stock public models are clean. ([MAIN-020](INDEX.md#EXP-20261202-MAIN-020))
+- The five fine-tuned hard-negative checkpoints are tainted for the $150K prize; the stock public models are clean. ([MAIN-020](INDEX.md#EXP-20261202-MAIN-020)) _Note (Claude, 5 Dec): one of those stock models, argus-v3-ik-clean, was banned later ([CLAUDE-002](INDEX.md#EXP-20261205-CLAUDE-002))._
 - Open: at 9.362 µm, 10 µm detail is lost and 30 to 50 µm partly survives; a sheet innovation test (29.5 CU or less) is proposed, not run. ([019](INDEX.md#EXP-20261130-019))
 
 ## Which way is up, and which face is written

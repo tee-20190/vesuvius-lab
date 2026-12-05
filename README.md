@@ -28,7 +28,7 @@ We are trying to read the carbonized Herculaneum scrolls from X-ray CT scans, an
 | [research/ledger.jsonl](research/ledger.jsonl) | The research ledger itself, one JSON line per result |
 | [docs/FRONTIER_ARSENAL.md](docs/FRONTIER_ARSENAL.md) | Subscriptions and compute reference (private) |
 
-This repository is private. Many ledger entries and `docs/FRONTIER_ARSENAL.md` are marked `PRIVATE_INTERNAL`; the public prize release goes to a separate repository.
+This repository is private, and so is everything built from it: NOW.md, PLAN.md, `research/` and `docs/` summarize ledger entries marked `PRIVATE_INTERNAL`, as is `docs/FRONTIER_ARSENAL.md`. Never copy them into a public repository or an external chat. The public prize release goes to a separate repository, built from an explicit list of files after the two-family blind release review ([AGENTS.md](AGENTS.md) section 3).
 
 ## Quickstart
 

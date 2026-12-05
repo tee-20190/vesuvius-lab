@@ -65,20 +65,17 @@ Training, optimizer and data-loader code belongs to Gemini and Codex (see [AGENT
 
 ## Branches
 
-`main` is the trunk and holds everything current; `lead/v1-herculex-and-hunt` is kept equal to it for older Colab scripts. Checked 4 December 2026:
+`main` is the trunk and holds everything current; `lead/v1-herculex-and-hunt` is kept equal to it for older Colab scripts. On the night of 4 December another session's cleanup removed every other local worktree and branch. Checked 5 December 2026:
 
-| Branch | Commits not on `main` | Worktree | Suggestion |
-|---|---|---|---|
-| `claude/project-thread-vqlr3a` | This reorganization | `.git/claude-worktrees/reorg` | Merge, then delete |
-| `claude/funny-elion-1352ab` | None (its 3 commits were cherry-picked to `main`) | `.claude/worktrees/funny-elion-1352ab` | Delete |
-| `codex/hx5-awarded-surface` | None (same change on `main`) | yes | Delete |
-| `codex/nov24-prize-and-evidence-audit` | None (same changes on `main`) | yes | Delete |
-| `codex/surface-continuity-audit` | None (same change on `main`) | yes | Delete |
-| `codex/u5-paired-ct-surfaces` | None (same change on `main`) | yes | Delete |
-| `carbon/relief3d-engine` | 3 (Relief3D engine, 25 Nov) | yes | Keep as a tag, then delete |
-| `codex/paris4-title-replay` | 2 (Paris 4 detector check, 25 Nov) | yes | Keep as a tag, then delete |
-| `sprint3/pherc1203-unwrap` | 1 (PHerc1203 polar unwrapper, 22 Nov) | no | Keep as a tag, then delete |
-| `u5-ceiling-step1` worktree | None (detached at a commit on `main`; holds an untracked folder) | `.git/codex-worktrees/u5-ceiling-step1` | Look at the untracked folder first |
-| `origin/sprint3b/herculex-pilot` | None (fully merged) | remote only | Delete on GitHub |
+| Branch | State | Suggestion |
+|---|---|---|
+| `claude/project-thread-vqlr3a` | This reorganization, pull request 1; on GitHub only (its local worktree was removed) | Merge after review, then delete |
+| `antigravity/stage1-prep-and-hygiene` | No commits beyond `main`; its worktree (`.git/antigravity-worktrees/stage1-prep-and-hygiene`) holds uncommitted Stage 1 work: a paired-face trainer, an orientation audit, firewall and bank edits, and edits to README.md and DIRECTION.md | Its owner commits it; whichever of it and this reorganization lands second needs a merge |
+| `carbon/relief3d-engine` | Deleted on 4 December; its 3 commits (Relief3D engine, 25 Nov) are kept only by the local tag `archive/carbon-relief3d-engine` | Push the tag to GitHub, or tee decides to drop it |
+| `codex/paris4-title-replay` | Deleted on 4 December; its 2 commits (Paris 4 detector check, 25 Nov) are kept only by the local tag `archive/codex-paris4-title-replay` | The same |
+| `sprint3/pherc1203-unwrap` | Deleted on 4 December; its commit (PHerc1203 polar unwrapper, 22 Nov) is kept only by the local tag `archive/sprint3-pherc1203-unwrap` | The same |
+| `claude/funny-elion-1352ab`, `codex/hx5-awarded-surface`, `codex/nov24-prize-and-evidence-audit`, `codex/surface-continuity-audit`, `codex/u5-paired-ct-surfaces` | Deleted on 4 December with their worktrees; nothing lost, since each change is on `main` (checked with `git cherry` before the deletion) | Nothing to do |
+| `u5-ceiling-step1` worktree | Removed on 4 December; the untracked folder it held is gone | Nothing to do |
+| `origin/sprint3b/herculex-pilot` | Fully merged; on GitHub only | Delete on GitHub |
 
-"Same change on `main`" was checked with `git cherry main <branch>`. Deleting branches and worktrees needs tee's go; nothing has been deleted.
+Pushing the archive tags, or deleting anything on GitHub, needs tee's go.

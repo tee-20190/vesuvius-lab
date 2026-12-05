@@ -2,7 +2,7 @@
 
 _Generated from [ledger.jsonl](ledger.jsonl) by `scripts/render_research_index.py`. Do not edit by hand: append to the ledger and run the script._
 
-60 entries from 2026-11-30 to 2026-12-05: 51 current and 9 superseded. 32 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
+61 entries from 2026-11-30 to 2026-12-05: 52 current and 9 superseded. 33 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
 
 For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
@@ -10,7 +10,7 @@ For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
 1. [Dead ends: do not repeat](#dead-ends-do-not-repeat) (15)
 2. [Results that held up](#results-that-held-up) (25)
-3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (5)
+3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (6)
 4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (5)
 5. [Open ideas, not yet tested](#open-ideas-not-yet-tested) (1)
 6. [Superseded entries](#superseded-entries) (9)
@@ -57,6 +57,7 @@ Tested and failed. Do not spend on these again.
 
 - **Date:** 2026-12-02 · **Track:** prize_3d_ink · **Status:** FALSIFIED_DEAD_END · **Scope:** PRIVATE_INTERNAL
 - **By:** Main Swarm (focus-eng + colab-ops + auditor)
+- **Corrected by:** [EXP-20261205-CLAUDE-002](#EXP-20261205-CLAUDE-002) (read it together with this entry)
 - **Key metrics:** V1 (80255355) & V1.1 (fcc6f603, 0/88 holdout violations) both hit chance on PHerc0139 (0.4084/0.3948; 0.4300/0.4721 vs 0.4671) and PHerc0814-val (0.4055/0.3998 vs 0.3911; B nulls 0.480/0.532 > primary) despite Arm B geometry converging (l_n 0.516->0.067). 0-CU forensics (7d4f3b3a, c5b1870d) proved: 56-block memorization (0.90-0.96 seen AP -> chance 1.5mm away), 44.6% normal drift, PHerc0009B [-5,-8] UV shift, 84.13% bright neighbor wraps mislabeled recto=0 (crushing h*k<0.5), 80% A100 time wasted on CPU S3 caching, 15/28 overlapping val boxes (14.9 mm2)
 - **Rule it set:** NEVER train tiny scratch 3D U-Nets on ~56 blocks or spend top-tier GPU time on CPU S3 crop-caching; do not let noisy 14.9 mm2 V2.0 kill gates stop the $150K track. Build KA-3D (Arm T in-crop surface -> clean stock reader-v3/v4/argus-v3-ik-clean -> Arm S 5,000+ CPU-cached blocks + Frag1 continuous IR + PHerc0257 real blanks).
 - **Evidence:**
@@ -332,6 +333,7 @@ Verified results we build on.
 - **Date:** 2026-12-03 · **Track:** prize_3d_ink · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
 - **By:** Main Swarm (colab-ops + focus-eng + auditor + coordinator)
 - **Supersedes:** [EXP-20261202-MAIN-027](#EXP-20261202-MAIN-027)
+- **Corrected by:** [EXP-20261205-CLAUDE-002](#EXP-20261205-CLAUDE-002) (read it together with this entry)
 - **Key metrics:** Audited PASS (6ee18ba0, KA3D_ARM_T_RESULTS 917a671e, main@36a8552->b13b6dc, ~12.1 CU A100, locality=0.0, crop_size=256 = 2.40mm <= 2.5mm, Paul-cleared stock reader-v3/reader-v4/argus-v3-ik-clean ONLY, 0 GP-13 violations): PHerc0846B_apanta (144 tiles, 924,933 px) base AP=0.7359 (+0.5248 lift over 0.2111 prev), Dice@0.5=0.6588, r=+0.6779, +48um drops -0.2207 (0.5152), z_shuffled_mean=0.2580 (1.326x); GP scroll PHerc0211_crop1711 (84 tiles, 792,842 px, z=[8100..8740], 39.4mm below cut=12,944) base AP=0.3262 (4.12x prev 0.0792, +0.2470 lift), Dice@0.5=0.4149, r=+0.3027, +48um halved to 0.1656 (NOTE: PHerc0211 z_shuffled_mean=0.0 was an empty-gap center-ROI bug in job_ka3d_arm_t.py:360-380 -- DO NOT CITE). Direct visual audit of both PNGs (deb9a1a2, 91a2bfe4): dead-on ink localization, but coarse ~40-50px blobs over ~0.342 grey floor due to (1) 4-way max across orientations, (2) s_stride=4 / splat_radius=3 (+-28um), and (3) 256px unpadded context (pad_to_384=False).
 - **Rule it set:** Do NOT blind-read blurry max_4 Arm T blobs and NEVER cite PHerc0211 z_shuffled=0.0 (fix ROI selector to require >=10k covered mesh px). Finish 0-CU Arm T v1.1 ablation (ablate_arm_t_v1_1.py: signed polarity contrast + gmean + s_stride=2 + 384 reflect pad) AND train native 1:1-voxel 15.8M 160^3 KA-3D Arm S on top-tier G4/H100/A100 using the CPU-hm pre-built compact shard bank (Frag1 IR + PHerc0257 real blanks + matched-brightness paired loss).
 - **Evidence:**
@@ -386,6 +388,7 @@ Verified results we build on.
 - **Date:** 2026-12-02 · **Track:** prize_rules · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
 - **By:** Main Swarm (Browser Discord Audit, Dec 1-2)
 - **Supersedes:** [EXP-20261201-MAIN-014](#EXP-20261201-MAIN-014), [EXP-20261201-MAIN-016](#EXP-20261201-MAIN-016)
+- **Corrected by:** [EXP-20261205-CLAUDE-002](#EXP-20261205-CLAUDE-002) (read it together with this entry)
 - **Key metrics:** $150K 3D Ink Prize due Jan 10, 2027 (<=2.5mm raw CT crop, no external mesh, >=10 consecutive letters in >=5/13 GP scrolls; highest-z third reserved). Paul (Dec 2 3:22 AM): pretrained community surface/ink components outside reserved thirds allowed WITHOUT retraining; Paul (2:33 PM): reader-v3 & reader-v4 EXPLICITLY CLEARED ('yes'); Paul (4:02 AM) & sean (2:20 PM): any model/predictions touching GP-13 top-third strictly DISALLOWED; sean (6:44 AM): reserved third = 'highest z coordinates in the zarr' matching gp_top_third_holdout.json (5ba6f0d5) 13/13 exact. FLP Nov 26: 5 $50K prizes left, 69 pending (PHerc1545:20, 0175:18, 0358:13, 0826:6, 1203:5, 0257:3, 1218:2, 0191:1, 0175A:1; 0483B/0813/0125/0800=0 pending) -> stopped Wave-14 PHerc1545 mid-run
 - **Rule it set:** Target $150K 3D Ink (Jan 10) as #1 sprint using Paul-cleared stock components (reader-v3/v4/argus-v3-ik-clean) inside <=2.5mm crops + official-exempt DINOVOL v3; for First Letters target ONLY 0-pending dual FL+GP scrolls (PHerc0813 -> PHerc0125 -> PHerc0800), NEVER 20-pending PHerc1545.
 - **Evidence:**
@@ -577,11 +580,24 @@ Problems found, and limits we must respect.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261205-CLAUDE-002](#EXP-20261205-CLAUDE-002) | 2026-12-05 | prize_3d_ink | Correction: argus-v3-ik-clean is banned for the $150K prize, so the teacher lists in MAIN-019, MAIN-020, MAIN-021 and MAIN-028 are out of date on that point; reader-v3 and reader-v4 stay cleared |
 | [EXP-20261205-CLAUDE-001](#EXP-20261205-CLAUDE-001) | 2026-12-05 | prize_3d_ink | Stage 1 is not runnable as planned: the bank trainer builds the older V1/V2 model, and the 172 unknown-handedness bank pieces come from five scans that include every evaluation and validation piece |
 | [EXP-20261202-MAIN-020](#EXP-20261202-MAIN-020) | 2026-12-02 | compliance_lineage | $150K 3D Ink Teacher Provenance Audit: All 5 Fine-Tuned HN Checkpoints TAINTED; All 4 Stock Base Models 100% CLEAN |
 | [EXP-20261130-023](#EXP-20261130-023) | 2026-11-30 | grand_prize_geometry | Slit-ARAP curvature floor discovery on 743,972-node PHerc1667: distributed roughness (18,239 rad abs vs 10.5 rad net) |
 | [EXP-20261130-012](#EXP-20261130-012) | 2026-11-30 | compliance_lineage | 2027 $1M Grand Prize target list & 53-repo native-only lineage census |
 | [EXP-20261130-011](#EXP-20261130-011) | 2026-11-30 | orientation_physics | Systemic det=-1 horizontal mirror-reversal on 59.4% of VC3D patches |
+
+<a id="EXP-20261205-CLAUDE-002"></a>
+
+### EXP-20261205-CLAUDE-002: Correction: argus-v3-ik-clean is banned for the $150K prize, so the teacher lists in MAIN-019, MAIN-020, MAIN-021 and MAIN-028 are out of date on that point; reader-v3 and reader-v4 stay cleared
+
+- **Date:** 2026-12-05 · **Track:** prize_3d_ink · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
+- **By:** Claude Code (records check on pull request 1, after the Codex second-opinion review)
+- **Corrects:** [EXP-20261202-MAIN-019](#EXP-20261202-MAIN-019), [EXP-20261202-MAIN-020](#EXP-20261202-MAIN-020), [EXP-20261202-MAIN-021](#EXP-20261202-MAIN-021), [EXP-20261202-MAIN-028](#EXP-20261202-MAIN-028)
+- **Key metrics:** MAIN-019's rule names reader-v3/v4/argus-v3-ik-clean as cleared stock components; MAIN-020 lists argus-v3-ik-clean (6d1d0ebe) among the clean stock models; MAIN-021's rule builds KA-3D on reader-v3/v4/argus-v3-ik-clean; MAIN-028's Arm T run (AP 0.7359 on PHerc0846B, 0.3262 on PHerc0211_crop1711) used all three. MAIN-032's rule (3 Dec) then excluded atlas-mini-h, argus-v3-ik-clean, ink_3d_dino_guided and the 5 HN checkpoints, and src/vesuvius_lab/ink3d_firewall.py at main 3162a0d lists argus-v3-ik-clean in BANNED_150K_CHECKPOINT_TOKENS and its SHA-256 (6d1d0ebe...) in BANNED_150K_CHECKPOINT_SHAS, while ALLOWED_150K_TEACHER_SHAS holds only reader-v3 (ea405417), reader-v4 (d3bf96b9) and dinovol_v2_ps8_with_paris4_352500 (e041ca87). MAIN-033 records reader-v3/v4 cleared verbatim on 2026-12-02. MAIN-034's Stage 0 renderer test used only reader-v3 and reader-v4: sheet_dom AP 0.7358 on PHerc0846B and AP 0.8462 on PHerc0211, with diffuse clouds rather than letters. 0 CU.
+- **Rule it set:** For the $150K prize use only the teachers in ALLOWED_150K_TEACHER_SHAS; read argus-v3-ik-clean in MAIN-019, MAIN-020, MAIN-021 and MAIN-028 as out of date. Quote MAIN-034, not MAIN-028, for renderer numbers made with cleared teachers. Everything else in those entries stands.
+- **Evidence:**
+  - `src/vesuvius_lab/ink3d_firewall.py`
 
 <a id="EXP-20261205-CLAUDE-001"></a>
 
@@ -603,6 +619,7 @@ Problems found, and limits we must respect.
 
 - **Date:** 2026-12-02 · **Track:** compliance_lineage · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
 - **By:** Main Swarm (auditor)
+- **Corrected by:** [EXP-20261205-CLAUDE-002](#EXP-20261205-CLAUDE-002) (read it together with this entry)
 - **Key metrics:** TEACHER_PROVENANCE_AUDIT.json (51e3e5ab) audited all 54/54 HN meshes vs gp_top_third_holdout.json (5ba6f0d5): argus_v2_step800 & r3_v2_step600 (5/25 HN windows in PHerc0813 z=10432-12732 >= 11328 & PHerc0358 z<=11073 >= 9829) and argus_q4/r3_q4/v8in_q4 (3/24 PHerc0358 windows) intersect forbidden GP-13 top-thirds. All 4 stock public models verified 0 GP-13 parents: reader-v3 (ea405417), reader-v4 (d3bf96b9), argus-v3-ik-clean (6d1d0ebe), ink-8um-v8in (d89166b4)
 - **Rule it set:** BANNED for $150K 3D Ink: NEVER wire argus_v2_step800, r3_v2_step600, or *_q4_* into any $150K 3D Ink teacher/student/pseudo-label pipeline (they remain legal ONLY for First Letters!). Use ONLY Paul-cleared GP-free stock models (reader-v3, reader-v4, argus-v3-ik-clean, ink-8um-v8in) or freshly trained <z_holdout_min models.
 - **Evidence:**

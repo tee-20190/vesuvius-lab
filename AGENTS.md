@@ -1,15 +1,15 @@
 # AGENTS.md: operating rules for `vesuvius-lab`
 
-Our mission is to decipher every Herculaneum scroll and share reliable readings openly, so people everywhere can study the texts. Show the evidence for each reading and mark uncertain letters. Keep things simple and fast: a clean, modular, verification-first repository, with no process for its own sake. These rules were rewritten for readability on 4 December 2026: every hard rule is kept, and the startup files now live in this repository instead of on `D:`. The previous wording is in [docs/archive/AGENTS_2026-12-03.md](docs/archive/AGENTS_2026-12-03.md); if you find a rule there that this file lost, tell tee.
+Our mission is to decipher every Herculaneum scroll and share reliable readings openly, so people everywhere can study the texts. Show the evidence for each reading and mark uncertain letters. Keep things simple and fast: a clean, modular, verification-first repository, with no process for its own sake. These rules were rewritten for readability on 4 December 2026. Every hard rule is kept, with one deliberate change: NOW.md, which replaces `CURRENT_STATE.md`, may run to 70 lines instead of 40. The startup files now live in this repository instead of on `D:`. The previous wording is in [docs/archive/AGENTS_2026-12-03.md](docs/archive/AGENTS_2026-12-03.md); if you find a rule there that this file lost, tell tee.
 
 ## 0. Start of every session
 
 1. Read [README.md](README.md), then [NOW.md](NOW.md) (the current state and open decisions), then [research/FINDINGS.md](research/FINDINGS.md) (what we know, and what is ruled out). Read [PLAN.md](PLAN.md) before planning work, and [docs/FRONTIER_ARSENAL.md](docs/FRONTIER_ARSENAL.md) (private) before planning compute, councils, API batch jobs, Drive or CPU offloading, or Discord intelligence work.
 2. The current focus is the $150K 3D Ink Detection Prize (deadline 10 January 2027), then the $20K Monthly Progress Prizes.
-3. When you verify a result, a dead end, a blocker, a decision or a deliverable, record it in the same change: append one line to [research/ledger.jsonl](research/ledger.jsonl) (use `supersedes` to retire an entry it contradicts), run `uv run python scripts/render_research_index.py`, and update NOW.md if the state changed. Merge to `main` as in section 2a.
+3. When you verify a result, a dead end, a blocker, a decision or a deliverable, record it in the same change: append one line to [research/ledger.jsonl](research/ledger.jsonl) (use `supersedes` to retire an entry it contradicts, or `corrects` to flag one point in an entry that otherwise stands), run `uv run python scripts/render_research_index.py`, and update NOW.md if the state changed. Merge to `main` as in section 2a.
 4. The old state files on `D:` (`CURRENT_STATE.md`, `RESEARCH_INDEX.md`, `RESEARCH_LEDGER.jsonl`) are superseded. Do not write to them.
-5. Ledger entries and documents marked `PRIVATE_INTERNAL` never go into a public repository (such as `vesuvius-dec-open-source/`) or an external web chat.
-6. Keep this file within 60 lines and NOW.md to one screen. History belongs in the ledger, not in either.
+5. Ledger entries and documents marked `PRIVATE_INTERNAL`, and the documents built from them (NOW.md, PLAN.md, `research/`, `docs/`), never go into a public repository (such as `vesuvius-dec-open-source/`) or an external web chat. A public release is built from an explicit list of files.
+6. Keep this file within 60 lines and NOW.md within 70. History belongs in the ledger, not in either.
 
 ## 1. Storage and hardware (non-negotiable)
 
@@ -21,7 +21,7 @@ Our mission is to decipher every Herculaneum scroll and share reliable readings 
 - Colab GPUs: top tier only, `G4` (Blackwell 96 GB), `H100`, `A100-hm` or `A100`. On HTTP 503, retry at a measured pace; never fall back to `L4` or `T4`.
 - No CPU work on GPU machines. Never run S3 crop-bank caching or VC3D growth on a GPU VM. Build compact `uint8`/`int8` shard banks and run growth on `CPU-hm` VMs (0.26 CU an hour) first, so GPUs run at 85% utilization or more.
 - `colab-cli` 0.8.0: never pass `--high-mem` with `G4`, `H100` or `L4` (its `client.py:95` omits `G4` and `H100` from `HIGH_MEM_ONLY_ACCELERATORS`, which causes HTTP 400). Pass `--high-mem` only with `A100`, `T4` or `CPU`.
-- When independent jobs are queued, use up to 3 Colab slots at once: sequential WSL `colab_driver.py` calls, heartbeats every 7 minutes or less, SHA-256 checks before extracting or stopping, and no idle VMs.
+- When independent jobs are queued, fill up to 3 Colab Ultra slots at once rather than leave one idle: sequential WSL `colab_driver.py` calls, heartbeats every 7 minutes or less, SHA-256 checks before extracting or stopping, and no idle VMs.
 - Run `uv run vesuvius-lab doctor` before any heavy job. Refuse to run if `C:` has under 15 GB free.
 
 ## 2. Keep the repository clean
@@ -42,7 +42,7 @@ Our mission is to decipher every Herculaneum scroll and share reliable readings 
 ## 3. Who does what
 
 - **Gemini (Antigravity: Gemini 4 Carbon and Neon)** leads and, with **Codex (GPT-6.2 Astra)**, owns all engine code, Colab GPU pipelines, all training, optimizer, hyperparameter, data-loader and benchmark-gating code, stress diagnostics, and fast blind pack generation. Do not put Claude or other Anthropic models on PyTorch training, optimizer or data-loader code.
-- **Codex** is also the adversarial auditor. It enforces the $150K firewall: the highest-z third of all 13 Grand Prize scrolls (at or above `z_holdout_min` in `configs/gp_top_third_holdout.json`, hash `5ba6f0d5`) stays untouched; PHerc1447's lower two thirds (`z < 16,198`) are open; PHerc0841 is sealed as an internal holdout; the 5 tainted hard-negative checkpoints (`argus_v2_step800`, `r3_v2_step600`, `*_q4_*`) are banned from the $150K prize. Codex verifies SHA-256 receipts, audits ML diffs, and runs the two-family blind release review before anything goes public.
+- **Codex** is also the adversarial auditor. It enforces the $150K firewall: the highest-z third of all 13 Grand Prize scrolls (at or above `z_holdout_min` in `configs/gp_top_third_holdout.json`, hash `5ba6f0d5`) stays untouched; PHerc1447's lower two thirds (`z < 16,198`) are open (the code opens them only when both `allow_gp_lower` and `allow_pherc1447_lower` are set); PHerc0841 is sealed as an internal holdout (the firewall's training check refuses it; evaluating it only once, at freeze, is a process rule the code does not count); the 5 tainted hard-negative checkpoints (`argus_v2_step800`, `r3_v2_step600`, `*_q4_*`) are banned from the $150K prize, and `ink3d_firewall.py` also bans `atlas-mini-h`, `argus-v3-ik-clean` and `ink_3d_dino_guided` and accepts only the teachers on its allow list. Codex verifies SHA-256 receipts, audits ML diffs, and runs the two-family blind release review before anything goes public.
 - **Claude** builds non-ML geometry and open-source tools, synthesizes Discord intelligence, writes documents, and reads blind in isolated sessions under `C:\vesuvius_readers\`.
 - **tee** decides the gates and relays between sessions.
 - **The council** (`scripts/run_frontier_council.py`): before any Colab campaign of 25 CU or more, or any $20K Progress Prize build, run anonymized clean-room design and cross-examination until blind Claude and blind Codex each vote `CONVERGED_GO`.
@@ -50,7 +50,7 @@ Our mission is to decipher every Herculaneum scroll and share reliable readings 
 
 ## 4. Science and prize rules
 
-- Never overclaim ink or letters. A candidate letter needs blind review by more than one model family, a cross-scroll or depth control, and prize-rule provenance: made entirely by program from the eligible CT volume, with no manual painting and no higher-resolution rescan data.
+- Never overclaim ink or letters. A candidate letter needs blind cross-model visual review (more than one model family), cross-scroll / depth-control validation with off-surface negative controls (as REVIEW.md requires), and prize-rule provenance: made entirely by program from the eligible CT volume, with no manual painting and no higher-resolution rescan data.
 - Blind review has two tiers:
   1. Fast blind triage (`scripts/fast_blind_pack.py`): every lead that passes Gates 1 and 2 goes into a pack of about 22 to 26 linear greyscale panels, mixing candidates, matched reversed controls, tile-shuffled non-candidate controls, and PHerc0846B known-answer anchors, for blind review by two model families.
   2. Formal verification (`reader_pack_v2.py` and `blind_review.py`): only for candidates that passed fast blind consensus and are headed for a prize claim or a formal holdout benchmark.
