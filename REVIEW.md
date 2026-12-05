@@ -14,5 +14,5 @@ Review diffs strictly for bugs, scientific/prize invariant violations, and `AGEN
 5. **Silent Drift & Privacy Leaks:** Missing training/benchmark receipts (resolved hyperparameters, seed, dataset SHA-256, uncensored raw metrics), `HOLD`-only uncalibrated gates, or `PRIVATE_INTERNAL` content leaking into `vesuvius-dec-open-source/`.
 
 ## Required Verification Evidence
-- **Docs-only changes:** `git diff --name-only` + `uv run --no-sync ruff check .`
+- **Docs-only changes:** `git diff --name-only` + `uv run --no-sync ruff check .` + `uv run python scripts/render_research_index.py --check`
 - **Code changes:** `uv run ruff check .` + `uv run pytest tests/test_stage1_runner.py -q` + targeted module tests (and full `uv run vesuvius-lab torch-env` `pytest -q` when touching shared core modules like `villa_reader.py`, `ct_sampling.py`, or `diverse_models.py`).
