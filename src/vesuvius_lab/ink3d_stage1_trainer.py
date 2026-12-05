@@ -658,12 +658,13 @@ def record_nonzero_grad_tensors(
 ) -> None:
     """Add to `seen` every parameter whose accumulated `.grad` is finite and holds at least one non-zero value.
 
-    Call it after all micro-steps of an update and before clipping and the optimizer step. Checking that a
-    weight changed is not enough: AdamW's decoupled weight decay moves every parameter that has a gradient
-    tensor, even an all-zero one, so a head trained only by a `x.sum() * 0.0` fallback term would still look
-    "updated". A gradient holding NaN or Inf is never credited; its name goes to `nonfinite` instead (callers
-    should not credit a tensor that is in `nonfinite`, even if it was finite at other updates). Micro-step
-    gradients that cancel exactly count as zero, since this sees only their sum.
+    Call it after all micro-steps of an update and after clipping, just before the optimizer step, so that it
+    sees the gradients the optimizer applies. Checking that a weight changed is not enough: AdamW's decoupled
+    weight decay moves every parameter that has a gradient tensor, even an all-zero one, so a head trained only
+    by a `x.sum() * 0.0` fallback term would still look "updated". A gradient holding NaN or Inf is never
+    credited; its name goes to `nonfinite` instead (callers should not credit a tensor that is in `nonfinite`,
+    even if it was finite at other updates). Micro-step gradients that cancel exactly count as zero, since this
+    sees only their sum.
     """
     import torch
 
@@ -780,8 +781,17 @@ _GEOMETRY_OUTPUT_KEYS = (
 _INK_OUTPUT_KEYS = ("ink", "ink_soft", "logit_plus", "logit_minus")
 
 
+def _same_bits(a: Any, b: Any) -> bool:
+    """True if two tensors of the same dtype and shape hold the same bytes (+0.0 and -0.0 differ; equal NaNs match)."""
+    import torch
+
+    a_bytes = a.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    b_bytes = b.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    return bool(torch.equal(a_bytes, b_bytes))
+
+
 def _state_dict_mismatches(expected: dict[str, Any], got: dict[str, Any]) -> dict[str, str]:
-    """Tensors that are missing, extra, or not bit-identical (dtype, shape, values) between two state_dicts."""
+    """Tensors that are missing, extra, or not bit-identical (dtype, shape, bytes) between two state_dicts."""
     import torch
 
     bad: dict[str, str] = {k: "missing" for k in sorted(set(expected) - set(got))}
@@ -794,7 +804,7 @@ def _state_dict_mismatches(expected: dict[str, Any], got: dict[str, Any]) -> dic
             bad[key] = f"dtype {b.dtype}, expected {a.dtype}"
         elif a.shape != b.shape:
             bad[key] = f"shape {tuple(b.shape)}, expected {tuple(a.shape)}"
-        elif not torch.equal(a.detach().cpu(), b.detach().cpu()):
+        elif not _same_bits(a, b):
             bad[key] = "values differ"
     return bad
 
@@ -849,15 +859,15 @@ def verify_checkpoint_round_trip(
     """Check that `checkpoint_path`, reloaded from disk, holds and predicts exactly what `state_dict` does.
 
     Two tests, both required: (1) every tensor in the file, as saved and before any loading (which could cast
-    a dtype), and every tensor of the model rebuilt from it, is bit-identical to `state_dict` in dtype, shape
-    and value, with none missing or extra; (2) a copy of `model` holding `state_dict` and the model rebuilt by
+    a dtype), and every tensor of the model rebuilt from it, is bit-identical to `state_dict` (same dtype, shape
+    and bytes), with none missing or extra; (2) a copy of `model` holding `state_dict` and the model rebuilt by
     `load_stage1_paired_face_checkpoint` give the same outputs on `probe_ct` (raw CT, Z/Y/X, every side >= 32
     and divisible by 16): the same output names, shapes and dtypes, every required output present, every
-    value finite, every head within `atol` (0 by default: bit-identical). If `expected_variant` is given, the
+    value finite, every head within `atol` (0 by default: exactly equal values). If `expected_variant` is given, the
     file's stored `variant` label must match it. The reference is a CPU copy of the caller's live `model` (not
     a model rebuilt from the same stored arguments), so a constructor setting the checkpoint fails to record
     shows up; the caller's `model` is not modified, and nothing is allocated on its device. Run it on CPU (the
-    default), where the two forward passes are deterministic and agree bit for bit; on a GPU, kernel selection
+    default), where the two forward passes are deterministic and agree exactly; on a GPU, kernel selection
     can differ between the two models. `max_abs_diff` is None when no output could be compared.
     """
     import torch
@@ -1336,8 +1346,10 @@ def train_stage1_paired_face(
 ) -> dict[str, Any]:
     """Train `PairedFaceStudent3D` with EMA + periodic checkpoint soup + anti-silent-drift receipt.
 
-    `dataset_sha256` should be the bank manifest's SHA-256 (the Stage 1 job passes it). Without one, the receipt
-    records `records-sha256:` and the SHA-256 of the training records instead, never "unknown".
+    `dataset_sha256` should be the bank manifest's SHA-256, after every shard was checked against its record's
+    SHA-256 (the Stage 1 job's bank loader does both). Without one, the receipt records `records-sha256:` and the
+    SHA-256 of the training records instead, never "unknown", with the source `train_records_unverified`: those
+    records name each shard's SHA-256, but the trainer cannot tell whether the shards were checked against them.
     """
     import torch
 
@@ -1371,6 +1383,7 @@ def train_stage1_paired_face(
     trainable_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     grad_seen: set[str] = set()
     grad_nonfinite: set[str] = set()
+    skipped_nonfinite_updates: list[int] = []
     model_kwargs = paired_face_model_kwargs(model)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -1451,12 +1464,32 @@ def train_stage1_paired_face(
             for lk, lv in ldict.items():
                 step_losses[lk] = step_losses.get(lk, 0.0) + lv / float(cfg.grad_accum_steps)
 
-        record_nonzero_grad_tensors(trainable_named, grad_seen, grad_nonfinite)
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm).item())
-        optimizer.step()
+        step_num = upd + 1
+        try:
+            # Refuses (before scaling anything) when a gradient is NaN or Inf or the norm overflows, a case in
+            # which clipping would scale every gradient to NaN or zero and AdamW would still move every weight by
+            # its decay.
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm, error_if_nonfinite=True).item()
+            )
+            norm_finite = True
+        except RuntimeError as exc:
+            if "non-finite" not in str(exc):
+                raise
+            norm_finite = False
+            norms = [p.grad.detach().float().norm() for p in model.parameters() if p.grad is not None]
+            grad_norm = float(torch.stack(norms).norm().item()) if norms else float("nan")
+        if norm_finite:
+            # Credit the gradients the optimizer is about to apply, after clipping.
+            record_nonzero_grad_tensors(trainable_named, grad_seen, grad_nonfinite)
+            optimizer.step()
+        else:
+            # Skip the step and name the tensors whose gradient was NaN or Inf; the receipt records the skipped
+            # update and the gradient audit fails.
+            record_nonzero_grad_tensors(trainable_named, set(), grad_nonfinite)
+            skipped_nonfinite_updates.append(step_num)
         update_ema_state_dict(ema_sd, model, decay=ema_decay)
 
-        step_num = upd + 1
         step_losses["lr"] = lr_now
         step_losses["grad_norm"] = grad_norm
         history.append(step_losses)
@@ -1564,7 +1597,11 @@ def train_stage1_paired_face(
         "nonzero_grad_trainable_tensors": len(credited),
         "zero_grad_trainable_tensors": sorted(n for n in initial_params if n not in grad_seen and n not in grad_nonfinite),
         "nonfinite_grad_trainable_tensors": sorted(grad_nonfinite),
-        "gradient_audit_passed": len(credited) == len(initial_params) and not grad_nonfinite,
+        # Updates whose gradient norm was not finite: their optimizer step was skipped.
+        "updates_skipped_for_nonfinite_grad_norm": list(skipped_nonfinite_updates),
+        "gradient_audit_passed": len(credited) == len(initial_params)
+        and not grad_nonfinite
+        and not skipped_nonfinite_updates,
         "term_supervised_micro_steps": dict(term_supervised_micro_steps),
         "terms_never_supervised": sorted(t for t in expected_terms if term_supervised_micro_steps.get(t, 0) == 0),
         "sampling_pools": {
@@ -1578,7 +1615,7 @@ def train_stage1_paired_face(
         },
         "holdout_manifest_sha256": firewall.manifest_sha256,
         "dataset_sha256": caller_sha if caller_sha is not None else f"records-sha256:{records_sha}",
-        "dataset_sha256_source": "caller" if caller_sha is not None else "train_records",
+        "dataset_sha256_source": "caller" if caller_sha is not None else "train_records_unverified",
         "train_records_sha256": records_sha,
         "checkpoints": {
             "raw_final": {"path": str(raw_ckpt), "sha256": fw.sha256_file(raw_ckpt)},
@@ -1591,13 +1628,17 @@ def train_stage1_paired_face(
             if last_win
             else None
         ),
-        # Every update's mean losses, learning rate and pre-clip gradient norm, unrounded.
+        # Every update's mean losses, learning rate and pre-clip gradient norm, unrounded (a non-finite norm is
+        # written by name in the JSON files).
         "loss_history": history,
         "ancestry_audit": {
             sc: firewall.check_teacher_ancestry([], sc) for sc in ("PHerc0139", "PHerc0814", "PHerc0306B", "PHerc0841")
         },
     }
-    (out_dir / "stage1_training_receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    # Standard JSON even when a value is not finite (a NaN or Inf gradient norm in the loss history).
+    (out_dir / "stage1_training_receipt.json").write_text(
+        json.dumps(json_safe_floats(receipt), indent=2, allow_nan=False), encoding="utf-8"
+    )
     return {
         "model": model,
         "state_dicts": {"raw_final": raw_sd, "ema": copy.deepcopy(ema_sd), "soup": soup_sd},

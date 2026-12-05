@@ -3,9 +3,12 @@ and the old pilot job's routing. Each check is paired with a fault it must catch
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import math
+import tarfile
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -356,6 +359,126 @@ def test_job_results_stay_standard_json_when_a_checkpoint_cannot_be_compared(
     )
 
 
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_job_publishes_results_archive_and_sentinel_when_the_reload_check_stalls(
+    trained_tiny, tmp_path: Path, monkeypatch
+) -> None:
+    job = _load_job("job_stage1_paired_face.py", "job_stage1_paired_face_reload_stall")
+    out_dir = tmp_path / "run"
+    res_path = out_dir / "STAGE1_PAIRED_FACE_RESULTS.json"
+    out_tar, sentinel = tmp_path / "results.tar.gz", tmp_path / "ALL_STAGE1_PAIRED_FACE_DONE"
+    release = threading.Event()
+    results_when_the_check_began: list[dict] = []
+
+    def stalled_verify(*args, **kwargs):
+        results_when_the_check_began.append(
+            json.loads(res_path.read_text(encoding="utf-8"), parse_constant=_refuse_nonstandard_json)
+        )
+        release.wait(60)  # a read that hangs (a stalled disk or network mount)
+        raise RuntimeError("released by the test")
+
+    monkeypatch.setattr(st1, "verify_checkpoint_round_trip", stalled_verify)
+    try:
+        summary = job.run_stage1_job(
+            bank_dir=trained_tiny["bank_dir"],
+            out_dir=out_dir,
+            cfg=_tiny_cfg(),
+            device="cpu",
+            use_bf16=False,
+            n_updates=1,
+            eval_variants=("raw_final",),
+            out_tar=out_tar,
+            done_sentinel=sentinel,
+            reload_timeout_s=0.5,
+        )
+    finally:
+        release.set()
+        for worker in threading.enumerate():
+            if worker.name == "stage1-checkpoint-reload-check":
+                worker.join(30)
+    # Training and evaluation were on disk before the check began.
+    first = results_when_the_check_began[0]
+    assert first["checkpoint_reload_passed"] is None
+    assert first["training_receipt"]["n_updates_completed"] == 1
+    assert "raw_final" in first["evaluations"]
+    # The stalled check is recorded as timed out, and the run publishes all the same.
+    rx = summary["checkpoint_reload_receipt"]
+    assert summary["checkpoint_reload_passed"] is False
+    assert set(rx) == set(job.RELOAD_VARIANTS)
+    assert all(v["passed"] is False and v["error"].startswith("timed out") for v in rx.values())
+    final = json.loads(res_path.read_text(encoding="utf-8"), parse_constant=_refuse_nonstandard_json)
+    assert final["checkpoint_reload_passed"] is False
+    done = json.loads(sentinel.read_text(encoding="utf-8"))
+    assert done["status"] == "ALL_STAGE1_PAIRED_FACE_DONE" and done["checkpoint_reload_passed"] is False
+    assert done["results_sha256"] == fw.sha256_file(res_path)
+    assert done["tar_sha256"] == fw.sha256_file(out_tar)
+    with tarfile.open(out_tar, "r:gz") as tf:
+        assert "STAGE1_PAIRED_FACE_RESULTS.json" in tf.getnames()
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+@pytest.mark.parametrize("fault", ["nan_in_the_receipt", "the_worker_raises"])
+def test_job_publishes_standard_json_whatever_the_reload_check_returns(
+    trained_tiny, tmp_path: Path, monkeypatch, fault: str
+) -> None:
+    job = _load_job("job_stage1_paired_face.py", f"job_stage1_paired_face_reload_{fault}")
+
+    def reload_checks(*args, **kwargs):
+        if fault == "the_worker_raises":
+            raise MemoryError("simulated")
+        return {
+            v: {"passed": False, "variant": v, "max_abs_diff": float("nan")}
+            for v in job.RELOAD_VARIANTS
+        }
+
+    monkeypatch.setattr(job, "_checkpoint_reload_checks", reload_checks)
+    out_dir = tmp_path / "run"
+    out_tar, sentinel = tmp_path / "results.tar.gz", tmp_path / "ALL_STAGE1_PAIRED_FACE_DONE"
+    summary = job.run_stage1_job(
+        bank_dir=trained_tiny["bank_dir"],
+        out_dir=out_dir,
+        cfg=_tiny_cfg(),
+        device="cpu",
+        use_bf16=False,
+        n_updates=1,
+        eval_variants=("raw_final",),
+        out_tar=out_tar,
+        done_sentinel=sentinel,
+    )
+    assert summary["checkpoint_reload_passed"] is False
+    final = json.loads(
+        (out_dir / "STAGE1_PAIRED_FACE_RESULTS.json").read_text(encoding="utf-8"),
+        parse_constant=_refuse_nonstandard_json,
+    )
+    rx = final["checkpoint_reload_receipt"]
+    assert set(rx) == set(job.RELOAD_VARIANTS)
+    if fault == "nan_in_the_receipt":
+        assert all(v["max_abs_diff"] == "nan" for v in rx.values())  # written by name, not as NaN
+    else:
+        assert all(v["error"] == "MemoryError: simulated" for v in rx.values())
+    done = json.loads(sentinel.read_text(encoding="utf-8"))
+    assert done["checkpoint_reload_passed"] is False
+    assert done["tar_sha256"] == fw.sha256_file(out_tar)
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_reload_check_works_on_a_copy_without_gradients() -> None:
+    import torch
+
+    model = _fresh_tiny_model()
+    out = model(torch.rand(1, 1, 32, 32, 32) * 255.0, apply_narrow_writeout=False)
+    out["logit_plus"].float().mean().backward()
+    assert any(p.grad is not None for p in model.parameters())
+    clone = st1._cpu_copy_of_model(model)
+    assert all(p.grad is None for p in clone.parameters())
+    a, b = model.state_dict(), clone.state_dict()
+    assert set(a) == set(b)
+    for k in a:
+        assert torch.equal(a[k], b[k]) and b[k].device.type == "cpu"
+        if a[k].numel():
+            assert a[k].data_ptr() != b[k].data_ptr()  # new tensors, not views of the trained ones
+
+
 # --- Receipt, loss weights and gradient audit ---------------------------------------------------------------
 
 
@@ -395,7 +518,8 @@ def test_receipt_records_optimizer_batch_loss_weights_draws_and_gradient_audit(
     assert rx["terms_never_supervised"] == sorted(
         t for t, n in rx["term_supervised_micro_steps"].items() if n == 0 and t != "l_verso_rot90"
     )
-    # No bank manifest SHA was passed here, so the receipt names the training records' own hash, never "unknown".
+    # No bank manifest SHA was passed here, so the receipt names the training records' own hash (never "unknown")
+    # and says that this hash does not cover the shards' contents.
     recs_sha = hashlib.sha256(
         json.dumps(
             list(trained_tiny["tr_recs"]), sort_keys=True, default=str, separators=(",", ":")
@@ -403,7 +527,7 @@ def test_receipt_records_optimizer_batch_loss_weights_draws_and_gradient_audit(
     ).hexdigest()
     assert rx["train_records_sha256"] == recs_sha
     assert rx["dataset_sha256"] == f"records-sha256:{recs_sha}"
-    assert rx["dataset_sha256_source"] == "train_records"
+    assert rx["dataset_sha256_source"] == "train_records_unverified"
     # Every update's losses, unrounded.
     assert len(rx["loss_history"]) == rx["n_updates_completed"] == 2
     assert all(math.isfinite(h["total"]) for h in rx["loss_history"])
@@ -526,6 +650,63 @@ def test_dry_test_fails_when_a_head_gets_no_gradient(monkeypatch) -> None:
         job.main(["--dry-test"])
 
 
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+@pytest.mark.parametrize(
+    ("poison", "poisoned_updates"), [("nan", 2), ("overflow", 2), ("nan", 1)]
+)
+def test_trainer_skips_every_update_whose_gradient_is_not_finite(
+    tmp_path: Path, monkeypatch, poison: str, poisoned_updates: int
+) -> None:
+    import torch
+
+    class PoisonGrad(torch.autograd.Function):
+        """Identity forward (the loss stays finite); its backward makes the gradient NaN, or finite but so large
+        that the clipping norm overflows float32."""
+
+        @staticmethod
+        def forward(ctx, x):
+            return x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, g):
+            return torch.full_like(g, float("nan")) if poison == "nan" else g * 1e30
+
+    real_loss = st1.compute_paired_face_loss
+    calls = {"n": 0}
+
+    def poisoned_loss(out, batch, **kw):
+        calls["n"] += 1
+        if calls["n"] <= 2 * poisoned_updates:  # 2 micro-steps per update in _tiny_cfg
+            out = {**out, "layer_count_logit": PoisonGrad.apply(out["layer_count_logit"])}
+        return real_loss(out, batch, **kw)
+
+    monkeypatch.setattr(st1, "compute_paired_face_loss", poisoned_loss)
+    rx = _train_tiny(tmp_path, n_updates=2)["res"]["receipt"]
+    assert rx["updates_skipped_for_nonfinite_grad_norm"] == list(range(1, poisoned_updates + 1))
+    assert rx["gradient_audit_passed"] is False
+    assert all(not math.isfinite(h["grad_norm"]) for h in rx["loss_history"][:poisoned_updates])
+    if poisoned_updates == 2:
+        # No optimizer step at all: not even weight decay moved a weight.
+        assert rx["updated_trainable_tensors"] == 0
+        assert rx["nonzero_grad_trainable_tensors"] == 0
+    else:
+        # The second update stepped; a tensor whose gradient was once NaN is never credited, although that
+        # update gave it a finite one.
+        assert rx["updated_trainable_tensors"] == rx["total_trainable_tensors"]
+        bad = set(rx["nonfinite_grad_trainable_tensors"])
+        assert any(n.startswith("layer_count_head.") for n in bad)
+        assert (
+            rx["nonzero_grad_trainable_tensors"] + len(rx["zero_grad_trainable_tensors"]) + len(bad)
+            == rx["total_trainable_tensors"]
+        )
+    on_disk = json.loads(
+        (tmp_path / "checkpoints" / "stage1_training_receipt.json").read_text(encoding="utf-8"),
+        parse_constant=_refuse_nonstandard_json,
+    )
+    assert on_disk["updates_skipped_for_nonfinite_grad_norm"] == rx["updates_skipped_for_nonfinite_grad_norm"]
+    assert on_disk["loss_history"][0]["grad_norm"] in ("nan", "inf")
+
+
 # --- Which pieces may train, and which eval records may be read ---------------------------------------------
 
 
@@ -589,6 +770,7 @@ def test_eval_and_val_records_must_stay_below_the_reserved_top_third() -> None:
         _gp_record(z_interval=[limit - 256, limit]),  # ends at the moat, not in it
         _gp_record(z_interval=None, crop_origin_zyx=[1000, 0, 0], crop_size=256),
         _gp_record(z_interval=None, crop_origin_zyx=[limit - 64, 0, 0], shape_zyx=[64, 64, 64]),
+        _gp_record(scroll=None, physical_parent=None),  # named by its volume alone
         {"split": "eval", "scroll": "PHerc0139", "physical_parent": "PHerc0139"},  # not a GP scroll
     ]
     assert job._cross_scroll_eval_parents(firewall, [], allowed) == frozenset(
@@ -613,6 +795,31 @@ def test_eval_and_val_records_must_stay_below_the_reserved_top_third() -> None:
         "other_volume": (_gp_record(volume_id="20230101000000"), "not the canonical"),
         "no_volume": (_gp_record(volume_id=None), "not the canonical"),
         "empty_interval": (_gp_record(z_interval=[1256, 1000]), "invalid z interval"),
+        # The Codex CLI review's examples (third round): a negative halo, and a GP volume under another name.
+        "negative_halo": (
+            _gp_record(z_interval=[12600, 12856], halo_voxels=-400),
+            "halo_voxels must be >= 0",
+        ),
+        "negative_halo_hiding_the_moat": (
+            _gp_record(z_interval=[12000, limit + 100], halo_voxels=-200),
+            "halo_voxels must be >= 0",
+        ),
+        "gp_volume_without_a_name": (
+            _gp_record(scroll=None, physical_parent=None, z_interval=[12600, 12856]),
+            "TOP-THIRD RESERVE",
+        ),
+        "gp_volume_under_a_blank_name": (
+            _gp_record(scroll="", physical_parent="", z_interval=[12600, 12856]),
+            "TOP-THIRD RESERVE",
+        ),
+        "gp_volume_under_another_name": (
+            _gp_record(scroll="PHerc0139", physical_parent="PHerc0139", z_interval=[12600, 12856]),
+            "CONFLICTING SOURCE IDENTITY",
+        ),
+        "gp_volume_under_another_name_low": (
+            _gp_record(scroll="PHerc0139", physical_parent="PHerc0139"),
+            "CONFLICTING SOURCE IDENTITY",
+        ),
     }
     for name, (rec, match) in refused.items():
         for split in ("val_same_scroll", "eval"):
@@ -646,6 +853,149 @@ def test_job_refuses_a_reserved_eval_record_before_opening_any_shard(
     ):
         job.run_stage1_job(bank_dir=bank, out_dir=out_dir, cfg=st1.Stage1PairedFaceConfig())
     assert not out_dir.exists()
+
+
+def test_firewall_reads_a_record_identity_from_its_scroll_and_volume_together() -> None:
+    firewall = fw.HoldoutFirewall()
+    vol = firewall.gp_volumes["PHerc0257"].listed_volume_id
+    assert firewall.resolve_record_parent("PHerc0257", volume_id=vol) == "PHerc0257"
+    assert firewall.resolve_record_parent("", volume_id=vol) == "PHerc0257"
+    assert firewall.resolve_record_parent("PHerc0139") == "PHerc0139"
+    assert firewall.resolve_record_parent("PHerc0139", volume_id="20230101000000") == "PHerc0139"
+    with pytest.raises(fw.HoldoutViolationError, match="CONFLICTING SOURCE IDENTITY"):
+        firewall.resolve_record_parent("PHerc0139", volume_id=vol)
+    # The training-box rule reads identity the same way.
+    with pytest.raises(fw.HoldoutViolationError, match="CONFLICTING SOURCE IDENTITY"):
+        firewall.assert_training_box_allowed(
+            "PHerc0139", 1000, 1256, volume_id=vol, allow_gp_lower=True
+        )
+
+
+def test_firewall_reserve_check_for_records_that_are_read_but_never_trained_on() -> None:
+    firewall = fw.HoldoutFirewall()
+    spec = firewall.gp_volumes["PHerc0257"]
+    vol, limit = spec.listed_volume_id, spec.z_holdout_min - fw.SAFETY_MOAT_VOXELS
+    at_limit = firewall.assert_outside_reserved_top_third("PHerc0257", limit - 256, limit, volume_id=vol)
+    assert at_limit["gp_volume"] is True and at_limit["moat_margin_slices"] == 0
+    assert firewall.assert_outside_reserved_top_third("PHerc0139", 20000, 30000) == {
+        "physical_parent": "PHerc0139",
+        "gp_volume": False,
+    }
+    refused = [
+        (("PHerc0257", 12000, limit + 100), {"volume_id": vol, "halo_voxels": -200}, "halo_voxels must be >= 0"),
+        (("PHerc0257", 12000, limit - 8), {"volume_id": vol, "halo_voxels": 16}, "TOP-THIRD RESERVE"),
+        (("", 12600, 12856), {"volume_id": vol}, "TOP-THIRD RESERVE"),
+        (("PHerc0257", 1000, 1256), {"volume_id": "20230101000000"}, "NON-CANONICAL GP VOLUME"),
+        (("PHerc0257", 1000, 1256), {}, "NON-CANONICAL GP VOLUME"),
+        (("PHerc0139", 1000, 1256), {"volume_id": vol}, "CONFLICTING SOURCE IDENTITY"),
+        (("PHerc0257", 1000, 1256), {"volume_id": vol, "safety_moat_voxels": 16}, "must be >= 32"),
+    ]
+    for args, kwargs, match in refused:
+        with pytest.raises(fw.HoldoutViolationError, match=match):
+            firewall.assert_outside_reserved_top_third(*args, **kwargs)
+
+
+def test_bank_manifest_check_covers_every_split_and_the_holdout_hash() -> None:
+    job = _load_job("job_stage1_paired_face.py", "job_stage1_paired_face_manifest_check")
+    firewall = fw.HoldoutFirewall()
+    base = {"holdout_manifest_sha256": fw.EXPECTED_HOLDOUT_MANIFEST_SHA256}
+    ok = {
+        **base,
+        "records": [
+            _gp_record(split="train"),
+            _gp_record(split="eval"),
+            {"split": "eval", "scroll": "PHerc0139", "physical_parent": "PHerc0139"},
+        ],
+    }
+    assert job.check_bank_manifest(firewall, ok) == frozenset({"PHerc0257", "PHerc0139"})
+    reserved_train = {**base, "records": [_gp_record(split="train", z_interval=[12600, 12856])]}
+    with pytest.raises(
+        fw.HoldoutViolationError,
+        match="TOP-THIRD RESERVE VIOLATION in stage1 train record 0 of the manifest",
+    ):
+        job.check_bank_manifest(firewall, reserved_train)
+    with pytest.raises(fw.HoldoutViolationError, match="holdout SHA"):
+        job.check_bank_manifest(firewall, {"holdout_manifest_sha256": "0" * 64, "records": []})
+
+
+def _bank_tar(root: Path, manifest: dict) -> Path:
+    """A bank tar laid out like the uploaded ones: the shards first, the manifest last."""
+    src = root / "src"
+    (src / "shards").mkdir(parents=True)
+    (src / "shards" / "s000.npz").write_bytes(b"not read by these tests")
+    (src / "arm_s_bank_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    tar_path = root / "upload" / "bank.tar.gz"
+    tar_path.parent.mkdir(parents=True)
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(src / "shards", arcname="./shards")
+        tf.add(src / "arm_s_bank_manifest.json", arcname="./arm_s_bank_manifest.json")
+    return tar_path
+
+
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_a_bank_tar_with_a_reserved_record_unpacks_nothing(tmp_path: Path, sidecar: bool) -> None:
+    job = _load_job("job_stage1_paired_face.py", f"job_stage1_paired_face_tar_refused_{sidecar}")
+    record = {**_gp_record(split="train", z_interval=[12600, 12856]), "rel_shard": "shards/s000.npz"}
+    manifest = {"holdout_manifest_sha256": fw.EXPECTED_HOLDOUT_MANIFEST_SHA256, "records": [record]}
+    tar_path = _bank_tar(tmp_path, manifest)
+    if sidecar:  # a copy uploaded next to the tar, read instead of streaming through the tar
+        (tar_path.parent / job.BANK_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    work = tmp_path / "work"
+
+    def check(m: dict) -> frozenset:
+        return job.check_bank_manifest(fw.HoldoutFirewall(), m)
+
+    with pytest.raises(
+        fw.HoldoutViolationError, match="TOP-THIRD RESERVE VIOLATION in stage1 train record 0"
+    ):
+        job._extract_bank_tar_if_needed(tar_path, work, check_manifest=check)
+    assert not (work / "extracted_bank").exists()
+
+
+def test_a_sidecar_manifest_must_be_the_manifest_the_tar_unpacks(tmp_path: Path) -> None:
+    job = _load_job("job_stage1_paired_face.py", "job_stage1_paired_face_tar_sidecar")
+    record = {**_gp_record(split="train"), "rel_shard": "shards/s000.npz"}
+    manifest = {"holdout_manifest_sha256": fw.EXPECTED_HOLDOUT_MANIFEST_SHA256, "records": [record]}
+    tar_path = _bank_tar(tmp_path, manifest)
+    sidecar = tar_path.parent / job.BANK_MANIFEST_NAME
+    sidecar.write_text(json.dumps({**manifest, "note": "edited after the tar was built"}), encoding="utf-8")
+    work = tmp_path / "work"
+
+    def check(m: dict) -> frozenset:
+        return job.check_bank_manifest(fw.HoldoutFirewall(), m)
+
+    with pytest.raises(fw.HoldoutViolationError, match="is not the manifest"):
+        job._extract_bank_tar_if_needed(tar_path, work, check_manifest=check)
+    assert not (work / "extracted_bank" / ".extracted_tar_sha256").exists()  # never marked as good
+    sidecar.write_bytes((tmp_path / "src" / job.BANK_MANIFEST_NAME).read_bytes())
+    extract_dir, tar_sha = job._extract_bank_tar_if_needed(tar_path, work, check_manifest=check)
+    assert tar_sha == fw.sha256_file(tar_path)
+    assert (extract_dir / ".extracted_tar_sha256").read_text(encoding="utf-8").strip() == tar_sha
+    assert (extract_dir / "shards" / "s000.npz").is_file()
+
+
+def test_bank_loader_refuses_a_shard_that_is_not_the_file_its_record_names(tmp_path: Path) -> None:
+    job = _load_job("job_stage1_paired_face.py", "job_stage1_paired_face_shard_sha")
+    bank = job._build_synthetic_dry_bank(tmp_path)
+    man_path = bank / job.BANK_MANIFEST_NAME
+    text = man_path.read_text(encoding="utf-8")
+    job._load_bank_splits(bank)  # intact
+    wrong = json.loads(text)
+    wrong["records"][2]["sha256"] = "0" * 64
+    man_path.write_text(json.dumps(wrong), encoding="utf-8")
+    with pytest.raises(ValueError, match="has SHA-256"):
+        job._load_bank_splits(bank)
+    missing = json.loads(text)
+    del missing["records"][2]["sha256"]
+    man_path.write_text(json.dumps(missing), encoding="utf-8")
+    with pytest.raises(ValueError, match="carries no shard SHA-256"):
+        job._load_bank_splits(bank)
+    # The manifest intact, but a shard changed after the manifest was written.
+    man_path.write_text(text, encoding="utf-8")
+    shard = bank / json.loads(text)["records"][2]["rel_shard"]
+    shard.write_bytes(shard.read_bytes() + b"\0")
+    with pytest.raises(ValueError, match="has SHA-256"):
+        job._load_bank_splits(bank)
 
 
 # --- The CPU wiring check's pass rules ----------------------------------------------------------------------
@@ -710,9 +1060,34 @@ def test_cpu_check_rules_pass_on_the_real_wiring_and_catch_injected_faults(
     assert sum(o["voxels_labelled_ink"] for o in labelled) > 0
     assert sum(o["voxels_labelled_blank"] for o in labelled) > 0
     assert all(o["sign_rule_checked"] for o in labelled)
+    # A crop whose supervised voxels carry one label value has no slope to fit; some crops carry both.
+    slopes = [o["gradient_per_mask_weight_slope_in_label"] for o in labelled]
+    assert all(v is None or v < 0 for v in slopes)
+    assert any(v is not None for v in slopes)
+    for pc in pieces:
+        o = pc["ink_label_oracle"]
+        assert o["gradient_formula_checked"] is True
+        assert o["gradient_max_relative_error_vs_bce_formula"] <= check.GRADIENT_FORMULA_RTOL, o
     for pc in pieces:
         assert pc["total_is_weighted_sum_of_terms"] is True
         assert all(t["enters_total_as_declared"] for t in pc["terms"].values())
+        no_jitter = pc["alignment"]["ct_without_jitter"]
+        assert no_jitter["passed"] is True and no_jitter["voxels_compared"] == 32**3
+        assert no_jitter["max_abs_error"] == 0.0
+        for t_name, entry in pc["terms"].items():
+            hg = entry["head_gradient"]
+            if t_name in check.TERM_HEAD_OUTPUT and entry["supervising_voxels"] > 0:
+                assert hg["lands_on_supervised"] and hg["in_place"], (t_name, hg)
+                assert hg["targets_agree"] is not False and hg["support_matches_the_model_outputs_run"]
+                assert hg["voxels_with_gradient_at_neutral_outputs"] == entry["supervising_voxels"]
+    # Every term with an independent reading of its targets was checked against it on some piece.
+    agreed = {
+        t_name
+        for pc in pieces
+        for t_name, entry in pc["terms"].items()
+        if entry["supervising_voxels"] > 0 and (entry["head_gradient"] or {}).get("targets_agree")
+    }
+    assert agreed == {"l_mid", "l_axis", "l_side", "l_off", "l_soft", "l_verso", "l_lc"}
 
     # Fault 1: a head cut off from its own loss term.
     cut = fresh_model()
@@ -800,6 +1175,11 @@ def test_cpu_check_tries_another_crop_when_the_first_has_no_ink_support(
         ("ink_mask_moved_one_voxel", "labels or masks differ from their source voxels"),
         ("normals_turned_once_more", "normals are not their source normals"),
         ("ct_moved_one_voxel", "the CT matches its source best at shift"),
+        # The Codex CLI review's examples (third round): a CT moved only outside the central window, and a CT
+        # replaced by a constant (no correlation can be measured); and a CT replaced by noise.
+        ("ct_moved_outside_the_centre", "CT voxels are not their traced source value without jitter"),
+        ("ct_replaced_by_a_constant", "constant in the central window where its source varies"),
+        ("ct_replaced_by_noise", "the CT correlates with its source only"),
     ],
 )
 def test_cpu_check_catches_a_crop_whose_arrays_slipped(
@@ -817,6 +1197,16 @@ def test_cpu_check_catches_a_crop_whose_arrays_slipped(
         elif fault == "normals_turned_once_more":
             n = out["normal_xyz"]
             out["normal_xyz"] = np.ascontiguousarray(np.stack([-n[1], n[0], n[2]]))
+        elif fault == "ct_moved_outside_the_centre":
+            ct = out["ct"]
+            keep = np.zeros(ct.shape, dtype=bool)
+            q = [s // 4 for s in ct.shape]  # the central half the correlation looks at
+            keep[q[0] : -q[0], q[1] : -q[1], q[2] : -q[2]] = True
+            out["ct"] = np.where(keep, ct, np.roll(ct, 1, axis=2)).astype(np.float32)
+        elif fault == "ct_replaced_by_a_constant":
+            out["ct"] = np.full_like(out["ct"], 120.0)
+        elif fault == "ct_replaced_by_noise":
+            out["ct"] = np.random.default_rng(0).uniform(0.0, 255.0, out["ct"].shape).astype(np.float32)
         else:
             out["ct"] = np.roll(out["ct"], 1, axis=2)
         return out
@@ -826,6 +1216,166 @@ def test_cpu_check_catches_a_crop_whose_arrays_slipped(
     assert fed["passed"] is False
     found = [p for probs in fed["alignment_problems_by_piece"].values() for p in probs]
     assert any(problem in p for p in found), found
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+@pytest.mark.parametrize(
+    ("fault", "problem"),
+    [
+        ("crop_ink_slipped", "labels or masks differ from their source voxels"),
+        ("crop_ct_slipped", "CT voxels are not their traced source value without jitter"),
+        ("batch_ink_slipped", "the batch does not hold the crop's arrays unchanged"),
+        ("batch_ct_slipped", "the batch does not hold the crop's arrays unchanged"),
+    ],
+)
+def test_cpu_check_catches_a_slip_in_the_crop_or_the_batch(
+    trained_tiny, monkeypatch, fault: str, problem: str
+) -> None:
+    import torch
+
+    check = _cpu_check_module()
+    key = "ink" if "_ink_" in fault else "ct"
+    if fault.startswith("crop_"):
+        real_crop = check.pilot.sample_random_subcrop
+
+        def slipped_crop(sample, size, rng, prefer_ink=None):
+            crop = dict(real_crop(sample, size, rng, prefer_ink=prefer_ink))
+            crop[key] = np.roll(crop[key], 1, axis=2)  # the trace volume is left where it was
+            return crop
+
+        monkeypatch.setattr(check.pilot, "sample_random_subcrop", slipped_crop)
+    else:
+        real_batch = check.pilot._sample_to_torch_batch
+
+        def slipped_batch(sample, **kw):
+            batch = dict(real_batch(sample, **kw))
+            batch[key] = torch.roll(batch[key], 1, dims=4)
+            return batch
+
+        monkeypatch.setattr(check.pilot, "_sample_to_torch_batch", slipped_batch)
+    fed = check.evaluate_targets_fed(_check_pieces(check, trained_tiny, _fresh_tiny_model()))
+    assert fed["passed"] is False
+    found = [p for probs in fed["alignment_problems_by_piece"].values() for p in probs]
+    assert any(problem in p for p in found), found
+
+
+def _soft_ink_sample(sample: dict) -> dict:
+    """The shard with soft ink labels on every other z slice (0.7 on ink, 0.2 on blank), hard elsewhere."""
+    ink = np.asarray(sample["ink"], dtype=np.float32).copy()
+    ink[::2] = np.where(ink[::2] > 0.5, 0.7, 0.2).astype(np.float32)
+    return {**sample, "ink": ink}
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+@pytest.mark.parametrize("fault", [None, "soft_labels_inverted", "nan_gradient"])
+def test_cpu_check_oracle_reads_soft_labels_and_refuses_nonfinite_gradients(
+    trained_tiny, monkeypatch, fault: str | None
+) -> None:
+    import torch
+
+    check = _cpu_check_module()
+    real_loss = st1.compute_paired_face_loss
+    if fault == "soft_labels_inverted":
+        # The Codex CLI review's example (third round): fractional targets inverted, hard labels kept.
+
+        def faulty_loss(out, batch, **kw):
+            y = batch["ink"]
+            hard = (y <= 0.5 / 255.0) | (y >= 1.0 - 0.5 / 255.0)
+            return real_loss(out, {**batch, "ink": torch.where(hard, y, 1.0 - y)}, **kw)
+
+        monkeypatch.setattr(st1, "compute_paired_face_loss", faulty_loss)
+    elif fault == "nan_gradient":
+
+        class NanAtOneVoxel(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.view_as(x)
+
+            @staticmethod
+            def backward(ctx, g):
+                g = g.clone()
+                g.view(-1)[0] = float("nan")
+                return g
+
+        def faulty_loss(out, batch, **kw):
+            return real_loss({**out, "logit_plus": NanAtOneVoxel.apply(out["logit_plus"])}, batch, **kw)
+
+        monkeypatch.setattr(st1, "compute_paired_face_loss", faulty_loss)
+    recs, bank = trained_tiny["tr_recs"], trained_tiny["tr_bank"]
+    labelled = [
+        i
+        for i in trained_tiny["res"]["included_indices"]
+        if recs[i].get("kind") != "window_scale_blank" and int(recs[i].get("ink_positive_vox", 0)) > 0
+    ]
+    pieces = [
+        check.check_piece(_fresh_tiny_model(), _soft_ink_sample(bank[i]), recs[i], _tiny_cfg(), 21 + i)
+        for i in labelled
+    ]
+    oracles = [pc["ink_label_oracle"] for pc in pieces]
+    assert all(o["voxels_with_soft_labels"] > 0 for o in oracles)
+    if fault is None:
+        assert all(o["passed"] for o in oracles), oracles
+        assert all(o["gradient_per_mask_weight_slope_in_label"] < 0 for o in oracles)
+        assert all(
+            o["gradient_per_mask_weight_residual_from_affine_in_label"] <= check.WEIGHT_RATIO_RTOL
+            for o in oracles
+        )
+        assert all(
+            o["gradient_max_relative_error_vs_bce_formula"] <= check.GRADIENT_FORMULA_RTOL
+            for o in oracles
+        )
+        assert check.evaluate_targets_fed(pieces)["passed"] is True
+        return
+    assert check.evaluate_targets_fed(pieces)["passed"] is False
+    if fault == "soft_labels_inverted":
+        # The hard labels still go the right way and the mask still gates, so only the line through the soft
+        # labels shows the fault.
+        assert all(o["voxels_pushed_the_wrong_way"] == 0 for o in oracles)
+        assert all(pc["ink_term_sensitivity"]["mask_gates_gradient"] for pc in pieces)
+        assert any(
+            o["gradient_per_mask_weight_residual_from_affine_in_label"] > check.WEIGHT_RATIO_RTOL
+            for o in oracles
+        )
+    else:
+        assert all(o["nonfinite_gradient_values"] > 0 and o["passed"] is False for o in oracles)
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+@pytest.mark.parametrize("fault", ["ink_term_halved", "ink_smoothing_dropped"])
+def test_cpu_check_oracle_pins_the_ink_gradient_to_its_cross_entropy_formula(
+    trained_tiny, monkeypatch, fault: str
+) -> None:
+    """A wrong normalisation or a dropped label smoothing keeps every sign and keeps the gradient affine in the
+    label, so only the comparison with the loss's own formula shows it (the Codex CLI review, fourth round)."""
+    check = _cpu_check_module()
+    real_loss = st1.compute_paired_face_loss
+
+    def terms_of(out, batch, kw) -> dict:
+        found: dict = {}
+        real_loss(out, batch, terms_out=found, **kw)
+        return found
+
+    makers = {
+        "ink_term_halved": lambda out, batch, kw, t: 0.5 * t["l_ink"],
+        "ink_smoothing_dropped": lambda out, batch, kw, t: terms_of(
+            out, batch, {**kw, "label_smoothing": 0.0}
+        )["l_ink"],
+    }
+    monkeypatch.setattr(
+        st1, "compute_paired_face_loss", _loss_with_term_replaced(real_loss, "l_ink", makers[fault])
+    )
+    pieces = _check_pieces(check, trained_tiny, _fresh_tiny_model())
+    assert any(pc["is_window_scale_blank"] for pc in pieces)
+    oracles = [pc["ink_label_oracle"] for pc in pieces]
+    assert check.evaluate_targets_fed(pieces)["passed"] is False
+    for o in oracles:
+        assert o["passed"] is False
+        assert o["voxels_with_gradient_outside_supervision"] == 0
+        assert o["voxels_with_gradient_on_the_unwritten_face"] == 0
+        assert o["voxels_pushed_the_wrong_way"] == 0
+        residual = o["gradient_per_mask_weight_residual_from_affine_in_label"]
+        assert residual is not None and residual <= check.WEIGHT_RATIO_RTOL
+        assert o["gradient_max_relative_error_vs_bce_formula"] > 0.01
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
@@ -861,12 +1411,15 @@ def test_cpu_check_oracle_catches_inverted_labels_and_swapped_faces(
             assert sens["mask_gates_gradient"] and sens["labels_change_gradient"]
 
 
-def _loss_with_lc_label_cut(real_loss, *, where_labelled_only: bool):
-    """A loss whose layer-count labels never reach the optimizer, while its small L2 pull still reaches the head.
+def _loss_with_lc_label_cut(real_loss, *, mode: str):
+    """A loss whose layer-count labels never reach the optimizer, while its small L2 pull (or the labelled term
+    differentiated on its own) still reaches the head.
 
-    where_labelled_only=False: the term is always the L2 pull and reports no labelled voxels.
-    where_labelled_only=True (the Codex CLI review's example): the labelled term is still computed and reported,
-    but leaves the total on every crop that has labels; crops without labels keep the L2 pull.
+    never_labelled: the term is always the L2 pull and reports no labelled voxels.
+    left_out_where_labelled (the Codex CLI review's example, second round): the labelled term is still computed
+    and reported, but leaves the total on every crop that has labels; crops without labels keep the L2 pull.
+    pull_reported_as_supervised (the Codex CLI review's example, third round): the term is the L2 pull, carried
+    by the total with its declared weight, while the loss still reports its labelled voxels.
     """
 
     def loss(out, batch, **kw):
@@ -875,13 +1428,15 @@ def _loss_with_lc_label_cut(real_loss, *, where_labelled_only: bool):
         s: dict = {}
         total, metrics = real_loss(out, batch, terms_out=t, support_out=s, **kw)
         w = st1.PAIRED_FACE_LOSS_WEIGHTS["l_lc"]
-        if where_labelled_only:
+        if mode == "left_out_where_labelled":
             if s["l_lc"] > 0:
                 total = total - w * t["l_lc"]
         else:
             pull = (out["layer_count_logit"].float() ** 2).mean() * 0.01
             total = total - w * t["l_lc"] + w * pull
-            t["l_lc"], s["l_lc"] = pull, 0
+            t["l_lc"] = pull
+            if mode == "never_labelled":
+                s["l_lc"] = 0
         if terms is not None:
             terms.update(t)
         if support is not None:
@@ -900,6 +1455,7 @@ def _loss_with_lc_label_cut(real_loss, *, where_labelled_only: bool):
         "hidden_term_in_total",
         "l_lc_never_labelled",
         "l_lc_left_out_where_labelled",
+        "l_lc_pull_reported_as_supervised",
     ],
 )
 def test_cpu_check_counts_only_supervision_the_optimizer_descends(
@@ -928,9 +1484,7 @@ def test_cpu_check_counts_only_supervision_the_optimizer_descends(
         monkeypatch.setattr(
             st1,
             "compute_paired_face_loss",
-            _loss_with_lc_label_cut(
-                real_loss, where_labelled_only=fault == "l_lc_left_out_where_labelled"
-            ),
+            _loss_with_lc_label_cut(real_loss, mode=fault.removeprefix("l_lc_")),
         )
     model = _fresh_tiny_model()
     pieces = _check_pieces(check, trained_tiny, model)
@@ -952,12 +1506,117 @@ def test_cpu_check_counts_only_supervision_the_optimizer_descends(
         assert any("layer_count_head" in pc["terms"]["l_lc"]["modules_reached"] for pc in pieces)
         assert heads["terms"]["l_lc"]["passed"] is False
         assert heads["modules_never_reached"] == ["layer_count_head"]
+        lc = heads["terms"]["l_lc"]
         if fault == "l_lc_never_labelled":
-            assert heads["terms"]["l_lc"]["pieces_supervised"] == 0
-        else:
-            assert heads["terms"]["l_lc"]["pieces_supervised"] > 0
-            assert heads["terms"]["l_lc"]["supervised_pieces_where_the_total_does_not_carry_it"]
+            assert lc["pieces_supervised"] == 0
+        elif fault == "l_lc_left_out_where_labelled":
+            assert lc["pieces_supervised"] > 0
+            assert lc["supervised_pieces_where_the_total_does_not_carry_it"]
             assert heads["pieces_whose_total_is_not_the_weighted_sum"]
+        else:
+            # Every rule before the neutral-output check passes: supervised, carried by the total with its
+            # declared weight, reaching its head, the total the weighted sum of the terms. At neutral outputs
+            # the pull has no gradient on any of the voxels the term says it supervises.
+            assert lc["pieces_supervised"] > 0
+            assert lc["supervised_pieces_where_the_total_does_not_carry_it"] == []
+            assert lc["heads_reached_when_supervised"] == ["layer_count_head"]
+            assert heads["pieces_whose_total_is_not_the_weighted_sum"] == []
+            assert lc["supervised_pieces_where_its_gradient_misses_its_voxels_or_targets"]
+            assert all(
+                pc["terms"]["l_lc"]["head_gradient"]["voxels_with_gradient_at_neutral_outputs"] == 0
+                for pc in pieces
+                if pc["terms"]["l_lc"]["supervising_voxels"] > 0
+            )
+
+
+def _loss_with_term_replaced(real_loss, term: str, make):
+    """A loss whose `term` is replaced, in the total (with its declared weight) and in terms_out, by
+    `make(out, batch, kw, terms)`, while the supervision it reports stays the real one."""
+
+    def loss(out, batch, **kw):
+        terms, support = kw.pop("terms_out", None), kw.pop("support_out", None)
+        t: dict = {}
+        s: dict = {}
+        total, metrics = real_loss(out, batch, terms_out=t, support_out=s, **kw)
+        w = st1.PAIRED_FACE_LOSS_WEIGHTS[term]
+        faulty = make(out, batch, kw, t)
+        total = total - w * t[term] + w * faulty
+        t[term] = faulty
+        if terms is not None:
+            terms.update(t)
+        if support is not None:
+            support.update(s)
+        return total, metrics
+
+    return loss
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "l_mid_labels_inverted",
+        "l_axis_turned_away",
+        "l_side_targets_inverted",
+        "l_off_pulled_to_zero",
+        "l_soft_labels_inverted",
+        "l_lc_targets_inverted",
+    ],
+)
+def test_cpu_check_catches_a_head_trained_against_the_wrong_targets(
+    trained_tiny, monkeypatch, fault: str
+) -> None:
+    check = _cpu_check_module()
+    real_loss = st1.compute_paired_face_loss
+
+    def terms_of(out, batch, kw) -> dict:
+        found: dict = {}
+        real_loss(out, batch, terms_out=found, **kw)
+        return found
+
+    makers = {
+        "l_mid_labels_inverted": (
+            "l_mid",
+            lambda out, batch, kw, t: terms_of(out, {**batch, "recto": 1.0 - batch["recto"]}, kw)["l_mid"],
+        ),
+        "l_axis_turned_away": ("l_axis", lambda out, batch, kw, t: 1.0 - t["l_axis"]),
+        "l_side_targets_inverted": (
+            "l_side",
+            lambda out, batch, kw, t: terms_of(
+                {**out, "recto_side_logit": -out["recto_side_logit"]}, batch, kw
+            )["l_side"],
+        ),
+        "l_off_pulled_to_zero": (
+            "l_off",
+            lambda out, batch, kw, t: out["face_offsets"].float().pow(2).mean() * 0.01,
+        ),
+        "l_soft_labels_inverted": (
+            "l_soft",
+            lambda out, batch, kw, t: terms_of(out, {**batch, "ink": 1.0 - batch["ink"]}, kw)["l_soft"],
+        ),
+        # Cross-entropy of the negated logit is cross-entropy against the inverted targets, on the same mask.
+        "l_lc_targets_inverted": (
+            "l_lc",
+            lambda out, batch, kw, t: terms_of(
+                {**out, "resolvability_logit": -out["layer_count_logit"]}, batch, kw
+            )["l_res"],
+        ),
+    }
+    term, make = makers[fault]
+    monkeypatch.setattr(st1, "compute_paired_face_loss", _loss_with_term_replaced(real_loss, term, make))
+    model = _fresh_tiny_model()
+    pieces = _check_pieces(check, trained_tiny, model)
+    heads = check.evaluate_heads_reached(pieces, _modules_of(model))
+    entry = heads["terms"][term]
+    assert heads["passed"] is False and entry["passed"] is False
+    assert entry["supervised_pieces_where_its_gradient_misses_its_voxels_or_targets"]
+    # The rules before the neutral-output check all pass: the term is supervised, carried by the total with its
+    # declared weight and reaches its head, and the ink term is intact.
+    assert entry["pieces_supervised"] > 0
+    assert entry["supervised_pieces_where_the_total_does_not_carry_it"] == []
+    assert entry["heads_reached_when_supervised"] == sorted(check.INTENDED_HEADS[term])
+    assert heads["pieces_whose_total_is_not_the_weighted_sum"] == []
+    assert check.evaluate_targets_fed(pieces)["passed"] is True
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
@@ -995,14 +1654,22 @@ def test_cpu_check_rot90_negatives_reach_both_ink_heads_on_the_real_wiring(train
 
 
 def _perfect_piece(name: str, *, rot90_heads: tuple[str, ...] | None = None) -> dict:
-    """A check_piece record in which every term is supervised and reaches its intended heads and the trunk."""
+    """A check_piece record in which every term is supervised, reaches its intended heads and the trunk, and
+    passes the neutral-output check."""
     check = _cpu_check_module()
+    head_ok = {
+        "lands_on_supervised": True,
+        "in_place": True,
+        "targets_agree": True,
+        "support_matches_the_model_outputs_run": True,
+    }
     terms = {
         t: {
             "supervising_voxels": 1,
             "enters_total_as_declared": True,
             "modules_reached": sorted({*heads, "enc"}),
             "nonfinite_modules": [],
+            "head_gradient": dict(head_ok) if t in check.TERM_HEAD_OUTPUT else None,
         }
         for t, heads in check.INTENDED_HEADS.items()
     }
@@ -1034,7 +1701,35 @@ def test_cpu_check_never_credits_a_nonfinite_gradient() -> None:
     assert check.evaluate_heads_reached([poisoned_total], modules)["passed"] is False
 
 
-def test_cpu_check_rot90_negatives_must_reach_the_appearance_head_too() -> None:
+def test_cpu_check_credits_a_term_only_where_its_gradient_lands_on_its_voxels_and_targets() -> None:
+    check = _cpu_check_module()
+    modules = sorted({h for heads in check.INTENDED_HEADS.values() for h in heads} | {"enc"})
+    no_reading = _perfect_piece("p")
+    no_reading["terms"]["l_res"]["head_gradient"]["targets_agree"] = None  # no independent reading
+    assert check.evaluate_heads_reached([no_reading], modules)["passed"] is True
+    for spoiled in (
+        {"lands_on_supervised": False},
+        {"in_place": False},
+        {"targets_agree": False},
+        {"support_matches_the_model_outputs_run": False},
+        None,  # a record from before the check existed
+    ):
+        pc = _perfect_piece("p")
+        if spoiled is None:
+            pc["terms"]["l_lc"]["head_gradient"] = None
+        else:
+            pc["terms"]["l_lc"]["head_gradient"].update(spoiled)
+        heads = check.evaluate_heads_reached([pc], modules)
+        assert heads["passed"] is False
+        assert heads["terms"]["l_lc"]["supervised_pieces_where_its_gradient_misses_its_voxels_or_targets"] == [
+            "p"
+        ]
+        assert heads["modules_never_reached"] == ["layer_count_head"]
+
+
+def test_cpu_check_rot90_aggregation_needs_the_appearance_head_on_a_supervised_piece() -> None:
+    """Aggregation only, on hand-made receipts; the real path is
+    test_cpu_check_rot90_negatives_reach_both_ink_heads_on_the_real_wiring."""
     check = _cpu_check_module()
     modules = sorted({h for heads in check.INTENDED_HEADS.values() for h in heads} | {"enc"})
     only_mlp = check.evaluate_heads_reached(
@@ -1082,6 +1777,7 @@ def test_cpu_check_training_audit_needs_every_tensor_and_every_term() -> None:
         "total_trainable_tensors": 110,
         "zero_grad_trainable_tensors": [],
         "nonfinite_grad_trainable_tensors": [],
+        "updates_skipped_for_nonfinite_grad_norm": [],
         "term_supervised_micro_steps": {"l_ink": 6, "l_lc": 3},
         "terms_never_supervised": [],
     }
@@ -1092,6 +1788,8 @@ def test_cpu_check_training_audit_needs_every_tensor_and_every_term() -> None:
         {"gradient_audit_passed": False},
         {"nonzero_grad_trainable_tensors": 109, "zero_grad_trainable_tensors": ["x.weight"]},
         {"nonfinite_grad_trainable_tensors": ["stem.0.weight"]},
+        {"updates_skipped_for_nonfinite_grad_norm": [1]},
+        {"updates_skipped_for_nonfinite_grad_norm": None},  # a receipt from before the field existed
     ):
         assert check.evaluate_training_audit({**good, **spoiled})["passed"] is False
 
@@ -1100,8 +1798,31 @@ def _disk_status(ok: bool) -> dict:
     return {"c_drive_free_gb": 40.0, "c_drive_min_gb": 15.0, "c_drive_ok": ok, "ok": ok}
 
 
+def _data_root_at(monkeypatch, check, root: Path) -> None:
+    """Point the CPU check's storage config at `root` (this host's data drive is not what is under test)."""
+    real = check.storage.load_storage_config()
+    monkeypatch.setattr(
+        check.storage, "load_storage_config", lambda: dataclasses.replace(real, data_root=root)
+    )
+
+
+def test_cpu_check_refuses_an_output_folder_outside_the_data_root(tmp_path: Path, monkeypatch) -> None:
+    check = _cpu_check_module()
+    _data_root_at(monkeypatch, check, tmp_path / "data_root")
+
+    def guards(cfg):
+        pytest.fail("the disk guards ran before the output folder was checked")
+
+    monkeypatch.setattr(check.storage, "check_disk_guards", guards)
+    elsewhere = tmp_path / "elsewhere"
+    with pytest.raises(SystemExit, match="outside the data root"):
+        check.main(["--bank-dir", str(tmp_path / "bank"), "--out-dir", str(elsewhere)])
+    assert not elsewhere.exists()
+
+
 def test_cpu_check_refuses_to_start_when_a_disk_guard_trips(tmp_path: Path, monkeypatch) -> None:
     check = _cpu_check_module()
+    _data_root_at(monkeypatch, check, tmp_path)
     monkeypatch.setattr(check.storage, "check_disk_guards", lambda cfg: _disk_status(False))
     out_dir = tmp_path / "never_made"
     with pytest.raises(SystemExit, match="Disk guard tripped"):
@@ -1124,12 +1845,51 @@ def test_cpu_check_refuses_an_output_folder_inside_the_repository(tmp_path: Path
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_cpu_check_refuses_a_reserved_record_before_opening_any_shard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    check = _cpu_check_module()
+    _data_root_at(monkeypatch, check, tmp_path)
+    monkeypatch.setattr(check.storage, "check_disk_guards", lambda cfg: _disk_status(True))
+    record = {**_gp_record(split="train", z_interval=[12600, 12856]), "rel_shard": "shards/missing.npz"}
+    bank = _write_manifest(
+        tmp_path / "bank",
+        {"holdout_manifest_sha256": fw.EXPECTED_HOLDOUT_MANIFEST_SHA256, "records": [record]},
+    )
+    out_dir = tmp_path / "cpu_check"
+    # The shard does not exist: opening it would raise FileNotFoundError, not this.
+    with pytest.raises(
+        fw.HoldoutViolationError, match="TOP-THIRD RESERVE VIOLATION in stage1 train record 0"
+    ):
+        check.main(["--bank-dir", str(bank), "--out-dir", str(out_dir)])
+    assert not out_dir.exists()
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
 def test_cpu_check_script_passes_end_to_end_on_the_synthetic_bank(
     trained_tiny, tmp_path: Path, monkeypatch
 ) -> None:
+    import torch
+    import torch.utils.checkpoint
+
     check = _cpu_check_module()
-    # This host's free space is not what is under test here (the guard has its own tests above).
+    # This host's free space and data drive are not what is under test here (they have their own tests above).
+    _data_root_at(monkeypatch, check, tmp_path)
     monkeypatch.setattr(check.storage, "check_disk_guards", lambda cfg: _disk_status(True))
+    # Count checkpointed blocks and how often each one runs: a recomputation in the backward pass runs it again.
+    real_checkpoint = torch.utils.checkpoint.checkpoint
+    counts = {"checkpointed_calls": 0, "block_runs": 0}
+
+    def counting_checkpoint(fn, *args, **kwargs):
+        counts["checkpointed_calls"] += 1
+
+        def counted(*a, **k):
+            counts["block_runs"] += 1
+            return fn(*a, **k)
+
+        return real_checkpoint(counted, *args, **kwargs)
+
+    monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", counting_checkpoint)
     out_dir = tmp_path / "cpu_check"
     argv = ["--bank-dir", str(trained_tiny["bank_dir"]), "--out-dir", str(out_dir)]
     argv += [
@@ -1146,16 +1906,29 @@ def test_cpu_check_script_passes_end_to_end_on_the_synthetic_bank(
         parse_constant=_refuse_nonstandard_json,
     )
     assert receipt["all_passed"] is True
+    assert receipt["schema"] == "vesuvius_stage1_cpu_wiring_check/v5"
+    assert receipt["bank_shards_verified_against_manifest_sha256"] == 8
     assert receipt["disk_guard"]["ok"] is True
+    for pc in receipt["pieces"]:
+        assert pc["alignment"]["ct_without_jitter"]["passed"] is True
+        assert all(
+            t["head_gradient"]["lands_on_supervised"] is True
+            for name, t in pc["terms"].items()
+            if name in check.TERM_HEAD_OUTPUT and t["supervising_voxels"] > 0
+        )
     assert receipt["check1_targets_fed"]["eval_parents_excluded"] == ["PHerc0139"]
     check3 = receipt["check3_checkpoint_reload"]
     assert set(check3["max_abs_diff_by_variant"]) == set(check.RELOAD_VARIANTS)
     assert check3["stored_variant_by_slot"] == {v: v for v in check.RELOAD_VARIANTS}
     audit = receipt["training_gradient_audit"]
     assert audit["passed"] is True and audit["terms_never_supervised"] == []
-    # The job run trains with activation checkpointing on, as the GPU run does.
+    assert audit["updates_skipped_for_nonfinite_grad_norm"] == []
+    # The job run trains with activation checkpointing on, as the GPU run does, and it really recomputes: blocks
+    # were checkpointed in the forward pass and ran again in the backward pass.
     assert receipt["job_run"]["grad_checkpoint"] is True
     assert receipt["config"]["use_grad_checkpoint"] is True
+    assert counts["checkpointed_calls"] > 0
+    assert counts["block_runs"] > counts["checkpointed_calls"]
 
 
 # --- The older pilot job: routing and the signed-bank guard -------------------------------------------------

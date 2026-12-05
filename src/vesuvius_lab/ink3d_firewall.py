@@ -238,6 +238,27 @@ class HoldoutFirewall:
                 f"FIREWALL VIOLATION: {parent} is permanently SEALED under AGENTS.md §3 ({context})"
             )
 
+    def resolve_record_parent(
+        self,
+        scroll_id: str,
+        *,
+        volume_id: str | None = None,
+        hf_row_path: str | None = None,
+    ) -> str:
+        """The physical parent of a bank record, from its declared scroll (aliases and misfiled HF rows resolved)
+        and its volume ID. A listed volume decides the parent; a declared scroll that resolves to another parent
+        is refused, and a record with no declared scroll takes its volume's parent."""
+        parent = self.resolve_physical_parent(scroll_id, hf_row_path=hf_row_path)
+        if volume_id and volume_id in self.volume_id_to_scroll:
+            vol_parent = self.volume_id_to_scroll[volume_id]
+            if str(scroll_id).strip() and parent != vol_parent:
+                raise HoldoutViolationError(
+                    f"CONFLICTING SOURCE IDENTITY: scroll_id={scroll_id!r} (resolved parent={parent!r}) "
+                    f"disagrees with volume_id={volume_id!r} (parent={vol_parent!r})"
+                )
+            parent = vol_parent
+        return parent
+
     def assert_training_box_allowed(
         self,
         scroll_id: str,
@@ -272,15 +293,7 @@ class HoldoutFirewall:
         if halo < 0:
             raise HoldoutViolationError(f"halo_voxels must be >= 0, got {halo}")
 
-        parent = self.resolve_physical_parent(scroll_id, hf_row_path=hf_row_path)
-        if volume_id and volume_id in self.volume_id_to_scroll:
-            vol_parent = self.volume_id_to_scroll[volume_id]
-            if str(scroll_id).strip() and parent != vol_parent:
-                raise HoldoutViolationError(
-                    f"CONFLICTING SOURCE IDENTITY: scroll_id={scroll_id!r} (resolved parent={parent!r}) "
-                    f"disagrees with volume_id={volume_id!r} (parent={vol_parent!r})"
-                )
-            parent = vol_parent
+        parent = self.resolve_record_parent(scroll_id, volume_id=volume_id, hf_row_path=hf_row_path)
 
         self.assert_not_sealed(parent, context=f"training box [{z_lo}, {z_hi})")
         if parent == "PHerc1447" and not (allow_gp_lower and allow_pherc1447_lower):
@@ -351,6 +364,60 @@ class HoldoutFirewall:
             "z_interval": [int(z_lo), int(z_hi)],
             "halo_voxels": halo,
             "effective_z_interval": [eff_z_lo, eff_z_hi],
+        }
+
+    def assert_outside_reserved_top_third(
+        self,
+        scroll_id: str,
+        z_lo: int,
+        z_hi: int,
+        *,
+        volume_id: str | None = None,
+        hf_row_path: str | None = None,
+        halo_voxels: int = 0,
+        safety_moat_voxels: int = SAFETY_MOAT_VOXELS,
+        context: str = "",
+    ) -> dict[str, Any]:
+        """The reserve part of the training-box rule, for records that are read but never trained on (validation
+        and evaluation crops): the same identity resolution (`resolve_record_parent`), no negative halo and no
+        smaller moat; and on a Grand Prize scroll, the canonical volume (required here, not only checked when
+        given) and a native L0 interval `[z_lo, z_hi)` whose end plus halo stays at or below
+        `z_holdout_min - moat`. Records of other scrolls pass. Sealed scrolls and split rules are checked apart."""
+        moat = int(safety_moat_voxels)
+        if moat < SAFETY_MOAT_VOXELS:
+            raise HoldoutViolationError(
+                f"safety_moat_voxels must be >= {SAFETY_MOAT_VOXELS}, got {moat} "
+                "(shrinking the 32-voxel GP holdout moat is forbidden)"
+            )
+        halo = int(halo_voxels)
+        if halo < 0:
+            raise HoldoutViolationError(f"halo_voxels must be >= 0, got {halo} ({context})")
+        parent = self.resolve_record_parent(scroll_id, volume_id=volume_id, hf_row_path=hf_row_path)
+        if parent not in self.gp_volumes:
+            return {"physical_parent": parent, "gp_volume": False}
+        spec = self.gp_volumes[parent]
+        if z_lo < 0 or z_hi <= z_lo:
+            raise HoldoutViolationError(f"{context}: invalid z interval [{z_lo}, {z_hi}) for {parent}")
+        if volume_id is None or str(volume_id) != spec.listed_volume_id:
+            raise HoldoutViolationError(
+                f"NON-CANONICAL GP VOLUME VIOLATION in {context}: {parent} record has volume_id={volume_id!r}, "
+                f"not the canonical {spec.listed_volume_id!r}"
+            )
+        eff_z_hi = int(z_hi) + halo
+        safe_z_limit = spec.z_holdout_min - moat
+        if eff_z_hi > safe_z_limit:
+            raise HoldoutViolationError(
+                f"TOP-THIRD RESERVE VIOLATION in {context}: {parent} z_hi+halo={z_hi}+{halo}={eff_z_hi} exceeds "
+                f"z_holdout_min - moat = {spec.z_holdout_min} - {moat} = {safe_z_limit}"
+            )
+        return {
+            "physical_parent": parent,
+            "gp_volume": True,
+            "z_interval": [int(z_lo), int(z_hi)],
+            "halo_voxels": halo,
+            "z_holdout_min": spec.z_holdout_min,
+            "safety_moat_voxels": moat,
+            "moat_margin_slices": safe_z_limit - eff_z_hi,
         }
 
     def assert_inference_crop_legal(
