@@ -694,6 +694,7 @@ def build_blank_scroll_blocks(
             (z0, y0, x0),
             crop_size=c,
             pitch_um=pitch_um,
+            normal_oriented=True,
             ct_zyx=ct_cube,
             air_only_recto_void=True,
         )

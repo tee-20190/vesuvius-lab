@@ -413,3 +413,121 @@ def test_fast_rasterizer_multi_wrap_parity_and_256_speed() -> None:
     elapsed = time.monotonic() - t0
     assert float(out_256["ink"].sum()) > 500.0
     assert elapsed < 5.0, f"256^3 rasterize_mesh_crop_targets too slow: {elapsed:.2f}s"
+
+
+def test_phase1a_firewall_0841_seal_1447_halo_0343p_alias_and_blank_signed_normals(tmp_path: Path) -> None:
+    firewall = fw.HoldoutFirewall()
+    assert fw.SEALED_SCROLLS == frozenset({"PHerc0841"})
+    assert fw.FINAL_EVAL_RESERVED_SCROLLS == frozenset({"PHerc0841"})
+    assert firewall.resolve_physical_parent("PHerc0343P") == "PHerc0343"
+    assert firewall.resolve_physical_parent("0343P") == "PHerc0343"
+
+    # PHerc0841 is sealed unconditionally unless explicit locked final eval flag is set
+    with pytest.raises(fw.HoldoutViolationError, match="SEALED"):
+        firewall.assert_not_sealed("PHerc0841", context="dev_eval")
+    firewall.assert_not_sealed("PHerc0841", context="dec30_final", allow_locked_final_eval_0841=True)
+
+    # Pure metadata ancestry query on PHerc0841 must succeed without raising (used in training receipts)
+    anc = firewall.check_teacher_ancestry(["scrollprize/ink_3d_dino_guided"], "PHerc0841")
+    assert anc["sealed_scroll"] is True
+    assert anc["teacher_exposed"] is True
+
+    # PHerc0343P <-> PHerc0343 split-leak must be caught via physical parent alias
+    with pytest.raises(fw.HoldoutViolationError, match="SPLIT LEAK"):
+        firewall.assert_training_box_allowed("PHerc0343P", 0, 128, eval_parents=frozenset({"PHerc0343"}))
+    with pytest.raises(fw.HoldoutViolationError, match="SPLIT LEAK"):
+        firewall.assert_training_box_allowed("PHerc0343", 0, 128, eval_parents=frozenset({"PHerc0343P"}))
+
+    # PHerc1447 requires opt-in AND enforces native L0 pre-flip z_hi + halo_voxels <= 16,198 - 32 = 16,166
+    spec_1447 = firewall.gp_volumes["PHerc1447"]
+    safe_limit = spec_1447.z_holdout_min - 32
+    with pytest.raises(fw.HoldoutViolationError):
+        firewall.assert_training_box_allowed(
+            "PHerc1447", 1000, 1256, volume_id=spec_1447.listed_volume_id, allow_gp_lower=True
+        )
+    ok = firewall.assert_training_box_allowed(
+        "PHerc1447",
+        safe_limit - 272,
+        safe_limit - 16,
+        volume_id=spec_1447.listed_volume_id,
+        allow_gp_lower=True,
+        allow_pherc1447_lower=True,
+        halo_voxels=16,
+    )
+    assert ok["allowed"] is True and ok["halo_voxels"] == 16 and ok["moat_margin_slices"] == 0
+    with pytest.raises(fw.HoldoutViolationError, match="TOP-THIRD RESERVE"):
+        firewall.assert_training_box_allowed(
+            "PHerc1447",
+            safe_limit - 272,
+            safe_limit - 15,
+            volume_id=spec_1447.listed_volume_id,
+            allow_gp_lower=True,
+            allow_pherc1447_lower=True,
+            halo_voxels=16,
+        )
+
+    # build_blank_scroll_blocks must populate normal_signed_mask > 0 (normal_oriented=True fix!)
+    mesh_dir = tmp_path / "blank_mesh"
+    gh, gw = 12, 12
+    rr, cc = np.meshgrid(np.arange(gh, dtype=np.float32), np.arange(gw, dtype=np.float32), indexing="ij")
+    xyz = np.stack([np.full_like(rr, 24.0), 4.0 + cc * 4.0, 200.0 + rr * 4.0], axis=0)
+    mesh = tifxyz.Tifxyz(
+        xyz=xyz,
+        valid=np.ones((gh, gw), dtype=bool),
+        stride=4.0,
+        meta={"format": "tifxyz", "scale": [0.25, 0.25], "type": "seg"},
+    )
+    tifxyz.write_tifxyz(mesh_dir, mesh)
+
+    class _FakeReader:
+        def read(self, lo, hi):
+            sz = tuple(int(b - a) for a, b in zip(lo, hi, strict=True))
+            arr = np.full(sz, 30.0, dtype=np.uint8)
+            arr[:, :, 18:30] = 130
+            return arr
+
+    recs = arm_s.build_blank_scroll_blocks(
+        [mesh_dir],
+        tmp_path / "out_blank",
+        tmp_path / "cache_blank",
+        firewall,
+        scroll="PHerc0257",
+        volume_id=firewall.gp_volumes["PHerc0257"].listed_volume_id,
+        n_blocks=1,
+        block_size=48,
+        allow_gp_lower=True,
+        ct_reader=_FakeReader(),
+    )
+    assert len(recs) == 1
+    shard = arm_s.load_compact_crop_shard(Path(recs[0]["path"]))
+    assert float((shard["normal_signed_mask"] > 0.5).sum()) > 100.0
+    assert float((shard["normal_unsigned_mask"] > 0.5).sum()) == 0.0
+
+    # Shrinking the 32-voxel GP holdout moat MUST be rejected unconditionally
+    with pytest.raises(fw.HoldoutViolationError, match="safety_moat_voxels"):
+        firewall.assert_training_box_allowed(
+            "PHerc1447",
+            1000,
+            1256,
+            volume_id=spec_1447.listed_volume_id,
+            allow_gp_lower=True,
+            allow_pherc1447_lower=True,
+            safety_moat_voxels=0,
+        )
+
+    # Promoted FAT32-safe bank transfer utility roundtrip + FAT32 limit guard
+    bt_path = Path(__file__).resolve().parents[1] / "scripts" / "colab_pipeline" / "colab_bank_transfer.py"
+    bt_spec = importlib.util.spec_from_file_location("colab_bank_transfer", bt_path)
+    assert bt_spec is not None and bt_spec.loader is not None
+    bt_mod = importlib.util.module_from_spec(bt_spec)
+    bt_spec.loader.exec_module(bt_mod)
+    src_blob = tmp_path / "sample.tar.gz"
+    src_blob.write_bytes(b"vesuvius_test_payload" * 5000)
+    with pytest.raises(ValueError, match="FAT32"):
+        bt_mod.split_file_to_parts(src_blob, tmp_path / "bad_parts", chunk_bytes=bt_mod.FAT32_MAX_SINGLE_FILE_BYTES)
+    pm = bt_mod.split_file_to_parts(src_blob, tmp_path / "parts", chunk_bytes=32000)
+    assert pm["n_parts"] >= 3
+    re_res = bt_mod.reassemble_parts_verified(tmp_path / "parts", tmp_path / "rebuilt.tar.gz", cleanup_parts=True)
+    assert re_res["verified"] is True
+    assert re_res["tar_sha256"] == pm["tar_sha256"]
+    assert (tmp_path / "rebuilt.tar.gz").read_bytes() == src_blob.read_bytes()

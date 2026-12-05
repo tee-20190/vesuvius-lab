@@ -1,37 +1,35 @@
 # `vesuvius-lab`
 
-Cloud-first, verification-driven research workbench for the **Vesuvius Challenge** (automated 3D virtual unwrapping and cross-scroll ink detection on 79 AD Herculaneum papyrus scrolls).
+Cloud-first, verification-driven research workbench for the **Vesuvius Challenge** — currently focused on the **`$150,000` 3D Ink Detection Prize (`2027-01-10`)** via segmentation-free `<= 2.5 mm` paired-face 3D ink detection (`PairedFaceStudent3D`), backed by strict holdout firewalls and 2-family blind verification.
 
-## Architecture Principles
+## Architecture Principles (`2026-12-04`)
 
-- **Code vs. Data Separation:** Clean git repo in `C:\dev\projects\active\vesuvius`; all OME-Zarr chunk caches, catalogs, slices, and checkpoints routed to `D:\vesuvius_data` (enforced by `configs/storage.toml` and `vesuvius_lab.storage`).
-- **Zero-Download Streaming:** Streams multiscale OME-Zarr chunks directly from AWS Open Data (`s3://vesuvius-challenge-open-data`, `us-east-1`, anonymous access, `CC BY-NC 4.0`).
-- **Cloud GPU Training:** Heavy 3D PyTorch / `vesuvius` training runs on Google Colab Pro+ Blackwell (`scripts/colab_bootstrap.py`), keeping local Windows dependencies lightweight (`< 200 MB`).
-- **Governance:** See [`DIRECTION.md`](DIRECTION.md), [`AGENTS.md`](AGENTS.md), and [`INVARIANTS.md`](INVARIANTS.md). [`HISTORY.md`](HISTORY.md) is the dated record of every experiment, what it showed, and why it was run.
+- **Code vs. Data Separation:** Lightweight git repo in `C:\dev\projects\active\vesuvius`; all OME-Zarr caches, compact shard banks, Discord/GitHub intelligence databases, outputs, and checkpoints live in `D:\vesuvius_data` (enforced by `configs/storage.toml` and `vesuvius_lab.storage`).
+- **Off-GPU Cloud Staging + Top-Tier Colab Ultra GPUs:** Compact `uint8/int8` shard banks are pre-staged on `CPU-hm` (`0.26 CU/hr`) and mirrored to `30 TB` Google Drive; training runs strictly on `G4` Blackwell / `H100` / `A100` (`scripts/colab_pipeline/job_stage1_paired_face.py`). Local Windows CPU PyTorch (`2.10.0+cpu`) runs directly from `D:\vesuvius_data\cache\uv_cpu_audit` via `uv run vesuvius-lab torch-env` (zero `C:` install).
+- **Governance & Persistent Memory:** See [`AGENTS.md`](AGENTS.md), [`DIRECTION.md`](DIRECTION.md) (incl. the Repository Module Map), [`REVIEW.md`](REVIEW.md), and [`INVARIANTS.md`](INVARIANTS.md). Live experiment state is tracked in `D:\vesuvius_data\outputs\RESEARCH_INDEX.md` and `CURRENT_STATE.md`.
 
-## Quickstart
+## Quickstart (`2026-12-04`)
 
 ```powershell
-# 1. Verify environment, D:\vesuvius_data routing, and C: free-space guard
+# 1. Verify C:/D: disk guards and data routing
 uv run vesuvius-lab doctor
 
-# 2. Fetch and index all live scrolls from AWS Open Data
-uv run vesuvius-lab catalog --save
+# 2. Run lazy-torch unit tests (zero PyTorch required)
+uv run pytest tests/test_stage1_runner.py tests/test_ink3d_stage0_firewall.py -q
 
-# 3. Inspect a specific scroll's volumes, resolutions, and precomputed surface predictions
-uv run vesuvius-lab inspect PHerc0125
+# 3. Activate D:-cached local CPU PyTorch and run Stage-1 PairedFaceStudent3D dry-test
+uv run vesuvius-lab torch-env
+uv run --no-sync python scripts/colab_pipeline/job_stage1_paired_face.py --dry-test
 
-# 4. Stream a real downsampled cross-section slice (enforce prize volume eligibility with --prize-track)
-uv run vesuvius-lab preview PHerc1203 --prize-track first_letters --level 3
+# 4. Query unified 90-day Discord + ScrollPrize/villa FTS5 intelligence vault
+uv run --no-sync python scripts/sync_vesuvius_intel.py stats
+uv run --no-sync python scripts/sync_vesuvius_intel.py search "dinovol" --organizer-only
 
-# 5. Check that a scroll volume is the one a prize actually accepts
+# 5. Run two-tier anonymized blind convergence council (Workhorse tier: Opus 5.5 + GPT-6.2 Sol)
+uv run --no-sync python scripts/run_frontier_council.py --help
+
+# 6. Verify prize volume eligibility & holdout rules
 uv run vesuvius-lab prize-check PHerc1203 20250820131727 --track grand_prize
-
-# 6. Verify the sealed cross-scroll benchmark against its SHA-256 FREEZE.json and clean git state
-uv run vesuvius-lab freeze-verify configs/benchmarks/cross_scroll_v2 --check-catalog
-
-# 7. Run unit tests (no PyTorch needed)
-uv run pytest
 ```
 
 ## Baseline runner (Colab only)

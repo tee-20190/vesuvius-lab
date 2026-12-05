@@ -43,16 +43,25 @@ def test_holdout_firewall_loads_audited_manifest_and_74_hf_corrections() -> None
     assert firewall.resolve_physical_parent("PHerc1667", "PHerc1667/genuine_row") == "PHerc1667"
 
 
-def test_holdout_firewall_enforces_pherc1447_seal_and_top_third_reserve() -> None:
+def test_holdout_firewall_enforces_pherc0841_seal_pherc1447_optin_and_top_third_reserve() -> None:
     firewall = fw.HoldoutFirewall()
 
-    # PHerc1447 is permanently SEALED even with allow_gp_lower=True and low z
+    # PHerc0841 is 100% SEALED internal holdout even with allow_gp_lower=True and low z (AGENTS.md §3)
     with pytest.raises(fw.HoldoutViolationError, match="SEALED"):
-        firewall.assert_training_box_allowed("PHerc1447", 0, 128, allow_gp_lower=True)
-
-    # PHerc0841 is reserved for final quantitative evaluation
-    with pytest.raises(fw.HoldoutViolationError, match="reserved"):
         firewall.assert_training_box_allowed("PHerc0841", 0, 128, allow_gp_lower=True)
+
+    # PHerc1447 lower-2/3 requires explicit opt-in (allow_gp_lower=True AND allow_pherc1447_lower=True)
+    with pytest.raises(fw.HoldoutViolationError, match="allow_pherc1447_lower"):
+        firewall.assert_training_box_allowed("PHerc1447", 0, 128, allow_gp_lower=True)
+    ok_1447 = firewall.assert_training_box_allowed(
+        "PHerc1447",
+        0,
+        128,
+        volume_id=firewall.gp_volumes["PHerc1447"].listed_volume_id,
+        allow_gp_lower=True,
+        allow_pherc1447_lower=True,
+    )
+    assert ok_1447["allowed"] is True
 
     # Whole-scroll control PHerc0211 is unconditionally excluded from all training/pseudo-labels
     with pytest.raises(fw.HoldoutViolationError, match="WHOLE-SCROLL CONTROL EXCLUSION"):
@@ -288,10 +297,10 @@ def test_segment_registry_enforces_firewall_and_disjoint_splits() -> None:
 
     bad_sealed = (
         ds.DonorSegmentSpec(
-            segment_id="bad-1447",
-            scroll="PHerc1447",
+            segment_id="bad-0841",
+            scroll="PHerc0841",
             split="eval",
-            volume_id="20250101000000",
+            volume_id="20250908011510",
             pitch_um=9.362,
             volume_uri="https://data.aws.ash2txt.org/x",
             tifxyz_uri="https://data.aws.ash2txt.org/x",

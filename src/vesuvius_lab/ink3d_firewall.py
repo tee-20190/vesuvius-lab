@@ -5,7 +5,9 @@ Enforces:
    (`z_holdout_min = (2 * Nz) // 3`, verified against configs/gp_top_third_holdout.json
    SHA 5ba6f0d537d8...).
 2. AGENTS.md §3 project holdout rules:
-   - PHerc1447 is 100% SEALED (zero training, evaluation, or tuning access).
+   - PHerc0841 is 100% SEALED internal holdout (reserved for ONE locked final quantitative evaluation).
+   - PHerc1447 lower-2/3 (< 16,198 - 32 in canonical native L0 coordinates) requires explicit opt-in
+     (`allow_gp_lower=True` and `allow_pherc1447_lower=True`).
    - PHerc0841 teacher-ancestry contamination guard (flags scrollprize/ink_3d_dino_guided
      ancestry so no teacher-assisted arm is reported as unseen/leave-scroll-out on PHerc0841).
 3. Exact SHA-256 deterministic 64x64 stratified UV window selection and un-censored 3D Ink
@@ -29,7 +31,7 @@ EXPECTED_HOLDOUT_MANIFEST_SHA256 = (
     "5ba6f0d537d8350fec6427261aab3e48bfa7266d66e529fef3427a512f370f50"
 )
 
-SEALED_SCROLLS: frozenset[str] = frozenset({"PHerc1447"})
+SEALED_SCROLLS: frozenset[str] = frozenset({"PHerc0841"})
 FINAL_EVAL_RESERVED_SCROLLS: frozenset[str] = frozenset({"PHerc0841"})
 # Phase B CONVERGED_GO whole-scroll blind control exclusions (excluded from ALL training & pseudo-labels)
 WHOLE_SCROLL_CONTROL_EXCLUSIONS: frozenset[str] = frozenset(
@@ -45,6 +47,8 @@ MAX_PRIZE_CROP_UM = 2500.0
 PARENT_SCROLL_ALIASES: dict[str, str] = {
     "PHercParis4_Scroll1": "PHercParis4",
     "PHerc1667_retraced": "PHerc1667",
+    "PHerc0343P": "PHerc0343",
+    "0343P": "PHerc0343",
 }
 
 # Verified GP-13-free, blind-clean teacher SHA-256 whitelist for $150K 3D Ink Stage-0/1
@@ -221,10 +225,17 @@ class HoldoutFirewall:
                     return self.hf_misfiled_segment_overrides[parts[0]]
         return norm_scroll
 
-    def assert_not_sealed(self, scroll_id: str, *, context: str = "") -> None:
-        if scroll_id in SEALED_SCROLLS:
+    def assert_not_sealed(
+        self,
+        scroll_id: str,
+        *,
+        context: str = "",
+        allow_locked_final_eval_0841: bool = False,
+    ) -> None:
+        parent = self.resolve_physical_parent(scroll_id)
+        if parent in SEALED_SCROLLS and not (parent == "PHerc0841" and allow_locked_final_eval_0841):
             raise HoldoutViolationError(
-                f"FIREWALL VIOLATION: {scroll_id} is permanently SEALED under AGENTS.md §3 ({context})"
+                f"FIREWALL VIOLATION: {parent} is permanently SEALED under AGENTS.md §3 ({context})"
             )
 
     def assert_training_box_allowed(
@@ -239,18 +250,27 @@ class HoldoutFirewall:
         allow_pherc1447_lower: bool = False,
         allow_verified_pherc0846a: bool = False,
         safety_moat_voxels: int = SAFETY_MOAT_VOXELS,
+        halo_voxels: int = 0,
         eval_parents: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
-        """Validate that a training/teacher/normalization L0 z-interval [z_lo, z_hi) has zero holdout leak.
+        """Validate that a training/teacher/normalization L0 z-interval [z_lo, z_hi) + halo has zero holdout leak.
 
-        Enforces Phase B CONVERGED_GO S0-FIREWALL:
+        Enforces canonical native L0 pre-flip bounds `[z_lo - halo, z_hi + halo)` BEFORE any axis transform:
+        - Sealed internal holdout: PHerc0841 blocked unconditionally.
         - Whole-scroll exclusions: PHerc0846B, PHerc0211, PHerc0841, PHerc0306B blocked unconditionally.
+        - PHerc1447 lower-2/3 requires explicit `allow_gp_lower=True` AND `allow_pherc1447_lower=True`.
         - Conditional exclusion: PHerc0846A blocked unless `allow_verified_pherc0846a=True`.
         - Default 32-vx safety moat below `z_holdout_min = floor(2*Z/3)` on GP lower-2/3 volumes.
         """
         moat = int(safety_moat_voxels)
-        if moat < 0:
-            raise HoldoutViolationError(f"safety_moat_voxels must be >= 0, got {moat}")
+        if moat < SAFETY_MOAT_VOXELS:
+            raise HoldoutViolationError(
+                f"safety_moat_voxels must be >= {SAFETY_MOAT_VOXELS}, got {moat} "
+                "(shrinking the 32-voxel GP holdout moat is forbidden)"
+            )
+        halo = int(halo_voxels)
+        if halo < 0:
+            raise HoldoutViolationError(f"halo_voxels must be >= 0, got {halo}")
 
         parent = self.resolve_physical_parent(scroll_id, hf_row_path=hf_row_path)
         if volume_id and volume_id in self.volume_id_to_scroll:
@@ -262,8 +282,12 @@ class HoldoutFirewall:
                 )
             parent = vol_parent
 
-        if not (allow_gp_lower and allow_pherc1447_lower and parent == "PHerc1447"):
-            self.assert_not_sealed(parent, context=f"training box [{z_lo}, {z_hi})")
+        self.assert_not_sealed(parent, context=f"training box [{z_lo}, {z_hi})")
+        if parent == "PHerc1447" and not (allow_gp_lower and allow_pherc1447_lower):
+            raise HoldoutViolationError(
+                f"FIREWALL VIOLATION: PHerc1447 lower-2/3 requires explicit allow_gp_lower=True and "
+                f"allow_pherc1447_lower=True (training box [{z_lo}, {z_hi}))"
+            )
         if parent in FINAL_EVAL_RESERVED_SCROLLS:
             raise HoldoutViolationError(
                 f"FIREWALL VIOLATION: {parent} is reserved for final quantitative evaluation (AGENTS.md §3)"
@@ -278,12 +302,16 @@ class HoldoutFirewall:
                 f"CONDITIONAL EXCLUSION: {parent} is blocked until physical disjointness from PHerc0846B "
                 "is verified (pass allow_verified_pherc0846a=True only after certification)"
             )
-        if parent in eval_parents:
+        norm_eval_parents = {self.resolve_physical_parent(ep) for ep in eval_parents}
+        if parent in norm_eval_parents:
             raise HoldoutViolationError(
                 f"SPLIT LEAK: physical parent {parent} (declared={scroll_id}, row={hf_row_path}) is in eval_parents"
             )
         if z_lo < 0 or z_hi <= z_lo:
             raise HoldoutViolationError(f"Invalid z interval [{z_lo}, {z_hi}) for {parent}")
+
+        eff_z_lo = max(0, int(z_lo) - halo)
+        eff_z_hi = int(z_hi) + halo
 
         if parent in self.gp_volumes:
             spec = self.gp_volumes[parent]
@@ -297,9 +325,9 @@ class HoldoutFirewall:
                     f"listed_volume_id={spec.listed_volume_id!r} (must map through verified canonical-L0 transform)"
                 )
             safe_z_limit = spec.z_holdout_min - moat
-            if z_hi > safe_z_limit:
+            if eff_z_hi > safe_z_limit:
                 raise HoldoutViolationError(
-                    f"TOP-THIRD RESERVE VIOLATION on {parent}: training z_hi={z_hi} exceeds "
+                    f"TOP-THIRD RESERVE VIOLATION on {parent}: native L0 z_hi+halo={z_hi}+{halo}={eff_z_hi} exceeds "
                     f"z_holdout_min - moat = {spec.z_holdout_min} - {moat} = {safe_z_limit} "
                     f"(shape_z={spec.shape_zyx_l0[0]})"
                 )
@@ -307,18 +335,22 @@ class HoldoutFirewall:
                 "allowed": True,
                 "physical_parent": parent,
                 "gp_volume": True,
-                "z_interval": [z_lo, z_hi],
+                "z_interval": [int(z_lo), int(z_hi)],
+                "halo_voxels": halo,
+                "effective_z_interval": [eff_z_lo, eff_z_hi],
                 "z_holdout_min": spec.z_holdout_min,
                 "safety_moat_voxels": moat,
-                "moat_margin_slices": safe_z_limit - z_hi,
-                "margin_slices": spec.z_holdout_min - z_hi,
+                "moat_margin_slices": safe_z_limit - eff_z_hi,
+                "margin_slices": spec.z_holdout_min - eff_z_hi,
             }
 
         return {
             "allowed": True,
             "physical_parent": parent,
             "gp_volume": False,
-            "z_interval": [z_lo, z_hi],
+            "z_interval": [int(z_lo), int(z_hi)],
+            "halo_voxels": halo,
+            "effective_z_interval": [eff_z_lo, eff_z_hi],
         }
 
     def assert_inference_crop_legal(
@@ -405,24 +437,25 @@ class HoldoutFirewall:
         )
 
     def check_teacher_ancestry(self, teacher_ids: list[str], eval_scroll: str) -> dict[str, Any]:
-        """Report whether any teacher used in training has ancestry exposure to `eval_scroll`."""
-        self.assert_not_sealed(eval_scroll, context="eval_scroll")
+        """Pure metadata query reporting whether any teacher has ancestry exposure to `eval_scroll`."""
+        parent = self.resolve_physical_parent(eval_scroll)
         exposed_by: list[str] = []
         broad_blocked: list[str] = []
         for tid in teacher_ids:
             if tid in self.broad_dinovol_models:
                 broad_blocked.append(tid)
             parents = self.teacher_ancestry_parents.get(tid, frozenset())
-            if eval_scroll in parents:
+            if parent in parents or eval_scroll in parents:
                 exposed_by.append(tid)
         return {
-            "eval_scroll": eval_scroll,
+            "eval_scroll": parent,
             "teacher_ids": list(teacher_ids),
             "teacher_exposed": bool(exposed_by or broad_blocked),
             "exposed_by": exposed_by,
             "broad_dinovol_blocked": broad_blocked,
             "leave_scroll_out_clean": not (exposed_by or broad_blocked),
-            "reserved_final_eval_scroll": eval_scroll in FINAL_EVAL_RESERVED_SCROLLS,
+            "sealed_scroll": parent in SEALED_SCROLLS,
+            "reserved_final_eval_scroll": parent in FINAL_EVAL_RESERVED_SCROLLS,
         }
 
 
