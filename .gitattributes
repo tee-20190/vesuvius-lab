@@ -7,3 +7,5 @@ configs/stage1/** text eol=lf
 configs/gp_top_third_holdout.json text eol=lf
 # Reader responses are committed byte for byte, exactly as the reader wrote them.
 configs/reviews/**/responses/** -text
+# The research ledger is append-only JSON lines: keep LF, and keep both sides' lines on merge.
+research/ledger.jsonl text eol=lf merge=union

@@ -1,0 +1,853 @@
+# Research index
+
+_Generated from [ledger.jsonl](ledger.jsonl) by `scripts/render_research_index.py`. Do not edit by hand: append to the ledger and run the script._
+
+59 entries from 2026-11-30 to 2026-12-04: 50 current and 9 superseded. 31 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
+
+For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
+
+## Contents
+
+1. [Dead ends: do not repeat](#dead-ends-do-not-repeat) (15)
+2. [Results that held up](#results-that-held-up) (25)
+3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (4)
+4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (5)
+5. [Open ideas, not yet tested](#open-ideas-not-yet-tested) (1)
+6. [Superseded entries](#superseded-entries) (9)
+
+## Dead ends: do not repeat
+
+Tested and failed. Do not spend on these again.
+
+| ID | Date | Track | Title |
+|---|---|---|---|
+| [EXP-20261202-MAIN-026](#EXP-20261202-MAIN-026) | 2026-12-02 | first_letters | Wave-15 PHerc0483B (0-pending, neg_z_down, det=+1) Unblinded Scoring -> CLEAN HARD KILL (0/5 2+2, 0/5 3+3) |
+| [EXP-20261202-MAIN-021](#EXP-20261202-MAIN-021) | 2026-12-02 | prize_3d_ink | Scratch 732K 96^3 3D Ink Pilots V1 (~14 CU G4) & V1.1 (18.84 CU A100) + 0-CU Forensic Root Causes |
+| [EXP-20261202-MAIN-018](#EXP-20261202-MAIN-018) | 2026-12-02 | dec_progress_prize | Dec Entry B (vesuvius-antiwarp-grow) CLEAN DROP via unanimous REVISE/HURT blind judge gate |
+| [EXP-20261201-MAIN-013](#EXP-20261201-MAIN-013) | 2026-12-01 | first_letters | Wave-13 Option W13-A Twin 1-Shot unblinded scoring & PHerc0257 Cluster A raw-CT forensic closeout (HARD KILL) |
+| [EXP-20261201-MAIN-011](#EXP-20261201-MAIN-011) | 2026-12-01 | dec_progress_prize | Dec Entry A (ScrollPrize/villa PR A1 84a749b & PR A2 4a2d6d0/12f29a64) CLEAN DROP + Permanent 2-Family Blind Release Gate |
+| [EXP-20261130-MAIN-008](#EXP-20261130-MAIN-008) | 2026-12-01 | ml_detector | Cold-start 83K scratch Local3D x warm 34.55M 2.5D conjunction in 500 steps (coupled_r3_h1_v1) |
+| [EXP-20261130-MAIN-007](#EXP-20261130-MAIN-007) | 2026-11-30 | paris4_title | PHerc. Paris. 4 Phase 1-4 full 5/5-archive inner-wrap title hunt (CLEAN-PARK) |
+| [EXP-20261130-021](#EXP-20261130-021) | 2026-11-30 | chirality_orientation | Raw 2D single-slice continuous-wrap CT chirality fails on all 7 real scrolls (0/7 calls, 0 false positives) |
+| [EXP-20261130-020](#EXP-20261130-020) | 2026-11-30 | paris4_title | PHerc. Paris. 4 top torn-edge continuation (3.22 mm2) & native 1.129 um faint-ink sweep |
+| [EXP-20261130-006](#EXP-20261130-006) | 2026-11-30 | paris4_title | PHercParis4 180,094-vx inner-core student-v12A hotspot (16070,17614,49996) |
+| [EXP-20261130-005](#EXP-20261130-005) | 2026-11-30 | orientation_physics | Fixed-annulus CT-only spiral chirality (without single-sheet tracing) |
+| [EXP-20261130-004](#EXP-20261130-004) | 2026-11-30 | orientation_physics | Single-patch (<360 deg) dR/dtheta chirality on crushed scrolls |
+| [EXP-20261130-003](#EXP-20261130-003) | 2026-11-30 | ml_detector | Further training of 64x64 v8in alone & domain-invariance heuristics |
+| [EXP-20261130-002](#EXP-20261130-002) | 2026-11-30 | ml_detector | Frozen DinoVol v2 (260M 3D ViT) cross-scroll transfer |
+| [EXP-20261130-001](#EXP-20261130-001) | 2026-11-30 | ml_detector | Standalone handcrafted CT physics veto (gap+dipole+roughness) |
+
+<a id="EXP-20261202-MAIN-026"></a>
+
+### EXP-20261202-MAIN-026: Wave-15 PHerc0483B (0-pending, neg_z_down, det=+1) Unblinded Scoring -> CLEAN HARD KILL (0/5 2+2, 0/5 3+3)
+
+- **Date:** 2026-12-02 · **Track:** first_letters · **Status:** FALSIFIED_DEAD_END · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm + 2-Family Blind Readers (Claude Fable 5.2 + Codex Astra 6.2)
+- **Supersedes:** [EXP-20261202-MAIN-022](#EXP-20261202-MAIN-022)
+- **Key metrics:** Both isolated readers 100% calibrated on C:\vesuvius_readers\wave15_20261202\ (ANSWER_KEY 92e6a6e8): 8/8=3 PHerc0846B positive anchors (4/4 Claude, 4/4 Codex), 0/30>=2 controls (10/10 blank=0, 8/8 rev<=1, 6/6 shuf=1, 6/6 adhesion-HN=1; cumul W1-15 0/184 controls, 0/22 adhesion-HN). PHerc0483B 5 spatially distinct leads (up to 4.845x Gate-2): 0/5 3+3, 0/5 2+2 — md01_r4096_c1536 (1+2), md02_r2048_c2048 (1+1), md05_r1536_c0 (1+1), md06_r3072_c4096 (1+1), md09_r4096_c4096 (1+1). Staged at 0 extra GPU CU from 23.6h SHA-checkpoint (26ed87b1).
+- **Rule it set:** CLEAN HARD KILL on PHerc0483B (0 further CU, no expansion). Skip all FL-only scrolls (0483A, 0490A/B, 0175B); keep 100% focus on 3D Ink KA-3D + dual FL+GP 0-pending scrolls only (PHerc0813 CT #1 -> PHerc0125).
+- **Evidence:**
+  - `C:\vesuvius_readers\wave15_20261202\reader_claude\verdict.json`
+  - `C:\vesuvius_readers\wave15_20261202\reader_codex\verdict.json`
+  - `D:\vesuvius_data\outputs\w15_pherc0483b_20261202\wave15_blind_pack_keys\ANSWER_KEY.json`
+
+<a id="EXP-20261202-MAIN-021"></a>
+
+### EXP-20261202-MAIN-021: Scratch 732K 96^3 3D Ink Pilots V1 (~14 CU G4) & V1.1 (18.84 CU A100) + 0-CU Forensic Root Causes
+
+- **Date:** 2026-12-02 · **Track:** prize_3d_ink · **Status:** FALSIFIED_DEAD_END · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (focus-eng + colab-ops + auditor)
+- **Key metrics:** V1 (80255355) & V1.1 (fcc6f603, 0/88 holdout violations) both hit chance on PHerc0139 (0.4084/0.3948; 0.4300/0.4721 vs 0.4671) and PHerc0814-val (0.4055/0.3998 vs 0.3911; B nulls 0.480/0.532 > primary) despite Arm B geometry converging (l_n 0.516->0.067). 0-CU forensics (7d4f3b3a, c5b1870d) proved: 56-block memorization (0.90-0.96 seen AP -> chance 1.5mm away), 44.6% normal drift, PHerc0009B [-5,-8] UV shift, 84.13% bright neighbor wraps mislabeled recto=0 (crushing h*k<0.5), 80% A100 time wasted on CPU S3 caching, 15/28 overlapping val boxes (14.9 mm2)
+- **Rule it set:** NEVER train tiny scratch 3D U-Nets on ~56 blocks or spend top-tier GPU time on CPU S3 crop-caching; do not let noisy 14.9 mm2 V2.0 kill gates stop the $150K track. Build KA-3D (Arm T in-crop surface -> clean stock reader-v3/v4/argus-v3-ik-clean -> Arm S 5,000+ CPU-cached blocks + Frag1 continuous IR + PHerc0257 real blanks).
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\pilot_v1\gpu_harvest\PILOT_V1_RESULTS.json`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\pilot_v1_1\gpu_harvest\PILOT_V1_RESULTS.json`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\pilot_v1_1\V1_1_FORENSIC_DIAGNOSIS_AND_V2_PLAN.md`
+
+<a id="EXP-20261202-MAIN-018"></a>
+
+### EXP-20261202-MAIN-018: Dec Entry B (vesuvius-antiwarp-grow) CLEAN DROP via unanimous REVISE/HURT blind judge gate
+
+- **Date:** 2026-12-02 · **Track:** dec_progress_prize · **Status:** FALSIFIED_DEAD_END · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm + 2-Family Blind Judge Gate (Codex Astra 6.2 + Claude Fable 5.2)
+- **Supersedes:** [EXP-20261201-MAIN-017](#EXP-20261201-MAIN-017), [EXP-20261130-014](#EXP-20261130-014), [EXP-20261130-MAIN-002](#EXP-20261130-MAIN-002), [EXP-20261130-013](#EXP-20261130-013)
+- **Key metrics:** Full 3-seed live VC3D-17502fd harvest (4c1d8738, manifest 05118dc6) returned unanimous REVISE/HURT from isolated Codex (2/2/1/0) + Claude (1/1/1/1): real export certification manifest bug, 3 plain stock B0 runs intersected (2.91/9.21 cm2) matched/beat certified pruning (2.46/9.37 cm2) at 50-60% compute, recto_bias=0 everywhere, 7,364 components on 0846B, 41k-line wrapper bloat; 0 GitHub pushes, 0 PRs, 0 reputation damage
+- **Rule it set:** CLEAN DROP Entry B as a Dec $20K Progress Prize submission (never build 40k-line wrappers or ship without downstream operator gain). Keep the 2-Family Blind Release Firewall permanent.
+- **Evidence:**
+  - `C:\vesuvius_readers\entry_b_judge_gate_20261201\reviewer_codex\REVIEW.md`
+  - `C:\vesuvius_readers\entry_b_judge_gate_20261201\reviewer_claude\REVIEW.md`
+
+<a id="EXP-20261201-MAIN-013"></a>
+
+### EXP-20261201-MAIN-013: Wave-13 Option W13-A Twin 1-Shot unblinded scoring & PHerc0257 Cluster A raw-CT forensic closeout (HARD KILL)
+
+- **Date:** 2026-12-01 · **Track:** first_letters · **Status:** FALSIFIED_DEAD_END · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + focus-eng + auditor + coordinator)
+- **Key metrics:** 4/4 stateless readers 100% calibrated (receipt 57db5a6a): 16/16=3 PHerc0846B anchors, 0/46>=2 blank/rev/shuffled (cumul W1-13 0/154), 0/12>=2 adhesion-HN decoys incl. PHerc0257_hero08 (cumul 0/16). PHerc0191 (hero02/md03/md04): 0/3 2+2, 0/3 3+3 (1+2,1+2,1+1) -> HARD KILL. PHerc0257 Cluster A (hero01/ca01/ca03/ca04): 16/16=2 (8/8 2+2, 0/16=3, Fisher p=1.49e-16, zero 0/180 deg split) + zero-CU raw-CT forensic proof (0936508e, 084babd4): intact ~2 cm delaminated pocket inside crushed/fused papyrus (49-53% adhesion), NOT cracks/mineral/adhesion, yet 99.5%-99.7% of all four 26.5-41.7 cm2 uncut sheets is blank with 0 multi-line Greek column
+- **Rule it set:** Honor preregistered WAVE13_STATS §5.9 HARD KILL for current-detector GPU spend on BOTH PHerc0191 and PHerc0257 Cluster A (0 further CU; archive PHerc0257 Cluster A strictly as a clean intact-pocket sub-threshold 2+2 lead only for materially stronger future modalities); keep 100% First Letters GPU capacity on the 11-alive-scroll Global Atlas.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\w13a_twin_1shot_20261130\wave13_blind_pack_keys\WAVE13_UNBLINDED_SCORING_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\w13a_twin_1shot_20261130\pherc0257_forensic_verdict.json`
+  - `D:\vesuvius_data\outputs\w13a_twin_1shot_20261130\pherc0257_cluster_a_raw_ct_forensic.png`
+
+<a id="EXP-20261201-MAIN-011"></a>
+
+### EXP-20261201-MAIN-011: Dec Entry A (ScrollPrize/villa PR A1 84a749b & PR A2 4a2d6d0/12f29a64) CLEAN DROP + Permanent 2-Family Blind Release Gate
+
+- **Date:** 2026-12-01 · **Track:** dec_progress_prize · **Status:** FALSIFIED_DEAD_END · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (User + 2-Family Blind Maintainer Gate: Codex Astra 6.2 Max + Claude Fable 5.2 Max)
+- **Key metrics:** PR A1 collided with open #2664 + weak visual proof; PR A2 v1 & v2 returned unanimous REVISE/HURT across 2-family blind maintainer review (Codex + Claude: manufactured post-hoc use case outside real transfer.py, Windows vc_reader shim, upstream transfer --label-canvas-offset already exists); 0 GitHub pushes, 0 PRs opened, 0 reputation damage
+- **Rule it set:** CLEAN DROP Entry A (do NOT revive PR A1/A2). PERMANENT RELEASE FIREWALL: every future public PR or prize submission MUST pass an isolated 2-Family Blind Maintainer/Judge Review Gate (fresh Codex + Claude sessions, unanimous SHIP + HELP, real target-platform binary verification, zero manufactured demos) before any public push.
+- **Evidence:**
+  - `C:\vesuvius_readers\pr_review_a2_20261201`
+  - `C:\vesuvius_readers\pr_review_a2_v2_20261201`
+  - `D:\vesuvius_data\outputs\campaign_ops_20261130\PRIZE_OPS_LAUNCH_AND_ATLAS_PLAN.md`
+
+<a id="EXP-20261130-MAIN-008"></a>
+
+### EXP-20261130-MAIN-008: Cold-start 83K scratch Local3D x warm 34.55M 2.5D conjunction in 500 steps (coupled_r3_h1_v1)
+
+- **Date:** 2026-12-01 · **Track:** ml_detector · **Status:** FALSIFIED_DEAD_END · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (detector-v2 + colab-ops + auditor)
+- **Key metrics:** main@13c9ea9, 282/282 tensors updated, 0 bugs; hit all 3 pre-registered kills: local_macro_auc=0.5303 (<0.70, loss_h1_local flat 1.123->1.057, sigma(a)~0.356), unseen PHerc0814=0.9203 (<0.925, recall@0.50 0.741->0.252), tp_ret=0.8398 (<0.90), unseen PHerc0846B fwd@0.50 collapsed 31x (0.1268->0.004077), context-only PHerc0826_z6700 worsened 2.45%->5.77%; Command B aborted saving ~60 min L4; SHAs eb50c10a, 33016e61, d3998d0f
+- **Rule it set:** NEVER pair a cold-start tiny scratch Local3D branch with a converged 2.5D context backbone in 500 steps (multiplicative 0.5x recall collapse + dynamic_bg_weight/grad-clip deadlock). Require standalone pre-converged 3D (AUC>=0.85) or apply X' directly to 2.5D.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\detector-ml-v2-20261130\COUPLED_H1_V1_POSTMORTEM.md`
+  - `D:\vesuvius_data\outputs\detector-ml-v2-20261130\colab_runs\COUPLED_R3_H1_V1_HARVEST_RECEIPT.json`
+
+<a id="EXP-20261130-MAIN-007"></a>
+
+### EXP-20261130-MAIN-007: PHerc. Paris. 4 Phase 1-4 full 5/5-archive inner-wrap title hunt (CLEAN-PARK)
+
+- **Date:** 2026-11-30 · **Track:** paris4_title · **Status:** FALSIFIED_DEAD_END · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm (colab-ops + focus-eng + auditor + coordinator)
+- **Key metrics:** 5/5 archives verified (f67aa3f1); 5753_0 col-2 anchor crisp OYI 22.0-29.3% R vs 0.00% V, but 0 multi-letter Greek title strokes across all 404 newly harvested chunks Z[0:75784] (dz=6-182 mm) at 9.6/4.8/2.258 um on 5753_-4..-7 & w010-027; all >1.5% spikes falsified as 5753_0 60-114 um bleed-through, mineral blister (5753_-4 c010), or fiber seams (5753_-5 c008); coordinator visually verified top-6 contact sheet (213958dc) & triage report (ff7745b3)
+- **Rule it set:** CLEAN-PARK PHerc. Paris. 4 (0 further GPU CU under <=7.5 CU cap); do not re-scan segmented 5753_-4..-7 or w010-027. Caveat: unsegmented inner core R<2.3 mm and outer cover verso remain physically untested.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\paris4_title_hunt_20261130\phase1_completion\PARIS4_PHASE1_4_HARVEST_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\paris4_title_hunt_20261130\phase1_completion\triage_report.json`
+  - `D:\vesuvius_data\outputs\paris4_title_hunt_20261130\phase1_completion\paris4_phase1_top6_contact_sheet.png`
+
+<a id="EXP-20261130-021"></a>
+
+### EXP-20261130-021: Raw 2D single-slice continuous-wrap CT chirality fails on all 7 real scrolls (0/7 calls, 0 false positives)
+
+- **Date:** 2026-11-30 · **Track:** chirality_orientation · **Status:** FALSIFIED_DEAD_END · **Scope:** PUBLIC_SAFE
+- **By:** Codex R3 (GPT-6.2 Astra)
+- **Key metrics:** Passed zero-pitch phantom (0.00 px/turn, 15 closed contours, 0 false calls) & 2:1/3:1 crushed spirals, but 0 certified full turns across 70 primary slices on all 7 public scrolls (longest raw ridges: Paris4 332.3 deg, 0139 269.7 deg, 1667 265.5 deg, 172 258.9 deg, 0846B 216.2 deg [280.6 deg L3 3-slice median, 225.8 deg L2], 0814 214.4 deg, 0211 195.8 deg); visual check confirms 2D ridges terminate at inner-core pinch/adhesion tangles; SHA 024fdcc5
+- **Rule it set:** Book closed on 2D single-slice CT-only chirality: resolving PHerc0846B and other scrolls requires 3D multi-turn >=360-deg surface tracing (6/6=100% in EXP-20261130-005) or Neon Engine A 3D foliation.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\paris4-title-hunt\results\public_slice_wrap_chirality_benchmark.json`
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\embargo_audit_codex_r3.json`
+
+<a id="EXP-20261130-020"></a>
+
+### EXP-20261130-020: PHerc. Paris. 4 top torn-edge continuation (3.22 mm2) & native 1.129 um faint-ink sweep
+
+- **Date:** 2026-11-30 · **Track:** paris4_title · **Status:** FALSIFIED_DEAD_END · **Scope:** PUBLIC_SAFE
+- **By:** Codex R3 (GPT-6.2 Astra)
+- **Key metrics:** 3.221705 mm2 verified new top-edge area (1,402 complete faces across 5753_-4..-7; 5753_-7 reached Z=73,367.87; last L3 material Z=74,032; sheet identity lost before Z=75,783); native 1.129 um morphological topography failed letter-level control on col.-2 (held-out ROC-AUC 0.5879, PR-AUC 0.3683, r=0.1587; sparse survey r=0.0812); dense remeasurement of all 4 top core/trailing windows gave negative sparse-to-dense correlation (strongest core Z=51,512-52,716 r=-0.5076); 0 legible titles; ruff 0, 273 passed, EMBARGO PASS (164 files), SHA 62e4bd7f
+- **Rule it set:** Reinforces CLEAN-PARK on PHerc. Paris. 4 (0 further GPU CU); do not chase naive 1.129 um single-sheet morphological topography for faint-ink discovery — use crackle/burnishing (Neon Engine B) or coupled 3D+2.5D context (GPT-6 Pro H1).
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\paris4-title-hunt\results\phase4_moonshot_title_verdict.json`
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\embargo_audit_codex_r3.json`
+
+<a id="EXP-20261130-006"></a>
+
+### EXP-20261130-006: PHercParis4 180,094-vx inner-core student-v12A hotspot (16070,17614,49996)
+
+- **Date:** 2026-11-30 · **Track:** paris4_title · **Status:** FALSIFIED_DEAD_END · **Scope:** PUBLIC_SAFE
+- **By:** Codex
+- **Key metrics:** Unwrapped 14.42 mm2 clean sheet on CPU (0 CU; 5753_0 pos-ctrl r=0.599); diffuse cloud over diagonal fibers + mineral blob, 0 Greek strokes, 1.129um corr +0.079/+0.099/-0.002; 1351-vx dual-scan 0/294 overlap; SHA 6f96da39
+- **Rule it set:** Do NOT spend heavy GPU CU chasing student-v12A inner-core mineral blobs; keep Paris4 strictly within <=7.5 CU negative-search cap.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\paris4-title-hunt\results\phase3_core_hotspot_verdict.json`
+
+<a id="EXP-20261130-005"></a>
+
+### EXP-20261130-005: Fixed-annulus CT-only spiral chirality (without single-sheet tracing)
+
+- **Date:** 2026-11-30 · **Track:** orientation_physics · **Status:** FALSIFIED_DEAD_END · **Scope:** PUBLIC_SAFE
+- **By:** Codex
+- **Key metrics:** 0 calls, 7/7 abstentions on live rolls (PHerc0846B 95% CI [-29.18,+33.10]); closed-wrap zero-pitch phantom gives >14 px/turn fake pitch; SHA d86d2ef4
+- **Rule it set:** NEVER use fixed-radius CT rings for chirality (sheet-switching bias). Require continuous >=360 deg single-sheet loops.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\paris4-title-hunt\results\public_ct_chirality_benchmark.json`
+
+<a id="EXP-20261130-004"></a>
+
+### EXP-20261130-004: Single-patch (<360 deg) dR/dtheta chirality on crushed scrolls
+
+- **Date:** 2026-11-30 · **Track:** orientation_physics · **Status:** FALSIFIED_DEAD_END · **Scope:** PRIVATE_INTERNAL
+- **By:** Director
+- **Key metrics:** 10/11 alive scrolls flip dR/dtheta sign within-scroll (96 patches; elliptical crush +-500-1500 vx/rad swamps ~5-10 vx/rad pitch); SHA bc7fe0b7
+- **Rule it set:** NEVER lock pos_z_down vs neg_z_down from <360 deg patches; require >=360 deg single-sheet tracing or GPT-6 Pro 2x24 split-half blinding.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\PRIVATE_ORIENTATION_AND_BLOCKSHUFFLE_AUDIT.md`
+
+<a id="EXP-20261130-003"></a>
+
+### EXP-20261130-003: Further training of 64x64 v8in alone & domain-invariance heuristics
+
+- **Date:** 2026-11-30 · **Track:** ml_detector · **Status:** FALSIFIED_DEAD_END · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm
+- **Key metrics:** 64x64 caps at noisy 21px mosaics (25.7x slower than argus_v2); GRL/V-REx/GroupDRO/Fishr/entropy-TTA/clDice killed
+- **Rule it set:** Keep harvested v8in_q4_s500 (17284184) strictly as orthogonal veto (rho=-0.0132, 102.36x product w/ argus_v2, 0/4 W1 FP); do not retrain 64x64 alone.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\SESSION_HANDOFF_20261130.md`
+
+<a id="EXP-20261130-002"></a>
+
+### EXP-20261130-002: Frozen DinoVol v2 (260M 3D ViT) cross-scroll transfer
+
+- **Date:** 2026-11-30 · **Track:** ml_detector · **Status:** FALSIFIED_DEAD_END · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm
+- **Key metrics:** Double-LOSO Task2=0.6899 vs shuffled=0.8472 (net=-0.1574, pure scroll-ID bias); Paris4 Task1=0.5050; SHA a72324db
+- **Rule it set:** Permanently retired. Do not spend CU on frozen DinoVol v2 (and DinoVol v3 is holdout-contaminated/blocked).
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\SESSION_HANDOFF_20261130.md`
+
+<a id="EXP-20261130-001"></a>
+
+### EXP-20261130-001: Standalone handcrafted CT physics veto (gap+dipole+roughness)
+
+- **Date:** 2026-11-30 · **Track:** ml_detector · **Status:** FALSIFIED_DEAD_END · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm
+- **Key metrics:** Double-LOSO a_G=0, a_D=0 on all folds; univariate AUCs 0.385-0.554 (chance); SHA 50c93951
+- **Rule it set:** NEVER use standalone handcrafted CT physics as a hard veto (diagnostics only).
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\SESSION_HANDOFF_20261130.md`
+
+## Results that held up
+
+Verified results we build on.
+
+| ID | Date | Track | Title |
+|---|---|---|---|
+| [EXP-20261204-MAIN-036](#EXP-20261204-MAIN-036) | 2026-12-04 | strategy_governance | 100%-Coverage 90-Day Discord Synthesis (11,899/11,899 Msgs, 0.00 GPU CU) & Direct Delta Audit Catching 4 Live Stage-1/Dec-$20K Risks |
+| [EXP-20261203-MAIN-035](#EXP-20261203-MAIN-035) | 2026-12-04 | strategy_governance | Full 90-Day Sanctioned Vesuvius Discord History Sweep (11,899 Unique Messages, 258/258 Threads, 0 Missing Fields) & Unified FTS5 Source of Truth |
+| [EXP-20261203-MAIN-034](#EXP-20261203-MAIN-034) | 2026-12-03 | ink3d_stage0_and_bank_staging | Stage-0 0-GPU-CU Falsification Complete + 75x Fast 256^3 Rasterizer + Verified 208-Shard (3.04 GiB) Stage-1 Bank Built on CPU-hm (0.52 CU) & Mirrored to 30 TB Drive |
+| [EXP-20261203-MAIN-033](#EXP-20261203-MAIN-033) | 2026-12-03 | strategy_governance | Dec 3 Morning Sanctioned Discord + GitHub Sweep (406 Discord / 150 GitHub) & Parallel Stage-0 Readiness Audit — Zero Rule Changes, #robots 27/28 Resolved, Zero rvsf-9um Collisions |
+| [EXP-20261203-MAIN-032](#EXP-20261203-MAIN-032) | 2026-12-03 | strategy_governance | Phase B Blind Convergence UNANIMOUS CONVERGED_GO (main@b87fd10, 0.00 CU/hr): Compact Paired-Face 3D Student + Verbatim z-ROI Submission Mechanics + Bounded <=50 CU Pilot |
+| [EXP-20261202-MAIN-028](#EXP-20261202-MAIN-028) | 2026-12-03 | prize_3d_ink | KA-3D Arm T Audited A100 Proof (6ee18ba0, ~12.1 CU, 0 Mesh, 0 Train): Real 3D Ink Localization on PHerc0846B (+0.525 AP) & GP PHerc0211 (4.12x Prev), Visual Blur & z_shuffled ROI Bug Diagnosed |
+| [EXP-20261202-MAIN-025](#EXP-20261202-MAIN-025) | 2026-12-02 | prize_3d_ink | KA-3D Arm T (Teacher-in-the-Crop, main@63b71feb) 0-CU Raw-Cube Breakthrough on PHerc0846B (AP=0.8212, +0.434 lift, 0 external mesh) |
+| [EXP-20261202-MAIN-024](#EXP-20261202-MAIN-024) | 2026-12-02 | prize_3d_ink | 3D Ink V2.0 (15.8M 160^3 ResUNet, 306 upd, 20.6 CU): First Real Cross-Scroll Raw-3D Signal (+0.213 on PHerc0139-w040) & h*k Retirement |
+| [EXP-20261202-MAIN-023](#EXP-20261202-MAIN-023) | 2026-12-02 | strategy_governance | Whole-Campaign Blind Audit Synthesis, GEMINI.md Ownership Rule (8b35370) & $150K Policy Unlock |
+| [EXP-20261202-MAIN-019](#EXP-20261202-MAIN-019) | 2026-12-02 | prize_rules | Official Dec 1-2 Discord Rulings (Paul/sean/Jordi): $150K 3D Ink Prize (Jan 10) & FLP Congestion Map |
+| [EXP-20261201-MAIN-015](#EXP-20261201-MAIN-015) | 2026-12-01 | first_letters | PHerc1218-hx6 Tier-1 #3 Metal Detector full-scroll harvest (10,093.88 cm2, 12 Top-K NMS seeds, 12/12 ctrl=0.0) |
+| [EXP-20261201-MAIN-012](#EXP-20261201-MAIN-012) | 2026-12-01 | dec_progress_prize | Entry B live Linux VC3D-17502fd seed_1 2-scroll discovery: B1 beats B0 2/2 while binary 0-tolerance B2 stalls |
+| [EXP-20261130-MAIN-009](#EXP-20261130-MAIN-009) | 2026-12-01 | ml_detector | 7-model blank-surround causal probe & post-MAD protected-core X' stabilization mechanism |
+| [EXP-20261130-MAIN-005](#EXP-20261130-MAIN-005) | 2026-11-30 | prize_rules | Live scrollprize.org/prizes official rules audit vs self-imposed policy matrix |
+| [EXP-20261130-MAIN-004](#EXP-20261130-MAIN-004) | 2026-11-30 | ml_detector | Track A Option-2 harvest (argus_q4_canon_v2 + r3_q4_canon_v1) & 2.5D correlated-error diagnosis |
+| [EXP-20261130-MAIN-003](#EXP-20261130-MAIN-003) | 2026-11-30 | orientation_physics | det=-1 mirror-reversal fix, PHerc0191 multi-turn chirality lock & 3mm KD-tree val-bank upgrade |
+| [EXP-20261130-MAIN-001](#EXP-20261130-MAIN-001) | 2026-11-30 | first_letters | PHerc0846B-hx5 Metal Detector Step-0 calibration bullseye |
+| [EXP-20261130-022](#EXP-20261130-022) | 2026-11-30 | grand_prize_geometry | Holonomy winding solver rejects 3/3 zero-margin sheet-switching rogues & live-CT seam audit on PHerc1667/PHerc0211 |
+| [EXP-20261130-018](#EXP-20261130-018) | 2026-11-30 | grand_prize_2027 | Exact <=480 person-minute queueing & defect-rate proof for PHerc0211 |
+| [EXP-20261130-017](#EXP-20261130-017) | 2026-11-30 | ml_detector | Engine B Zero-Label, Zero-Weights Physical Carbon-Ink Decomposition on Live 9.362um Scrolls |
+| [EXP-20261130-016](#EXP-20261130-016) | 2026-11-30 | geometry_unwrapping | Engine A Tear-Aware Ambrosio-Tortorelli Global Winding Foliation (Synthetic + Live PHerc0211/PHerc0846B) |
+| [EXP-20261130-010](#EXP-20261130-010) | 2026-11-30 | first_letters | PHerc0257 Cluster A Block-Shuffle B=128 paradox resolved |
+| [EXP-20261130-009](#EXP-20261130-009) | 2026-11-30 | orientation_physics | Multi-turn (>=360 deg) public spiral-chirality law |
+| [EXP-20261130-008](#EXP-20261130-008) | 2026-11-30 | geometry_unwrapping | Pure-geometry 2x3 adversarial multi-patch seam stitcher on real PHerc1667 |
+| [EXP-20261130-007](#EXP-20261130-007) | 2026-11-30 | geometry_unwrapping | Pure-SciPy MIT ARAP isometric flattener on real PHerc1667 (743,972 nodes) |
+
+<a id="EXP-20261204-MAIN-036"></a>
+
+### EXP-20261204-MAIN-036: 100%-Coverage 90-Day Discord Synthesis (11,899/11,899 Msgs, 0.00 GPU CU) & Direct Delta Audit Catching 4 Live Stage-1/Dec-$20K Risks
+
+- **Date:** 2026-12-04 · **Track:** strategy_governance · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Antigravity (18-Shard run_workflow + Dual Workhorse Red-Team: GPT-6.2 Sol + Claude Opus 5.5)
+- **Key metrics:** Zero-sampling 18-shard Map->Aggregate->4-Specialist-Synthesis run_workflow + 6-second 0-CU local tarball check + hermetic GPT-6.2 Sol & Claude Opus 5.5 red-team triage (COVERAGE_AUDIT_RECEIPT.json SHA dd22e83f2c48, MASTER_90D_SYNTHESIS_REPORT.md SHA ebee3f3a0a9b): 11,899/11,899 unique msgs (258/258 threads, 3,220 90d org + 49 @Bruniss, 156 GitHub items), 2,851 extractions, 667 deduplicated assets, 3,044 citations verified across 10 deliverables/live boards (0 missing/mismatched msg_ids). Local 0-CU bank audit + 90d synthesis caught: (1) 172/208 staged shards have canonicalized_det1=False / handedness_det=None (must compute per-scan det & face orientation before training); (2) 8/24 (33%) eval split is PHerc0139-w045 (~10% unmasked seam fill in 20260918 labels) + 116/176 train shards are legacy 2023 DLS 54 keV (locally verified full 8-bit 216-256 unique levels, NOT 5-bit, yet Frag1 has ~200-run 0.000 transfer & 1667 has multi-scroll poison signal); (3) ink3d_firewall.py:32-33 seals PHerc1447 instead of PHerc0841 (inverted vs AGENTS.md §3); (4) PairedFaceStudent3D shares one decoder (sean warns surface/ink conflict) + zero EMA/step-soup (+0.084 author-reported AUC lever) + AWS judging fleet is H100/L40/L4 (no Blackwell-only FP4) + volume.properties.transforms removes after 2026-12-31; (5) Dec 2-3 clearances for m7 & surface-recto_3dunet + quietly dropped exempt g256_compassrope_qknorm_step_781000; (6) Tier-1 $150K rivals (KLAVIS DINO-free 3D edging V3, Prodigle 4090 chain, Jason, Chase H200s) + Dec $20K geometry collision (larlyssa Atlas-Aff18 0.057 VOI / 13.6x fewer merges, lilashes121 recto-field-snap +15.04%) make skipping Dec $20K (Option C) highest-EV default.
+- **Rule it set:** Before spending Stage-1 GPU CU, await owner sign-off on Gate 1-3 in MASTER_90D_SYNTHESIS_REPORT.md: (1) 0-CU correctness PR (reconcile PHerc0841 seal + L0 pre-flip range seal on PHerc1447, keep PHerc0306B strictly blind control, verify per-scan det across 208 shards, mask PHerc0139-w045, wire equal-FPR + Elai anti-bleed eval on clean dev split keeping PHerc0841 for ONE locked final eval); (2) run clean Stage-1 baseline minus Frag1 + EMA/soup first, then isolated A/Bs (+0343/+0500P2 & +/-1667, split dec_ink + 3-px centerline BrierNNPU, det-gated 90-deg verso negatives); (3) skip Dec $20K by default to protect IP & hit Dec 31 transforms cutover / Jan 3 L4 dry-run / Jan 8-9 release before Jan 10 23:59 PT.
+- **Evidence:**
+  - `D:\vesuvius_data\discord_intel\synthesis_90d_20261204\MASTER_90D_SYNTHESIS_REPORT.md`
+  - `D:\vesuvius_data\discord_intel\synthesis_90d_20261204\CATALOG_ASSETS_MODELS_DATASETS.md`
+  - `D:\vesuvius_data\discord_intel\synthesis_90d_20261204\CATALOG_ASSETS_MODELS_DATASETS.json`
+  - `D:\vesuvius_data\discord_intel\synthesis_90d_20261204\CATALOG_EXPERIMENTS_AND_DEAD_ENDS.md`
+  - `D:\vesuvius_data\discord_intel\synthesis_90d_20261204\ORGANIZER_TIMELINE_AND_RULINGS.md`
+  - `D:\vesuvius_data\discord_intel\synthesis_90d_20261204\COVERAGE_AUDIT_RECEIPT.json`
+
+<a id="EXP-20261203-MAIN-035"></a>
+
+### EXP-20261203-MAIN-035: Full 90-Day Sanctioned Vesuvius Discord History Sweep (11,899 Unique Messages, 258/258 Threads, 0 Missing Fields) & Unified FTS5 Source of Truth
+
+- **Date:** 2026-12-04 · **Track:** strategy_governance · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Antigravity (Gemini 4 Neon + Authenticated Browser Subagent)
+- **Key metrics:** Completed 100% DOM-only sanctioned 90-day sweep (2026-09-04T00:00:00Z to 2026-12-03T23:30:41Z; host-verified https://discord.com, 0 blocked, 0 token reads, 0.00 GPU CU) across all 13 server channels (0 new channels) + all 258/258 active 90d forum/inline threads (694 deduplicated raw step files archived under D:\vesuvius_data\discord_intel\sweep_90d_20261203\raw_turns\). Consolidated 11,899 unique messages (11,470 strictly in 90d window; 3,220 organizer posts [sean:2304, Forrest:566, Paul:165, Jordi:125, jrudolph:41, federican:15, Seth:3]; 297 unique authors; 1,963 attachments; 3,096 links incl. 489 GitHub & 113 HuggingFace; 0 missing authors; 0 missing timestamps): #general 6,412 (6,385 90d) + 9 inline threads (81), #unrolling-vc3d 1,371 (1,370 90d) + 6 inline threads (49), #papyrology 662, #announcements 31, #rules 2, #ink-detection 56/56 threads (566 msgs, 457 90d), #robots 37/37 threads (137 msgs, 80 90d), #show-and-tell 150/150 threads (2,588 msgs, 2,355 90d). Ingested cleanly via scripts/sync_vesuvius_intel.py ingest-json + sync-github into unified source of truth: vesuvius_intel.sqlite (17.31 MB, SHA f3aa4618..., 11,984 Discord msgs + 156 GitHub docs/issues/PRs), vesuvius_discord_90d_rich.jsonl (8.65 MB, SHA 072e9de9..., full structured attachments/embeds/reply_to/reactions/links), messages.jsonl (8.04 MB, SHA cddfddfd...), and SWEEP_90D_MANIFEST.json.
+- **Rule it set:** Use D:\vesuvius_data\discord_intel\vesuvius_intel.sqlite (FTS5 via scripts/sync_vesuvius_intel.py search) and vesuvius_discord_90d_rich.jsonl as the single authoritative 90-day Discord + GitHub intelligence source of truth before designing experiments, mining community findings, or checking rules/competitors.
+- **Evidence:**
+  - `D:\vesuvius_data\discord_intel\vesuvius_intel.sqlite`
+  - `D:\vesuvius_data\discord_intel\vesuvius_discord_90d_rich.jsonl`
+  - `D:\vesuvius_data\discord_intel\messages.jsonl`
+  - `D:\vesuvius_data\discord_intel\SWEEP_90D_MANIFEST.json`
+
+<a id="EXP-20261203-MAIN-034"></a>
+
+### EXP-20261203-MAIN-034: Stage-0 0-GPU-CU Falsification Complete + 75x Fast 256^3 Rasterizer + Verified 208-Shard (3.04 GiB) Stage-1 Bank Built on CPU-hm (0.52 CU) & Mirrored to 30 TB Drive
+
+- **Date:** 2026-12-03 · **Track:** ink3d_stage0_and_bank_staging · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Lead Owner (Antigravity / Gemini 4 Carbon & Neon) + Clean-Room GPT-6.2 Sol Audit
+- **Key metrics:** Owner approved all 3 Phase B locks (immediate 0-CU Stage 0, Dec $20K = rvsf-9um geometry-only Dec 10-12 withholding ink head until Jan 9, <=50 CU Stage-0+1 cap). Shipped & ff-merged commits ec13a33 + 5544fb2 + 3162a0d onto main & lead/v1-herculex-and-hunt (0 drift; ruff=0; full CPU torch-env pytest 100% PASS; GPT-6.2 Sol clean-room audit resolved all 8 critical + 4 minor Bucket-1 defects incl. 32-vx GP moat, whole-scroll PHerc0846B/0211/0841/0306B exclusions, conditional 0846A guard, det=+1 canonicalization, <=256^3 crop limit, Paul-cleared SHA allowlist, PairedFaceStudent3D + rvsf-9um withhold_ink_head, 1D normal NMS + unresolved owner blocking + exact tie abstention, air-heavy Otsu upper-edge cutoff, and connected-component UV + bounded KD-tree 75x rasterizer speedup). Executed scripts/run_stage0_diagnostics.py at 0.00 GPU CU (STAGE0_DIAGNOSTICS_RECEIPT.json SHA=94427745033b6ff0, wall=1536.55s): (1) Control panels frozen (STAGE0_CONTROL_PANELS_MANIFEST.json SHA=ac6dfc630dd70db8, PHerc0846B 6-letter + PHerc0306B 15-letter N. Bodill ΤΟΔΙΑΥΤΟΑΙΡΕΤΟΝ + PHerc0211_crop1711 + 24 spatial negatives registered / 9 in-cube probes executed); (2) S0-POLARITY decisively falsified hand-crafted 30-60um structure-tensor fiber face gate (T_local_median=6.0 vx on all 3 scrolls; acc_fixed_sign=0.5075 on 0846B, 0.5556 on 0211 dense, 0.4773 on 0257 dense -> hard_face_gate_forbidden=True -> locked LEARNED_RESOLVABILITY_AND_ABSTENTION_ONLY); (3) S0-RENDERER (2-teacher reader-v3+reader-v4, 100% blind CT-only 256^3) lifted z_shuffled contrast 1.349x -> 6.838x on 0846B (sheet_dom AP=0.7358, pol_contrast AP=0.7519 at 5.044x) and AP=0.8462 (+48um drop=0.3210) on 0211, yet wrong_face_m28_ratio=0.80-0.96 and visual PNG inspection proved 2.5D foliation splatting yields diffuse coarse clouds rather than crisp recto-localized letters -> confirms PairedFaceStudent3D narrow recto writeout; (4) S0-1203 confirmed FALLBACK_CALIBRATED_SYNTHETIC_AND_PARIS4_0846A. Built & verified 208-shard Stage-1 compact_u8_v1 bank on CPU-hm (0.26 CU/hr; total spend 0.52 CU, 0.00 GPU CU, 3,272.21 CU remaining, 0 active VMs): 176 train (140 256^3 donor across 0814/0009B/Paris4/1667 + 16 160^3 Frag1 degraded IR + 20 256^3 PHerc0257 lower-2/3 blank with z_max_0257=12467 << 12549 moat), 8 val_same_scroll (0814), 24 cross-scroll eval (PHerc0139); 0 excluded control scrolls; tar_bytes=3,261,623,244 (3.04 GiB), tar_sha256=add5fcec63ff874b3bab96380136a2310710cdd36685acc26727f270f6bd545b, manifest_sha256=7fd68995a0ecddae7d092ef75cef1fee851d05b0924c891553319f4ce31c903c; mirrored & verified on 30 TB Google Drive folder vesuvius_stage1_bank_20261203 (1VnD9pysb5lqYGaGthZJh2XHqdn35FLVY, tar ID 1UZP5e0SSzF-Nsjj5SquSmWpCsJ232x02).
+- **Rule it set:** Stage-0 is CLOSED and LEARNED_RESOLVABILITY_AND_ABSTENTION_ONLY is permanently locked (hand-crafted structure-tensor recto/verso face gates are forbidden at 9.362 um). Reuse the SHA-verified 208-shard Stage-1 bank on D:\vesuvius_data\cache\stage1_bank_20261203\ and 30 TB Drive (1VnD9pysb5lqYGaGthZJh2XHqdn35FLVY) for Stage-1 G4/H100 training (<=45 CU remaining inside the <=50 CU cap): head-to-head teacher-free vs offline e041ca87 PairedFaceStudent3D + 1,024-tile <=150 ms/tile z-ROI benchmark. Keep ink head withheld in Dec 10-12 rvsf-9um open-source release until Jan 9.
+- **Evidence:**
+  - `D:\vesuvius_data\keys\stage0_3d_ink_controls_20261203\STAGE0_CONTROL_PANELS_MANIFEST.json`
+  - `D:\vesuvius_data\outputs\stage0_20261203\STAGE0_DIAGNOSTICS_RECEIPT.json`
+  - `D:\vesuvius_data\cache\stage1_bank_20261203\ALL_ARM_S_BANK_DONE`
+  - `D:\vesuvius_data\cache\stage1_bank_20261203\arm_s_bank_manifest.json`
+  - `D:\vesuvius_data\cache\stage1_bank_20261203\stage1_compact_bank_20261203.tar.gz`
+
+<a id="EXP-20261203-MAIN-033"></a>
+
+### EXP-20261203-MAIN-033: Dec 3 Morning Sanctioned Discord + GitHub Sweep (406 Discord / 150 GitHub) & Parallel Stage-0 Readiness Audit — Zero Rule Changes, #robots 27/28 Resolved, Zero rvsf-9um Collisions
+
+- **Date:** 2026-12-03 · **Track:** strategy_governance · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Antigravity Synthesis Workflow (Browser Discord Scout + 3-Worker run_workflow Audit)
+- **Key metrics:** Incremental browser sweep (discord.com host-verified, 0 blocked) + sync-github added 72 Discord messages (406 total, 102 organizer posts) + 1 PR (150 GitHub items) into vesuvius_intel.sqlite at 0.00 GPU CU. Key findings: (1) Zero breaking 34_prizes.md rule changes; Paul verbatim cleared reader-v3/v4 (2026-12-02T19:33:57Z); (2) #robots thread 1564220183931912192 (27 of 28) audited ONLY Oct-2026 640k/305k checkpoints (PHerc0139:8, 1667:6, Paris4:8, 0841:3, 0500P2:1, 0814:1; only PHerc0009B 20250919125754 unseen) — e041ca87 (dinovol_v2_ps8_with_paris4_352500) is UNAFFECTED and structurally vindicated; (3) Elai prize_3d anti-bleed eval on 256^3 PHerc0009B showed zero-shot e041ca87 bleeds heavily on -d (recto_AUC=0.638, nbr- bleed=0.589, leak=0.645, air_spill=0.88), validating paired-face + rvsf-9um; (4) Competitive signal: Prodigle building 3D U-Net chain on 4090s (sean 11:30Z: 'been sayin!'), reinforcing keeping ink weights private until Jan 9; (5) Zero rvsf-9um collisions: PR #2855 FoldBridge is C++20 2D edge-walk, Will Stevens 650cm2 is PHerc1667 surface unwrap, PR #2852 vc_wgraph radius=33 fits 49-50GB RAM but only 47% winding stability; (6) 3-worker Stage-0 audit mapped exact gaps in ink3d_firewall.py/ink3d_arm_s_data.py/ink3d_model.py, proved job_ka3d_arm_t.py z_shuffled=0.0 root cause (0/1,950 mesh nodes in center 256^3 box), confirmed 0-CU local S0-RENDERER/S0-POLARITY readiness on cached PHerc0846B + PHerc0257 (need 1-4 S3 cubes for PHerc0211_crop1711 + certified 10-letter key for 0211/0306B).
+- **Rule it set:** Keep MAIN-032 unanimous CONVERGED_GO lock intact (0 re-plan needed). Execute 0-CU Stage 0 immediately upon owner sign-off (S0-FIREWALL 32-vx moat + whole-scroll 0846B/0211/0841/0846A exclusion + det=+1 canonicalization + <=256^3 guard + checkpoint banlist; local S0-RENDERER & S0-POLARITY + job_ka3d_arm_t.py ROI fix; S0-SYNTHETIC + freeze certified 10-letter 0211/0306B key). Recommend rvsf-9um geometry-only Dec 10-12 release to avoid leaking ink weights to active 3D ink competitors before Jan 10.
+- **Evidence:**
+  - `D:\vesuvius_data\discord_intel\sweep_20261203_am.json`
+  - `D:\vesuvius_data\discord_intel\CHANNEL_DIRECTORY_AND_GOLDMINES.md`
+  - `D:\vesuvius_data\discord_intel\RULES_AND_RULINGS.md`
+  - `D:\vesuvius_data\discord_intel\PROGRESS_PRIZE_DEMAND_BOARD.md`
+  - `D:\vesuvius_data\discord_intel\3D_INK_COMMUNITY_AND_PHYSICS_INTEL.md`
+
+<a id="EXP-20261203-MAIN-032"></a>
+
+### EXP-20261203-MAIN-032: Phase B Blind Convergence UNANIMOUS CONVERGED_GO (main@b87fd10, 0.00 CU/hr): Compact Paired-Face 3D Student + Verbatim z-ROI Submission Mechanics + Bounded <=50 CU Pilot
+
+- **Date:** 2026-12-03 · **Track:** strategy_governance · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Multi-Family Blind Council (Claude Opus 5.5 + Codex GPT-6.2 Sol + Clean-Room Gemini 4 Neon)
+- **Key metrics:** Shipped main@b87fd10 (ruff=0, full CPU torch-env pytest 100% PASS, GPT-6.2 Sol audit fixed 4 edge cases): direct node.exe codex.js + zero-tool stdin clean rooms + chemistry/SIMD-safe vendor scrubbing + native Antigravity Gemini --seed-proposal (no standalone gemini CLI). Ran 5 anonymized blind rounds at 0.00 CU/hr: Phase B v1 (3 rounds: Claude GO, Codex ITERATE, caught 20+ rule/leakage/physics/ops landmines) -> resolved missing facts verbatim from 34_prizes.md (judges execute submitted z-ROI script + weights, NO 6 TB upload; public open-license release of code+weights+training data MUST land BY Jan 10 23:59 PT, target Jan 9 NOT Jan 11; exact GP-13 top-third domain = 6.035 TB / 1,505,939 stride-160 / 885,064 stride-192 tiles) and gp_top_third_holdout.json 5ba6f0d5 (dinovol_v2_ps8_with_paris4_352500 e041ca87 excludes GP-13/0846B/0211/0841; ink_3d_dino_guided saw 0841; 74/81 vincentl065 1667 rows are physically Paris4; PHerc1203 2.4um envelope is 733 slices below cut) -> Phase B v2 hit UNANIMOUS CONVERGED_GO in Round 2 (Claude CONVERGED_GO + Codex CONVERGED_GO) on a single compact GroupNorm 3D CNN (1x256^3 -> 2^3 pack 8x128^3 -> 5 depthwise residual stages -> 16x256^3 native slab head -> native 1-vx raw-CT paired-face anchor MLP -> <=+-2vx unique-owner writeout w/ abstention, stride-160 192^3 core, offline e041ca87 A/B teacher, 0 runtime ViT/h*k/TTA, <=150 ms/tile) + <=50 CU Stage-0/1 pilot cap. Killed standalone Dec Kollesis3D; remaining owner choice on Dec $20K (rvsf-9um geometry-only Dec 10-12 vs Dec 9 pilot ink release vs Jan 9 $150K-only).
+- **Rule it set:** Do NOT spend >=25 CU until owner signs off on the 3 strategic decisions in phase_b_blind_council_report.md. Enforce strict Stage-0/1 <=50 CU cap, whole-scroll exclusions of PHerc0846B & PHerc0211 (and 0846A until disjointness verified), mandatory det=+1 canonicalization of 59.4% det=-1 VC3D labels, exclusion of atlas-mini-h/argus-v3-ik-clean/ink_3d_dino_guided/5 HN ckpts, and Jan 9 public open-license release buffer before Jan 10 23:59 PT.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\council_20261203_phase_b\COUNCIL_SUMMARY.json`
+  - `D:\vesuvius_data\outputs\council_20261203_phase_b_v2\COUNCIL_SUMMARY.json`
+  - `D:\vesuvius_data\outputs\council_20261203_phase_b_v2\round2_claude_verdict.json`
+  - `D:\vesuvius_data\outputs\council_20261203_phase_b_v2\round2_codex_verdict.json`
+  - `C:\Users\15516\.gemini\antigravity\brain\4500a41e-5698-4bf4-9224-c3726c2f88ea\phase_b_blind_council_report.md`
+
+<a id="EXP-20261202-MAIN-028"></a>
+
+### EXP-20261202-MAIN-028: KA-3D Arm T Audited A100 Proof (6ee18ba0, ~12.1 CU, 0 Mesh, 0 Train): Real 3D Ink Localization on PHerc0846B (+0.525 AP) & GP PHerc0211 (4.12x Prev), Visual Blur & z_shuffled ROI Bug Diagnosed
+
+- **Date:** 2026-12-03 · **Track:** prize_3d_ink · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + focus-eng + auditor + coordinator)
+- **Supersedes:** [EXP-20261202-MAIN-027](#EXP-20261202-MAIN-027)
+- **Key metrics:** Audited PASS (6ee18ba0, KA3D_ARM_T_RESULTS 917a671e, main@36a8552->b13b6dc, ~12.1 CU A100, locality=0.0, crop_size=256 = 2.40mm <= 2.5mm, Paul-cleared stock reader-v3/reader-v4/argus-v3-ik-clean ONLY, 0 GP-13 violations): PHerc0846B_apanta (144 tiles, 924,933 px) base AP=0.7359 (+0.5248 lift over 0.2111 prev), Dice@0.5=0.6588, r=+0.6779, +48um drops -0.2207 (0.5152), z_shuffled_mean=0.2580 (1.326x); GP scroll PHerc0211_crop1711 (84 tiles, 792,842 px, z=[8100..8740], 39.4mm below cut=12,944) base AP=0.3262 (4.12x prev 0.0792, +0.2470 lift), Dice@0.5=0.4149, r=+0.3027, +48um halved to 0.1656 (NOTE: PHerc0211 z_shuffled_mean=0.0 was an empty-gap center-ROI bug in job_ka3d_arm_t.py:360-380 -- DO NOT CITE). Direct visual audit of both PNGs (deb9a1a2, 91a2bfe4): dead-on ink localization, but coarse ~40-50px blobs over ~0.342 grey floor due to (1) 4-way max across orientations, (2) s_stride=4 / splat_radius=3 (+-28um), and (3) 256px unpadded context (pad_to_384=False).
+- **Rule it set:** Do NOT blind-read blurry max_4 Arm T blobs and NEVER cite PHerc0211 z_shuffled=0.0 (fix ROI selector to require >=10k covered mesh px). Finish 0-CU Arm T v1.1 ablation (ablate_arm_t_v1_1.py: signed polarity contrast + gmean + s_stride=2 + 384 reflect pad) AND train native 1:1-voxel 15.8M 160^3 KA-3D Arm S on top-tier G4/H100/A100 using the CPU-hm pre-built compact shard bank (Frag1 IR + PHerc0257 real blanks + matched-brightness paired loss).
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\ka3d_arm_t\gpu_harvest\KA3D_ARM_T_RESULTS.json`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\ka3d_arm_t\gpu_harvest\unmarked_panels\PHerc0846B_apanta_arm_t_2d_projection.png`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\ka3d_arm_t\gpu_harvest\unmarked_panels\PHerc0211_crop1711_arm_t_2d_projection.png`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\ka3d_arm_t_smoke\ablate_arm_t_v1_1.py`
+
+<a id="EXP-20261202-MAIN-025"></a>
+
+### EXP-20261202-MAIN-025: KA-3D Arm T (Teacher-in-the-Crop, main@63b71feb) 0-CU Raw-Cube Breakthrough on PHerc0846B (AP=0.8212, +0.434 lift, 0 external mesh)
+
+- **Date:** 2026-12-02 · **Track:** prize_3d_ink · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (focus-eng + auditor + coordinator)
+- **Key metrics:** Merged & audited PASS (main@63b71feb, 9/9 live URLs HTTP 200, locality=0.0, strict Paul-cleared SHA whitelist reader-v3 ea405417 / reader-v4 d3bf96b9 / argus-v3-ik-clean 6d1d0ebe, all 5 GP-tainted HN SHAs blocked). 0-CU real-cube CPU proof on single raw 256^3 (2.397mm <= 2.5mm) PHerc0846B apanta cube [3814,3248,6902] with ZERO external mesh (receipt 31ca06d1, PNG 037c9199): 5-param quadratic foliation matched unseen awarded mesh to MAE=1.85 vx (17.4 um), p50=1.43 vx, coherence=0.9718, det=+1.0; post-prediction 2D projection vs published reader-v3 hit base(0um) AP=0.8212 (+0.4339 lift), r=+0.6735, Dice@0.5=0.6601 (max=0.884), dropping sharply to +48um AP=0.4993 (-0.322) and +96um AP=0.3254 (r=-0.1321, below chance — true single-wrap 3D localization). Also verified PHerc0814-val positive control PASS (reader-v3 +0.166, argus-v3-ik-clean +0.195), PHerc0211 crop1711 z_max=9310.8 (34mm below cut=12944), and PHerc0813/0125 alive & 0-pending.
+- **Rule it set:** Run full GPU known-answer benchmark on PHerc0846B_apanta + PHerc0211_crop1711 (job_ka3d_arm_t.py --require-top-tier-gpu, <=15 CU) + blind-read renders; if 3+3 passes on known passages, scale Arm T as our immediate segmentation-free 3D engine AND CPU-offloaded 5,000+ block pseudo-label factory for KA-3D Arm S + bounded DINOVOL v3.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius\src\vesuvius_lab\ink3d_arm_t.py`
+  - `C:\dev\projects\active\vesuvius\scripts\colab_pipeline\job_ka3d_arm_t.py`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\KA3D_PREFLIGHT_AUDIT.json`
+
+<a id="EXP-20261202-MAIN-024"></a>
+
+### EXP-20261202-MAIN-024: 3D Ink V2.0 (15.8M 160^3 ResUNet, 306 upd, 20.6 CU): First Real Cross-Scroll Raw-3D Signal (+0.213 on PHerc0139-w040) & h*k Retirement
+
+- **Date:** 2026-12-02 · **Track:** prize_3d_ink · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + focus-eng + auditor)
+- **Key metrics:** Harvest 536dbdbc (receipt 475b9e67, main@7485b05, 306 matched upd/arm @ 3.08s/upd, 15.3/40.9 GB VRAM, 0 OOM, locality=0.0, 94.3% post-snap <=12um): cross-scroll unseen PHerc0139-w040 hit AP=0.6765 (+0.2128 over prev, Arm A) & 0.6617 (+0.1979, Arm B k_sigmoid); overall PHerc0139 Arm B k_sigmoid AP=0.5009 (+0.0598 over prev, +0.0251 over +48um null, +0.0532 over Z-shuf; w044 +0.0824, w045 -0.0743); same-scroll PHerc0814-val b_k - a = +0.0688 (95% CI [+0.0142, +0.1294], beating both nulls); h*k product hurt (-0.0272 on 0139). 1.35h of 2.15h billed A100 was CPU S3 caching.
+- **Rule it set:** Keep 15.8M 160^3 ResUNet + analytic custom-autograd Catmull-Rom + raw k.sigmoid() (PERMANENTLY DROP h*k multiplication!). NEVER cache S3 crop banks on GPU VMs (use CPU-hm). Proceed straight into KA-3D Arm T -> Arm S (5,000+ blocks, 6,000+ updates, Frag1 continuous IR + PHerc0257 real blanks + legal lower 2/3 GP-13).
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\pilot_v2_0\gpu_harvest\PILOT_V1_RESULTS.json`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\pilot_v2_0\gpu_harvest\INK3D_PILOT_V1_HARVEST_RECEIPT.json`
+
+<a id="EXP-20261202-MAIN-023"></a>
+
+### EXP-20261202-MAIN-023: Whole-Campaign Blind Audit Synthesis, GEMINI.md Ownership Rule (8b35370) & $150K Policy Unlock
+
+- **Date:** 2026-12-02 · **Track:** strategy_governance · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Lead Owner + 2-Family Campaign Audit (Codex + Claude)
+- **Supersedes:** [EXP-20261130-015](#EXP-20261130-015)
+- **Key metrics:** 28-file clean-room audit (campaign_audit_20261202) converged on specificity-vs-supervision imbalance, CPU-on-GPU waste, and self-imposed handcuffs tighter than prize law. Unlocked $150K 3D Ink to official prize law (allow_gp_lower=True, PHerc1447 lower 2/3 open while PHerc0841 remains 100% sealed, 1 bounded <=25 CU official-exempt DINOVOL v3 arm) + codified GEMINI.md lead-owner & anti-appeasement 3-bucket triage (main@8b35370)
+- **Rule it set:** Execute KA-3D fused plan (Arm T in-crop surface + clean stock reader-v3/v4/argus-v3-ik-clean -> Arm S 5,000+ CPU-cached blocks + Frag1 continuous IR + PHerc0257 real blanks + matched-brightness paired loss + 1 bounded DINOVOL v3 arm); NEVER run CPU crop-caching or VC3D growth on GPU VMs; always positive-control calibrate gates before letting them kill a track.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius\GEMINI.md`
+  - `C:\vesuvius_readers\campaign_audit_20261202\auditor_codex\CAMPAIGN_AUDIT.md`
+  - `C:\vesuvius_readers\campaign_audit_20261202\auditor_claude\CAMPAIGN_AUDIT.md`
+
+<a id="EXP-20261202-MAIN-019"></a>
+
+### EXP-20261202-MAIN-019: Official Dec 1-2 Discord Rulings (Paul/sean/Jordi): $150K 3D Ink Prize (Jan 10) & FLP Congestion Map
+
+- **Date:** 2026-12-02 · **Track:** prize_rules · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm (Browser Discord Audit, Dec 1-2)
+- **Supersedes:** [EXP-20261201-MAIN-014](#EXP-20261201-MAIN-014), [EXP-20261201-MAIN-016](#EXP-20261201-MAIN-016)
+- **Key metrics:** $150K 3D Ink Prize due Jan 10, 2027 (<=2.5mm raw CT crop, no external mesh, >=10 consecutive letters in >=5/13 GP scrolls; highest-z third reserved). Paul (Dec 2 3:22 AM): pretrained community surface/ink components outside reserved thirds allowed WITHOUT retraining; Paul (2:33 PM): reader-v3 & reader-v4 EXPLICITLY CLEARED ('yes'); Paul (4:02 AM) & sean (2:20 PM): any model/predictions touching GP-13 top-third strictly DISALLOWED; sean (6:44 AM): reserved third = 'highest z coordinates in the zarr' matching gp_top_third_holdout.json (5ba6f0d5) 13/13 exact. FLP Nov 26: 5 $50K prizes left, 69 pending (PHerc1545:20, 0175:18, 0358:13, 0826:6, 1203:5, 0257:3, 1218:2, 0191:1, 0175A:1; 0483B/0813/0125/0800=0 pending) -> stopped Wave-14 PHerc1545 mid-run
+- **Rule it set:** Target $150K 3D Ink (Jan 10) as #1 sprint using Paul-cleared stock components (reader-v3/v4/argus-v3-ik-clean) inside <=2.5mm crops + official-exempt DINOVOL v3; for First Letters target ONLY 0-pending dual FL+GP scrolls (PHerc0813 -> PHerc0125 -> PHerc0800), NEVER 20-pending PHerc1545.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius\configs\gp_top_third_holdout.json`
+  - `D:\vesuvius_data\outputs\w15_pherc0483b_20261202\ZERO_PENDING_FIRST_LETTERS_TABLE.md`
+
+<a id="EXP-20261201-MAIN-015"></a>
+
+### EXP-20261201-MAIN-015: PHerc1218-hx6 Tier-1 #3 Metal Detector full-scroll harvest (10,093.88 cm2, 12 Top-K NMS seeds, 12/12 ctrl=0.0)
+
+- **Date:** 2026-12-01 · **Track:** first_letters · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + auditor)
+- **Key metrics:** Audited PASS (receipt 8cd323d0, archive aebf0f59, argus_v2_step800 5ac94eaf, eligible 8.64um vol 20250521120456 FL+GP unclaimed): 10,093.88 cm2 in 5.74h on 96GB Blackwell (29.3 cm2/min), 208/208 chunks (205 screened + 3 resumed, 89 sparse skipped), 15,793 windows, 3,947 unique candidates (573 prior-read excluded across 4 meshes, 470 NMS suppressed), 12 Top-K NMS seeds (min_sep=15.765 mm, 6 fwd / 6 rev, 12/12 share_ctrl_50=0.0); #01 comp=2.4397 (7.21% vs 0.00% inf, 13 c60 / 137,701 px, peak_cycles=4.0, ct_lam=0.742, xyz=[4347.21,4783.17,10350.05]), #02 comp=1.5924 (3.37% vs 0.00% inf, 5 c60, xyz=[2970.79,3894.84,3846.56]), #03 comp=1.2805 (2.42% vs 0.00% inf, band_ratio=0.633); vc3d_growth_protocol valid (b0ee0b33, gen=165, VC3D-cc0c530 48e79e0d)
+- **Rule it set:** Queue validated PHerc1218-hx6 vc3d_growth_protocol.json (b0ee0b33, 12 seeds, gen=165) behind Wave-14 PHerc1545-hx6; umbilicus_file=None requires multi-turn spiral chirality audit or dual-orientation --upright-recto-handed (det=+1) split-half blinding before reader triage.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\metal_detector_pherc1218_hx_20261201\PHERC1218_HX_HARVEST_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\metal_detector_pherc1218_hx_20261201\PHerc1218_hx\metal_detector_topk.json`
+  - `D:\vesuvius_data\outputs\metal_detector_pherc1218_hx_20261201\PHerc1218_hx\vc3d_growth_protocol.json`
+
+<a id="EXP-20261201-MAIN-012"></a>
+
+### EXP-20261201-MAIN-012: Entry B live Linux VC3D-17502fd seed_1 2-scroll discovery: B1 beats B0 2/2 while binary 0-tolerance B2 stalls
+
+- **Date:** 2026-12-01 · **Track:** dec_progress_prize · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm (colab-ops + focus-eng + auditor)
+- **Key metrics:** hotfix_v3 (3158a2c2, fixing windcheck/doctor cwd relative-path bug) live seed_1 receipt (0d4c0199): B1 (resume_opt=local) beat stock B0 on 2/2 public scrolls — PHerc0846B accepted 9.63->14.35 cm2 (+49%), windcheck_crossings 1265->627 (-50%), dup -34%; PHerc0211 accepted 23.28->30.80 cm2 (+32%), largest conn +33%, crossings 515->420 (-18%), wrap jumps 102->79 (-23%), dup -19%; meanwhile naive 0-tolerance binary whole-patch rollback (B2/B3) stalled on stage 0 (0.30 / 1.31 cm2, 0 wrap jumps, retries=2)
+- **Rule it set:** Use scheduled local-opt resumes (B1) as the proven core geometry gain and replace binary 0-tolerance whole-patch rollback (B2) with surgical defect-masked pruning / B3 recto-snap on B1 once seed_2/seed_3 complete; gate final Entry B release behind the 2-Family Blind Review.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\dec_entry_b_verify_20261130\seed1_snapshot\ENTRYB_SEED1_SNAPSHOT_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\entryb_hotfix_20261130\vesuvius-antiwarp-grow_hotfix_v3.tar.gz`
+
+<a id="EXP-20261130-MAIN-009"></a>
+
+### EXP-20261130-MAIN-009: 7-model blank-surround causal probe & post-MAD protected-core X' stabilization mechanism
+
+- **Date:** 2026-12-01 · **Track:** ml_detector · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (detector-v2 + colab-ops + auditor)
+- **Key metrics:** identity_diff=0.0 across all 7 models (core=128, feather=16, seed=42); proved ALL 5 pure 2.5D baselines lose 23.6%-30.9% of unseen PHerc0814 TPs under blank outer surround (argus_v2 0.6912 med=0.0954; r3_q4_v1_s250 0.7135 med=0.0679 pooled mean_d=-0.1292); post-MAD protected-core X' slashed PHerc0814 median shift 8.4x (0.0679->0.0081), pooled mean_d 5.9x (-0.1292->-0.0218), and lifted 0814_ret +10.7 pp (71.4%->82.0%) despite dead Local3D; SHAs a57e8410, 7ebbdd26, d3998d0f
+- **Rule it set:** Next post-Wave-13/Entry-B Track A cycle: apply direct X' blank-surround regularization on standalone r3_q4_v1_s250 / argus_q4_v2_s250 (NO scratch Local3D multiplier) and test zero-training r3_q4_v1_s250 * v8in_q4_s500.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\detector-ml-v2-20261130\COUPLED_H1_V1_POSTMORTEM.md`
+  - `D:\vesuvius_data\outputs\detector-ml-v2-20261130\colab_runs\BASELINE_CAUSAL_PROBE_V1_HARVEST_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\detector-ml-v2-20261130\colab_runs\baseline_causal_probe_v1_and_pareto.tar.gz`
+
+<a id="EXP-20261130-MAIN-005"></a>
+
+### EXP-20261130-MAIN-005: Live scrollprize.org/prizes official rules audit vs self-imposed policy matrix
+
+- **Date:** 2026-11-30 · **Track:** prize_rules · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm (strategist)
+- **Key metrics:** Published 2027 GP & FL wording bans higher-res scans of the submitted scroll volume only (winding_model_9um trained on PHerc0139/1667/Paris4 is permitted under literal text); spatially-disjoint scroll fine-tuning permitted; GP mandates Discord reg, <=8h target unrolling, 100% surviving recto, <=1 tifxyz/column, >=70% legibility, Docker image, VC3D integration, public W&B train/infer + fixed seeds + CC-BY-NC 4.0; SHA 62248fc5
+- **Rule it set:** Distinguish official prize law from self-imposed strictness; post 3-sentence Discord organizer clarification on other-scroll rescan-trained weights before committing full scratch native-only PHerc0211 ink retrain CU.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\campaign_ops_20261130\OFFICIAL_PRIZE_RULES_MATRIX.md`
+  - `D:\vesuvius_data\outputs\campaign_ops_20261130\live_rules_snapshot`
+
+<a id="EXP-20261130-MAIN-004"></a>
+
+### EXP-20261130-MAIN-004: Track A Option-2 harvest (argus_q4_canon_v2 + r3_q4_canon_v1) & 2.5D correlated-error diagnosis
+
+- **Date:** 2026-11-30 · **Track:** ml_detector · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + detector-v2 + auditor)
+- **Key metrics:** 264/264 tensors updated, 0 frozen, 34.55% pooled donor; argus_q4_v2_s500 hits 0/2 unseen PHerc0257 & 0/10 all other HNs except PHerc0826_z6700_f35 (2/12 new record); r3_q4_v1_s500 hits 130.8x 0846B fwd/rev (3/12 HN, 0/2 0257); r3_q4_v1_s250 hits 0.9478 PHerc0814 / 0.9876 0846B Cons-AUC; both 2.5D backbones hit correlated FP wall on PHerc0826_z6700_f35 motivating coupled_h1; SHA a326a754
+- **Rule it set:** Include argus_q4_v2_s500 (4cf97096) and r3_q4_v1_s500 (c86bd499) in Wave-13 consensus diagnostics; build and run coupled_h1 (~6 CU warm-start from r3_q4_v1_s250 / argus_q4_v2_s250) to break the 2.5D correlated adhesion wall.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\detector-ml-v2-20261130\colab_runs\track_a_q4_canon_v2_meta_and_pareto.tar.gz`
+  - `D:\vesuvius_data\outputs\detector-ml-v2-20261130\colab_runs\TRACK_A_Q4_CANON_V2_HARVEST_RECEIPT.json`
+
+<a id="EXP-20261130-MAIN-003"></a>
+
+### EXP-20261130-MAIN-003: det=-1 mirror-reversal fix, PHerc0191 multi-turn chirality lock & 3mm KD-tree val-bank upgrade
+
+- **Date:** 2026-11-30 · **Track:** orientation_physics · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (focus-eng + detector-v2 + auditor)
+- **Key metrics:** main@90f624b --upright-recto-handed enforces det=+1 pre-inference; PHerc0191 locked neg_z_down 3/3 VCTRK01 multi-turn spirals (1079-1465 deg, agr=1.0); PHerc0257_sc48 excluded at 1.158 mm 3D KD-tree (<3.0 mm); Option-2 val bank upgraded to 12 windows incl. 2 unseen PHerc0257 Cluster B; det=+1 adhesion decoy tarball packed; SHAs 80b68610, 07ef86ec, 1918a227
+- **Rule it set:** ALWAYS run --upright-recto-handed (source Wave-13 panels from maps/autofocus/*_upright_raw.tif); run PHerc0191_hero02 in neg_z_down only and PHerc0257 Cluster A in 2x24 split-half both-orientation blinding.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\sweep-laser-focus-pherc0257-20261130\wave13_readiness_audit.json`
+  - `D:\vesuvius_data\outputs\detector-ml-v2-20261130\pherc0257_wave12_kdtree_3mm_receipt.json`
+  - `D:\vesuvius_data\outputs\adhesion_hn_control_bank_v1\jobp_adhesion_hn_det1.tar.gz`
+
+<a id="EXP-20261130-MAIN-001"></a>
+
+### EXP-20261130-MAIN-001: PHerc0846B-hx5 Metal Detector Step-0 calibration bullseye
+
+- **Date:** 2026-11-30 · **Track:** first_letters · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + focus-eng)
+- **Key metrics:** Top #1-#4 all <1.0 mm on awarded surface (#3 = 0.08 mm / 80 um) out of 9,583.53 cm2 screened, 0.00% ctrl FPR; SHA 657c3604
+- **Rule it set:** Step-0 calibration PASSED; greenlight Tier-1 First Letters Atlas sweeps (PHerc0483B -> PHerc1545 -> PHerc1218 -> PHerc0257) and skip all 6 killed scrolls.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\metal_detector_pherc0846b_hx5_20261130\final_harvest`
+  - `D:\vesuvius_data\outputs\metal_detector_20261129\GLOBAL_17SCROLL_ATLAS_QUEUE.json`
+
+<a id="EXP-20261130-022"></a>
+
+### EXP-20261130-022: Holonomy winding solver rejects 3/3 zero-margin sheet-switching rogues & live-CT seam audit on PHerc1667/PHerc0211
+
+- **Date:** 2026-11-30 · **Track:** grand_prize_geometry · **Status:** VERIFIED_BREAKTHROUGH (counted as PROVEN_WIN) · **Scope:** PUBLIC_SAFE
+- **By:** Claude Code R3 (ZERO ML)
+- **Key metrics:** Pure-SciPy winding_solver.py (0 ML): 3/3 constructed zero-margin (<=0.0003 vx) sheet-switching rogues rejected (0 false joins, 0 honest contacts removed, 0 mislabelled nodes); honest adjacent-wrap patch kept & labelled +1 wrap; split-and-re-solve re-admits 3/3 halves cleanly. Live CT 48-chord seams: PHerc1667 16/16 (100%) different & 16/16 same; crushed PHerc0211 (9.362 um) 54/60 different (4 missed pressed sheets, 2 undecided) & 50/56 same (3 false, 3 undecided); suspect-band AUC 0.72 vs 0.57/0.45 controls; ruff 0, Zero-ML 0 hits, EMBARGO PASS (305 files across 13 targets), SHA f2161d39
+- **Rule it set:** Pair global holonomy winding synchronization (winding_solver.py) with Neon Engine A 3D foliation for PHerc0211; never rely on local CT chord/ridge tracking alone (18/20 false flags on real ridge tracking, 4/60 missed pressed-sheet seams on PHerc0211). Note: PHerc0211 volumes.pick_seed sits outside papyrus (requires 160 vx inward shift).
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\vesuvius-antiwarp-grow\src\vesuvius_antiwarp_grow\winding_solver.py`
+  - `C:\dev\projects\active\vesuvius-dec-open-source\vesuvius-antiwarp-grow\manifests\pherc1667_pherc0211_moonshot_receipt.json`
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\embargo_audit_round3_final_all.json`
+
+<a id="EXP-20261130-018"></a>
+
+### EXP-20261130-018: Exact <=480 person-minute queueing & defect-rate proof for PHerc0211
+
+- **Date:** 2026-11-30 · **Track:** grand_prize_2027 · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** GPT-6 Pro
+- **Key metrics:** T0=120m, c=6m/job (max 60 jobs): 15,000 cm2 requires <=0.311 jobs/100cm2 (Poisson 97.5%, >=99.843% unattended) or <=0.160 jobs/100cm2 (clustered b<=5, >=99.919% unattended); blanket 6s/seam review on 29,750 seams takes 2,975 min (49.6h, 6.2x over limit); SHA pending
+- **Rule it set:** Blanket seam review is mathematically infeasible; build global winding/foliation graph where 1 human constraint triggers global refitting, targeting <=0.16-0.31 interventions/100cm2.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\PHerc0211_8HR_QUEUEING_PROOF_AND_PRIZE_PORTFOLIO.md`
+
+<a id="EXP-20261130-017"></a>
+
+### EXP-20261130-017: Engine B Zero-Label, Zero-Weights Physical Carbon-Ink Decomposition on Live 9.362um Scrolls
+
+- **Date:** 2026-11-30 · **Track:** ml_detector · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Gemini 4 Neon (Extra High)
+- **Key metrics:** 0 trained weights: PHerc0846B apanta pixel AUC 0.6366 (crackle 0.6750, zeta=+3 0.7100), aggregated 187um AUC 0.7115 (crackle 0.7497), 3.40-3.65x F/R, 2.70x vs same-sheet blank; PHerc0139-w035 clean tiles 0.622->0.7554 AUC; synthetic adhesion AUC 0.9537; exposed blank recto-burnishing baseline (+0.0226, B1) & fused verso contamination on PHerc0211 (recto zeta=+2 0.6155, B2); SHA 2d20ad4a
+- **Rule it set:** Feed exact [B, P_ortho, A_persist, K_odd, adhesion] channels + antisymmetric parity (h(X)-h(X_rev)) + margin baseline calibration into ~36 CU SSL dual-branch pilot; swap PHerc0139 calibration seed to confirmed native-only pre-rescan labels for strict 2027 GP.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\herculaneum-inverse-lab\src\herculaneum_inverse_lab\physical_decomposition.py`
+  - `C:\dev\projects\active\vesuvius-dec-open-source\herculaneum-inverse-lab\results\figures\theorem2_snr_and_selectivity.png`
+
+<a id="EXP-20261130-016"></a>
+
+### EXP-20261130-016: Engine A Tear-Aware Ambrosio-Tortorelli Global Winding Foliation (Synthetic + Live PHerc0211/PHerc0846B)
+
+- **Date:** 2026-11-30 · **Track:** geometry_unwrapping · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Gemini 4 Neon (Extra High)
+- **Key metrics:** Synthetic zero-gap pinch + 1.75-wrap slip crack: 0 wrong-wrap jumps, 100% crack recall, 0.0% pinch false-tear, 4.0x lower MAE (0.0109 vs 0.0441), 0 foldovers (0.94s CPU). Live unsupervised S3 (9.4-9.7s CPU): PHerc0211 15.07x wrap compression (10.6 deg), PHerc0846B 11.22x (6.2 deg); SHA 2d20ad4a
+- **Rule it set:** Prototype 3D Level-2 tangent-synchronized Ambrosio-Tortorelli foliation (~6 CU) to fix hairpin sign-flip (A1) and collapse PHerc0211 human stitches to O(10-50) (<1h).
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\herculaneum-inverse-lab\GRAND_UNIFIED_TREATISE.md`
+  - `C:\dev\projects\active\vesuvius-dec-open-source\herculaneum-inverse-lab\results\live_proof_receipt.json`
+
+<a id="EXP-20261130-010"></a>
+
+### EXP-20261130-010: PHerc0257 Cluster A Block-Shuffle B=128 paradox resolved
+
+- **Date:** 2026-11-30 · **Track:** first_letters · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Director
+- **Key metrics:** sc09 within_tile=0.8929 (>0846B 0.8445) vs global_ov05=0.1175 due to 96.8% blank crop (71/81 blank blocks); hero01 collapse (0.08/-0.02) due to local stretch step_p99=35.10 vx (vs sc09 22.59) + 1.77% core60; SHA 0a37dbe9
+- **Rule it set:** Seed Cluster A uncut expansion strictly from glass-flat sc09; do not treat sparse-crop global_ov05 drop as a kill.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\PRIVATE_ORIENTATION_AND_BLOCKSHUFFLE_AUDIT.md`
+
+<a id="EXP-20261130-009"></a>
+
+### EXP-20261130-009: Multi-turn (>=360 deg) public spiral-chirality law
+
+- **Date:** 2026-11-30 · **Track:** orientation_physics · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Codex
+- **Key metrics:** 6/6 (100%) agreement: CW->+Z down (0211/0139/0814), CCW->-Z down (1667/Paris4/172); PHerc0009B det=+0.999885; SHA 05586ed0
+- **Rule it set:** Use >=360 deg multi-turn traced sheets to lock pos_z_down vs neg_z_down; abstain when max span <360 deg.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\paris4-title-hunt\results\public_spiral_chirality_calibration.json`
+
+<a id="EXP-20261130-008"></a>
+
+### EXP-20261130-008: Pure-geometry 2x3 adversarial multi-patch seam stitcher on real PHerc1667
+
+- **Date:** 2026-11-30 · **Track:** geometry_unwrapping · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Claude Code
+- **Key metrics:** 0/6 wrong-wrap joins (+18 vx rogue rejected), 0 tear bridges, 0.00 cm2 provenance duplicates, 99.59% valid-area retention, p95 15.82%->8.56%, 97s CPU; 705 tests, 0 ML
+- **Rule it set:** Pair with cycle-holonomy + live-CT valley solver (Round 3) to close the thin 3.4-vx wrong-wrap margin on crushed PHerc0211.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\vesuvius-antiwarp-grow\src\vesuvius_antiwarp_grow\seam_stitcher.py`
+
+<a id="EXP-20261130-007"></a>
+
+### EXP-20261130-007: Pure-SciPy MIT ARAP isometric flattener on real PHerc1667 (743,972 nodes)
+
+- **Date:** 2026-11-30 · **Track:** geometry_unwrapping · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Claude Code
+- **Key metrics:** p50 4.22%->2.72%, p95 15.93%->8.58% (-46.1%), max 102.3%->50.6%, 0 foldovers, <=0.0005 vx 3D dev, 34s CPU; 5mm isolated windows still need 5.5% p95 (intrinsic Gaussian curvature); SHA 908fff13
+- **Rule it set:** Use arap_flatten.py as core Jan $20k engine; calibrate stretch gates to intrinsic curvature floor (not arbitrary 5% unslit).
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\vesuvius-antiwarp-grow\manifests\pherc1667_assembly_benchmark_receipt.json`
+
+## Blockers, traps and constraints
+
+Problems found, and limits we must respect.
+
+| ID | Date | Track | Title |
+|---|---|---|---|
+| [EXP-20261202-MAIN-020](#EXP-20261202-MAIN-020) | 2026-12-02 | compliance_lineage | $150K 3D Ink Teacher Provenance Audit: All 5 Fine-Tuned HN Checkpoints TAINTED; All 4 Stock Base Models 100% CLEAN |
+| [EXP-20261130-023](#EXP-20261130-023) | 2026-11-30 | grand_prize_geometry | Slit-ARAP curvature floor discovery on 743,972-node PHerc1667: distributed roughness (18,239 rad abs vs 10.5 rad net) |
+| [EXP-20261130-012](#EXP-20261130-012) | 2026-11-30 | compliance_lineage | 2027 $1M Grand Prize target list & 53-repo native-only lineage census |
+| [EXP-20261130-011](#EXP-20261130-011) | 2026-11-30 | orientation_physics | Systemic det=-1 horizontal mirror-reversal on 59.4% of VC3D patches |
+
+<a id="EXP-20261202-MAIN-020"></a>
+
+### EXP-20261202-MAIN-020: $150K 3D Ink Teacher Provenance Audit: All 5 Fine-Tuned HN Checkpoints TAINTED; All 4 Stock Base Models 100% CLEAN
+
+- **Date:** 2026-12-02 · **Track:** compliance_lineage · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (auditor)
+- **Key metrics:** TEACHER_PROVENANCE_AUDIT.json (51e3e5ab) audited all 54/54 HN meshes vs gp_top_third_holdout.json (5ba6f0d5): argus_v2_step800 & r3_v2_step600 (5/25 HN windows in PHerc0813 z=10432-12732 >= 11328 & PHerc0358 z<=11073 >= 9829) and argus_q4/r3_q4/v8in_q4 (3/24 PHerc0358 windows) intersect forbidden GP-13 top-thirds. All 4 stock public models verified 0 GP-13 parents: reader-v3 (ea405417), reader-v4 (d3bf96b9), argus-v3-ik-clean (6d1d0ebe), ink-8um-v8in (d89166b4)
+- **Rule it set:** BANNED for $150K 3D Ink: NEVER wire argus_v2_step800, r3_v2_step600, or *_q4_* into any $150K 3D Ink teacher/student/pseudo-label pipeline (they remain legal ONLY for First Letters!). Use ONLY Paul-cleared GP-free stock models (reader-v3, reader-v4, argus-v3-ik-clean, ink-8um-v8in) or freshly trained <z_holdout_min models.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\TEACHER_PROVENANCE_AUDIT.json`
+
+<a id="EXP-20261130-023"></a>
+
+### EXP-20261130-023: Slit-ARAP curvature floor discovery on 743,972-node PHerc1667: distributed roughness (18,239 rad abs vs 10.5 rad net)
+
+- **Date:** 2026-11-30 · **Track:** grand_prize_geometry · **Status:** VERIFIED_LIMIT_DISCOVERY (counted as BLOCKER_FOUND) · **Scope:** PUBLIC_SAFE
+- **By:** Claude Code R3 (ZERO ML)
+- **Key metrics:** Pure-SciPy slit_arap.py (0 ML): on true cone 1 slit drops p95 28.8%->0.3%, but on real PHerc1667 (743,972 nodes, <=0.0005 vx 3D fidelity, 0 foldovers) angle defects sum to 10.5 rad net vs 18,239 rad absolute (alternating-sign roughness, not discrete cones). 10 slits move p95 8.58%->8.28% (max 50.6%->51.5%); p95<5% requires 948 slits (2.54 m of cuts, 92.9% area kept); max never drops below 47.7% (cut-mesh slit banks reach >100% squashed triangles). Published mesh already sits median 1.5 vx off CT crest; SHA f2161d39
+- **Rule it set:** Do NOT use high-budget Slit-ARAP under a 0.01 vx 3D fidelity gate to flatten rough VC3D meshes (preserving 0.01 vx locks in 1.5 vx mesh quantization noise). Instead, keep plain ARAP (p95 8.58%, 0 foldovers, 39s) or test light multi-cell surface smoothing before ARAP while reporting 3D deviation.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius-dec-open-source\vesuvius-antiwarp-grow\src\vesuvius_antiwarp_grow\slit_arap.py`
+  - `C:\dev\projects\active\vesuvius-dec-open-source\vesuvius-antiwarp-grow\manifests\pherc1667_pherc0211_moonshot_receipt.json`
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\embargo_audit_round3_final_all.json`
+
+<a id="EXP-20261130-012"></a>
+
+### EXP-20261130-012: 2027 $1M Grand Prize target list & 53-repo native-only lineage census
+
+- **Date:** 2026-11-30 · **Track:** compliance_lineage · **Status:** BLOCKER_FOUND · **Scope:** PUBLIC_SAFE
+- **By:** GPT-6 Pro
+- **Key metrics:** PHerc1667 absent from live 2027 GP list (target PHerc0211 20250821151803); 0/53 audited pretrained checkpoints earn unconditional CONFIRMED_NATIVE_ONLY (reader-v3/v4, argus, ink_9um, Hecate, winding_model_9um, AFV V2, LOGOS v0 all rescan-derived); SHA 458f73fd
+- **Rule it set:** Target PHerc0211 for 2027 GP; keep PHerc1667 as geometry benchmark only; post 3-sentence organizer clarification on other-scroll rescan-trained weights before scratch-retraining.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\GRAND_PRIZE_NATIVE_LINEAGE_AND_COMPETITION_CHECK.md`
+
+<a id="EXP-20261130-011"></a>
+
+### EXP-20261130-011: Systemic det=-1 horizontal mirror-reversal on 59.4% of VC3D patches
+
+- **Date:** 2026-11-30 · **Track:** orientation_physics · **Status:** BLOCKER_FOUND · **Scope:** PRIVATE_INTERNAL
+- **By:** Director
+- **Key metrics:** 57/96 (59.4%) fwd patches across 11 alive scrolls have det_fwd=-1 (1545 8/8, 0490B 8/8, 0125 4/4, 0257 5/12, 0191 5/12); train_ink_detector.py protected by d4_prob=1.0
+- **Rule it set:** ALWAYS enforce --upright-recto-handed (det=+1 pre-inference flip) on all candidates and controls in Waves 13+.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\PRIVATE_ORIENTATION_AND_BLOCKSHUFFLE_AUDIT.md`
+
+## Shipped tools and deliverables
+
+Code and packages that were built and checked.
+
+| ID | Date | Track | Title |
+|---|---|---|---|
+| [EXP-20261203-MAIN-031](#EXP-20261203-MAIN-031) | 2026-12-03 | strategy_governance | All 4 CLIs Updated + Two-Tier Frontier Council Runner (main@8391ff5: Opus/Sol/Neon Medium Default + Permission-Gated Apex CLI) & Unanchored Phase B Brief |
+| [EXP-20261203-MAIN-030](#EXP-20261203-MAIN-030) | 2026-12-03 | strategy_governance | Sanctioned Vesuvius Discord + ScrollPrize/villa FTS5 Intelligence Engine (334 Discord + 149 GitHub Items) & Live Dec 2-3 Organizer Blueprints |
+| [EXP-20261203-MAIN-029](#EXP-20261203-MAIN-029) | 2026-12-03 | strategy_governance | Complete $500/mo Frontier Arsenal Audit (Google AI Ultra 20x + Claude Ultra $200 + OpenAI Pro 100) & 4-Engine Synthesis Architecture |
+| [EXP-20261130-MAIN-010](#EXP-20261130-MAIN-010) | 2026-12-01 | dec_progress_prize | Entry B live VC3D-17502fd shakedown fixes: normal-grid cache layout, Colab MPLBACKEND & CT-gated pick_seed |
+| [EXP-20261130-MAIN-006](#EXP-20261130-MAIN-006) | 2026-11-30 | infra_velocity | Colab Ultra velocity stack: --high-mem guard, wrap-seam AABB 4x S3 fix & breakeven top-tier retry |
+
+<a id="EXP-20261203-MAIN-031"></a>
+
+### EXP-20261203-MAIN-031: All 4 CLIs Updated + Two-Tier Frontier Council Runner (main@8391ff5: Opus/Sol/Neon Medium Default + Permission-Gated Apex CLI) & Unanchored Phase B Brief
+
+- **Date:** 2026-12-03 · **Track:** strategy_governance · **Status:** DELIVERABLE_READY · **Scope:** PRIVATE_INTERNAL
+- **By:** Lead Owner (Gemini 4 Carbon) + GPT-6.2 Sol Audit
+- **Key metrics:** Updated all 4 CLIs to latest: claude 2.1.335 (OAuth expired -> user runs 'claude auth login'), codex 0.173.0 (LIVE VERIFIED gpt-6.2-sol medium -> OK), gemini 0.72.0 (exit 41 -> user runs 'gemini' OAuth + 'gemini --list-models' for exact Neon slug), WSL colab 0.8.0 (verified client.py:95 STILL omits G4/H100 from HIGH_MEM_ONLY_ACCELERATORS). Shipped & merged main@8391ff5 (ruff=0, full torch-env CPU pytest 100% PASS, GPT-6.2 Sol medium diff audit fixed all 4 findings): src/vesuvius_lab/frontier_council.py + scripts/run_frontier_council.py + tests/test_frontier_council.py + updated docs/FRONTIER_ARSENAL.md & AGENTS.md (48 lines). Enforces default automated CLI tier (Opus 5.5 --model opus --effort medium, GPT-6.2 Sol -m gpt-6.2-sol medium, Gemini 4 Neon medium) and blocks apex tokens (fable/astra/carbon) in CLI unless allow_apex_cli=True (--owner-approved-apex) with explicit per-run owner permission; supports manual emit-manual/ingest-manual workflow. Staged unanchored Phase B brief (BRIEF.md) + MANUAL_APEX_ROUND1_PROMPT.md (17,218 chars) + user-facing apex_blind_round1_prompt.md at 0.00 CU/hr.
+- **Rule it set:** Default automated CLI runs use Opus 5.5 medium + GPT-6.2 Sol medium + Gemini 4 Neon medium. NEVER run Fable, Astra, or Carbon via CLI without explicit per-run owner permission (--owner-approved-apex); otherwise emit manual prompts via emit-manual. Keep Colab at 0.00 CU/hr until Phase B blind Claude + Codex reach unanimous CONVERGED_GO.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius\src\vesuvius_lab\frontier_council.py`
+  - `C:\dev\projects\active\vesuvius\scripts\run_frontier_council.py`
+  - `C:\dev\projects\active\vesuvius\tests\test_frontier_council.py`
+  - `D:\vesuvius_data\outputs\council_20261203_phase_b\BRIEF.md`
+  - `D:\vesuvius_data\outputs\council_20261203_phase_b\MANUAL_APEX_ROUND1_PROMPT.md`
+
+<a id="EXP-20261203-MAIN-030"></a>
+
+### EXP-20261203-MAIN-030: Sanctioned Vesuvius Discord + ScrollPrize/villa FTS5 Intelligence Engine (334 Discord + 149 GitHub Items) & Live Dec 2-3 Organizer Blueprints
+
+- **Date:** 2026-12-03 · **Track:** strategy_governance · **Status:** DELIVERABLE_READY · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (Browser Discord Scout + Gemini 4 Carbon + Codex Audit)
+- **Key metrics:** Shipped main@ba1c89b (ruff=0, full torch-env pytest PASS, Codex audit triaged): indexed 334 Vesuvius Discord messages/forum cards (98 organizer posts across all 13 server channels; guild 1079907749569237093) + 149 ScrollPrize/villa GitHub items (9 official docs, 60 open issues, 80 recent PRs) in D:\vesuvius_data\discord_intel\vesuvius_intel.sqlite. Major intelligence uncovered: (1) sean & Jordi (#general Dec 2): DINOVOL ps256 -> fine-detail 3D UNet distillation was the 3D ink game-changer (not extruded 2D probability clouds), and PR #2836 officially exempts all scrollprize HF DINOVOL checkpoints; (2) 34_prizes.md verbatim unlock: 'All other data, at any resolution, is yours to use however you like' outside GP-13 top-thirds (2.4um PHerc0846A/Paris4, 3.24um 1667, 0500P2, PR #2835 aligned Fragment IR + 7 new IR fragments being scanned this week, ATLAS 15k); (3) Forrest (Dec 2): 3D ink evaluated via thin recto-slab composite — zero verso/neighbor bleed is paramount; (4) $20K Monthly Progress: early-month real unwrapping/ink models win (Oct $20K HercUNet/HercuViT, Nov had no clear front-runner 8d out; standalone audits discouraged; bug-fix bar raised to $250-$500); top uncrowded targets: early-Dec 3D Ink suite, vc_wgraph 278GB OOM fix at 9um (Dec 3), 8-9um kollesis seam detector (Dec 2); (5) FLP correction: Paul Nov 26 queue shows PHerc0125=18 pending (NOT 0).
+- **Rule it set:** Feed all 4 citation-backed boards in D:\vesuvius_data\discord_intel\ into Phase B Multi-Round Blind Convergence Council (Claude Fable 5.2 + Codex GPT-6.2 Astra + Gemini 4 Carbon) before launching any >=25 CU Colab GPU run or $20K Progress build. Query live intel via scripts/sync_vesuvius_intel.py search/sync-github.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius\src\vesuvius_lab\discord_intel.py`
+  - `C:\dev\projects\active\vesuvius\scripts\sync_vesuvius_intel.py`
+  - `D:\vesuvius_data\discord_intel\CHANNEL_DIRECTORY_AND_GOLDMINES.md`
+  - `D:\vesuvius_data\discord_intel\RULES_AND_RULINGS.md`
+  - `D:\vesuvius_data\discord_intel\PROGRESS_PRIZE_DEMAND_BOARD.md`
+  - `D:\vesuvius_data\discord_intel\3D_INK_COMMUNITY_AND_PHYSICS_INTEL.md`
+
+<a id="EXP-20261203-MAIN-029"></a>
+
+### EXP-20261203-MAIN-029: Complete $500/mo Frontier Arsenal Audit (Google AI Ultra 20x + Claude Ultra $200 + OpenAI Pro 100) & 4-Engine Synthesis Architecture
+
+- **Date:** 2026-12-03 · **Track:** strategy_governance · **Status:** DELIVERABLE_READY · **Scope:** PRIVATE_INTERNAL
+- **By:** Lead Owner (Gemini 4 Carbon)
+- **Key metrics:** Verified full capacities in docs/FRONTIER_ARSENAL.md (main@0a65e58, ruff=0): Google AI Ultra 20x ($199.99/mo: Gemini 4 Carbon/Neon, 20x allowance, ~2,000 req/day gemini.ps1 v0.55.1, +2,000 CU/mo Colab w/ 90-day rollover on top of 3,272.73 CU banked, 30 TB Drive mountable via colab drivemount, 600-source Gemini Notebook Ultra, $100/mo AI Studio API credits); Claude Ultra ($200/mo: Fable 5.2 + Opus 5.5 --effort max, 10x weekly w/ NO 5h lockout on verified accounts, claude.exe v2.1.317 --safe-mode --restricted clean rooms, claude --cloud/ultrareview, $200/mo expiring Anthropic API credits); OpenAI Pro 100 ($100/mo: GPT-6.2 Astra max/ultra, 10x Work/Codex w/ NO 5h lockout, codex-cli v0.166.0 -s read-only --ephemeral clean rooms, codex cloud Linux sandboxes, $100/mo OpenAI API perk). Total $400/mo bundled API credits; local PC (12t/15.9GB RAM, CPU-only) acts strictly as Control Tower.
+- **Rule it set:** Dual absolute main focus: #1 $150K 3D Ink (Jan 10) + #2 $20K Monthly Progress Prizes. Consult docs/FRONTIER_ARSENAL.md when planning compute, multi-agent councils, API credit batch jobs, 30 TB Drive/CPU-hm offloading, or sanctioned Discord Intel ingestion. Require unanimous blind Claude + Codex CONVERGED_GO before any >=25 CU campaign or $20K build.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius\docs\FRONTIER_ARSENAL.md`
+  - `C:\dev\projects\active\vesuvius\AGENTS.md`
+
+<a id="EXP-20261130-MAIN-010"></a>
+
+### EXP-20261130-MAIN-010: Entry B live VC3D-17502fd shakedown fixes: normal-grid cache layout, Colab MPLBACKEND & CT-gated pick_seed
+
+- **Date:** 2026-12-01 · **Track:** dec_progress_prize · **Status:** DELIVERABLE_READY · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm (colab-ops + focus-eng + auditor)
+- **Key metrics:** Live slot3-entryb shakedown caught 3 real bugs fixed in live vesuvius-antiwarp-grow/ (hotfix v2 tarball 6e2b90af, patch 59cf48fd): (1) VC3D_CONFIG_DIR + cache.json + https/... normal-grids-remote.json; (2) headless Agg MPLBACKEND sanitization; (3) CT-gated volumes.pick_seed (pred>=128 & ct>=80) moving PHerc0846B off CT=0 holder air (5943,4071,6967 -> 5175,4247,6967 CT=131) and PHerc0211 off CT=57 air edge (5090,3471,9703 -> 4885,3625,9704 CT=137); ruff 0, 225 targeted / 791 full tests pass, 0 ML, EMBARGO PASS 281/281
+- **Rule it set:** ALWAYS run real external-binary shakedowns on Colab before publishing; deploy vesuvius-antiwarp-grow_hotfix_v2.tar.gz (6e2b90af) for real CT-gated judge-b0-b3 on PHerc0846B + PHerc0211.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\entryb_hotfix_20261130\vesuvius-antiwarp-grow_hotfix_v2.tar.gz`
+  - `D:\vesuvius_data\outputs\entryb_hotfix_20261130\entryb_colab_vc3d_hotfix.patch`
+  - `C:\dev\projects\active\vesuvius-dec-open-source\vesuvius-antiwarp-grow\src\vesuvius_antiwarp_grow\volumes.py`
+
+<a id="EXP-20261130-MAIN-006"></a>
+
+### EXP-20261130-MAIN-006: Colab Ultra velocity stack: --high-mem guard, wrap-seam AABB 4x S3 fix & breakeven top-tier retry
+
+- **Date:** 2026-11-30 · **Track:** infra_velocity · **Status:** DELIVERABLE_READY · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm (colab-ops + focus-eng + strategist + auditor)
+- **Key metrics:** colab-cli 0.7.4 --high-mem HTTP 400 guard codified in AGENTS.md (main@871e88c); metal_detector wrap-seam AABB fix merged (main@b227b64, 987 passed, bloat-free 3.5-4.5 GB/chunk 4x S3 prefetch); 20-30 min breakeven top-tier GPU retry acquired NVIDIA A100-SXM4-40GB on Slot 1 in 12 min
+- **Rule it set:** NEVER pass --high-mem on G4/H100/L4; run 20-30 min paced G4/H100/A100 retries before L4 fallback; always run metal_detector off main@871e88c+ with LRU disk guard.
+- **Evidence:**
+  - `C:\dev\projects\active\vesuvius\AGENTS.md`
+  - `C:\dev\projects\active\vesuvius\src\vesuvius_lab\metal_detector.py`
+
+## Open ideas, not yet tested
+
+Proposed experiments with no result yet.
+
+| ID | Date | Track | Title |
+|---|---|---|---|
+| [EXP-20261130-019](#EXP-20261130-019) | 2026-11-30 | ml_detector | 9.362um/113keV phase-contrast signal budget + Sheet Innovation Test (<=29.5 CU) |
+
+<a id="EXP-20261130-019"></a>
+
+### EXP-20261130-019: 9.362um/113keV phase-contrast signal budget + Sheet Innovation Test (<=29.5 CU)
+
+- **Date:** 2026-11-30 · **Track:** ml_detector · **Status:** OPEN_HYPOTHESIS · **Scope:** PUBLIC_SAFE
+- **By:** GPT-6 Pro
+- **Key metrics:** lambda=0.1097 A, delta/beta~1273, f_N=53.4 cyc/mm; 10um dead (0.00006), 30-50um survives (0.388-0.712), 250-800um envelope 0.987-0.999; multi-wrap innovation xi_w=(Z_wR-Z_wV)-0.5*(Z_w-1+Z_w+1) (Var=3*sigma^2) + GLS nuisance projection + hard local-support cap 0<=S<=L_local
+- **Rule it set:** Pair GPT-6 Pro's hard local-support cap (0<=S<=L_local) and multi-wrap GLS innovation with Gemini 4 Neon's Engine B zero-label decomposition in the ~30-42 CU pilot.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\PHYSICS_OF_9UM_INK_AND_ZERO_LABEL_BREAKTHROUGH.md`
+
+## Superseded entries
+
+Kept for the record. Each was replaced by the entry named; read that one instead.
+
+<a id="EXP-20261202-MAIN-027"></a>
+
+### EXP-20261202-MAIN-027: KA-3D Arm T Full A100 Proof (6ee18ba0, ~12.1 CU, 0 Mesh, 0 Train): Strong 3D Ink Localization on PHerc0846B (+0.525 AP) & GP Scroll PHerc0211 (4.1x Prev), Soft-Blob Sharpness Gap Diagnosed
+
+- **Date:** 2026-12-02 · **Track:** prize_3d_ink · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + focus-eng + auditor + coordinator)
+- **Superseded by:** [EXP-20261202-MAIN-028](#EXP-20261202-MAIN-028)
+- **Key metrics:** Harvest 6ee18ba0 (KA3D_ARM_T_RESULTS 917a671e, main@36a8552, ~12.1 CU A100, locality=0.0, Paul-cleared stock reader-v3/reader-v4/argus-v3-ik-clean ONLY, 0 GP-13): PHerc0846B_apanta (144 tiles, 924,933 px) hit base AP=0.7359 (+0.5248 lift over 0.2111 prev), Dice@0.5=0.6588, r=+0.6779, +48um drop -0.2207 (0.5152); GP scroll PHerc0211_crop1711 (84 tiles, 792,842 px, z=[8100..8740] >39mm below 12,944) hit base AP=0.3262 (4.1x prev 0.0792, +0.2470 lift), Dice@0.5=0.4149, r=+0.3027, +48um halved to 0.1656, Z-shuf=0.0. Direct visual inspection of PNGs (deb9a1a2, 91a2bfe4): ink regions hit dead-on, but outputs are soft ~30-40 px blobs over a 0.342 grey floor (base/disp_mean~1.0) caused by pixelwise max_4 across all 4 orientations + s_stride=4 + 256px context.
+- **Rule it set:** Do NOT blind-read raw max_4 Arm T blobs yet; test 0-CU signed polarity contrast (relu(p_fwd-p_rev)) + gmean + s_stride=2 locally to crush the 0.342 grey floor, AND train native 1:1-voxel-resolution 15.8M 160^3 KA-3D Arm S on the CPU-hm pre-built shard bank (Frag1 IR + PHerc0257 real blanks + matched-brightness paired loss + polarity-cleaned Arm T teacher) for crisp readable strokes.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\ka3d_arm_t\gpu_harvest\KA3D_ARM_T_RESULTS.json`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\ka3d_arm_t\gpu_harvest\unmarked_panels\PHerc0846B_apanta_arm_t_2d_projection.png`
+  - `D:\vesuvius_data\outputs\prize_3d_ink_2027\ka3d_arm_t\gpu_harvest\unmarked_panels\PHerc0211_crop1711_arm_t_2d_projection.png`
+
+<a id="EXP-20261202-MAIN-022"></a>
+
+### EXP-20261202-MAIN-022: 0-Pending PHerc0483B-hx6 Full-Scroll Harvest (9,221.52 cm2, 12/12 ctrl=0.0) & Case-1 neg_z_down Lock
+
+- **Date:** 2026-12-02 · **Track:** first_letters · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + auditor + focus-eng)
+- **Superseded by:** [EXP-20261202-MAIN-026](#EXP-20261202-MAIN-026)
+- **Key metrics:** Audited PASS (39e8af82, receipt fd451e83, 280/280 chunks, 22,948 evals, 12/12 Top-K NMS seeds share_ctrl_50=0.0 & c60_ctrl=0, #01 comp=2.1755, 6 seeds >1.38, min_sep=15.97mm, protocol d71897ae). VCTRK01 chirality audit (2a078393) locked RESOLVED_CASE_1_NEG_Z_DOWN (4/4 core tracks 100% CCW, 671/671 pairs, 18/18 dirs). Wave-15 (c71570ea) live on A100: 12/12 seeds grown (~38-42 cm2 each, SHA-checkpointed 9278142c), 8 Gate-2 passes across md01-05 (up to 4.845x)
+- **Rule it set:** Finish and blind-score Wave-15 PHerc0483B cleanly (0 expansion unless 3+3). Skip all other FL-only scrolls (0483A, 0490A/B, 0175B) and target ONLY 0-pending dual FL+GP scrolls (PHerc0813 -> PHerc0125 -> PHerc0800) with CPU-hm VC3D growth.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\metal_detector_pherc0483b_hx6_20261201\PHERC0483B_HX_HARVEST_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\metal_detector_pherc0483b_hx6_20261201\pherc0483b_chirality_audit.json`
+  - `D:\vesuvius_data\outputs\w15_pherc0483b_20261202\W15_BUNDLE_MANIFEST.json`
+
+<a id="EXP-20261201-MAIN-017"></a>
+
+### EXP-20261201-MAIN-017: Entry B full 3-seed live VC3D-17502fd harvest (6/6 crossing wins) + surgical prune/snap & Zarr-3 spinlock fix (hotfix_v4f)
+
+- **Date:** 2026-12-01 · **Track:** dec_progress_prize · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm (colab-ops + focus-eng + auditor + strategist)
+- **Superseded by:** [EXP-20261202-MAIN-018](#EXP-20261202-MAIN-018)
+- **Key metrics:** 3-seed live Linux VC3D-17502fd receipt (84089694, tarballs 628ba481/fca3b9a3): B1 cuts windcheck_crossings 6/6 seeds (-35%..-50% on PHerc0846B, -18%..-41% on PHerc0211), sweeps PHerc0211 3/3 accepted_cm2 (mean 22.87->29.21 cm2, +27.8%) and PHerc0846B mean +22.3% (11.32->13.84 cm2; ~2x wall time uncensored). Surgical prune + 3D-crossing-guarded B3 snap (seed1 e5f8a06c: 0 crossings, 0 folds, 0.00 dup, 5/5 certified gates pass: 14.45 cm2 0846B / 30.88 cm2 0211) + _UncompressedHttpZarrV2 (fixing zarr 3.4.2 ThreadPoolExecutor spinlock across Python 3.10-3.13, 134 MB/2.01s) + bit-exact coverage_audit branch-and-bound (max_abs_diff=0.000e+00, ~20x faster; hotfix_v4f 36ffbc5ab4c9, 101 passed, 0 ML, EMBARGO PASS 59/59)
+- **Rule it set:** Audit hotfix_v4f (36ffbc5ab4c9) and overlay onto slot3-entryb-v4 (~18m total), populate uncensored 3-seed README tables, and gate ANY public Entry B release behind unanimous SHIP + HELP in isolated Codex + Claude blind review (ENTRY_B_BLIND_JUDGE_GATE_PROTOCOL.md ac9fa666).
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\dec_entry_b_verify_20261130\ENTRYB_PUBLIC_VERIFY_HARVEST_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\dec_entry_b_verify_20261130\ENTRY_B_BLIND_JUDGE_GATE_PROTOCOL.md`
+  - `D:\vesuvius_data\outputs\entryb_hotfix_v4_20261201\ENTRYB_HOTFIX_V4_MANIFEST.json`
+
+<a id="EXP-20261201-MAIN-016"></a>
+
+### EXP-20261201-MAIN-016: PHerc1545 multi-turn spiral chirality Case-2 proof & audited Wave-14 dual-orientation det=+1 bundle
+
+- **Date:** 2026-12-01 · **Track:** orientation_physics · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (auditor + strategist + focus-eng)
+- **Superseded by:** [EXP-20261202-MAIN-019](#EXP-20261202-MAIN-019)
+- **Key metrics:** pherc1545_chirality_audit.json (a8cd36b4) proved UNRESOLVED_INSUFFICIENT_GEOMETRY_CASE_2 on 20250821151648: VCTRK01 HTTP 404, surface-m7 9-slice max_span=306.44 deg (<360), hx6 5-plane max_proxy_span=330.76 deg (<360), 0 accepted full turns, S3 catalog_down=pos_z_down vs prior 8/8 det_fwd=-1; audited Wave-14 bundle (f088d0ccf6d0, spec d7aa27253a58) enforces --upright-recto-handed (det=+1) across BOTH pos_z_down & neg_z_down, union-autofocus twin backfill, 4-border-cleared blanks, and 2x24/2x26 split-half packs with locked 66d7a8d1 HN decoys
+- **Rule it set:** Run PHerc1545 strictly in BOTH pos_z_down and neg_z_down with --upright-recto-handed (det=+1) and split-half blinding (WAVE14_PREREGISTERED_SPEC.md d7aa27253a58); parse job_pipeline gate1/*.json via gate1[str(ranked_at_margin)] primary_peak_share - control_max_share.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\metal_detector_pherc1545_hx_20261201\pherc1545_chirality_audit.json`
+  - `D:\vesuvius_data\outputs\w14_pherc1545_20261201\WAVE14_PREREGISTERED_SPEC.md`
+  - `D:\vesuvius_data\outputs\w14_pherc1545_20261201\W14_BUNDLE_MANIFEST.json`
+
+<a id="EXP-20261201-MAIN-014"></a>
+
+### EXP-20261201-MAIN-014: PHerc1545-hx6 Tier-1 Metal Detector full-scroll harvest (11,954.91 cm2, 12 Top-K NMS seeds)
+
+- **Date:** 2026-12-01 · **Track:** first_letters · **Status:** PROVEN_WIN · **Scope:** PRIVATE_INTERNAL
+- **By:** Main Swarm (colab-ops + auditor)
+- **Superseded by:** [EXP-20261202-MAIN-019](#EXP-20261202-MAIN-019)
+- **Key metrics:** Audited PASS (receipt 9de0202a, archive 1e55186d, argus_v2_step800 5ac94eaf, eligible 9.362um vol 20250821151648 FL+GP unclaimed): 11,954.91 cm2 in 4.70h on 96GB Blackwell (42.37 cm2/min), 232/232 chunks (86 sparse skipped), 19,354 windows, 8,433 raw candidates, 12 Top-K NMS seeds (min_sep=15.93 mm, 9 fwd / 3 rev, 11/12 s50_ctrl=0.000000); #01 comp=2.557 (10.97% vs 0.00% inf, row_per=0.640, ct_lam=0.704, xyz=[4498,2507,2690]), #02 comp=2.511 (7.51% vs 0.0044% = 1696x, 9 c60, peak_cycles=4.0, xyz=[3928,3824,10647]), #03 comp=2.308; vc3d_growth_protocol valid=True (8786a967, gen=165, VC3D-cc0c530 48e79e0d)
+- **Rule it set:** Execute validated vc3d_growth_protocol.json (8786a967, 12 seeds, gen=165) on PHerc1545-hx6 on the first free GPU slot + run --upright-recto-handed (det=+1) multi-model reads into Wave-14 strict blind review.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\metal_detector_pherc1545_hx_20261201\PHERC1545_HX_HARVEST_RECEIPT.json`
+  - `D:\vesuvius_data\outputs\metal_detector_pherc1545_hx_20261201\PHerc1545_hx\metal_detector_topk.json`
+  - `D:\vesuvius_data\outputs\metal_detector_pherc1545_hx_20261201\PHerc1545_hx\vc3d_growth_protocol.json`
+
+<a id="EXP-20261130-MAIN-002"></a>
+
+### EXP-20261130-MAIN-002: Dec $20k Entry A Colab L4 GPU verification & red-team launch kit
+
+- **Date:** 2026-11-30 · **Track:** dec_progress_prize · **Status:** DELIVERABLE_READY · **Scope:** PUBLIC_SAFE
+- **By:** Main Swarm (colab-ops + strategist + auditor)
+- **Superseded by:** [EXP-20261202-MAIN-018](#EXP-20261202-MAIN-018)
+- **Key metrics:** 390.33s total, 2,619.88 MiB peak VRAM on NVIDIA L4; PHerc0139-w035 training-domain Dice 0.8648->0.9871 (+12.23 pp), frozen reader-v3 PR-AUC 0.715947 vs 0.716033 (close descriptive agreement); EMBARGO_AUDIT PASS 166/166 (0 findings); 0 merge conflicts on ScrollPrize/villa main@8e24544; SHA f475de4b
+- **Rule it set:** Open PR A1 (84a749b) and PR A2 (4a2d6d0) on Dec 1-2 after human CONTRIBUTING.md prompts and current-main check (#2484/#2717, watch #2664); verify December 2026 Google Form URL post-Dec 1.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\dec_entry_a_verify_20261130\dec_entry_a_verify_20261130.tar.gz`
+  - `D:\vesuvius_data\outputs\parallel-dec-prize-wing-20261129\reports\DEC_LAUNCH_KIT.md`
+  - `C:\dev\projects\active\vesuvius-dec-open-source\villa-fork\PR_A1_DESCRIPTION.md`
+  - `C:\dev\projects\active\vesuvius-dec-open-source\villa-fork\PR_A2_DESCRIPTION.md`
+
+<a id="EXP-20261130-015"></a>
+
+### EXP-20261130-015: Convergent #1 ML breakthrough H1: coupled local-3D (128^2) x 2.5D (384^2) + unchanged-center context intervention
+
+- **Date:** 2026-11-30 · **Track:** ml_detector · **Status:** OPEN_HYPOTHESIS · **Scope:** PUBLIC_SAFE
+- **By:** GPT-6 Pro
+- **Superseded by:** [EXP-20261202-MAIN-023](#EXP-20261202-MAIN-023)
+- **Key metrics:** 54-line AMP-safe PyTorch core (z=a+b-LSE(0,a,b) + outer-annulus blank replacement reusing local logit a); <=29 CU falsification budget; 100% 2-session convergence; SHA 3104bc51
+- **Rule it set:** Queue H1 as next Track A ML R&D experiment after argus_q4_canon_v2 / r3_q4_canon_v1; gate on >=50% adhesion-FPR drop & >=95% isolated-ink retention.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\CROSS_SCROLL_INK_BREAKTHROUGH_HYPOTHESES_existing.md`
+
+<a id="EXP-20261130-014"></a>
+
+### EXP-20261130-014: Dec $20k Entry A (GPU verified) & Entry B (705 tests, 0 ML) + Paris4 Phase-2/3 engine (254 tests)
+
+- **Date:** 2026-11-30 · **Track:** dec_prize · **Status:** DELIVERABLE_READY · **Scope:** PUBLIC_SAFE
+- **By:** Codex + Claude Code + Main Swarm
+- **Superseded by:** [EXP-20261202-MAIN-018](#EXP-20261202-MAIN-018)
+- **Key metrics:** Entry A L4 GPU verified (f475de4b, 390s, w035 Dice 0.8648->0.9871); Entry B 705 passed, 0 ML; Paris4 254 passed + 65 VC3D seeds + 183-landmark r2 TPS (0.6535 vx RMS); full EMBARGO_AUDIT PASS (226 files, 0 findings)
+- **Rule it set:** Launch Entry A Dec 5-7, Entry B Dec 10-14 (after Slot 3 GPU bench), and keep all public repos embargo-clean.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\HANDOFF_TO_MAIN.md`
+
+<a id="EXP-20261130-013"></a>
+
+### EXP-20261130-013: Entry A pre-submission PR polishes (Dec 5-7 launch)
+
+- **Date:** 2026-11-30 · **Track:** dec_prize · **Status:** BLOCKER_FOUND · **Scope:** PUBLIC_SAFE
+- **By:** GPT-6 Pro + Claude Code
+- **Superseded by:** [EXP-20261202-MAIN-018](#EXP-20261202-MAIN-018)
+- **Key metrics:** villa main@8e24544 has 0 merge conflicts w/ A1+A2; PHerc0139-w035 is in reader-v3 train_config.json; upstream ships estimate_canvas_offset.py; open #2664 touches upright.py; VC3D is plain GPL-3.0; PHerc1667 is EduceLab Data License
+- **Rule it set:** Reframe w035 as training-domain compatibility check, address estimate_canvas_offset.py/#2644/#2449, check Dec Google Form URL after Dec 1 before opening PRs.
+- **Evidence:**
+  - `D:\vesuvius_data\outputs\parallel-research-wing-20261130\reports\UPSTREAM_VILLA_AND_HERCULEX_AUDIT.md`
