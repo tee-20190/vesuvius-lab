@@ -18,6 +18,12 @@ cubic lateral sampling, no Z-flip) falsification pilot strictly within <=30 CU:
    bootstrap 95% CI, +48 um displaced-sheet alignment null, Z-shuffled depth null, and locality
    <=1e-6 proof).
 6. Packs SHA-256 verified /content/ink3d_pilot_v1_results.tar.gz + /content/ALL_INK3D_PILOT_DONE.
+
+`--pilot-version paired_face` trains the Stage 1 PairedFaceStudent3D instead: every other argument is
+handed to `job_stage1_paired_face.py` (see its --help). The selector follows this job's own parsing rules
+(`--pilot-version=paired_face` and unique prefixes such as `--pilot-ver` work; the ambiguous `--p` is an
+error). The older versions build CropInk3D (V1/V2) and refuse a det=+1 signed Stage 1 bank unless
+--legacy-model-on-signed-bank is passed.
 """
 
 from __future__ import annotations
@@ -25,8 +31,10 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import importlib.util
 import json
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -56,6 +64,50 @@ DEFAULT_CU_PER_HOUR = {
 }
 
 TOP_TIER_GPU_TOKENS = ("h100", "g4", "rtx pro 6000", "blackwell", "a100")
+
+PAIRED_FACE_VERSION = "paired_face"
+PILOT_VERSIONS = ("arm_s", "v2.0", "v1.1", "v1.0", PAIRED_FACE_VERSION)
+STAGE1_PAIRED_FACE_JOB = Path(__file__).resolve().with_name("job_stage1_paired_face.py")
+
+
+def bank_has_det1_signed_shards(manifest: dict[str, Any]) -> bool:
+    """True if any part of a bank manifest says its shards' normals were signed toward the written face.
+
+    Any one marker counts: the bank-level `all_shards_det1_signed` flag, a schema ending in `_det1`, or a
+    record with `recto_normal_sign_applied`, which the signing step
+    (`ink3d_orientation_audit.canonicalize_stage1_bank_tarball`) writes on every piece it signs. A mixed bank
+    counts. A record's `canonicalized_det1` alone does not: the compact shard writer sets it whenever a scan's
+    handedness is known to be +1, so the unsigned 3 December bank carries it on 36 of its pieces and synthetic
+    banks carry it on all of theirs.
+    """
+    if manifest.get("all_shards_det1_signed") is True or str(manifest.get("schema") or "").endswith("_det1"):
+        return True
+    records = manifest.get("records") or []
+    return any(r.get("recto_normal_sign_applied") is not None for r in records if isinstance(r, dict))
+
+
+def refuse_legacy_model_on_signed_bank(bank_dir: Path, pilot_version: str, *, allow: bool = False) -> None:
+    """Stop the older CropInk3D (V1/V2) trainer from silently training on the det=+1 signed Stage 1 bank."""
+    m_path = Path(bank_dir) / "arm_s_bank_manifest.json"
+    if allow or not m_path.is_file():
+        return
+    if bank_has_det1_signed_shards(json.loads(m_path.read_text(encoding="utf-8"))):
+        raise ValueError(
+            f"{m_path} holds det=+1 signed Stage 1 shards, and --pilot-version {pilot_version} would train the "
+            f"older CropInk3D (V1/V2) model on them. To train the Stage 1 PairedFaceStudent3D, pass "
+            f"--pilot-version {PAIRED_FACE_VERSION} (or run job_stage1_paired_face.py). To train the old model "
+            f"on this bank on purpose, add --legacy-model-on-signed-bank."
+        )
+
+
+def run_paired_face_job(forward_argv: list[str]) -> int:
+    """Hand `forward_argv` to `job_stage1_paired_face.py`, which trains the Stage 1 PairedFaceStudent3D."""
+    spec = importlib.util.spec_from_file_location("job_stage1_paired_face", STAGE1_PAIRED_FACE_JOB)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {STAGE1_PAIRED_FACE_JOB}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return int(mod.main(forward_argv))
 
 
 def is_top_tier_gpu(gpu_name: str) -> bool:
@@ -479,7 +531,13 @@ def run_pilot_pipeline(
     synthetic_dry_test: bool = False,
     prebuilt_bank_dir: Path | None = None,
     use_teacher: bool = False,
+    allow_legacy_model_on_det1_bank: bool = False,
 ) -> dict[str, Any]:
+    if pilot_version == PAIRED_FACE_VERSION:
+        raise ValueError("run_pilot_pipeline trains CropInk3D only: call run_paired_face_job for the paired-face model")
+    if prebuilt_bank_dir is not None:
+        refuse_legacy_model_on_signed_bank(Path(prebuilt_bank_dir), pilot_version, allow=allow_legacy_model_on_det1_bank)
+
     import torch
 
     t_pipeline_start = time.monotonic()
@@ -945,31 +1003,101 @@ def run_pilot_pipeline(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def _resolve_long_option(token: str, long_options: list[str]) -> str | None:
+    """The long option `token` names under argparse's prefix rule (exact, or a unique prefix), else None."""
+    name = token.split("=", 1)[0]
+    if name in long_options:
+        return name
+    hits = [opt for opt in long_options if opt.startswith(name)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def paired_face_forward_args(argv_list: list[str], long_options: list[str]) -> list[str] | None:
+    """If `argv_list` selects `--pilot-version paired_face`, read as this job's own parser reads it, return the
+    arguments to hand to `job_stage1_paired_face.py` (every selector removed, all else kept in order).
+
+    Returns None otherwise, and also when any selector lacks its value or names an unknown version (as in
+    `--pilot-version --bf16 ...` or `--pilot-version typo ...`): this job's parser then reports it, exactly as it
+    would without routing, instead of the selector swallowing the next option. A selector spelt with an
+    ambiguous prefix (`--p` could be `--pilot-version` or `--prebuilt-bank-dir`) is not a selector: this job's
+    parser rejects it, so it is left for that parser to report. Scanning stops at `--`. The last selector wins,
+    as in argparse.
+    """
+    selected: str | None = None
+    keep: list[str] = []
+    i = 0
+    while i < len(argv_list):
+        tok = argv_list[i]
+        if tok == "--":
+            keep.extend(argv_list[i:])
+            break
+        if tok.startswith("--") and _resolve_long_option(tok, long_options) == "--pilot-version":
+            if "=" in tok:
+                value, i = tok.split("=", 1)[1], i + 1
+            else:
+                value, i = (argv_list[i + 1] if i + 1 < len(argv_list) else None), i + 2
+            if value not in PILOT_VERSIONS:
+                return None
+            selected = value
+            continue
+        keep.append(tok)
+        i += 1
+    return keep if selected == PAIRED_FACE_VERSION else None
+
+
+def build_parser() -> tuple[argparse.ArgumentParser, list[str]]:
+    """This job's argument parser, and every long option it accepts (for routing the selector)."""
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dry-test", action="store_true", help="Zero-CU local synthetic end-to-end pipeline dry-test.")
-    ap.add_argument("--pilot-version", choices=("arm_s", "v2.0", "v1.1", "v1.0"), default="v2.0")
-    ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v2_0"))
-    ap.add_argument("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v2_0_results.tar.gz"))
-    ap.add_argument("--done-sentinel", type=Path, default=Path("/content/ALL_INK3D_PILOT_DONE"))
-    ap.add_argument("--prebuilt-bank-dir", type=Path, default=None, help="Prebuilt CPU-hm compact shard bank dir.")
-    ap.add_argument("--use-teacher", action="store_true", help="Enable Arm T soft 3D teacher distillation loss.")
-    ap.add_argument("--crops-per-train-seg", type=int, default=8)
-    ap.add_argument("--crops-per-eval-seg", type=int, default=8)
-    ap.add_argument("--block-size-train", type=int, default=192)
-    ap.add_argument("--crop-size-train", type=int, default=None)
-    ap.add_argument("--crop-size-eval", type=int, default=None)
-    ap.add_argument("--arm-cu-budget", type=float, default=None)
-    ap.add_argument("--max-updates", type=int, default=1200)
-    ap.add_argument("--force-updates", type=int, default=None)
-    ap.add_argument("--use-physics-channels", action="store_true")
-    ap.add_argument("--require-top-tier-gpu", action="store_true")
-    ap.add_argument(
+    long_options = ["--help"]
+
+    def add(*names: str, **kwargs: Any) -> None:
+        long_options.extend(n for n in names if n.startswith("--"))
+        ap.add_argument(*names, **kwargs)
+
+    add("--dry-test", action="store_true", help="Zero-CU local synthetic end-to-end pipeline dry-test.")
+    add(
+        "--pilot-version",
+        choices=PILOT_VERSIONS,
+        default="v2.0",
+        help=f"{PAIRED_FACE_VERSION} trains the Stage 1 PairedFaceStudent3D via job_stage1_paired_face.py; "
+        "the others train the older CropInk3D.",
+    )
+    add(
+        "--legacy-model-on-signed-bank",
+        dest="allow_legacy_model_on_det1_bank",
+        action="store_true",
+        help="Let an older --pilot-version train CropInk3D on a det=+1 signed Stage 1 bank (refused by default).",
+    )
+    add("--work-dir", "--out-dir", dest="work_dir", type=Path, default=Path("/content/ink3d_pilot_v2_0"))
+    add("--out-tar", type=Path, default=Path("/content/ink3d_pilot_v2_0_results.tar.gz"))
+    add("--done-sentinel", type=Path, default=Path("/content/ALL_INK3D_PILOT_DONE"))
+    add("--prebuilt-bank-dir", type=Path, default=None, help="Prebuilt CPU-hm compact shard bank dir.")
+    add("--use-teacher", action="store_true", help="Enable Arm T soft 3D teacher distillation loss.")
+    add("--crops-per-train-seg", type=int, default=8)
+    add("--crops-per-eval-seg", type=int, default=8)
+    add("--block-size-train", type=int, default=192)
+    add("--crop-size-train", type=int, default=None)
+    add("--crop-size-eval", type=int, default=None)
+    add("--arm-cu-budget", type=float, default=None)
+    add("--max-updates", type=int, default=1200)
+    add("--force-updates", type=int, default=None)
+    add("--use-physics-channels", action="store_true")
+    add("--require-top-tier-gpu", action="store_true")
+    add(
         "--eval-only",
         action="store_true",
         help="Reuse existing crop_bank + saved checkpoints in --work-dir after asserting SHA-256 match vs receipts.",
     )
-    args = ap.parse_args(argv)
+    return ap, long_options
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    ap, long_options = build_parser()
+    forward = paired_face_forward_args(argv_list, long_options)
+    if forward is not None:
+        return run_paired_face_job(forward)
+    args = ap.parse_args(argv_list)
 
     if args.dry_test:
         with tempfile.TemporaryDirectory() as td:
@@ -1012,6 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
         synthetic_dry_test=False,
         prebuilt_bank_dir=args.prebuilt_bank_dir,
         use_teacher=args.use_teacher,
+        allow_legacy_model_on_det1_bank=args.allow_legacy_model_on_det1_bank,
     )
     print(json.dumps(res, indent=2))
     return 0
