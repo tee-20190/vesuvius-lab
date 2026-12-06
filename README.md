@@ -6,29 +6,27 @@ We are trying to read the carbonized Herculaneum scrolls from X-ray CT scans, an
 
 | Open | To find out |
 |---|---|
-| **[NOW.md](NOW.md)** | Where things stand today, and what is waiting on you |
-| **[PLAN.md](PLAN.md)** | The agenda to 10 January: dates, budget, gates, and how we measure progress |
-| **[research/FINDINGS.md](research/FINDINGS.md)** | What we have learned so far, one line per finding, with the evidence |
+| **[AGENTS.md](AGENTS.md)** | Bare shared baseline: environment facts, irreversible boundaries, and context map |
+| **[NOW.md](NOW.md)** | Live tactical status: what is active, blocked, or next right now |
+| **[DIRECTION.md](DIRECTION.md)** | Broad, long-term mission and ambitious goals |
+| **[research/FINDINGS.md](research/FINDINGS.md)** | Verified wins and dead ends — read before designing/running experiments |
 
 ## Everything else
 
 | Where | What |
 |---|---|
-| [AGENTS.md](AGENTS.md) | The rules every agent follows: storage, compute, holdouts, who does what |
-| [INVARIANTS.md](INVARIANTS.md) | Five rules that code refers to by number |
-| [REVIEW.md](REVIEW.md) | How changes are reviewed |
-| [GEMINI.md](GEMINI.md) | Extra rules for the lead (Gemini) sessions |
+| [PLAN.md](PLAN.md) | Detailed milestone notes (on demand) |
 | [docs/prize-rules.md](docs/prize-rules.md) | The official prize rules, checked live, with sources |
 | [docs/data-map.md](docs/data-map.md) | Where the data lives on `D:` and Google Drive, and how to back it up |
 | [docs/outputs-catalog.md](docs/outputs-catalog.md) | Every run folder in `D:\vesuvius_data\outputs`, grouped by track (generated) |
 | [docs/code-map.md](docs/code-map.md) | What each module and script is for, which are current, and the branches |
 | [docs/history/](docs/history/README.md) | What happened, day by day, since 21 November |
-| [docs/archive/](docs/archive/README.md) | Superseded documents, kept unchanged |
+| [docs/archive/](docs/archive/README.md) | Superseded documents (`AGENTS`, `GEMINI`, `INVARIANTS`, `REVIEW`, old `DIRECTION`), kept unchanged |
 | [research/INDEX.md](research/INDEX.md) | Every research ledger entry in full (generated) |
 | [research/ledger.jsonl](research/ledger.jsonl) | The research ledger itself, one JSON line per result |
 | [docs/FRONTIER_ARSENAL.md](docs/FRONTIER_ARSENAL.md) | Subscriptions and compute reference (private) |
 
-This repository is private, and so is everything built from it: NOW.md, PLAN.md, `research/` and `docs/` summarize ledger entries marked `PRIVATE_INTERNAL`, as is `docs/FRONTIER_ARSENAL.md`. Never copy them into a public repository or an external chat. The public prize release goes to a separate repository, built from an explicit list of files after the two-family blind release review ([AGENTS.md](AGENTS.md) section 3).
+This repository is private, and so is everything built from it: `NOW.md`, `DIRECTION.md`, `PLAN.md`, `research/` and `docs/` summarize internal research notes. Never copy them into a public repository or an external chat. Any public prize release goes to a separate repository built from an explicit allow-list.
 
 ## Quickstart
 
