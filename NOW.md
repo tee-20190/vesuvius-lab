@@ -5,10 +5,10 @@ _Live tactical snapshot — updated 7 December 2026. Keep concise (~40 lines) an
 ## Current status
 
 - **Active target:** `$150K` 3D Ink Detection Prize (deadline **10 January 2027**).
-- **`main` reconciled & pushed (`origin/main` at `26c708f` + all 4 `archive/*` rescue tags pushed to GitHub on 7 Dec 2026; zero branches or tags deleted):**
+- **`main` reconciled & synced (`origin/main` synced + all 4 `archive/*` rescue tags pushed on 7 Dec 2026; `0` open PRs on `tee-20190/vesuvius-lab`; zero branches or tags deleted):**
   - **Ledger & index:** `79` entries (`68` current) cleanly rendered in [research/INDEX.md](research/INDEX.md) — reconciled `MAIN-041..046`, `CLAUDE-009`, and `EXP-20261205-SWEEP-001`.
-  - **PRs integrated:** Linearly integrated `PR #4` (`CLAUDE-009` / governance), `PR #5` (`ink3d_blind_check.py`), and `PR #6` (public `predict_z_roi.py` / `lab_predict_z_roi.py` / `WEIGHTS.json` gate) onto local `main`.
-  - **PR #3 quarantined:** `PR #3` (`claude/project-thread-c1t41l`) marked **CLOSED / DO NOT MERGE** due to 4 reproduced `--final` fail-open leaks.
+  - **PRs #4–#6 integrated & closed:** Linearly integrated `PR #4` (`CLAUDE-009` / governance), `PR #5` (`ink3d_blind_check.py`), and `PR #6` (public `predict_z_roi.py` / `lab_predict_z_roi.py` / `WEIGHTS.json` gate) into `main` (`26c708f`) and closed on GitHub.
+  - **PR #3 quarantined & closed:** `PR #3` (`claude/project-thread-c1t41l`) closed on GitHub as **CLOSED / DO NOT MERGE** due to 4 reproduced `--final` fail-open leaks (`0` open PRs remain).
   - **Worktrees & rescue tags:** Removed empty `land-codex` and superseded `pr1-refresh` worktrees; kept `blind-check`, `ledger-sync`, `zroi-public-cli`, all branches, and all 4 `archive/*` tags intact.
   - **Hardening:** **5 bugs closed** across blind-check packaging, firewall/CLI guards, and runtime hygiene.
   - **Docs consolidation:** **27 rescued specs + Dec 5 sweep** indexed in [docs/RESEARCH_INDEX.md](docs/RESEARCH_INDEX.md).
@@ -23,9 +23,9 @@ _Live tactical snapshot — updated 7 December 2026. Keep concise (~40 lines) an
 ## Compute, storage & blockers
 
 - **Colab balance:** `~3,261.15 CU` (**`0 CU` spent** during this pass).
-- **Dirty `D:\` blocker:** `Volume - D: is Dirty` — keep `D:\` strictly read-only until admin runs elevated `chkdsk D: /f`.
-- **Post-`chkdsk` automation ready:** `scripts/maintenance/post_chkdsk_offload_and_stos_fetch.ps1` (dirty-bit fail-closed, SHA-256 verified) offloads **`15.23 GiB`** off `C:\` (`13.54 GiB` `paris4-title-hunt\build` + `1.69 GiB` `paired_face_volumes`) and fetches MIT `scrollprize/stos` weights + code.
-- **Pending owner sign-offs & external checks:** 3-sentence Branch A `2.4 µm` other-scroll lineage question posted in Discord `#general` on 7 Dec 2026 (awaiting organizer reply; see [docs/RESEARCH_INDEX.md](docs/RESEARCH_INDEX.md)). Remaining owner actions: (i) elevated Administrator `chkdsk D: /f` (until `fsutil dirty query D:` prints `NOT Dirty`) followed by `scripts/maintenance/post_chkdsk_offload_and_stos_fetch.ps1`, and (ii) closing quarantined GitHub `PR #3` (plus closing `#4–#6` as integrated in `26c708f`).
+- **Active `D:\` repair (`chkdsk D: /f`, `PID 21680`):** Elevated `chkdsk D: /f` is actively repairing `D:\` (zero `D:\` reads/writes until `fsutil dirty query D:` reports `NOT Dirty`).
+- **Post-`chkdsk` automation queued:** Automatically runs `scripts/maintenance/post_chkdsk_offload_and_stos_fetch.ps1` (`15.23 GiB` SHA-256 offload off `C:\` + MIT `scrollprize/stos` fetch) and `0-CU` `scripts/eval_stos_baseline.py` once `fsutil dirty query D:` reports `NOT Dirty`.
+- **External checks & GitHub status:** 3-sentence Branch A `2.4 µm` other-scroll lineage question posted in Discord `#general` on 7 Dec 2026 (awaiting organizer reply; see [docs/RESEARCH_INDEX.md](docs/RESEARCH_INDEX.md)); GitHub PRs `#3` (quarantined) and `#4`–`#6` (integrated) closed (`0` open PRs on `tee-20190/vesuvius-lab`).
 
 ## Jan 10 execution ladder
 
