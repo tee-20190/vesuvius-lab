@@ -368,6 +368,39 @@ def _best_f1_threshold(scores: np.ndarray, y_bin: np.ndarray) -> tuple[float, fl
     return best_f, best_t
 
 
+def evaluate_blank_floor_gate(
+    prob_2d: np.ndarray,
+    cov_mask: np.ndarray,
+    ref_crop: np.ndarray,
+    *,
+    blank_ref_max: float = 0.15,
+    floor_limit: float = 0.12,
+) -> dict[str, Any]:
+    """Evaluate the blank-papyrus grey-floor gate; strictly fails closed when blank_pixels == 0."""
+    prob = np.asarray(prob_2d, dtype=np.float32)
+    cov = np.asarray(cov_mask, dtype=bool)
+    ref = np.asarray(ref_crop, dtype=np.float32)
+    blank_m = cov & (ref < float(blank_ref_max))
+    blank_pixels = int(blank_m.sum())
+    if blank_pixels == 0:
+        return {
+            "blank_pixels": 0,
+            "blank_median_floor": None,
+            "blank_mean_floor": None,
+            "passes_floor_le_012": False,
+        }
+    blank_vals = prob[blank_m]
+    blank_med = float(np.median(blank_vals))
+    blank_mean = float(blank_vals.mean())
+    passes = bool(math.isfinite(blank_med) and blank_med <= float(floor_limit))
+    return {
+        "blank_pixels": blank_pixels,
+        "blank_median_floor": blank_med,
+        "blank_mean_floor": blank_mean,
+        "passes_floor_le_012": passes,
+    }
+
+
 def _find_uv_bbox_for_cube(mesh: tifxyz.Tifxyz, cube_origin_zyx: tuple[int, int, int], cube_size: int) -> tuple[int, int, int, int]:
     z0, y0, x0 = cube_origin_zyx
     mx, my, mz = mesh.xyz[0], mesh.xyz[1], mesh.xyz[2]
@@ -554,9 +587,9 @@ def run_s0_renderer_on_target(
             _best_f1_threshold(s0, y_bin) if y_bin.size and 0 < int(y_bin.sum()) < int(y_bin.size) else (0.0, 0.5)
         )
 
-        blank_m = cov0 & (ref_crop < 0.15)
-        blank_med = float(np.median(p0[blank_m])) if np.any(blank_m) else None
-        blank_mean = float(p0[blank_m].mean()) if np.any(blank_m) else None
+        blank_gate = evaluate_blank_floor_gate(p0, cov0, ref_crop)
+        blank_med = blank_gate["blank_median_floor"]
+        blank_mean = blank_gate["blank_mean_floor"]
         ap48 = fw.weighted_average_precision_tied(p48[cov48], (ref_crop[cov48] >= 0.5).astype(np.float32)) if np.any(cov48) else None
         spill_m28_mean = float(pm28[covm28].mean()) if np.any(covm28) else 0.0
         spill_m48_mean = float(pm48[covm48].mean()) if np.any(covm48) else 0.0
@@ -589,6 +622,7 @@ def run_s0_renderer_on_target(
             "ref_stroke_width_px": round(ref_w, 2) if ref_w is not None else None,
             "oracle_best_f1_diagnostic": round(oracle_f1, 4),
             "oracle_best_thr_diagnostic": round(oracle_thr, 3),
+            "blank_pixels": blank_gate["blank_pixels"],
             "blank_median_floor": round(blank_med, 4) if blank_med is not None else None,
             "blank_mean_floor": round(blank_mean, 4) if blank_mean is not None else None,
             "base_mean": round(base_mean, 4),
@@ -603,7 +637,7 @@ def run_s0_renderer_on_target(
                 round(base_mean / shuf_mean, 3) if (not shuf_collapsed and shuf_mean is not None) else None
             ),
             "passes_width_le_15px": bool(primary_w is not None and primary_w <= 15.0),
-            "passes_floor_le_012": bool(blank_med is not None and blank_med <= 0.12),
+            "passes_floor_le_012": bool(blank_gate["passes_floor_le_012"]),
             "png": png_out,
         }
 

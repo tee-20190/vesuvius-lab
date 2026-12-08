@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import math
 import time
@@ -715,14 +716,15 @@ def _checkpoint_model_kwargs(ckpt: dict[str, Any], path: Path) -> dict[str, Any]
 
 
 def _read_stage1_checkpoint(path: Path, expected_sha256: str | None = None) -> tuple[dict[str, Any], str]:
-    """Read a Stage-1 checkpoint file as saved (CPU tensors, nothing loaded into a model) and its SHA-256."""
+    """Read a Stage-1 checkpoint file once into memory, verify its SHA-256, and deserialize safely."""
     import torch
 
     p = Path(path)
-    digest = fw.sha256_file(p)
-    if expected_sha256 is not None and digest != str(expected_sha256):
+    buf = p.read_bytes()
+    digest = hashlib.sha256(buf).hexdigest()
+    if expected_sha256 is not None and digest.lower() != str(expected_sha256).strip().lower():
         raise ValueError(f"Checkpoint {p} has SHA-256 {digest}, expected {expected_sha256}")
-    ckpt = torch.load(p, map_location="cpu", weights_only=True)
+    ckpt = torch.load(io.BytesIO(buf), map_location="cpu", weights_only=True)
     if not isinstance(ckpt, dict) or not isinstance(ckpt.get("state_dict"), dict):
         raise TypeError(f"{p} is not a Stage-1 paired-face checkpoint (no state_dict)")
     return ckpt, digest

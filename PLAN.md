@@ -107,4 +107,6 @@ Other prizes stay open until 25 June 2027: First Letters ($50K per scroll, 5 lef
 | 5 Dec | The release never redistributes EduceLab raw CT and publishes coordinates, normal signs, derived labels, SHA-256 manifests and a fetch-and-build script; the exempt DINOVOL 781k test moves to about 8 to 9 December, after Phase 1B is scored; development stays off the reserved regions until 28 December, with one read-only sanity check during the 2 to 4 January dry run; the dated runbook above; no Phase 1C or Stage 2 GPU run until tee reviews the Phase 1B scorecard and blind panels; stop and re-plan if Phase 1B is not visibly sharper than Arm T | tee | project chat, 5 December (handoff) |
 | 5 Dec | Workstream C merged into `main` (`edaec25`) after two Codex CLI review rounds | Claude, as tee's brief asked | MAIN-040 |
 | 5 Dec | Plan updated for tee's handoff and the Phase 1B result, after the second review round of the reorganization | Claude | pull request 1 |
+| 5 Dec | Changes reach `main` only through a pull request, never a direct push or fast-forward ([AGENTS.md](AGENTS.md)) | tee, by voice through the project coordinator | CLAUDE-009 |
+| 5 Dec | Pull request 1 (the reorganization) squash-merged into `main` (`6a65375`); its branch kept | tee (decision card) | pull request 1 |
 | | _Record tee's answers to D1 to D7 here_ | | |

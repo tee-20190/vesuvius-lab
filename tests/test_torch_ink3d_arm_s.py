@@ -31,7 +31,6 @@ from vesuvius_lab import ink3d_arm_s_data as arm_s
 from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import ink3d_model as m3d
 from vesuvius_lab import ink3d_pilot as pilot
-from vesuvius_lab import villa_reader as vr
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 
@@ -241,7 +240,9 @@ def test_arm_s_frag1_mtf_nps_degradation_and_ir_rasterization():
     assert int((core_ink_mask >= 0.99).sum()) > 5
 
 
-def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp_path: Path):
+def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     firewall = fw.HoldoutFirewall()
 
     # 1. PHerc1447 stays SEALED by default (even if allow_gp_lower=True)
@@ -293,6 +294,12 @@ def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp
     sp = tmp_path / "t_shard.npz"
     arm_s.save_compact_crop_shard(s, sp)
     t_prob = np.full((16, 16, 16), 0.72, dtype=np.float32)
+    teacher_ckpt = tmp_path / "reader-v3.pth"
+    teacher_ckpt.write_bytes(b"synthetic-reader-v3-weights")
+    teacher_sha = fw.sha256_file(teacher_ckpt)
+    monkeypatch.setitem(fw.ALLOWED_150K_TEACHER_SHAS, "reader-v3", teacher_sha)
+    ct_u8 = np.clip(np.rint(s["ct"]), 0, 255).astype(np.uint8)
+    receipt = arm_s.compute_arm_t_teacher_receipt(ct_u8, t_prob, teacher_sha)
 
     with pytest.raises(fw.HoldoutViolationError):
         arm_s.attach_arm_t_teacher_to_shard(
@@ -303,8 +310,9 @@ def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp
             z_lo=0,
             z_hi=16,
             firewall=firewall,
-            teacher_name_or_path="reader-v3",
-            teacher_sha256=vr.READER_V3_SHA256,
+            teacher_name_or_path=teacher_ckpt,
+            teacher_sha256=teacher_sha,
+            teacher_receipt=receipt,
         )
 
     att = arm_s.attach_arm_t_teacher_to_shard(
@@ -315,8 +323,9 @@ def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp
         z_lo=5000,
         z_hi=5016,
         firewall=firewall,
-        teacher_name_or_path="reader-v3",
-        teacher_sha256=vr.READER_V3_SHA256,
+        teacher_name_or_path=teacher_ckpt,
+        teacher_sha256=teacher_sha,
+        teacher_receipt=receipt,
         allow_gp_lower=True,
         allow_pherc1447_lower=True,
     )
@@ -327,7 +336,9 @@ def test_arm_s_firewall_allow_gp_lower_and_pherc1447_lower_keeps_0841_sealed(tmp
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch required")
-def test_arm_s_prebuilt_bank_end_to_end_and_cli_dry_tests(tmp_path: Path):
+def test_arm_s_prebuilt_bank_end_to_end_and_cli_dry_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     build_mod = _load_script_module("scripts/colab_pipeline/job_ka3d_build_bank.py", "job_ka3d_build_bank")
     pilot_mod = _load_script_module("scripts/colab_pipeline/job_ink3d_pilot.py", "job_ink3d_pilot")
 
@@ -348,16 +359,25 @@ def test_arm_s_prebuilt_bank_end_to_end_and_cli_dry_tests(tmp_path: Path):
     # Attach synthetic Arm T soft teacher onto the first train shard to exercise `--use-teacher`
     firewall = fw.HoldoutFirewall()
     first_shard = bank_dir / "shards" / "syn_train_000.npz"
+    teacher_ckpt = tmp_path / "reader-v3-dry.pth"
+    teacher_ckpt.write_bytes(b"synthetic-reader-v3-dry-weights")
+    teacher_sha = fw.sha256_file(teacher_ckpt)
+    monkeypatch.setitem(fw.ALLOWED_150K_TEACHER_SHAS, "reader-v3", teacher_sha)
+    t_prob_32 = np.full((32, 32, 32), 0.65, dtype=np.float32)
+    with np.load(first_shard, allow_pickle=False) as z_sh:
+        ct_u8_32 = np.asarray(z_sh["ct_u8"], dtype=np.uint8)
+    receipt_32 = arm_s.compute_arm_t_teacher_receipt(ct_u8_32, t_prob_32, teacher_sha)
     arm_s.attach_arm_t_teacher_to_shard(
         first_shard,
-        np.full((32, 32, 32), 0.65, dtype=np.float32),
+        t_prob_32,
         scroll="PHerc0139",
         volume_id="20250728140407",
         z_lo=100,
         z_hi=132,
         firewall=firewall,
-        teacher_name_or_path="reader-v3",
-        teacher_sha256=vr.READER_V3_SHA256,
+        teacher_name_or_path=teacher_ckpt,
+        teacher_sha256=teacher_sha,
+        teacher_receipt=receipt_32,
     )
 
     # 2. Run Arm S training directly from `--prebuilt-bank-dir` with 4ch physics + Arm T teacher

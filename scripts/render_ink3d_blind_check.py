@@ -2,9 +2,10 @@
 
 render  Predict each target's firewall-legal ROI with every given PairedFaceStudent3D checkpoint (and,
         with --arm-t, the Arm T baseline), project the recto (0 um), verso-bleed (-28 um) and
-        neighbour-wrap (+48 um) slabs, and write unmarked panels plus tile-shuffled controls into
-        reader slots under C:\\vesuvius_readers\\<pack_id>\\. ANSWER_KEY.json, RUN_RECEIPT.json, float maps
-        and contact sheets go to <data_root>\\outputs\\<pack_id>\\, outside the readers tree.
+        neighbour-wrap (+48 um) slabs, and write unmarked >=512 px panels plus seamless matched null
+        controls into reader slots under C:\\vesuvius_readers\\<pack_id>\\. ANSWER_KEY.json,
+        RUN_RECEIPT.json, float maps and contact sheets go to <data_root>\\outputs\\<pack_id>\\,
+        outside the readers tree.
 plan    Resolve meshes, CT metadata, firewall checks, recto signs and panel windows; read no CT voxels.
 score   Join reader verdict.json files to ANSWER_KEY.json and summarise them (descriptive only).
 targets List the built-in targets.
@@ -73,9 +74,25 @@ def _add_target_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mesh", action="append", metavar="NAME=PATH", help="use this tifxyz folder for a target")
     p.add_argument("--center", action="append", metavar="NAME=Z,Y,X", help="centre a target here (L0 voxels)")
     p.add_argument("--recto-sign", action="append", metavar="NAME=+1|-1", help="override the geometric recto sign")
-    p.add_argument("--roi-size", type=int, default=256, help="cubic ROI edge in voxels (multiple of 16)")
-    p.add_argument("--panel-px", type=int, default=160, help="largest panel edge in render pixels")
-    p.add_argument("--block-px", type=int, default=32, help="tile edge of the shuffled controls")
+    p.add_argument(
+        "--roi-size",
+        type=int,
+        default=bc.DEFAULT_ROI_SIZE,
+        help=f"cubic ROI edge in voxels (multiple of 16; default {bc.DEFAULT_ROI_SIZE})",
+    )
+    p.add_argument(
+        "--panel-px",
+        type=int,
+        default=bc.DEFAULT_PANEL_PX,
+        help=f"largest panel edge in render pixels (>= {bc.MIN_LEGIBLE_PANEL_PX} unless --allow-subletter-panel-px)",
+    )
+    p.add_argument(
+        "--allow-subletter-panel-px",
+        action="store_true",
+        default=False,
+        help=f"explicitly allow panel_px < {bc.MIN_LEGIBLE_PANEL_PX} px (for synthetic tests only)",
+    )
+    p.add_argument("--block-px", type=int, default=32, help="panel window size alignment step in pixels")
     p.add_argument(
         "--edge-margin-vx",
         type=int,
@@ -110,6 +127,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         recto_sign_overrides=_recto_signs(args),
         skip_unavailable=args.skip_unavailable,
         allow_blind_opt_in=args.include_pherc0306b,
+        allow_subletter_panel_px=args.allow_subletter_panel_px,
         log=lambda msg: print(msg, file=sys.stderr, flush=True),
     )
     payload = {"schema": bc.PLAN_SCHEMA, "targets": [plan.summary() for plan, _ in planned], "skipped_targets": skipped}
@@ -204,6 +222,7 @@ def _cmd_render(args: argparse.Namespace, argv: list[str]) -> int:
         firewall=firewall,
         skip_unavailable=args.skip_unavailable,
         allow_blind_opt_in=args.include_pherc0306b,
+        allow_subletter_panel_px=args.allow_subletter_panel_px,
         argv=argv,
         log=lambda msg: print(msg, flush=True),
     )
@@ -262,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     render.add_argument("--soft-gate", action=argparse.BooleanOptionalAction, default=None)
     render.add_argument("--bf16", action="store_true")
     render.add_argument("--device", default="cpu")
-    render.add_argument("--display-scale", type=int, default=2)
+    render.add_argument("--display-scale", type=int, default=bc.DEFAULT_DISPLAY_SCALE)
     render.add_argument("--readers-root", default=str(bc.DEFAULT_READERS_ROOT))
     render.add_argument("--key-root", default=None, help="default: <data_root>/outputs")
     render.add_argument("--pack-id", default=None)

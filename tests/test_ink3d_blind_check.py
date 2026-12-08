@@ -148,7 +148,15 @@ def _witness(sign_radial: int, radial_frac: float, sign_curv: int = 0, curv_frac
     }
 
 
-PLAN_KW = {"mesh_path": "syn", "ct_shape_zyx": (128, 96, 96), "roi_size": 64, "panel_px": 32, "block_px": 8, "edge_margin_vx": 2}
+PLAN_KW = {
+    "mesh_path": "syn",
+    "ct_shape_zyx": (128, 96, 96),
+    "roi_size": 64,
+    "panel_px": 32,
+    "block_px": 8,
+    "edge_margin_vx": 2,
+    "allow_subletter_panel_px": True,
+}
 
 
 def _render_kw(tmp_path: Path, ct: FakeCt, meshes, **extra):
@@ -170,6 +178,7 @@ def _render_kw(tmp_path: Path, ct: FakeCt, meshes, **extra):
         "seed": 123,
         "ct_opener": lambda *_: ct,
         "mesh_loader": loader,
+        "allow_subletter_panel_px": True,
         "log": lambda _m: None,
     }
     kw.update(extra)
@@ -246,7 +255,7 @@ def test_default_targets_are_legal_and_pherc0306b_is_opt_in():
             assert t.volume_id == spec.listed_volume_id
             assert t.pitch_um == pytest.approx(spec.pitch_um)
             assert t.ct_url == bc._canonical_l0_url(firewall, parent)
-            for roi in (256, 512):
+            for roi in (256, 512, bc.DEFAULT_ROI_SIZE):
                 origin = bc.roi_origin_for(t.center_zyx, roi, spec.shape_zyx_l0)
                 rec = bc.check_target_firewall(
                     t, origin, roi, firewall, ct_shape_zyx=spec.shape_zyx_l0, ct_chunks_zyx=(128, 128, 128)
@@ -467,6 +476,7 @@ def test_known_answer_targets_are_pinned_and_frozen():
             ct_opener=lambda *_: FakeCt(shape=(128, 96, 96)),
             mesh_loader=lambda *_: (mesh, Path("syn")),
             skip_unavailable=True,
+            allow_subletter_panel_px=True,
             log=lambda _m: None,
         )
 
@@ -482,7 +492,7 @@ def test_a_known_answer_target_is_never_skipped(tmp_path):
     kw = {
         "data_root": tmp_path, "firewall": firewall, "roi_size": 64, "panel_px": 32, "block_px": 8, "edge_margin_vx": 2,
         "ct_opener": lambda *_: FakeCt(shape=(128, 96, 96)), "mesh_loader": missing, "skip_unavailable": True,
-        "log": lambda _m: None,
+        "allow_subletter_panel_px": True, "log": lambda _m: None,
     }
     planned, skipped = bc.plan_targets([transfer], **kw)
     assert planned == [] and [s["target"] for s in skipped] == ["syn_transfer"]
@@ -667,30 +677,138 @@ def test_plan_refuses_a_local_radial_witness_against_the_whole_mesh_sign(monkeyp
 # ------------------------------------------------------------------------------------------
 
 
-def test_derange_tiles_moves_every_tile_and_keeps_the_histogram():
+def test_panel_scale_defaults_and_subletter_guard(tmp_path):
+    assert bc.MIN_LEGIBLE_PANEL_PX == 512
+    assert bc.DEFAULT_PANEL_PX == 512
+    assert bc.DEFAULT_ROI_SIZE == 640
+    assert bc.DEFAULT_DISPLAY_SCALE == 1
+    assert bc.CONTROL_KIND == "control_seamless_null"
+    assert "control_tile_shuffled" in bc.BANNED_CONTROL_KINDS
+
+    firewall = fw.HoldoutFirewall()
+    mesh = _plane_mesh(48.0)
+    t = _syn_target()
+    ct = FakeCt(_layered_ct(48, textured=True))
+    sub_plan_kw = {k: v for k, v in PLAN_KW.items() if k != "allow_subletter_panel_px"}
+    with pytest.raises(ValueError, match="MIN_LEGIBLE_PANEL_PX=512"):
+        bc.plan_target(t, mesh, firewall=firewall, **{**sub_plan_kw, "panel_px": 128, "block_px": 32})
+    with pytest.raises(ValueError, match="MIN_LEGIBLE_PANEL_PX=512"):
+        bc.plan_targets(
+            [t],
+            data_root=tmp_path,
+            firewall=firewall,
+            roi_size=256,
+            panel_px=128,
+            block_px=32,
+            ct_opener=lambda *_: ct,
+            mesh_loader=lambda *_: (mesh, tmp_path / "mesh"),
+            log=lambda _m: None,
+        )
+    with pytest.raises(ValueError, match="MIN_LEGIBLE_PANEL_PX=512"):
+        bc.render_blind_pack(
+            [StubArm("cand")],
+            [t],
+            pack_id="subletter",
+            **{**_render_kw(tmp_path, ct, mesh), "panel_px": 128, "allow_subletter_panel_px": False},
+        )
+    assert ct.reads == []
+
+    cli = _cli()
+    import argparse
+
+    p_plan = argparse.ArgumentParser()
+    cli._add_target_options(p_plan)
+    ns_plan = p_plan.parse_args([])
+    assert ns_plan.roi_size == 640
+    assert ns_plan.panel_px == 512
+    assert ns_plan.allow_subletter_panel_px is False
+
+    # Verify render parser defaults end-to-end (including --display-scale == 1).
+    sub_parser = argparse.ArgumentParser()
+    cli._add_target_options(sub_parser)
+    sub_parser.add_argument("--display-scale", type=int, default=bc.DEFAULT_DISPLAY_SCALE)
+    ns_render = sub_parser.parse_args([])
+    assert (ns_render.roi_size, ns_render.panel_px, ns_render.display_scale) == (640, 512, 1)
+
+
+def test_tile_shuffled_controls_are_banned_and_seamless_null_flagging():
     img = (np.arange(64 * 64).reshape(64, 64) % 251).astype(np.uint8)
-    out, perm = bc.derange_tiles(img, 16, np.random.default_rng(5))
-    assert np.array_equal(np.sort(out, axis=None), np.sort(img, axis=None))
-    assert sorted(perm) == list(range(16)) and all(p != i for i, p in enumerate(perm))
-    src, placed = bc._tiles(img, 16), bc._tiles(out, 16)
-    assert all(np.array_equal(placed[i], src[p]) for i, p in enumerate(perm))
-    with pytest.raises(ValueError, match="whole number"):
-        bc.derange_tiles(img[:60], 16, np.random.default_rng(0))
-    with pytest.raises(ValueError, match="at least 3 x 3"):
-        bc.derange_tiles(img[:32, :32], 16, np.random.default_rng(0))
+    with pytest.raises(ValueError, match="banned"):
+        bc.derange_tiles(img, 16, np.random.default_rng(5))
 
-
-def test_a_control_whose_shuffle_changes_nothing_is_flagged():
     plan = types.SimpleNamespace(target=_syn_target())
-    tile = (np.add.outer(np.arange(8), np.arange(8)) * 3 % 200).astype(np.float32) / 255.0
-    repeated = np.tile(tile, (4, 4))  # every tile the same: no derangement can change the panel
-    stroke = np.zeros((32, 32), dtype=np.float32)
-    stroke[10:14, 2:30] = 0.9  # one bar across several tiles: the shuffle cuts it
-    for recto, identical in ((repeated, True), (stroke, False)):
-        maps = {s.name: recto if s.name == bc.RECTO_SLAB else np.zeros_like(recto) for s in bc.SLABS}
-        panels = bc.build_target_panels("cand", plan, maps, block_px=8, display_scale=1, rng=np.random.default_rng(0))
+    recto = np.zeros((32, 32), dtype=np.float32)
+    recto[10:14, 2:30] = 0.9
+    zeros = np.zeros_like(recto)
+
+    banned_maps = {s.name: recto if s.name == bc.RECTO_SLAB else zeros for s in bc.SLABS}
+    banned_maps["control_tile_shuffled"] = zeros
+    with pytest.raises(ValueError, match="banned"):
+        bc.build_target_panels("cand", plan, banned_maps, display_scale=1)
+    with pytest.raises(ValueError, match="banned"):
+        bc.build_target_panels(
+            "cand",
+            plan,
+            {**{s.name: zeros for s in bc.SLABS}, bc.CONTROL_KIND: zeros},
+            display_scale=1,
+            control_method="control_tile_shuffled",
+        )
+
+    for ctrl, identical in ((recto.copy(), True), (zeros, False)):
+        maps = {
+            **{s.name: recto if s.name == bc.RECTO_SLAB else zeros for s in bc.SLABS},
+            bc.CONTROL_KIND: ctrl,
+        }
+        panels = bc.build_target_panels("cand", plan, maps, display_scale=1)
         control = next(p for p in panels if p.kind == bc.CONTROL_KIND)
+        assert control.control_method == bc.DEFAULT_CONTROL_METHOD
         assert control.control_identical_to_source is identical
+        assert control.float_map is not None and np.array_equal(control.float_map, ctrl)
+
+
+def test_per_slot_reader_cap_enforced(tmp_path):
+    panels = [
+        bc.Panel(
+            uid=f"arm__tgt__{s.name}",
+            arm="arm",
+            target="tgt",
+            group=bc.TRANSFER_LOWER23,
+            kind=s.name,
+            native_u8=np.zeros((128, 128), np.uint8),
+            display_u8=np.zeros((128, 128), np.uint8),
+        )
+        for s in bc.SLABS
+    ]
+    single_slot_png_bytes = sum(len(bc._png_bytes(p.display_u8)) for p in panels)
+    # Cap larger than one slot (with README/PROMPT/template overhead) but smaller than 2x slots: succeeds!
+    per_slot_cap = single_slot_png_bytes + 16_000
+    assert per_slot_cap < single_slot_png_bytes * 2
+    res = bc.write_blind_pack(
+        panels,
+        pack_id="perslot_ok",
+        readers_root=tmp_path / "readers",
+        key_dir=tmp_path / "keys" / "perslot_ok",
+        reader_slots=("reader_a", "reader_b"),
+        rng=np.random.default_rng(0),
+        panel_mm={"tgt": 4.8},
+        key_extra={},
+        max_reader_bytes=per_slot_cap,
+    )
+    assert res["reader_bytes"] > per_slot_cap
+    assert all(b <= per_slot_cap for b in res["reader_slot_bytes"].values())
+    # Cap smaller than a single slot is refused before writing.
+    with pytest.raises(ValueError, match="per-slot cap"):
+        bc.write_blind_pack(
+            panels,
+            pack_id="perslot_too_big",
+            readers_root=tmp_path / "readers",
+            key_dir=tmp_path / "keys" / "perslot_too_big",
+            reader_slots=("reader_a", "reader_b"),
+            rng=np.random.default_rng(0),
+            panel_mm={"tgt": 4.8},
+            key_extra={},
+            max_reader_bytes=single_slot_png_bytes - 1,
+        )
 
 
 def test_linear_u8_and_display_helpers():
@@ -746,15 +864,17 @@ def test_pack_layout_key_integrity_and_blindness(pack):
         assert template["assignment_id"] == key["readers"][slot]["assignment_id"] and len(template["assignment_id"]) == 16
     assert key["readers"]["reader_a"]["assignment_id"] != key["readers"]["reader_b"]["assignment_id"]
     assert orders["reader_a"] != orders["reader_b"] and sorted(orders["reader_a"]) == sorted(orders["reader_b"])
-    # The shuffled control has the recto panel's exact pixels with every tile moved.
+    # The seamless null control is continuous (Z-reversed volume projection) with zero tile-shuffle metadata.
     by_uid = {info["uid"]: pid for pid, info in key["readers"]["reader_a"]["panels"].items()}
     recto = np.asarray(Image.open(readers_root / "reader_a" / "panels" / f"{by_uid['cand__syn_a__recto_0um']}.png"))
-    ctrl = np.asarray(Image.open(readers_root / "reader_a" / "panels" / f"{by_uid['cand__syn_a__control_tile_shuffled']}.png"))
-    assert np.array_equal(np.sort(recto, axis=None), np.sort(ctrl, axis=None)) and not np.array_equal(recto, ctrl)
-    entry = key["panels"]["cand__syn_a__control_tile_shuffled"]
-    perm = entry["shuffle_source_tile_per_place"]
-    assert entry["shuffle_block_px"] == 8 and len(perm) == 16 and all(p != i for i, p in enumerate(perm))
+    ctrl = np.asarray(Image.open(readers_root / "reader_a" / "panels" / f"{by_uid['cand__syn_a__control_seamless_null']}.png"))
+    assert ctrl.shape == recto.shape and not np.array_equal(recto, ctrl)
+    entry = key["panels"]["cand__syn_a__control_seamless_null"]
+    assert entry["control_method"] == bc.DEFAULT_CONTROL_METHOD
+    assert "shuffle_block_px" not in entry and "shuffle_source_tile_per_place" not in entry
     assert entry["control_identical_to_source"] is False
+    ctrl_fmap = np.load(Path(result["key_dir"]) / entry["float_map"])
+    np.testing.assert_allclose(ctrl_fmap, 0.0, atol=1e-6)
     # Float maps and contact sheets stay with the key; the stub arms' slab values come through exactly.
     verso = np.load(Path(result["key_dir"]) / key["panels"]["cand__syn_a__verso_bleed_m28um"]["float_map"])
     np.testing.assert_allclose(verso, 128 / 255, atol=1e-6)
@@ -987,7 +1107,7 @@ def _rate_a(info):
 def _rate_b(info):
     if info["kind"] == bc.RECTO_SLAB:
         return (2, 2) if info["arm"] == "cand" else (2, 1)
-    if info["uid"] == "cand__syn_a__control_tile_shuffled":
+    if info["uid"] == "cand__syn_a__control_seamless_null":
         return (3, 1)
     return (0, 0)
 
@@ -1002,7 +1122,7 @@ def test_scorer_reports_arm_contrasts_controls_and_stop_rule_inputs(pack):
     assert report["missing_slots"] == [] and report["readers_supplied"] == ["reader_a", "reader_b"]
     assert report["model_families"] == {"reader_a": "claude", "reader_b": "codex"}
     assert report["distinct_model_families"] == ["claude", "codex"] and report["skipped_targets"] == []
-    assert "lower bound" in report["controls_note"]
+    assert "seamless" in report["controls_note"].lower()
     ra, rb = report["readers"]
     assert ra["assignment_id_checked"] is True
     assert len(ra["missing_panels"]) == 1 and rb["missing_panels"] == []
@@ -1107,6 +1227,13 @@ def test_scorer_refuses_bad_verdicts_and_unbound_keys(pack):
     unbound_path.write_text(json.dumps(unbound), encoding="utf-8")
     with pytest.raises(ValueError, match="no assignment id"):
         bc.score_blind_pack(unbound_path, [ok])
+    banned = json.loads(json.dumps(key))
+    first_uid = next(iter(banned["panels"]))
+    banned["panels"][first_uid]["kind"] = "control_tile_shuffled"
+    banned_path = tmp_path / "banned_ctrl_key.json"
+    banned_path.write_text(json.dumps(banned), encoding="utf-8")
+    with pytest.raises(ValueError, match="banned control kind"):
+        bc.score_blind_pack(banned_path, [ok])
 
 
 # ------------------------------------------------------------------------------------------

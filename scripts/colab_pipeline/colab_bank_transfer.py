@@ -16,7 +16,7 @@ from typing import Any
 
 # Leave headroom below the hard FAT32 limit (4,294,967,295 bytes)
 FAT32_MAX_SINGLE_FILE_BYTES: int = 4_000_000_000
-DEFAULT_PART_BYTES: int = 200 * 1024 * 1024  # 200 MiB
+DEFAULT_PART_BYTES: int = 64 * 1024 * 1024  # 64 MiB (MAIN-039: 100 MiB fails on colab-cli 0.8.0)
 
 
 def sha256_file(path: Path, *, chunk_bytes: int = 4 << 20) -> str:
@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_s = sub.add_parser("split", help="Split a tarball into SHA-256 verified parts")
     sp_s.add_argument("src", type=Path)
     sp_s.add_argument("parts_dir", type=Path)
-    sp_s.add_argument("--chunk-mb", type=int, default=200)
+    sp_s.add_argument("--chunk-mb", type=int, default=64)
 
     sp_r = sub.add_parser("reassemble", help="Verify parts and reassemble tarball")
     sp_r.add_argument("parts_dir", type=Path)

@@ -1,25 +1,38 @@
-# AGENTS.md
+# AGENTS.md / CLAUDE.md
 
-Shared baseline context for all sessions (Antigravity, Codex, Claude) working in `vesuvius-lab`.
+Evergreen governance for all agents (Antigravity, Claude, Codex) in `vesuvius-lab` (`C:\dev\projects\active\vesuvius`). `AGENTS.md` and `CLAUDE.md` are maintained byte-identical.
 
-## Environment facts
+## 1. Irreversible Boundaries & Human Authority
 
-- **Code:** `C:\dev\projects\active\vesuvius` (lightweight git repository; keep multi-GB datasets, volumes, and weights off `C:`).
-- **Data & outputs:** `D:\vesuvius_data` (FAT32 — 4 GB max single-file size; no NTFS symlinks or ACLs).
-- **Compute:** Local Windows workstation (`uv` + PowerShell; cached CPU PyTorch on `D:` via `uv run vesuvius-lab torch-env`). Heavy ML training and large-volume GPU runs go on Google Colab.
-- **Multi-agent concurrency:** Multiple tools or sessions may work on this machine; re-read files before editing and never revert or overwrite unrelated dirty changes.
+- **Privacy & secrets:** This repository and its research notes are private. Never leak secrets, credentials, tokens, cookies, or private project files into public repositories or external chats.
+- **Owner confirmation:** Require explicit human owner confirmation before any public release, external post/message, `git push`, spend, or irreversible deletion.
+- **Live override & honesty:** The owner's live instruction in chat overrides any document in this repository. Never fabricate, hand-draw, or overclaim scroll readings.
 
-## Irreversible boundaries (the only binding rules)
+## 2. Firewall, Evaluation Integrity & Provenance
 
-1. **Privacy & secrets:** This repository and its research notes are private. Never leak secrets, credentials, or private project files into public repositories or external web chats.
-2. **Evaluation integrity:** Never touch sealed evaluation holdouts (enforced in code by `src/vesuvius_lab/ink3d_firewall.py`) and never fabricate, hand-draw, or overclaim scroll readings.
-3. **Owner confirmation:** Ask the owner before irreversible external actions — making anything public, posting/sending external messages, spending money, or irreversibly deleting valuable data.
+- **Sealed holdouts:** Enforce `src/vesuvius_lab/ink3d_firewall.py` on every run. Never access `PHerc0841`, `C:\dev\review_*`, or `D:\blind_reviews\*`.
+- **Reserved & control splits:** Keep GP-13 top-third regions (`configs/gp_top_third_holdout.json`, 32-vx moat) and blind controls (`PHerc0846B`, `PHerc0211`, `PHerc0306B`) strictly out of training.
+- **Hash-bound provenance:** Pin released checkpoints and inference configs via `WEIGHTS.json` and `ALLOWED_150K_TEACHER_SHAS`; always load checkpoints with `weights_only=True`.
 
-**Override & freedom:** The owner's live instruction in chat overrides any document in this repository. Treat everything outside the irreversible boundaries above as non-binding context, and never invent new standing rules.
+## 3. Compute Discipline & Blind Visual Review
 
-## Context map (read on demand)
+- **0-CU falsification first:** Before launching any Colab GPU VM, pass `0-CU` CPU/physics falsification and pre-register a pass/kill bar in `research/ledger.jsonl`.
+- **Colab execution & staging:** Launch Colab jobs via WSL `Ubuntu-22.04` `/home/tee-/.local/bin/colab` with `MSYS_NO_PATHCONV=1`; stage bulk archives on `CPU-hm` in `< 3.5 GiB` / `64 MiB`-chunk SHA-256-verified parts.
+- **Blind visual review gate:** Require opposite-vendor isolated blind review (`SHIP` / `REVISE` / `DROP`) on `>= 512 px` multi-letter panels mixed with seamless matched null/control regions (no tile-shuffled controls).
 
-- **[NOW.md](NOW.md)** — Live tactical status (what is active, broken, or next right now). Read at startup; update in place as things change (~35 lines).
-- **[DIRECTION.md](DIRECTION.md)** — Broad, long-term mission and ambitious goals (rarely changes). Read when setting strategy, prioritizing, or pivoting.
-- **[research/FINDINGS.md](research/FINDINGS.md)** & **[research/ledger.jsonl](research/ledger.jsonl)** — Verified wins, dead ends, and experimental history. Read **before** designing or running an experiment or forming a hypothesis so we do not repeat dead ends; skip for routine housekeeping or isolated code fixes.
-- **[docs/](docs/)** & code guards — Deep reference (`prize-rules.md`, `data-map.md`, `code-map.md`) and automated checks (`ink3d_firewall.py`, `vesuvius-lab doctor`). Read only when working in that specific area; enforce critical invariants in code rather than prose.
+## 4. Engineering, Git, Storage & Documentation Hygiene
+
+- **Single-branch-owner git law:** One owner per branch; changes reach `main` via reviewed PRs only. Re-read files before editing, never revert unrelated dirty changes, and never destructively prune branches or worktrees.
+- **Sequential & isolated pytest:** Run pytest sequentially (`-n0`); run `tests/test_stage1_runner.py` and `tests/test_torch_*.py` in isolated invocations via `uv run vesuvius-lab torch-env`.
+- **Windows script discipline:** Prefer file-based scripts (PowerShell syntax, no apostrophe bash heredocs) and never pass `python -I`, which strips unpacked `D:\` torch `PYTHONPATH`.
+- **Storage & dirty-bit guards:** Keep `C:\ >= 40 GiB` free (no multi-GB weights/datasets on `C:\`). Route data to `D:\vesuvius_data` (`FAT32`, `< 4 GiB` max single file, no symlinks/ACLs) and verify `fsutil dirty query D:` reports `NOT Dirty` before writing to `D:\`.
+- **Anti-orphan docs rule:** Keep durable specs, strategy memos, and audits inside `<repo>/docs/` rather than orphaned in scratch, brain, or Downloads folders.
+
+## 5. Context Map (Single Source of Truth for Mutable State)
+
+All fast-changing experiment results, PR states, CU budgets, and milestone dates live **exclusively** in `NOW.md` and `research/ledger.jsonl` (never here):
+
+- **[NOW.md](NOW.md)** — Live tactical status, active blockers, PR states, CU budgets, and milestone ladder (read at startup; update in place).
+- **[research/ledger.jsonl](research/ledger.jsonl)** — Append-only experimental history rendered into [research/INDEX.md](research/INDEX.md) and summarized in [research/FINDINGS.md](research/FINDINGS.md).
+- **[DIRECTION.md](DIRECTION.md)** — Broad, long-term mission and scientific compass (rarely changes).
+- **[docs/](docs/)** — Deep reference (`prize-rules.md`, `code-map.md`, `data-map.md`, `RESEARCH_INDEX.md`, `research/`, `strategy/`).

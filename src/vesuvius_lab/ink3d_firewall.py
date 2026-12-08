@@ -223,15 +223,48 @@ class HoldoutFirewall:
             str(m["model"]): dict(m) for m in (ckpt_prov.get("broad_dinovol") or [])
         }
 
+    def _is_scroll_prefix(self, segment: str) -> bool:
+        """True when a leading HF row-path segment names a scroll identifier or alias."""
+        s = str(segment).strip()
+        if not s:
+            return False
+        ns = PARENT_SCROLL_ALIASES.get(s, s)
+        return (
+            s in PARENT_SCROLL_ALIASES
+            or ns in self.gp_volumes
+            or ns in SEALED_SCROLLS
+            or ns in WHOLE_SCROLL_CONTROL_EXCLUSIONS
+            or ns in CONDITIONAL_DISJOINT_EXCLUSIONS
+            or ns.lower().startswith("pherc")
+        )
+
     def resolve_physical_parent(self, scroll_id: str, hf_row_path: str | None = None) -> str:
-        """Resolve true physical parent scroll, normalizing aliases and correcting 74 misfiled HF rows."""
+        """Resolve true physical parent scroll, normalizing aliases and correcting 74 misfiled HF rows.
+
+        The 74 audited `PHerc1667 -> PHercParis4` misfiled-row overrides apply ONLY when `scroll_id`
+        normalizes to `""` or `"PHerc1667"`. Any disagreement between a declared `scroll_id` and a
+        leading scroll prefix in `hf_row_path` (or a misfiled `PHerc1667` row paired with a different
+        declared scroll such as `PHerc0841`) raises `HoldoutViolationError`.
+        """
         norm_scroll = PARENT_SCROLL_ALIASES.get(str(scroll_id).strip(), str(scroll_id).strip())
         if hf_row_path:
-            norm = hf_row_path.strip().replace("\\", "/")
-            if norm in self.hf_misfiled_parent_overrides:
-                return self.hf_misfiled_parent_overrides[norm]
+            norm = str(hf_row_path).strip().replace("\\", "/")
             parts = [p for p in norm.split("/") if p]
             leaf = parts[-1] if parts else ""
+            if norm in self.hf_misfiled_parent_overrides:
+                if norm_scroll in ("", "PHerc1667"):
+                    return self.hf_misfiled_parent_overrides[norm]
+                raise HoldoutViolationError(
+                    f"CONFLICTING SOURCE IDENTITY: scroll_id={scroll_id!r} disagrees with hf_row_path={hf_row_path!r}"
+                )
+            if len(parts) >= 2 and self._is_scroll_prefix(parts[0]):
+                first_norm = PARENT_SCROLL_ALIASES.get(parts[0], parts[0])
+                if norm_scroll and first_norm != norm_scroll:
+                    raise HoldoutViolationError(
+                        f"CONFLICTING SOURCE IDENTITY: scroll_id={scroll_id!r} disagrees with hf_row_path={hf_row_path!r}"
+                    )
+                if not norm_scroll:
+                    norm_scroll = first_norm
             if norm_scroll == "PHerc1667":
                 if leaf in self.hf_misfiled_entry_overrides:
                     return self.hf_misfiled_entry_overrides[leaf]
@@ -478,6 +511,7 @@ class HoldoutFirewall:
         name_or_path: str | Path,
         *,
         sha256: str | None = None,
+        require_file: bool = False,
         allow_exempt_broad_dinovol: bool = False,
         allow_exempt_dinovol_v3: bool = False,
     ) -> dict[str, Any]:
@@ -524,6 +558,11 @@ class HoldoutFirewall:
             raise HoldoutViolationError(
                 f"UNVERIFIED $150K CHECKPOINT: {raw_str!r} requires an existing checkpoint file path "
                 f"or verified sha256 in ALLOWED_150K_TEACHER_SHAS ({sorted(ALLOWED_150K_TEACHER_SHAS)})"
+            )
+        if require_file and sha_source != "file":
+            raise HoldoutViolationError(
+                f"CHECKPOINT FILE REQUIRED: {raw_str!r} is not an existing file on disk; "
+                "caller-supplied SHA-256 without hashing an on-disk checkpoint file is refused (require_file=True)"
             )
         if resolved_sha in BANNED_150K_CHECKPOINT_SHAS:
             raise HoldoutViolationError(

@@ -3,7 +3,7 @@
 Given one or more ``PairedFaceStudent3D`` checkpoints (``paired_face_{raw_final,ema,soup}.pth``) and,
 optionally, the Arm T baseline (cleared reader-v3 + reader-v4, teacher in the crop), this module:
 
-1. Plans one cubic ROI per target (default 256^3, centred on the target, kept inside the volume).
+1. Plans one cubic ROI per target (default 640^3, centred on the target, kept inside the volume).
    Before any mesh or CT is opened it checks the target's identity: the scroll and volume named by
    its CT URL must be the ones it declares, sealed scrolls (PHerc0841) are refused, and on a Grand
    Prize scroll only the canonical L0 volume is accepted. Before any CT voxel is read it refuses an
@@ -24,24 +24,25 @@ optionally, the Arm T baseline (cleared reader-v3 + reader-v4, teacher in the cr
    geometric witness (the Stage 1 bank signer's rule) unless overridden; the key marks a target
    ``contested`` when any decisive witness disagrees with the sign used (overridden or not), because
    then the bleed slabs may sample other depths (the recto slab does not depend on the sign). The
-   panel window is one square of render pixels on the sheet nearest the target centre where every
-   tap of every slab lands inside the ROI under either sign, at least an edge margin from its faces
-   (no less than the shell a checkpoint's own tiled inference never writes); every arm of a target
-   uses the same window, and every target the same window size, so panel dimensions say nothing
-   about the target.
-4. Writes each (arm, target) as three slab panels plus a tile-shuffled copy of the recto panel
-   (same histogram, every tile moved, letter geometry destroyed): linear grayscale
-   (uint8 = round(255 p), no per-panel stretch), integer nearest upscale, uncompressed PNG (file size
+   panel window is one square of render pixels (default >= 512 px, ~4.8 mm at 9.362 um) on the sheet
+   nearest the target centre where every tap of every slab lands inside the ROI under either sign, at
+   least an edge margin from its faces (no less than the shell a checkpoint's own tiled inference
+   never writes); every arm of a target uses the same window, and every target the same window size,
+   so panel dimensions say nothing about the target.
+4. Writes each (arm, target) as three slab panels plus a seamless matched null control (continuous
+   Z-reversed volume projection onto the same surface patch, zero tile cuts or seams; hard-seamed
+   tile-shuffled controls are banned per MAIN-043): linear grayscale (uint8 = round(255 p), no
+   per-panel stretch), integer nearest upscale (default 1x at >= 512 px), uncompressed PNG (file size
    depends on dimensions only), no labels, in an independent random order in each reader slot under
-   ``C:\\vesuvius_readers\\<pack_id>\\``. ANSWER_KEY.json, the run receipt, the float maps and labelled
-   contact sheets go to a keyholder folder outside the readers tree
-   (``D:\\vesuvius_data\\outputs\\<pack_id>\\``), so no reader can open the key. The key is written and
-   renamed into place before the reader folders are.
+   ``C:\\vesuvius_readers\\<pack_id>\\`` (each reader slot capped at 50 MB). ANSWER_KEY.json, the run
+   receipt, the float maps and labelled contact sheets go to a keyholder folder outside the readers
+   tree (``D:\\vesuvius_data\\outputs\\<pack_id>\\``), so no reader can open the key. The key is
+   written and renamed into place before the reader folders are.
 5. Scores returned verdicts against the key (:func:`score_blind_pack`). Descriptive only: per-arm
-   means by slab and target group, control false calls (a lower bound: tile seams can give a control
-   away), recto-minus-bleed contrasts and paired arm differences on matched targets, the input to the
-   "Phase 1B must be visibly sharper than Arm T" stop rule, with the readers, model families and
-   targets each number rests on. The decision stays with the owner.
+   means by slab and target group, seamless control false calls, recto-minus-bleed contrasts and
+   paired arm differences on matched targets, the input to the "Phase 1B must be visibly sharper than
+   Arm T" stop rule, with the readers, model families and targets each number rests on. The decision
+   stays with the owner.
 
 Torch is imported lazily (checkpoint and Arm T arms only), so importing this module stays torch-free.
 """
@@ -88,7 +89,11 @@ OPEN_DATA_PATH = re.compile(r"vesuvius-challenge-open-data/(?P<scroll>[A-Za-z0-9
 DEFAULT_READERS_ROOT = Path(r"C:\vesuvius_readers")
 NORMAL_CONVENTION = "row_cross_col"
 PIXEL_CONVENTION = "center"
-MAX_READER_PACK_BYTES = 50 * 1024 * 1024  # AGENTS.md: blind-reader folders stay under 50 MB
+MAX_READER_PACK_BYTES = 50 * 1024 * 1024  # per reader slot: each blind-reader folder stays under 50 MB
+MIN_LEGIBLE_PANEL_PX = 512  # MAIN-043: >= 512 px (~4.8 mm at 9.362 um) for legible multi-letter Greek span
+DEFAULT_PANEL_PX = 512
+DEFAULT_ROI_SIZE = 640  # 512 + 2*32 = 576 <= 640, tiled legally via <= 256^3 crops
+DEFAULT_DISPLAY_SCALE = 1
 DISPLAY_FLIPS = ("none", "vertical", "horizontal", "both")
 PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 PANEL_UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -136,7 +141,9 @@ SLABS: tuple[SlabSpec, ...] = (
 )
 RECTO_SLAB = SLABS[0].name
 BLEED_SLABS = tuple(s.name for s in SLABS[1:])
-CONTROL_KIND = "control_tile_shuffled"
+CONTROL_KIND = "control_seamless_null"
+BANNED_CONTROL_KINDS = frozenset({"control_tile_shuffled"})
+DEFAULT_CONTROL_METHOD = "seamless_z_reversed_null"
 PANEL_KINDS = (*(s.name for s in SLABS), CONTROL_KIND)
 
 SCORE_RUBRIC = {
@@ -971,8 +978,8 @@ def plan_target(
     mesh_path: Path | str,
     ct_shape_zyx: Sequence[int],
     firewall: fw.HoldoutFirewall,
-    roi_size: int = 256,
-    panel_px: int = 160,
+    roi_size: int = DEFAULT_ROI_SIZE,
+    panel_px: int = DEFAULT_PANEL_PX,
     block_px: int = 32,
     edge_margin_vx: int = 8,
     recto_sign_override: int | None = None,
@@ -980,6 +987,7 @@ def plan_target(
     max_snap_vx: float = DEFAULT_MAX_SNAP_VX,
     ct_chunks_zyx: Sequence[int] | None = None,
     allow_blind_opt_in: bool = False,
+    allow_subletter_panel_px: bool = False,
 ) -> TargetPlan:
     """Fix the ROI (firewall-checked), recto sign and panel window of one target. Reads no CT voxels.
 
@@ -993,10 +1001,15 @@ def plan_target(
     """
     if roi_size < 32 or roi_size % 16:
         raise ValueError(f"roi_size must be a multiple of 16 and >= 32, got {roi_size}")
-    min_px = MIN_CONTROL_TILES_PER_SIDE * block_px
+    if not allow_subletter_panel_px and panel_px < MIN_LEGIBLE_PANEL_PX:
+        raise ValueError(
+            f"panel_px={panel_px} is below MIN_LEGIBLE_PANEL_PX={MIN_LEGIBLE_PANEL_PX} (MAIN-043: "
+            "sub-letter panels are unreadable); pass allow_subletter_panel_px=True only for synthetic tests"
+        )
+    min_px = MIN_LEGIBLE_PANEL_PX if not allow_subletter_panel_px else max(block_px, 16)
     if block_px <= 0 or panel_px < min_px or panel_px % block_px:
         raise ValueError(
-            f"panel_px={panel_px} must be a multiple of block_px={block_px} and at least {MIN_CONTROL_TILES_PER_SIDE} blocks"
+            f"panel_px={panel_px} must be a multiple of block_px={block_px} and at least {min_px} px"
         )
     shape = tuple(int(v) for v in ct_shape_zyx)
     check_target_identity(target, firewall, allow_blind_opt_in=allow_blind_opt_in)
@@ -1536,8 +1549,7 @@ class Panel:
     native_u8: np.ndarray = field(repr=False)
     display_u8: np.ndarray = field(repr=False)
     float_map: np.ndarray | None = field(default=None, repr=False)
-    shuffle_perm: list[int] | None = None
-    shuffle_block_px: int | None = None
+    control_method: str | None = None
     control_identical_to_source: bool | None = None
     stats: dict[str, float] = field(default_factory=dict)
 
@@ -1569,31 +1581,11 @@ def _tiles(image: np.ndarray, block_px: int) -> np.ndarray:
     return image.reshape(h // block_px, block_px, w // block_px, block_px).transpose(0, 2, 1, 3).reshape(-1, block_px, block_px)
 
 
-def derange_tiles(image: np.ndarray, block_px: int, rng: np.random.Generator) -> tuple[np.ndarray, list[int]]:
-    """Move every ``block_px`` tile of ``image`` to another tile's place (a random derangement).
-
-    Returns the shuffled image and, for each tile place in row-major order, the index of the source
-    tile now in it (never its own). The image must hold whole tiles, at least
-    ``MIN_CONTROL_TILES_PER_SIDE`` on each side. The layout is checked on the output itself.
-    """
-    h, w = image.shape
-    if block_px <= 0 or h % block_px or w % block_px:
-        raise ValueError(f"a {h}x{w} panel is not a whole number of {block_px} px tiles")
-    bh, bw = h // block_px, w // block_px
-    if min(bh, bw) < MIN_CONTROL_TILES_PER_SIDE:
-        raise ValueError(f"a shuffled control needs at least {MIN_CONTROL_TILES_PER_SIDE} x {MIN_CONTROL_TILES_PER_SIDE} tiles, got {bh} x {bw}")
-    n = bh * bw
-    perm = rng.permutation(n)
-    while np.any(perm == np.arange(n)):
-        perm = rng.permutation(n)
-    src = _tiles(image, block_px)
-    out = np.ascontiguousarray(
-        src[perm].reshape(bh, bw, block_px, block_px).transpose(0, 2, 1, 3).reshape(h, w)
+def derange_tiles(*_args: Any, **_kwargs: Any) -> tuple[np.ndarray, list[int]]:
+    """Refused: hard-seamed tile-shuffled controls are banned (MAIN-043)."""
+    raise ValueError(
+        "Hard-seamed tile-shuffled controls are banned (MAIN-043); use seamless matched null/control regions."
     )
-    placed = _tiles(out, block_px)
-    if not all(np.array_equal(placed[i], src[int(perm[i])]) for i in range(n)):
-        raise RuntimeError("tile shuffle layout check failed")
-    return out, [int(p) for p in perm]
 
 
 def _panel_stats(u8: np.ndarray) -> dict[str, float]:
@@ -1610,11 +1602,25 @@ def build_target_panels(
     plan: TargetPlan,
     slab_maps: Mapping[str, np.ndarray],
     *,
-    block_px: int,
-    display_scale: int,
-    rng: np.random.Generator,
+    block_px: int | None = None,
+    display_scale: int = DEFAULT_DISPLAY_SCALE,
+    rng: np.random.Generator | None = None,
+    control_method: str = DEFAULT_CONTROL_METHOD,
 ) -> list[Panel]:
-    """The three slab panels of one (arm, target) plus a tile-shuffled copy of its recto panel (every tile moved)."""
+    """The three slab panels of one (arm, target) plus a seamless matched null control panel."""
+    del block_px, rng
+    if any(k in BANNED_CONTROL_KINDS for k in slab_maps):
+        raise ValueError(
+            "Hard-seamed tile-shuffled controls are banned (MAIN-043); use seamless matched null/control regions."
+        )
+    if control_method in BANNED_CONTROL_KINDS or "tile_shuf" in str(control_method).lower():
+        raise ValueError(
+            f"control_method={control_method!r} is banned (MAIN-043); use a seamless null control method."
+        )
+    if CONTROL_KIND not in slab_maps:
+        raise KeyError(
+            f"slab_maps must include seamless control map {CONTROL_KIND!r} (tile-shuffled controls are banned)"
+        )
     t = plan.target
     panels: list[Panel] = []
     recto_native: np.ndarray | None = None
@@ -1637,7 +1643,12 @@ def build_target_panels(
             )
         )
     assert recto_native is not None
-    shuffled, perm = derange_tiles(recto_native, block_px, rng)
+    ctrl_fmap = np.asarray(slab_maps[CONTROL_KIND], dtype=np.float32)
+    if ctrl_fmap.shape != recto_native.shape:
+        raise ValueError(
+            f"seamless control shape {ctrl_fmap.shape} does not match recto panel shape {recto_native.shape}"
+        )
+    ctrl_native = apply_display_flip(to_linear_u8(ctrl_fmap), t.display_flip)
     panels.append(
         Panel(
             uid=f"{arm_name}__{t.name}__{CONTROL_KIND}",
@@ -1645,19 +1656,19 @@ def build_target_panels(
             target=t.name,
             group=t.group,
             kind=CONTROL_KIND,
-            native_u8=shuffled,
-            display_u8=upscale_nearest(shuffled, display_scale),
-            shuffle_perm=perm,
-            shuffle_block_px=int(block_px),
-            control_identical_to_source=bool(np.array_equal(shuffled, recto_native)),
-            stats=_panel_stats(shuffled),
+            native_u8=ctrl_native,
+            display_u8=upscale_nearest(ctrl_native, display_scale),
+            float_map=ctrl_fmap,
+            control_method=str(control_method),
+            control_identical_to_source=bool(np.array_equal(ctrl_native, recto_native)),
+            stats=_panel_stats(ctrl_native),
         )
     )
     return panels
 
 
 def render_arm_on_target(arm: PredictorArm, plan: TargetPlan, ct_zyx: np.ndarray) -> dict[str, np.ndarray]:
-    """Predict the ROI with ``arm`` and sample the three slabs on the plan's panel window."""
+    """Predict the ROI with ``arm``, sample the three slabs, and sample a seamless Z-reversed null control."""
     vol = np.asarray(arm.predict(ct_zyx, plan.target.pitch_um), dtype=np.float32)
     if vol.shape != ct_zyx.shape:
         raise RuntimeError(f"{arm.name} returned {vol.shape} for a CT ROI of {ct_zyx.shape}")
@@ -1682,6 +1693,24 @@ def render_arm_on_target(arm: PredictorArm, plan: TargetPlan, ct_zyx: np.ndarray
         if not covered.all():
             raise RuntimeError(f"{plan.target.name}/{slab.name}: the planned window left the ROI ({int((~covered).sum())} px)")
         out[slab.name] = values
+    null_vol = np.ascontiguousarray(vol[::-1])
+    null_values, null_covered = sample_slab(
+        null_vol,
+        plan.points,
+        plan.normals,
+        valid,
+        SLABS[0],
+        recto_sign=plan.recto_sign,
+        pitch_um=plan.target.pitch_um,
+        roi_origin_zyx=plan.roi_origin_zyx,
+        base_shift_um=plan.target.base_shift_um,
+        edge_margin_vx=plan.edge_margin_vx,
+    )
+    if not null_covered.all():
+        raise RuntimeError(
+            f"{plan.target.name}/{CONTROL_KIND}: the planned window left the ROI ({int((~null_covered).sum())} px)"
+        )
+    out[CONTROL_KIND] = null_values
     return out
 
 
@@ -1872,19 +1901,32 @@ def write_blind_pack(
     for uid in uids:
         check_panel_uid(uid)
         check_key_path_length(key_dir, uid)
+    for p in panels:
+        if p.kind in BANNED_CONTROL_KINDS:
+            raise ValueError(
+                f"panel {p.uid!r} uses banned control kind {p.kind!r} (MAIN-043: hard-seamed tile-shuffled controls are banned)"
+            )
     shapes = {p.display_u8.shape for p in panels}
     if len(shapes) != 1:
         raise ValueError(f"every panel must have one display size (sizes would group panels by target), got {sorted(shapes)}")
 
     encoded = [_png_bytes(p.display_u8) for p in panels]
-    total = sum(len(b) for b in encoded) * len(reader_slots)
-    if total > max_reader_bytes:
-        raise ValueError(f"reader folders would hold {total / 1e6:.1f} MB > {max_reader_bytes / 1e6:.0f} MB cap")
+    per_slot_png_bytes = sum(len(b) for b in encoded)
+    if per_slot_png_bytes > max_reader_bytes:
+        raise ValueError(
+            f"each reader slot folder would hold {per_slot_png_bytes / 1e6:.1f} MB > "
+            f"{max_reader_bytes / 1e6:.0f} MB per-slot cap"
+        )
     digests = [_sha256_bytes(b) for b in encoded]
     n = len(panels)
     width = max(2, len(str(n)))
     mm = float(np.mean([float(panel_mm[t]) for t in sorted({p.target for p in panels})]))
-    tokens = {*secret_tokens, *(t for p in panels for t in (p.arm, p.target, p.group, p.kind)), *PANEL_KINDS}
+    tokens = {
+        *secret_tokens,
+        *(t for p in panels for t in (p.arm, p.target, p.group, p.kind)),
+        *PANEL_KINDS,
+        *BANNED_CONTROL_KINDS,
+    }
 
     # Compose every reader-facing text and the whole key first: a leak or an unserialisable value
     # refuses the pack before anything is written.
@@ -1937,8 +1979,7 @@ def write_blind_pack(
             "display_px": list(panel.display_u8.shape),
             "png_sha256": digest,
             "float_map": f"maps/{panel.uid}.npy" if panel.float_map is not None else None,
-            "shuffle_block_px": panel.shuffle_block_px,
-            "shuffle_source_tile_per_place": panel.shuffle_perm,
+            "control_method": panel.control_method,
             "control_identical_to_source": panel.control_identical_to_source,
             "stats": panel.stats,
         }
@@ -1990,9 +2031,16 @@ def write_blind_pack(
         for pid, entry in info["panels"].items():
             if _sha256_bytes((readers_stage / slot / "panels" / f"{pid}.png").read_bytes()) != entry["png_sha256"]:
                 raise RuntimeError(f"{slot}/{pid}.png does not match the key after writing")
-    reader_bytes = sum(f.stat().st_size for f in readers_stage.rglob("*") if f.is_file())
-    if reader_bytes > max_reader_bytes:
-        raise ValueError(f"reader folders hold {reader_bytes / 1e6:.1f} MB > {max_reader_bytes / 1e6:.0f} MB cap")
+    slot_bytes: dict[str, int] = {}
+    for slot in reader_slots:
+        sbytes = sum(f.stat().st_size for f in (readers_stage / slot).rglob("*") if f.is_file())
+        slot_bytes[slot] = sbytes
+        if sbytes > max_reader_bytes:
+            raise ValueError(
+                f"reader slot folder {slot!r} holds {sbytes / 1e6:.1f} MB > "
+                f"{max_reader_bytes / 1e6:.0f} MB per-slot cap"
+            )
+    reader_bytes = sum(slot_bytes.values())
 
     _rename_into_place(key_stage, key_dir)
     _rename_into_place(readers_stage, pack_root)
@@ -2005,6 +2053,7 @@ def write_blind_pack(
         "panel_count": n,
         "counts_by_kind": counts,
         "reader_bytes": reader_bytes,
+        "reader_slot_bytes": slot_bytes,
     }
 
 
@@ -2051,8 +2100,8 @@ def plan_targets(
     *,
     data_root: Path,
     firewall: fw.HoldoutFirewall,
-    roi_size: int = 256,
-    panel_px: int = 160,
+    roi_size: int = DEFAULT_ROI_SIZE,
+    panel_px: int = DEFAULT_PANEL_PX,
     block_px: int = 32,
     edge_margin_vx: int = 8,
     recto_sign_overrides: Mapping[str, int] | None = None,
@@ -2060,6 +2109,7 @@ def plan_targets(
     mesh_loader: Callable[[BlindTarget, Path], tuple[tifxyz.Tifxyz, Path]] = load_target_mesh,
     skip_unavailable: bool = False,
     allow_blind_opt_in: bool = False,
+    allow_subletter_panel_px: bool = False,
     log: Callable[[str], None] = print,
 ) -> tuple[list[tuple[TargetPlan, CtSource]], list[dict[str, Any]]]:
     """Plan every target before any inference.
@@ -2071,6 +2121,11 @@ def plan_targets(
     other failure raises unless ``skip_unavailable`` records it and moves on. Finally every plan is
     re-windowed to the smallest planned panel size, so all targets' panels share one size.
     """
+    if not allow_subletter_panel_px and panel_px < MIN_LEGIBLE_PANEL_PX:
+        raise ValueError(
+            f"panel_px={panel_px} is below MIN_LEGIBLE_PANEL_PX={MIN_LEGIBLE_PANEL_PX} (MAIN-043: "
+            "sub-letter panels are unreadable); pass allow_subletter_panel_px=True only for synthetic tests"
+        )
     overrides = dict(recto_sign_overrides or {})
     stray = sorted(set(overrides) - {t.name for t in targets})
     if stray:
@@ -2099,6 +2154,7 @@ def plan_targets(
                 recto_sign_override=overrides.get(target.name),
                 ct_chunks_zyx=tuple(source["fetch_chunks_zyx"]),
                 allow_blind_opt_in=allow_blind_opt_in,
+                allow_subletter_panel_px=allow_subletter_panel_px,
             )
             plan.firewall.update(source)
         except (fw.HoldoutViolationError, TargetIntegrityError):
@@ -2130,10 +2186,10 @@ def render_blind_pack(
     readers_root: Path | str = DEFAULT_READERS_ROOT,
     key_root: Path | str | None = None,
     pack_id: str | None = None,
-    roi_size: int = 256,
-    panel_px: int = 160,
+    roi_size: int = DEFAULT_ROI_SIZE,
+    panel_px: int = DEFAULT_PANEL_PX,
     block_px: int = 32,
-    display_scale: int = 2,
+    display_scale: int = DEFAULT_DISPLAY_SCALE,
     edge_margin_vx: int = 8,
     reader_slots: Sequence[str] = ("reader_a", "reader_b"),
     recto_sign_overrides: Mapping[str, int] | None = None,
@@ -2143,6 +2199,7 @@ def render_blind_pack(
     mesh_loader: Callable[[BlindTarget, Path], tuple[tifxyz.Tifxyz, Path]] = load_target_mesh,
     skip_unavailable: bool = False,
     allow_blind_opt_in: bool = False,
+    allow_subletter_panel_px: bool = False,
     argv: Sequence[str] | None = None,
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
@@ -2155,6 +2212,11 @@ def render_blind_pack(
     baseline). A blind opt-in target (PHerc0306B) needs ``allow_blind_opt_in``.
     """
     t_start = time.perf_counter()
+    if not allow_subletter_panel_px and panel_px < MIN_LEGIBLE_PANEL_PX:
+        raise ValueError(
+            f"panel_px={panel_px} is below MIN_LEGIBLE_PANEL_PX={MIN_LEGIBLE_PANEL_PX} (MAIN-043: "
+            "sub-letter panels are unreadable); pass allow_subletter_panel_px=True only for synthetic tests"
+        )
     if not arms:
         raise ValueError("at least one predictor arm is needed")
     if not targets:
@@ -2216,6 +2278,9 @@ def render_blind_pack(
         "edge_margin_vx": margin,
         "arm_context_margins_vx": context_margins,
         "reader_slots": list(reader_slots),
+        "allow_subletter_panel_px": bool(allow_subletter_panel_px),
+        "control_kind": CONTROL_KIND,
+        "control_method": DEFAULT_CONTROL_METHOD,
     }
 
     planned, skipped = plan_targets(
@@ -2231,6 +2296,7 @@ def render_blind_pack(
         mesh_loader=mesh_loader,
         skip_unavailable=skip_unavailable,
         allow_blind_opt_in=allow_blind_opt_in,
+        allow_subletter_panel_px=allow_subletter_panel_px,
         log=log,
     )
     if not planned:
@@ -2270,14 +2336,21 @@ def render_blind_pack(
             crops = int(eff.get("forward_passes", eff.get("crops", 1)))
             if crops > 1:
                 seam = (
-                    f"{arm.name} tiled the {plan.roi_size}^3 ROI in {crops} crops of {eff.get('crop_size')}^3: "
-                    "crop seams can show in its panels and set them apart from other arms; use an ROI no larger "
-                    "than the crop for a blind read"
+                    f"{arm.name} tiled the {plan.roi_size}^3 ROI in {crops} crops of {eff.get('crop_size')}^3 "
+                    "(crop-legal <= 256^3 tiling; inspect contact sheets for any crop boundary artifacts)"
                 )
                 record["warnings"].append(seam)
                 log(f"[warn] {seam}")
             panels.extend(
-                build_target_panels(arm.name, plan, slab_maps, block_px=block_px, display_scale=display_scale, rng=rng)
+                build_target_panels(
+                    arm.name,
+                    plan,
+                    slab_maps,
+                    block_px=block_px,
+                    display_scale=display_scale,
+                    rng=rng,
+                    control_method=DEFAULT_CONTROL_METHOD,
+                )
             )
         target_records[t.name] = record
         del ct_roi
@@ -2376,9 +2449,9 @@ def render_blind_pack(
 MEASURES = ("score", "sharpness")
 PLACEHOLDER_PREFIX = "REPLACE_WITH"
 CONTROL_NOTE = (
-    "Tile-shuffled controls keep every tile's pixels and show straight seams on the tile grid, so a reader "
-    "can sometimes tell a control by eye. Their false-call counts are a lower bound on false calls, not a "
-    "calibration."
+    "Negative controls are seamless matched null regions (continuous Z-reversed volume projections "
+    "or matched blank-sheet regions with zero tile cuts or seams). Controls identical to their "
+    "source panel (e.g. uniform predictions) are excluded from control false-call counts."
 )
 
 
@@ -2468,7 +2541,7 @@ def _paired(rows: Sequence[dict[str, Any]], arm_a: str, arm_b: str, groups: set[
 
 
 def _controls(rows: Sequence[dict[str, Any]], arm: str) -> dict[str, Any]:
-    """False calls on one arm's tile-shuffled controls (controls identical to their source are left out)."""
+    """False calls on one arm's seamless null controls (controls identical to their source are left out)."""
     ctrl = [r for r in rows if r["arm"] == arm and r["kind"] == CONTROL_KIND]
     used = [r for r in ctrl if not r["control_identical_to_source"]]
     scores = [r["score"] for r in used if r["score"] is not None]
@@ -2572,6 +2645,25 @@ def score_blind_pack(
         raise ValueError(
             f"{key_path} is a {key.get('schema')!r} key, not {KEY_SCHEMA}: earlier packs do not bind every verdict "
             "to its slot, so render a new pack"
+        )
+    banned_kinds = sorted(
+        {
+            str(p.get("kind"))
+            for p in (key.get("panels") or {}).values()
+            if isinstance(p, Mapping) and str(p.get("kind")) in BANNED_CONTROL_KINDS
+        }
+        | {
+            str(p.get("kind"))
+            for info in (key.get("readers") or {}).values()
+            if isinstance(info, Mapping)
+            for p in (info.get("panels") or {}).values()
+            if isinstance(p, Mapping) and str(p.get("kind")) in BANNED_CONTROL_KINDS
+        }
+    )
+    if banned_kinds:
+        raise ValueError(
+            f"{key_path} contains banned control kind(s) {banned_kinds} (MAIN-043: hard-seamed "
+            "tile-shuffled controls are banned; render a new pack with seamless null controls)"
         )
     if not verdict_paths:
         raise ValueError("give at least one verdict")

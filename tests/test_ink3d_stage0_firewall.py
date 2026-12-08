@@ -231,7 +231,9 @@ def test_select_mesh_covered_subroi_origin_fixes_empty_center_gap() -> None:
     assert int(inside.sum()) == gh * gw
 
 
-def test_audit_regressions_firewall_preflight_checkpoint_sha_bimodal_and_polarity_ties(tmp_path: Path) -> None:
+def test_audit_regressions_firewall_preflight_checkpoint_sha_bimodal_and_polarity_ties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     firewall = fw.HoldoutFirewall()
 
     # 1. Conflicting scroll_id vs volume_id MUST raise instead of silently overriding parent
@@ -271,25 +273,38 @@ def test_audit_regressions_firewall_preflight_checkpoint_sha_bimodal_and_polarit
 
     # 4. attach_arm_t_teacher_to_shard preserves unknown handedness_det=None on legacy shards
     legacy_shard = tmp_path / "legacy_shard.npz"
+    ct_arr = np.full((16, 16, 16), 120.0, dtype=np.float32)
     np.savez_compressed(
         legacy_shard,
-        ct=np.full((16, 16, 16), 120.0, dtype=np.float32),
+        ct=ct_arr,
         ink=np.zeros((16, 16, 16), dtype=np.float32),
         ink_mask=np.ones((16, 16, 16), dtype=np.float32),
     )
+    teacher_ckpt = tmp_path / "verified_reader_v3.pth"
+    teacher_ckpt.write_bytes(b"verified-reader-v3-payload")
+    teacher_sha = fw.sha256_file(teacher_ckpt)
+    monkeypatch.setitem(fw.ALLOWED_150K_TEACHER_SHAS, "reader-v3", teacher_sha)
+    teacher_prob = np.full((16, 16, 16), 0.5, dtype=np.float32)
+    receipt = arm_s.compute_arm_t_teacher_receipt(
+        np.clip(np.rint(ct_arr), 0, 255).astype(np.uint8), teacher_prob, teacher_sha
+    )
     att = arm_s.attach_arm_t_teacher_to_shard(
         legacy_shard,
-        np.full((16, 16, 16), 0.5, dtype=np.float32),
+        teacher_prob,
         scroll="PHerc0139",
         volume_id="20250728140407",
         z_lo=100,
         z_hi=116,
         firewall=firewall,
-        teacher_name_or_path="reader-v3",
-        teacher_sha256=vr.READER_V3_SHA256,
+        teacher_name_or_path=teacher_ckpt,
+        teacher_sha256=teacher_sha,
+        teacher_receipt=receipt,
     )
     assert att["handedness_det"] is None
     assert att["canonicalized_det1"] is False
+    assert att["teacher_receipt_verified"] is True
+    assert att["teacher_prob_sha256"] == receipt["prob_sha256"]
+    assert att["shard_ct_sha256"] == receipt["ct_sha256"]
 
     # 5. Bimodal clusters at X=32 and X=480 inside 512^3 ROI must snap to a populated cluster (never empty center!)
     gh, gw = 10, 10
@@ -531,3 +546,312 @@ def test_phase1a_firewall_0841_seal_1447_halo_0343p_alias_and_blank_signed_norma
     assert re_res["verified"] is True
     assert re_res["tar_sha256"] == pm["tar_sha256"]
     assert (tmp_path / "rebuilt.tar.gz").read_bytes() == src_blob.read_bytes()
+
+
+def test_cleanroom_audit_hardening_all_stage0_bugs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close Stage-0 audit bugs (a) firewall bypasses, (b) teacher/donor provenance, (c) blank-floor fail-closed."""
+    import json
+
+    firewall = fw.HoldoutFirewall()
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # --- Bug (a.1): resolve_physical_parent refuses sealed/conflicting scroll_id + misfiled PHerc1667 path ---
+    misfiled_row = "PHerc1667/20230702185753/ec_4_1007511373_5_4"
+    assert firewall.resolve_physical_parent("PHerc1667", misfiled_row) == "PHercParis4"
+    assert firewall.resolve_physical_parent("", misfiled_row) == "PHercParis4"
+    with pytest.raises(fw.HoldoutViolationError, match="CONFLICTING SOURCE IDENTITY"):
+        firewall.resolve_physical_parent("PHerc0841", misfiled_row)
+    with pytest.raises(fw.HoldoutViolationError, match="CONFLICTING SOURCE IDENTITY"):
+        firewall.resolve_physical_parent("PHerc0139", misfiled_row)
+    with pytest.raises(fw.HoldoutViolationError, match="CONFLICTING SOURCE IDENTITY"):
+        firewall.resolve_physical_parent("PHerc0139", "PHerc0841/seg001/row0")
+
+    # --- Bug (a.2): build_blank_scroll_blocks validates ct_http_base, ct_reader attrs, and mesh_dir/meta.json ---
+    vol_0257 = firewall.gp_volumes["PHerc0257"].listed_volume_id
+    vol_0211 = firewall.gp_volumes["PHerc0211"].listed_volume_id
+    clean_mesh = tmp_path / "clean_mesh"
+    clean_mesh.mkdir()
+
+    class _PoisonAttrReader:
+        def __init__(self, **attrs: str) -> None:
+            for k, v in attrs.items():
+                setattr(self, k, v)
+
+        def read(self, *_args, **_kwargs):
+            raise AssertionError("ct_reader.read() must not run when provenance fails")
+
+    # Blocked scroll token in ct_http_base
+    with pytest.raises(fw.HoldoutViolationError):
+        arm_s.build_blank_scroll_blocks(
+            [clean_mesh],
+            tmp_path / "o1",
+            tmp_path / "c1",
+            firewall,
+            scroll="PHerc0257",
+            volume_id=vol_0257,
+            ct_http_base="https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0841/volumes/20250101000000-foo.zarr/0",
+            allow_gp_lower=True,
+            ct_reader=_PoisonAttrReader(),
+        )
+    # Conflicting scroll/volume in ct_http_base
+    with pytest.raises(fw.HoldoutViolationError):
+        arm_s.build_blank_scroll_blocks(
+            [clean_mesh],
+            tmp_path / "o2",
+            tmp_path / "c2",
+            firewall,
+            scroll="PHerc0257",
+            volume_id=vol_0257,
+            ct_http_base=f"https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/{vol_0211}-9.362um.zarr/0",
+            allow_gp_lower=True,
+            ct_reader=_PoisonAttrReader(),
+        )
+    # Sealed scroll token hidden in ct_reader.base_url / cache_dir
+    with pytest.raises(fw.HoldoutViolationError):
+        arm_s.build_blank_scroll_blocks(
+            [clean_mesh],
+            tmp_path / "o3",
+            tmp_path / "c3",
+            firewall,
+            scroll="PHerc0257",
+            volume_id=vol_0257,
+            allow_gp_lower=True,
+            ct_reader=_PoisonAttrReader(base_url="https://example.invalid/PHerc0841/volumes/0"),
+        )
+    with pytest.raises(fw.HoldoutViolationError):
+        arm_s.build_blank_scroll_blocks(
+            [clean_mesh],
+            tmp_path / "o4",
+            tmp_path / "c4",
+            firewall,
+            scroll="PHerc0257",
+            volume_id=vol_0257,
+            allow_gp_lower=True,
+            ct_reader=_PoisonAttrReader(cache_dir="/cache/PHerc0306B_zarr"),
+        )
+    # Sealed scroll token in mesh_dir path
+    bad_mesh_path = tmp_path / "PHerc0841_mesh"
+    bad_mesh_path.mkdir()
+    with pytest.raises(fw.HoldoutViolationError):
+        arm_s.build_blank_scroll_blocks(
+            [bad_mesh_path],
+            tmp_path / "o5",
+            tmp_path / "c5",
+            firewall,
+            scroll="PHerc0257",
+            volume_id=vol_0257,
+            allow_gp_lower=True,
+            ct_reader=_PoisonAttrReader(),
+        )
+    # Conflicting volume/scroll in mesh_dir/meta.json
+    bad_meta_mesh = tmp_path / "innocent_mesh_name"
+    bad_meta_mesh.mkdir()
+    (bad_meta_mesh / "meta.json").write_text(
+        json.dumps({"target_volume": f"{vol_0211}-surface-L0.zarr"}), encoding="utf-8"
+    )
+    with pytest.raises(fw.HoldoutViolationError):
+        arm_s.build_blank_scroll_blocks(
+            [bad_meta_mesh],
+            tmp_path / "o6",
+            tmp_path / "c6",
+            firewall,
+            scroll="PHerc0257",
+            volume_id=vol_0257,
+            allow_gp_lower=True,
+            ct_reader=_PoisonAttrReader(),
+        )
+
+    # --- Bug (a.3): train_ink_detector.validate_source_guards wired to HoldoutFirewall ---
+    tid_path = repo_root / "scripts" / "colab_pipeline" / "train_ink_detector.py"
+    tid_spec = importlib.util.spec_from_file_location("train_ink_detector_fw_test", tid_path)
+    assert tid_spec is not None and tid_spec.loader is not None
+    tid_mod = importlib.util.module_from_spec(tid_spec)
+    monkeypatch.setitem(sys.modules, tid_spec.name, tid_mod)
+    tid_spec.loader.exec_module(tid_mod)
+
+    with pytest.raises(ValueError, match="forbidden everywhere"):
+        tid_mod.validate_source_guards(scroll="PHerc0841", role="positive_train")
+    with pytest.raises(ValueError, match="WHOLE_SCROLL_CONTROL_EXCLUSIONS"):
+        tid_mod.validate_source_guards(scroll="PHerc0211", role="hard_neg_train")
+    with pytest.raises(ValueError, match="WHOLE_SCROLL_CONTROL_EXCLUSIONS"):
+        tid_mod.validate_source_guards(scroll="PHerc0306B", role="hard_neg_train")
+    with pytest.raises(ValueError, match="TOP-THIRD"):
+        tid_mod.validate_source_guards(
+            scroll="PHerc0257", role="hard_neg_train", z_lo=12000, z_hi=12600, volume_id=vol_0257
+        )
+    tid_mod.validate_source_guards(
+        scroll="PHerc0257", role="hard_neg_train", z_lo=1000, z_hi=12549, volume_id=vol_0257
+    )
+
+    # --- Bug (b.1 & b.2): require_file=True and hash-bound teacher_receipt ---
+    with pytest.raises(fw.HoldoutViolationError, match="CHECKPOINT FILE REQUIRED"):
+        firewall.assert_checkpoint_allowed_150k("reader-v3", sha256=vr.READER_V3_SHA256, require_file=True)
+
+    shard_p = tmp_path / "bound_shard.npz"
+    ct_u8 = np.full((16, 16, 16), 95, dtype=np.uint8)
+    arm_s.save_compact_crop_shard(
+        {
+            "ct": ct_u8.astype(np.float32),
+            "ink": np.zeros((16, 16, 16), dtype=np.float32),
+            "ink_mask": np.ones((16, 16, 16), dtype=np.float32),
+        },
+        shard_p,
+        handedness_det=None,
+    )
+    prob = np.full((16, 16, 16), 0.4, dtype=np.float32)
+
+    # (i) String "reader-v3" + caller SHA without an on-disk file is refused by default!
+    with pytest.raises(fw.HoldoutViolationError, match="CHECKPOINT FILE REQUIRED"):
+        arm_s.attach_arm_t_teacher_to_shard(
+            shard_p,
+            prob,
+            scroll="PHerc0139",
+            volume_id="20250728140407",
+            z_lo=100,
+            z_hi=116,
+            firewall=firewall,
+            teacher_name_or_path="reader-v3",
+            teacher_sha256=vr.READER_V3_SHA256,
+        )
+
+    # (ii) On-disk allowed file without receipt OR with tampered probs is refused!
+    real_ckpt = tmp_path / "reader_v3_disk.pth"
+    real_ckpt.write_bytes(b"on-disk-reader-v3-bytes")
+    real_sha = fw.sha256_file(real_ckpt)
+    monkeypatch.setitem(fw.ALLOWED_150K_TEACHER_SHAS, "reader-v3", real_sha)
+
+    with pytest.raises(fw.HoldoutViolationError, match="MISSING ARM T TEACHER RECEIPT"):
+        arm_s.attach_arm_t_teacher_to_shard(
+            shard_p,
+            prob,
+            scroll="PHerc0139",
+            volume_id="20250728140407",
+            z_lo=100,
+            z_hi=116,
+            firewall=firewall,
+            teacher_name_or_path=real_ckpt,
+        )
+
+    good_receipt = arm_s.compute_arm_t_teacher_receipt(ct_u8, prob, real_sha)
+    tampered_prob = prob.copy()
+    tampered_prob[0, 0, 0] = 0.99
+    with pytest.raises(fw.HoldoutViolationError, match="ARM T TEACHER RECEIPT MISMATCH"):
+        arm_s.attach_arm_t_teacher_to_shard(
+            shard_p,
+            tampered_prob,
+            scroll="PHerc0139",
+            volume_id="20250728140407",
+            z_lo=100,
+            z_hi=116,
+            firewall=firewall,
+            teacher_name_or_path=real_ckpt,
+            teacher_receipt=good_receipt,
+        )
+
+    ok_att = arm_s.attach_arm_t_teacher_to_shard(
+        shard_p,
+        prob,
+        scroll="PHerc0139",
+        volume_id="20250728140407",
+        z_lo=100,
+        z_hi=116,
+        firewall=firewall,
+        teacher_name_or_path=real_ckpt,
+        teacher_receipt=good_receipt,
+    )
+    assert ok_att["teacher_receipt_verified"] is True
+    assert ok_att["teacher_prob_sha256"] == good_receipt["prob_sha256"]
+    assert ok_att["shard_ct_sha256"] == good_receipt["ct_sha256"]
+
+    # --- Bug (b.3): job_ka3d_build_bank donor-copy fallback never stamps det=+1 from normal_signed_mask alone ---
+    jb_path = repo_root / "scripts" / "colab_pipeline" / "job_ka3d_build_bank.py"
+    jb_spec = importlib.util.spec_from_file_location("job_ka3d_build_bank_donor_test", jb_path)
+    assert jb_spec is not None and jb_spec.loader is not None
+    jb_mod = importlib.util.module_from_spec(jb_spec)
+    monkeypatch.setitem(sys.modules, jb_spec.name, jb_mod)
+    jb_spec.loader.exec_module(jb_mod)
+
+    donor_cache = tmp_path / "donor_cache"
+    donor_cache.mkdir()
+    unsigned_npz = donor_cache / "legacy_unsigned.npz"
+    signed_npz = donor_cache / "legacy_signed.npz"
+    base_arrays = {
+        "ct": np.full((16, 16, 16), 100.0, dtype=np.float32),
+        "ink": np.zeros((16, 16, 16), dtype=np.float32),
+        "ink_mask": np.ones((16, 16, 16), dtype=np.float32),
+        "recto": np.ones((16, 16, 16), dtype=np.float32),
+        "recto_mask": np.ones((16, 16, 16), dtype=np.float32),
+        "normal_xyz": np.zeros((3, 16, 16, 16), dtype=np.float32),
+        "normal_signed_mask": np.ones((16, 16, 16), dtype=np.float32),  # > 0.5 even on unsigned donor!
+    }
+    np.savez_compressed(unsigned_npz, **base_arrays)
+    np.savez_compressed(signed_npz, **base_arrays)
+
+    monkeypatch.setattr(
+        jb_mod.ds,
+        "build_s3_crop_bank",
+        lambda *_a, **_kw: {
+            "records": [
+                {
+                    "path": unsigned_npz.name,
+                    "split": "train",
+                    "scroll": "PHerc0814",
+                    "canonicalized_det1": False,
+                },
+                {
+                    "path": signed_npz.name,
+                    "split": "train",
+                    "scroll": "PHerc0814",
+                    "canonicalized_det1": True,
+                    "recto_normal_sign_applied": -1,
+                },
+            ]
+        },
+    )
+    bank_out = tmp_path / "donor_bank_out"
+    jb_mod.build_arm_s_compact_bank(
+        out_dir=bank_out,
+        cache_dir=donor_cache,
+        out_tar=None,
+        done_sentinel=None,
+        frag1_blocks=0,
+        blank_0257_blocks=0,
+        synthetic_dry_test=False,
+    )
+    bank_man = json.loads((bank_out / "arm_s_bank_manifest.json").read_text(encoding="utf-8"))
+    rec_unsigned, rec_signed = bank_man["records"]
+    assert rec_unsigned["handedness_det"] is None
+    assert rec_unsigned["canonicalized_det1"] is False
+    assert rec_signed["handedness_det"] == 1.0
+    assert rec_signed["canonicalized_det1"] is True
+
+    # --- Bug (c): run_stage0_diagnostics.evaluate_blank_floor_gate fails closed when blank_pixels == 0 ---
+    s0_path = repo_root / "scripts" / "run_stage0_diagnostics.py"
+    s0_spec = importlib.util.spec_from_file_location("run_stage0_diagnostics_blank_gate", s0_path)
+    assert s0_spec is not None and s0_spec.loader is not None
+    s0_mod = importlib.util.module_from_spec(s0_spec)
+    monkeypatch.setitem(sys.modules, s0_spec.name, s0_mod)
+    s0_spec.loader.exec_module(s0_mod)
+
+    prob_2d = np.full((8, 8), 0.05, dtype=np.float32)
+    cov_all = np.ones((8, 8), dtype=bool)
+    ref_all_ink = np.full((8, 8), 0.9, dtype=np.float32)
+    zero_blank = s0_mod.evaluate_blank_floor_gate(prob_2d, cov_all, ref_all_ink)
+    assert zero_blank["blank_pixels"] == 0
+    assert zero_blank["blank_median_floor"] is None
+    assert zero_blank["blank_mean_floor"] is None
+    assert zero_blank["passes_floor_le_012"] is False
+
+    ref_mixed = np.zeros((8, 8), dtype=np.float32)
+    ref_mixed[:4, :] = 0.8
+    pass_blank = s0_mod.evaluate_blank_floor_gate(prob_2d, cov_all, ref_mixed)
+    assert pass_blank["blank_pixels"] == 32
+    assert pass_blank["blank_median_floor"] == pytest.approx(0.05)
+    assert pass_blank["passes_floor_le_012"] is True
+
+    fail_blank = s0_mod.evaluate_blank_floor_gate(np.full((8, 8), 0.25, dtype=np.float32), cov_all, ref_mixed)
+    assert fail_blank["blank_pixels"] == 32
+    assert fail_blank["blank_median_floor"] == pytest.approx(0.25)
+    assert fail_blank["passes_floor_le_012"] is False

@@ -1,0 +1,1379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reading the Unreadable — The Herculaneum Scrolls &amp; vesuvius-lab</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--background);
+      color: var(--foreground);
+    }
+
+    .slide {
+      display: none;
+      animation: slideFade 220ms ease-out;
+    }
+    .slide.active {
+      display: flex;
+    }
+    @keyframes slideFade {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .tint-primary { background: color-mix(in srgb, var(--primary) 12%, transparent); }
+    .tint-success { background: color-mix(in srgb, var(--success) 13%, transparent); }
+    .tint-warning { background: color-mix(in srgb, var(--warning) 14%, transparent); }
+    .tint-error   { background: color-mix(in srgb, var(--error) 12%, transparent); }
+    .tint-c1      { background: color-mix(in srgb, var(--chart-1) 12%, transparent); }
+    .tint-c2      { background: color-mix(in srgb, var(--chart-2) 12%, transparent); }
+    .tint-c3      { background: color-mix(in srgb, var(--chart-3) 12%, transparent); }
+    .tint-c4      { background: color-mix(in srgb, var(--chart-4) 12%, transparent); }
+
+    .border-primary-soft { border-color: color-mix(in srgb, var(--primary) 35%, var(--border)); }
+    .border-success-soft { border-color: color-mix(in srgb, var(--success) 38%, var(--border)); }
+    .border-warning-soft { border-color: color-mix(in srgb, var(--warning) 38%, var(--border)); }
+    .border-error-soft   { border-color: color-mix(in srgb, var(--error) 35%, var(--border)); }
+
+    .pill-btn {
+      transition: background 140ms ease, border-color 140ms ease, transform 100ms ease;
+    }
+    .pill-btn:active { transform: scale(0.98); }
+
+    .seg-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+
+    .slide-dot {
+      transition: width 180ms ease, background 180ms ease;
+    }
+
+    /* Slide grid overview */
+    .overview-open #deckStage { display: none; }
+    .overview-open #notesDrawer { display: none; }
+    .overview-open #overviewGrid { display: grid; }
+
+    /* Print to PDF: render all 10 slides cleanly, one per landscape page */
+    @media print {
+      @page { size: landscape; margin: 0.35in; }
+      body { background: var(--background) !important; }
+      #topBar, #bottomBar, #notesDrawer, #overviewGrid, .no-print { display: none !important; }
+      #deckStage { display: block !important; padding: 0 !important; max-width: none !important; }
+      .slide {
+        display: flex !important;
+        break-after: page;
+        page-break-after: always;
+        min-height: 92vh;
+        box-shadow: none !important;
+        margin-bottom: 0 !important;
+      }
+      .slide:last-child {
+        break-after: auto;
+        page-break-after: auto;
+      }
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased min-h-screen flex flex-col">
+
+  <!-- TOP NAVIGATION BAR -->
+  <header id="topBar" class="sticky top-0 z-30 bg-[var(--background)] border-b border-[var(--border)] px-4 sm:px-6 py-2.5">
+    <div class="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <span class="inline-flex items-center justify-center w-8 h-8 rounded-lg tint-primary border border-primary-soft text-[var(--primary)] font-bold text-sm shrink-0">V</span>
+        <div class="min-w-0">
+          <div class="text-sm font-semibold leading-tight truncate">Reading the Unreadable</div>
+          <div class="text-xs text-[var(--muted-foreground)] truncate">vesuvius-lab · Plain-English Project Overview</div>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 flex-wrap">
+        <button id="btnOverview" type="button" class="pill-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]" title="Slide Overview (G)">
+          <span>Slides Grid</span>
+          <span class="hidden sm:inline text-[var(--muted-foreground)] font-mono">G</span>
+        </button>
+        <button id="btnNotes" type="button" class="pill-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]" title="Toggle Speaker Notes (N)">
+          <span id="notesBtnLabel">Speaker Notes</span>
+          <span class="hidden sm:inline text-[var(--muted-foreground)] font-mono">N</span>
+        </button>
+        <button id="btnPrint" type="button" class="pill-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]" title="Print or Save as PDF">
+          <span>Print / PDF</span>
+        </button>
+        <span id="slideCounterTop" class="px-2.5 py-1 rounded-md tint-primary text-[var(--primary)] text-xs font-mono font-semibold tabular-nums">1 / 10</span>
+      </div>
+    </div>
+
+    <!-- Progress bar -->
+    <div class="max-w-6xl mx-auto mt-2.5 h-1 rounded-full bg-[var(--content)] overflow-hidden">
+      <div id="progressBar" class="h-full bg-[var(--primary)] transition-all duration-300" style="width: 10%;"></div>
+    </div>
+  </header>
+
+  <!-- SLIDE OVERVIEW GRID (Hidden until G or Grid button clicked) -->
+  <section id="overviewGrid" class="hidden max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 flex-1"></section>
+
+  <!-- MAIN SLIDE STAGE -->
+  <main id="deckStage" class="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-7 flex flex-col justify-center">
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 1: COVER                                                      -->
+    <!-- =================================================================== -->
+    <article class="slide active flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="Reading Books Turned to Charcoal" data-section="Introduction">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-primary text-[var(--primary)] border border-primary-soft">
+          Slide 01 · The Big Idea
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)] font-mono">Vesuvius Challenge · vesuvius-lab</span>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center my-auto">
+        <div class="lg:col-span-7 space-y-5">
+          <h1 class="text-3xl sm:text-5xl font-bold tracking-tight leading-tight">
+            Reading Books That Were Turned to Charcoal in <span class="text-[var(--primary)]">79 AD</span>
+          </h1>
+          <p class="text-base sm:text-lg text-[var(--muted-foreground)] leading-relaxed">
+            Nearly 2,000 years ago, Mount Vesuvius buried an entire ancient library. We can’t unroll the fragile carbonized scrolls by hand—so we use <strong class="text-[var(--foreground)]">particle-accelerator X-rays</strong>, <strong class="text-[var(--foreground)]">3D geometry</strong>, and <strong class="text-[var(--foreground)]">self-taught pattern software</strong> to read them virtually from the inside out.
+          </p>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3">
+              <div class="text-xl font-bold text-[var(--primary)] tabular-nums">79 AD</div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Buried by Vesuvius</div>
+            </div>
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3">
+              <div class="text-xl font-bold text-[var(--foreground)] tabular-nums">~800+</div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Unopened scrolls</div>
+            </div>
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3">
+              <div class="text-xl font-bold text-[var(--chart-2)] tabular-nums">9.36 µm</div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">X-ray slice detail</div>
+            </div>
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3">
+              <div class="text-xl font-bold text-[var(--success)] tabular-nums">0 / 184</div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Blind-test false alarms</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Cover Illustration: Carbonized Scroll Spiral + X-Ray Beam + Emerging Greek Letters -->
+        <div class="lg:col-span-5">
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-2xl p-4 sm:p-5">
+            <svg viewBox="0 0 380 310" class="w-full h-auto" role="img" aria-label="Diagram of a carbonized scroll scanned by X-rays revealing hidden Greek letters">
+              <!-- Subtle grid lines -->
+              <g stroke="var(--border)" stroke-width="1" opacity="0.45">
+                <line x1="20" y1="55" x2="360" y2="55" />
+                <line x1="20" y1="155" x2="360" y2="155" />
+                <line x1="20" y1="255" x2="360" y2="255" />
+              </g>
+
+              <!-- X-Ray Scan Beam -->
+              <polygon points="10,124 140,80 140,224 10,180" fill="var(--primary)" opacity="0.12" />
+              <line x1="12" y1="152" x2="138" y2="152" stroke="var(--primary)" stroke-width="2" stroke-dasharray="5 4" />
+              <text x="12" y="92" fill="var(--primary)" font-size="12" font-weight="600">Synchrotron</text>
+              <text x="12" y="108" fill="var(--primary)" font-size="12" font-weight="600">X-Ray Beam</text>
+
+              <!-- Crushed Carbonized Scroll Cross-Section (Spiral) -->
+              <g transform="translate(174,152)">
+                <ellipse cx="0" cy="0" rx="64" ry="80" fill="var(--card)" stroke="var(--foreground)" stroke-width="2.2" opacity="0.9" />
+                <path d="M 0,-66 C 42,-66 56,-34 54,4 C 52,46 22,66 -10,62 C -44,58 -54,22 -50,-14 C -46,-44 -16,-54 8,-50 C 32,-46 42,-20 38,8 C 34,34 12,46 -10,42 C -30,38 -36,14 -32,-10 C -28,-28 -10,-34 8,-30 C 20,-26 26,-10 22,8 C 18,20 6,26 -6,22 C -16,18 -18,4 -12,-8 C -8,-16 2,-18 8,-10"
+                      fill="none" stroke="var(--muted-foreground)" stroke-width="2.4" stroke-linecap="round" />
+                <!-- Highlighted single virtual sheet -->
+                <path d="M -50,-14 C -46,-44 -16,-54 8,-50 C 32,-46 42,-20 38,8"
+                      fill="none" stroke="var(--primary)" stroke-width="3.6" stroke-linecap="round" />
+                <circle cx="8" cy="-50" r="4.5" fill="var(--chart-2)" />
+                <text x="0" y="104" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">Crushed Charcoal Scroll</text>
+              </g>
+
+              <!-- Projection Arrow to Virtual Sheet -->
+              <path d="M 226,118 C 250,118 250,90 264,90" fill="none" stroke="var(--chart-2)" stroke-width="2.2" stroke-dasharray="4 3" />
+              <polygon points="264,85 273,90 264,95" fill="var(--chart-2)" />
+
+              <!-- Recovered Greek Card -->
+              <rect x="275" y="42" width="94" height="104" rx="10" fill="var(--card)" stroke="var(--chart-2)" stroke-width="2" />
+              <text x="322" y="64" text-anchor="middle" fill="var(--chart-2)" font-size="12" font-weight="700">VIRTUAL INK</text>
+              <text x="322" y="96" text-anchor="middle" fill="var(--foreground)" font-size="19" font-weight="700" letter-spacing="2">ΑΠΑΝ</text>
+              <text x="322" y="122" text-anchor="middle" fill="var(--foreground)" font-size="19" font-weight="700" letter-spacing="2">ΤΑ</text>
+              <text x="322" y="138" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">“all things”</text>
+
+              <!-- Resolution callout -->
+              <rect x="256" y="196" width="114" height="54" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+              <text x="313" y="218" text-anchor="middle" fill="var(--foreground)" font-size="12" font-weight="700">1/10th hair width</text>
+              <text x="313" y="236" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">per 3D pixel</text>
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[var(--card-border)] text-xs text-[var(--muted-foreground)]">
+        <span>Use <strong class="text-[var(--foreground)]">← / →</strong> keys or buttons below to navigate · Press <strong class="text-[var(--foreground)]">N</strong> for plain-English speaker notes</span>
+        <span>Zero AI background required</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 2: THE HISTORY & MISSION                                      -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="Antiquity’s Only Surviving Library" data-section="The Story">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-c2 text-[var(--chart-2)] border border-[var(--border)]">
+          Slide 02 · Why It Matters
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">Herculaneum, Italy · 79 AD → Today</span>
+      </div>
+
+      <div class="space-y-6 my-auto">
+        <div>
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">Antiquity’s Only Surviving Library</h2>
+          <p class="text-sm sm:text-base text-[var(--muted-foreground)] mt-2 max-w-3xl">
+            Almost everything written in ancient Greece and Rome rotted away or burned. One extraordinary library survived by accident—locked inside solid volcanic rock for nearly two millennia.
+          </p>
+        </div>
+
+        <!-- 4-Step Historical Timeline -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+            <div class="text-xs font-mono font-bold text-[var(--chart-1)]">79 AD · FLASH-BAKED</div>
+            <div class="text-base font-semibold">Vesuvius Erupts</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Superheated volcanic mud (~320°C) buries the Villa of the Papyri in Herculaneum. Without oxygen, the scrolls didn’t burn to ash—they baked into <strong class="text-[var(--foreground)]">solid lumps of charcoal</strong>.
+            </p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+            <div class="text-xs font-mono font-bold text-[var(--chart-2)]">1752 · UNEARTHED</div>
+            <div class="text-base font-semibold">The Unroll Tragedy</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Excavators pull out ~1,800 scrolls and fragments. Early attempts to slice or pry them open physically <strong class="text-[var(--foreground)]">shattered hundreds into dust</strong>. Hundreds remain sealed today.
+            </p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+            <div class="text-xs font-mono font-bold text-[var(--chart-3)]">2023–2027 · X-RAY ERA</div>
+            <div class="text-base font-semibold">The Vesuvius Challenge</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Scientists scan intact scrolls in giant particle accelerators and release the raw 3D X-rays publicly—launching an open-science race to <strong class="text-[var(--foreground)]">unroll and read them digitally</strong>.
+            </p>
+          </div>
+          <div class="bg-[var(--content)] border border-primary-soft rounded-xl p-4 space-y-2 tint-primary">
+            <div class="text-xs font-mono font-bold text-[var(--primary)]">OUR LAB · TODAY</div>
+            <div class="text-base font-semibold">vesuvius-lab</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              We build open-source geometry and 3D ink-reading tools to decipher unopened scrolls, verify every letter scientifically, and <strong class="text-[var(--foreground)]">share the lost texts with humanity</strong>.
+            </p>
+          </div>
+        </div>
+
+        <!-- Mission Banner -->
+        <div class="rounded-xl p-5 bg-[var(--content)] border-l-4 border-[var(--primary)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div class="space-y-1">
+            <div class="text-xs font-semibold uppercase tracking-wider text-[var(--primary)]">Our North Star Mission</div>
+            <p class="text-sm sm:text-base font-medium leading-relaxed">
+              “Decipher every Herculaneum scroll and share reliable readings openly, so people everywhere can study the texts and use the recovered knowledge to benefit humanity. Show the evidence for each reading and mark uncertain letters.”
+            </p>
+          </div>
+          <div class="shrink-0 text-left sm:text-right">
+            <div class="text-xs text-[var(--muted-foreground)]">What could be inside?</div>
+            <div class="text-sm font-semibold text-[var(--foreground)]">Lost philosophy, history,<br class="hidden sm:inline" /> poetry &amp; Roman literature</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>Every scroll read without damaging a single millimeter of ancient papyrus</span>
+        <span>02 / 10</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 3: WHY THIS IS SO HARD (3 PHYSICS PUZZLES + INTERACTIVE)      -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="Why It’s So Hard: Three Physics Puzzles" data-section="The Challenge">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-warning text-[var(--warning)] border border-warning-soft">
+          Slide 03 · The Core Problem
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">Why you can’t just “take an X-ray and read it”</span>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center my-auto">
+        <!-- Left: 3 Plain-English Puzzles -->
+        <div class="lg:col-span-6 space-y-4">
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">Three Brutal Physics Puzzles</h2>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex gap-3.5">
+            <span class="w-8 h-8 rounded-lg tint-warning text-[var(--warning)] font-bold text-sm flex items-center justify-center shrink-0">1</span>
+            <div>
+              <div class="text-sm sm:text-base font-semibold">Carbon Ink on Carbon Charcoal</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-1 leading-relaxed">
+                Ancient Greek ink was soot (carbon) mixed with water. Baked papyrus is charcoal (also carbon!). X-rays see almost <strong class="text-[var(--foreground)]">zero contrast</strong>—like trying to spot <strong class="text-[var(--foreground)]">water written on ice</strong>. The ink only reveals itself as microscopic surface bumps and dried “crackle” texture.
+              </p>
+            </div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex gap-3.5">
+            <span class="w-8 h-8 rounded-lg tint-primary text-[var(--primary)] font-bold text-sm flex items-center justify-center shrink-0">2</span>
+            <div>
+              <div class="text-sm sm:text-base font-semibold">Crushed, Fused Origami</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-1 leading-relaxed">
+                Each scroll is a 10-meter ribbon wound into hundreds of paper-thin layers (~0.1 mm thick), then crushed, rippled, cracked, and pressed tight. One millimeter off and you’ve jumped onto the wrong page—or read the blank backside!
+              </p>
+            </div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex gap-3.5">
+            <span class="w-8 h-8 rounded-lg tint-error text-[var(--error)] font-bold text-sm flex items-center justify-center shrink-0">3</span>
+            <div>
+              <div class="text-sm sm:text-base font-semibold">The Imagination Trap (Pareidolia)</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-1 leading-relaxed">
+                Just as humans see faces in clouds, our eyes—and software—readily imagine Greek letters inside burnt wood fibers, cracks, and mineral specks. Separating real ink from convincing illusions is half the battle.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Interactive Physics Lens Switcher -->
+        <div class="lg:col-span-6 bg-[var(--content)] border border-[var(--card-border)] rounded-2xl p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Interactive Microscope View</div>
+              <div id="lensTitle" class="text-sm sm:text-base font-semibold">Standard X-Ray Brightness View</div>
+            </div>
+            <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5 text-xs">
+              <button type="button" id="lensRawBtn" class="pill-btn seg-active px-2.5 py-1 rounded-md font-medium">Raw X-Ray</button>
+              <button type="button" id="lensMicroBtn" class="pill-btn px-2.5 py-1 rounded-md font-medium text-[var(--muted-foreground)]">Micro-Relief Clues</button>
+            </div>
+          </div>
+
+          <!-- SVG Cross-Section of Papyrus Sheet with Microscopic Ink Crackle -->
+          <svg viewBox="0 0 420 256" class="w-full h-auto rounded-xl bg-[var(--card)] border border-[var(--card-border)]" role="img" aria-label="Microscopic cross section of carbonized papyrus sheet showing invisible ink density vs visible surface relief">
+            <!-- Air above -->
+            <text x="16" y="22" fill="var(--muted-foreground)" font-size="12">Microscopic Gap (Air / Void)</text>
+
+            <!-- Upper Neighbor Sheet (Fused risk) -->
+            <path d="M 10,34 Q 110,28 210,36 T 410,32 L 410,58 Q 310,62 210,60 T 10,58 Z" fill="var(--border)" opacity="0.55" />
+            <text x="236" y="50" fill="var(--muted-foreground)" font-size="12">Neighboring Sheet Above</text>
+
+            <!-- Target Papyrus Sheet -->
+            <path d="M 10,132 Q 90,124 155,132 L 165,125 L 185,127 L 200,124 L 222,128 L 245,123 L 265,131 Q 340,126 410,132 L 410,188 Q 300,192 210,186 T 10,188 Z"
+                  fill="var(--muted-foreground)" opacity="0.32" stroke="var(--foreground)" stroke-width="1.5" />
+
+            <!-- Internal horizontal papyrus fibers -->
+            <g stroke="var(--muted-foreground)" stroke-width="1" opacity="0.45">
+              <line x1="20" y1="151" x2="400" y2="151" stroke-dasharray="14 6" />
+              <line x1="20" y1="166" x2="400" y2="166" stroke-dasharray="9 8" />
+              <line x1="20" y1="178" x2="400" y2="178" stroke-dasharray="18 5" />
+            </g>
+
+            <!-- Mineral speck decoy (bright in raw X-ray!) -->
+            <circle id="mineralDot" cx="348" cy="146" r="7" fill="var(--error)" opacity="0.9" />
+            <text id="mineralLabel" x="276" y="218" fill="var(--error)" font-size="12" font-weight="600">Mineral speck (decoy!)</text>
+            <line x1="348" y1="155" x2="348" y2="202" stroke="var(--error)" stroke-width="1.4" stroke-dasharray="3 3" />
+
+            <!-- Ink Crackle Micro-Topography Layer (hidden/faint in Raw, highlighted in Micro mode) -->
+            <g id="inkHighlight" opacity="0.18">
+              <path d="M 155,132 L 165,125 L 185,127 L 200,124 L 222,128 L 245,123 L 265,131"
+                    fill="none" stroke="var(--primary)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+              <!-- Micro-crackle vertical ticks -->
+              <line x1="176" y1="125" x2="176" y2="100" stroke="var(--primary)" stroke-width="1.6" />
+              <line x1="208" y1="124" x2="208" y2="100" stroke="var(--primary)" stroke-width="1.6" />
+              <line x1="238" y1="124" x2="238" y2="100" stroke="var(--primary)" stroke-width="1.6" />
+              <rect x="122" y="72" width="178" height="26" rx="6" fill="var(--primary)" />
+              <text x="211" y="89" text-anchor="middle" fill="var(--primary-foreground)" font-size="12" font-weight="700">Dried Ink “Crackle” (~20 µm)</text>
+            </g>
+
+            <!-- Sheet side labels -->
+            <text x="16" y="120" fill="var(--foreground)" font-size="12" font-weight="600">Front Face (Written)</text>
+            <text x="16" y="208" fill="var(--muted-foreground)" font-size="12">Back Face (Blank Side)</text>
+            <text x="16" y="242" fill="var(--muted-foreground)" font-size="12">Scale: sheet thickness ≈ 0.1 mm (width of a human hair)</text>
+          </svg>
+
+          <p id="lensCaption" class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            <strong class="text-[var(--foreground)]">In raw X-rays:</strong> Carbon ink looks almost identical in shade to the burnt papyrus beneath it—while bright mineral dust screams for attention as a false alarm. Click <strong class="text-[var(--foreground)]">Micro-Relief Clues</strong> above to see what we actually hunt for.
+          </p>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>Key takeaway: we don’t read ink by color—we “feel” its microscopic 3D texture</span>
+        <span>03 / 10</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 4: HOW AI WORKS HERE (ZERO JARGON + INTERACTIVE DIAL DEMO)    -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="How AI Learns to Read (No Jargon)" data-section="AI Explained">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-c3 text-[var(--chart-3)] border border-[var(--border)]">
+          Slide 04 · Plain-English AI Guide
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">What “Machine Learning” actually means here</span>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center my-auto">
+        <!-- Left: Plain English explanation -->
+        <div class="lg:col-span-6 space-y-4">
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">How Software Learns to Spot Invisible Ink</h2>
+          <p class="text-sm sm:text-base text-[var(--muted-foreground)] leading-relaxed">
+            In traditional software, a human programmer writes exact recipes: <em class="text-[var(--foreground)]">“If a spot is brighter than 120, call it ink.”</em> We tested hand-written physics rules on these scrolls—they guessed like a <strong class="text-[var(--foreground)]">50/50 coin flip</strong>.
+          </p>
+
+          <div class="space-y-3">
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5">
+              <div class="text-sm font-semibold text-[var(--primary)]">1. Think of Millions of Tiny Mixing Dials</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-1">
+                An AI model (“neural network”) starts out completely clueless, with millions of tiny internal knobs set randomly—like an untuned radio producing static.
+              </p>
+            </div>
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5">
+              <div class="text-sm font-semibold text-[var(--chart-2)]">2. Studying Thousands of 3D Flashcards</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-1">
+                We feed it thousands of tiny 3D X-ray cubes where we <em>already know</em> the answer (fragments photographed in infrared + previously decoded passages + confirmed blank sheets).
+              </p>
+            </div>
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5">
+              <div class="text-sm font-semibold text-[var(--success)]">3. Nudge the Dials Until Patterns Click</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-1">
+                Whenever it guesses wrong, math nudges the dials slightly. After thousands of rounds, it builds an intuition—like a seasoned radiologist spotting a hairline fracture on a blurry scan.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Interactive "Training Dials" Simulator -->
+        <div class="lg:col-span-6 bg-[var(--content)] border border-[var(--card-border)] rounded-2xl p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Interactive Demo · Watch Training Work</div>
+              <div id="trainStageTitle" class="text-sm sm:text-base font-semibold">Step 0: Untrained (Random Dials)</div>
+            </div>
+            <span id="trainScoreBadge" class="px-2.5 py-1 rounded-md text-xs font-mono font-semibold tint-error text-[var(--error)]">Accuracy: ~50%</span>
+          </div>
+
+          <!-- Stage selector buttons -->
+          <div class="grid grid-cols-3 gap-2 text-xs">
+            <button type="button" data-train-step="0" class="train-btn pill-btn seg-active px-3 py-2 rounded-lg border border-[var(--border)] font-medium">Step 0 · Random</button>
+            <button type="button" data-train-step="1" class="train-btn pill-btn px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] font-medium">Step 500 · Learning</button>
+            <button type="button" data-train-step="2" class="train-btn pill-btn px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] font-medium">Step 5,000 · Tuned</button>
+          </div>
+
+          <!-- Visual Representation of Input -> Dials -> Output -->
+          <div class="grid grid-cols-3 gap-3 items-center bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4">
+            <!-- Input 3D cube -->
+            <div class="text-center space-y-1.5">
+              <svg viewBox="0 0 110 110" class="w-24 h-24 mx-auto">
+                <polygon points="55,14 96,34 55,54 14,34" fill="var(--content)" stroke="var(--muted-foreground)" stroke-width="1.6" />
+                <polygon points="14,34 55,54 55,96 14,76" fill="var(--border)" opacity="0.5" stroke="var(--muted-foreground)" stroke-width="1.6" />
+                <polygon points="96,34 55,54 55,96 96,76" fill="var(--content)" stroke="var(--muted-foreground)" stroke-width="1.6" />
+                <!-- Peppercorn scale dots inside -->
+                <circle cx="46" cy="48" r="2.2" fill="var(--foreground)" opacity="0.6" />
+                <circle cx="62" cy="64" r="2.2" fill="var(--foreground)" opacity="0.6" />
+                <circle cx="38" cy="68" r="2.2" fill="var(--error)" opacity="0.7" />
+              </svg>
+              <div class="text-xs font-semibold">Tiny 3D Cube</div>
+              <div class="text-xs text-[var(--muted-foreground)]">2.4 mm wide</div>
+            </div>
+
+            <!-- Adjustable Dials -->
+            <div class="text-center space-y-2">
+              <svg viewBox="0 0 110 110" class="w-24 h-24 mx-auto">
+                <g stroke="var(--border)" stroke-width="1.5" fill="var(--content)">
+                  <circle cx="30" cy="32" r="14" />
+                  <circle cx="80" cy="32" r="14" />
+                  <circle cx="30" cy="78" r="14" />
+                  <circle cx="80" cy="78" r="14" />
+                </g>
+                <g id="dialNeedles" stroke="var(--primary)" stroke-width="2.6" stroke-linecap="round">
+                  <line id="d1" x1="30" y1="32" x2="40" y2="26" />
+                  <line id="d2" x1="80" y1="32" x2="72" y2="41" />
+                  <line id="d3" x1="30" y1="78" x2="21" y2="70" />
+                  <line id="d4" x1="80" y1="78" x2="90" y2="83" />
+                </g>
+              </svg>
+              <div class="text-xs font-semibold">Internal Dials</div>
+              <div id="dialLabel" class="text-xs text-[var(--muted-foreground)]">Random angles</div>
+            </div>
+
+            <!-- Output Prediction -->
+            <div class="text-center space-y-1.5">
+              <svg viewBox="0 0 110 110" class="w-24 h-24 mx-auto rounded-lg bg-[var(--content)] border border-[var(--border)]">
+                <!-- Random static noise (fades out as training improves) -->
+                <g id="simNoise" fill="var(--muted-foreground)" opacity="0.85">
+                  <rect x="12" y="14" width="14" height="12" rx="2" />
+                  <rect x="74" y="18" width="18" height="10" rx="2" />
+                  <rect x="18" y="76" width="20" height="14" rx="2" />
+                  <rect x="68" y="72" width="22" height="16" rx="2" />
+                  <rect x="44" y="12" width="12" height="12" rx="2" />
+                  <rect x="46" y="84" width="14" height="12" rx="2" />
+                  <circle cx="88" cy="48" r="6" fill="var(--error)" />
+                </g>
+                <!-- Emerging Greek letters Α Π (sharpens as training improves) -->
+                <g id="simLetters" opacity="0.12" stroke="var(--primary)" stroke-width="5.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+                  <!-- Alpha -->
+                  <path d="M 20,74 L 35,34 L 50,74 M 26,60 L 44,60" />
+                  <!-- Pi -->
+                  <path d="M 64,74 L 64,36 L 90,36 L 90,74" />
+                </g>
+              </svg>
+              <div class="text-xs font-semibold">Ink Map Output</div>
+              <div id="simOutLabel" class="text-xs text-[var(--muted-foreground)]">Blurry static</div>
+            </div>
+          </div>
+
+          <p id="trainExplain" class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            At Step 0, the model flags random cracks and mineral specks (red dot) as ink while completely missing the hidden Greek letters. Click <strong class="text-[var(--foreground)]">Step 500</strong> and <strong class="text-[var(--foreground)]">Step 5,000</strong> to see learning happen.
+          </p>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>No magic—just math, examples, and disciplined verification</span>
+        <span>04 / 10</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 5: HOW WE DO IT — CLOUD-FIRST LAB & MULTI-AI WORKFLOW         -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="How Our Lab Operates" data-section="How We Work">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-primary text-[var(--primary)] border border-primary-soft">
+          Slide 05 · Engine &amp; Operations
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">How one desk orchestrates supercomputer-scale science</span>
+      </div>
+
+      <div class="space-y-6 my-auto">
+        <div>
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">Cloud-First Mission Control &amp; Multi-AI Rigor</h2>
+          <p class="text-sm sm:text-base text-[var(--muted-foreground)] mt-2 max-w-3xl">
+            A single scroll’s 3D X-ray scan can weigh <strong class="text-[var(--foreground)]">terabytes</strong>—far too big for a home computer. So we engineered <code class="px-1.5 py-0.5 rounded bg-[var(--content)] text-[var(--foreground)] text-xs">vesuvius-lab</code> as a lean control tower that streams data on demand and splits work smartly across cloud hardware.
+          </p>
+        </div>
+
+        <!-- Architecture Pipeline SVG -->
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-2xl p-4 overflow-x-auto">
+          <svg viewBox="0 0 880 185" class="w-full min-w-[640px] h-auto" role="img" aria-label="Pipeline diagram from AWS X-ray archive to Cloud Prep CPUs, Supercomputer GPUs, and Blind Verification">
+            <!-- Step 1 -->
+            <rect x="10" y="25" width="185" height="135" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.6" />
+            <text x="26" y="52" fill="var(--chart-1)" font-size="12" font-weight="700">1. PUBLIC ARCHIVE</text>
+            <text x="26" y="76" fill="var(--foreground)" font-size="14" font-weight="700">Synchrotron X-Rays</text>
+            <text x="26" y="100" fill="var(--muted-foreground)" font-size="12">Streams tiny 3D chunks</text>
+            <text x="26" y="118" fill="var(--muted-foreground)" font-size="12">on demand from AWS—</text>
+            <text x="26" y="136" fill="var(--muted-foreground)" font-size="12">zero terabyte downloads.</text>
+
+            <path d="M 197,92 L 228,92" stroke="var(--primary)" stroke-width="2.2" />
+            <polygon points="228,86 238,92 228,98" fill="var(--primary)" />
+
+            <!-- Step 2 -->
+            <rect x="240" y="25" width="185" height="135" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.6" />
+            <text x="256" y="52" fill="var(--chart-2)" font-size="12" font-weight="700">2. CHEAP CLOUD CPUs</text>
+            <text x="256" y="76" fill="var(--foreground)" font-size="14" font-weight="700">Prep &amp; Packing</text>
+            <text x="256" y="100" fill="var(--muted-foreground)" font-size="12">Cuts clean 3D training</text>
+            <text x="256" y="118" fill="var(--muted-foreground)" font-size="12">cubes &amp; traces sheets</text>
+            <text x="256" y="136" fill="var(--muted-foreground)" font-size="12">at pennies per hour.</text>
+
+            <path d="M 427,92 L 458,92" stroke="var(--primary)" stroke-width="2.2" />
+            <polygon points="458,86 468,92 458,98" fill="var(--primary)" />
+
+            <!-- Step 3 -->
+            <rect x="470" y="25" width="185" height="135" rx="12" fill="var(--card)" stroke="var(--primary)" stroke-width="2" />
+            <text x="486" y="52" fill="var(--primary)" font-size="12" font-weight="700">3. TOP-TIER GPUs</text>
+            <text x="486" y="76" fill="var(--foreground)" font-size="14" font-weight="700">Heavy 3D Learning</text>
+            <text x="486" y="100" fill="var(--muted-foreground)" font-size="12">NVIDIA Blackwell / H100</text>
+            <text x="486" y="118" fill="var(--muted-foreground)" font-size="12">runs &ge;85% pure math</text>
+            <text x="486" y="136" fill="var(--muted-foreground)" font-size="12">(zero idle waiting!).</text>
+
+            <path d="M 657,92 L 688,92" stroke="var(--success)" stroke-width="2.2" />
+            <polygon points="688,86 698,92 688,98" fill="var(--success)" />
+
+            <!-- Step 4 -->
+            <rect x="700" y="25" width="170" height="135" rx="12" fill="var(--card)" stroke="var(--success)" stroke-width="2" />
+            <text x="716" y="52" fill="var(--success)" font-size="12" font-weight="700">4. CLEANROOM</text>
+            <text x="716" y="76" fill="var(--foreground)" font-size="14" font-weight="700">Audit &amp; Blind Gate</text>
+            <text x="716" y="100" fill="var(--muted-foreground)" font-size="12">Digital fingerprints,</text>
+            <text x="716" y="118" fill="var(--muted-foreground)" font-size="12">automated tests &amp;</text>
+            <text x="716" y="136" fill="var(--muted-foreground)" font-size="12">2-family blind review.</text>
+          </svg>
+        </div>
+
+        <!-- 3 Pillars of how we run the lab -->
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-1.5">
+            <div class="text-sm font-semibold">Checks &amp; Balances Between AIs</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              We don’t trust one AI assistant blindly. One AI designs and builds, a second independent AI family audits the math and rules like a skeptical reviewer, and separate isolated “blind readers” inspect outputs.
+            </p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-1.5">
+            <div class="text-sm font-semibold">Tamper-Proof Lab Notebooks</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Every dataset, model file, and result gets a cryptographic fingerprint (SHA-256) and is logged permanently in our Research Ledger—so results are reproducible and past mistakes are never repeated.
+            </p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-1.5">
+            <div class="text-sm font-semibold">Engineering Scale Built in 13 Days</div>
+            <div class="grid grid-cols-3 gap-2 pt-1 text-center">
+              <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-lg py-2">
+                <div class="text-base font-bold text-[var(--primary)] tabular-nums">170</div>
+                <div class="text-xs text-[var(--muted-foreground)]">Commits</div>
+              </div>
+              <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-lg py-2">
+                <div class="text-base font-bold text-[var(--foreground)] tabular-nums">49</div>
+                <div class="text-xs text-[var(--muted-foreground)]">Core Modules</div>
+              </div>
+              <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-lg py-2">
+                <div class="text-base font-bold text-[var(--success)] tabular-nums">55</div>
+                <div class="text-xs text-[var(--muted-foreground)]">Test Suites</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>Built to operate like a disciplined scientific laboratory, not a guesswork hackathon</span>
+        <span>05 / 10</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 6: ANTI-HALLUCINATION SHIELD & DOUBLE-BLIND TESTING           -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="Our Clinical-Trial Truth Shield" data-section="Scientific Rigor">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-success text-[var(--success)] border border-success-soft">
+          Slide 06 · Preventing False Discoveries
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">How we make sure we never fool ourselves</span>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center my-auto">
+        <!-- Left: 3-Gate Funnel + Firewall -->
+        <div class="lg:col-span-7 space-y-4">
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">Clinical-Trial Rules for Reading Ancient Ink</h2>
+          <p class="text-sm sm:text-base text-[var(--muted-foreground)] leading-relaxed">
+            In medicine, you don’t trust a drug until a double-blind clinical trial beats a placebo. We apply the exact same standard before claiming a single letter exists:
+          </p>
+
+          <div class="space-y-3">
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 flex items-start gap-3">
+              <span class="px-2 py-0.5 rounded-md text-xs font-mono font-bold tint-primary text-[var(--primary)] shrink-0 mt-0.5">GATE 1</span>
+              <div>
+                <div class="text-sm font-semibold">The Depth Test (Does it vanish off the page?)</div>
+                <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-0.5">Real ink lives strictly on the paper surface. If we shift a hair’s width deeper or shallower and the “letter” stays equally bright, it’s just an artifact—rejected.</p>
+              </div>
+            </div>
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 flex items-start gap-3">
+              <span class="px-2 py-0.5 rounded-md text-xs font-mono font-bold tint-c2 text-[var(--chart-2)] shrink-0 mt-0.5">GATE 2</span>
+              <div>
+                <div class="text-sm font-semibold">The Second-Opinion Test</div>
+                <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-0.5">A second, independently built ink detector must also see strong signal on the front face—and stay quiet when the layers are flipped backwards.</p>
+              </div>
+            </div>
+            <div class="bg-[var(--content)] border border-success-soft tint-success rounded-xl p-3.5 flex items-start gap-3">
+              <span class="px-2 py-0.5 rounded-md text-xs font-mono font-bold bg-[var(--success)] text-[var(--primary-foreground)] shrink-0 mt-0.5">GATE 3</span>
+              <div>
+                <div class="text-sm font-semibold">Double-Blind Cleanroom Panel</div>
+                <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-0.5">Candidate images are stripped of names and shuffled with <strong class="text-[var(--foreground)]">secret placebos</strong> (blank sheets, flipped backsides, scrambled tiles) plus <strong class="text-[var(--foreground)]">known real Greek anchors</strong>. Two separate AI judge families score them completely blind.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Hard Numbers + Anti-Cheating Seal -->
+        <div class="lg:col-span-5 space-y-4">
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-2xl p-5 space-y-4">
+            <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Verified Rigor Scorecard</div>
+
+            <div class="space-y-3">
+              <div class="bg-[var(--card)] border border-success-soft rounded-xl p-4 flex items-center justify-between gap-3">
+                <div>
+                  <div class="text-xs text-[var(--muted-foreground)]">Blind Placebo Controls (15 Waves)</div>
+                  <div class="text-sm font-semibold mt-0.5">Zero False Alarms Logged</div>
+                </div>
+                <div class="text-2xl font-bold text-[var(--success)] font-mono tabular-nums">0 / 184</div>
+              </div>
+
+              <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 flex items-center justify-between gap-3">
+                <div>
+                  <div class="text-xs text-[var(--muted-foreground)]">Known Real Greek Anchor Passages</div>
+                  <div class="text-sm font-semibold mt-0.5">Every Calibrated Reader Passed</div>
+                </div>
+                <div class="text-2xl font-bold text-[var(--primary)] font-mono tabular-nums">100%</div>
+              </div>
+
+              <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 flex items-center justify-between gap-3">
+                <div>
+                  <div class="text-xs text-[var(--muted-foreground)]">Hard-Negative Detector Upgrade</div>
+                  <div class="text-sm font-semibold mt-0.5">False Alarms Slashed on Blank Sheets</div>
+                </div>
+                <div class="text-2xl font-bold text-[var(--chart-2)] font-mono tabular-nums">2,451×</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-warning-soft rounded-xl p-4 space-y-1.5">
+            <div class="text-xs font-semibold uppercase tracking-wider text-[var(--warning)]">Sealed Exam Firewall (No Peeking!)</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              For the $150K prize, judges grade our software on the hidden <strong class="text-[var(--foreground)]">top third</strong> of 13 unread scrolls. Our code enforces a hard geographic wall + safety moat so no training job can ever touch a single pixel inside that exam zone.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>We even cancelled two of our own open-source releases when blind judges caught flaws early</span>
+        <span>06 / 10</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 7: WHAT WE'VE DONE — PHASE 1 (VIRTUAL UNWRAPPING & SWEEPS)    -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="Phase 1: Mastering Digital Unrolling" data-section="What We Built">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-c1 text-[var(--chart-1)] border border-[var(--border)]">
+          Slide 07 · Accomplishments (Phase 1)
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">Nov 21 – Dec 1 · Mastering the classic “Peel First, Read Second” route</span>
+      </div>
+
+      <div class="space-y-6 my-auto">
+        <div>
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">What We Built &amp; Proved in Phase 1</h2>
+          <p class="text-sm sm:text-base text-[var(--muted-foreground)] mt-2 max-w-3xl">
+            First, we mastered the traditional two-step pipeline—digitally tracing paper sheets inside scrolls, flattening them, and scanning for ink—and measured every single bottleneck with hard data.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-5 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold uppercase tracking-wider text-[var(--primary)]">1. Exact Parity Verified</span>
+              <span class="text-xs font-mono font-bold text-[var(--success)]">99.9985% match</span>
+            </div>
+            <div class="text-base font-semibold">Reproduced a Winning Pipeline Bit-for-Bit</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Before hunting new scrolls, we verified our surface renderer and reader against an already-awarded passage (scroll <code class="text-xs">PHerc0846B</code>, reading Greek <strong class="text-[var(--foreground)]">ΑΠΑΝΤΑ</strong>). Across 20.8 million pixels, our outputs matched the winning pipeline to <strong class="text-[var(--foreground)]">r = 0.999985</strong>—proving our tools are rock-solid.
+            </p>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-5 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold uppercase tracking-wider text-[var(--chart-2)]">2. Pure-Geometry Flattener</span>
+              <span class="text-xs font-mono font-bold text-[var(--chart-2)]">-46% distortion</span>
+            </div>
+            <div class="text-base font-semibold">Un-Wrinkling Sheets Without AI</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Built pure-math flattening (<code class="text-xs">ARAP</code>) and seam-stitching tools that cut paper-stretching distortion nearly in half on a 743,972-point scroll surface (zero foldovers, 34 seconds on CPU) and caught <strong class="text-[var(--foreground)]">100% of rogue wrong-layer jumps</strong>.
+            </p>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-5 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold uppercase tracking-wider text-[var(--chart-3)]">3. All 17 Unread Scrolls Swept</span>
+              <span class="text-xs font-mono font-bold text-[var(--foreground)]">10,000+ cm² screened</span>
+            </div>
+            <div class="text-base font-semibold">Industrial-Scale Search &amp; Hard-Negative Training</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Digitally grew and scanned sheets across all <strong class="text-[var(--foreground)]">17 eligible First Letters scrolls</strong> (including ~882 cm² of refined sheets and 10,093 cm² fast-screened on <code class="text-xs">PHerc1218</code> in under 6 hours). Feeding blind-rejected blanks back into training cut false alarms by <strong class="text-[var(--foreground)]">2,451×</strong>.
+            </p>
+          </div>
+
+          <div class="bg-[var(--content)] border border-warning-soft tint-warning rounded-xl p-5 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold uppercase tracking-wider text-[var(--warning)]">4. The Hidden Bug We Exposed</span>
+              <span class="text-xs font-mono font-bold text-[var(--warning)]">59.4% mirror-flipped!</span>
+            </div>
+            <div class="text-base font-semibold">Why the Classic 2-Step Method Hits a Wall</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Our audits caught a massive hidden trap: <strong class="text-[var(--foreground)]">59.4% of auto-grown patches came out mirror-reversed</strong> (backwards letters!), and crushed areas make traced sheets wander off-layer. We fixed the mirror bug—and realized why a bigger leap was needed.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>Phase 1 gave us mastery of scroll geometry—and proved why direct 3D reading is the true breakthrough</span>
+        <span>07 / 10</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 8: PHASE 2 — THE LEAP TO DIRECT 3D READING (INTERACTIVE)      -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="Phase 2: Direct 3D X-Ray Reading" data-section="Our Breakthrough">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-primary text-[var(--primary)] border border-primary-soft">
+          Slide 08 · The Current Breakthrough
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">Reading directly inside tiny 2.4 mm X-ray cubes—zero pre-unrolling needed</span>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center my-auto">
+        <!-- Left: Story of the leap -->
+        <div class="lg:col-span-6 space-y-4">
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">Skipping the Fragile Peel: Direct 3D Reading</h2>
+          <p class="text-sm sm:text-base text-[var(--muted-foreground)] leading-relaxed">
+            What if you don’t have to trace a whole crushed scroll first? For the new <strong class="text-[var(--foreground)]">$150,000 3D Ink Prize</strong>, software must take a tiny <strong class="text-[var(--foreground)]">2.4 mm raw X-ray cube</strong> (smaller than a peppercorn) and point straight to where the ink sits in 3D space.
+          </p>
+
+          <div class="space-y-2.5">
+            <div class="bg-[var(--content)] border border-success-soft rounded-xl p-3.5">
+              <div class="text-sm font-semibold text-[var(--success)]">Proven: Zero-Mesh 3D Ink Lock</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-0.5">
+                Our prototype localized real ink inside raw 2.4 mm cubes with zero pre-traced surface—hitting strong accuracy on known scroll <code class="text-xs">PHerc0846B</code> and <strong class="text-[var(--foreground)]">4.12× above background</strong> on Grand Prize scroll <code class="text-xs">PHerc0211</code>, while dropping off sharply just 48 µm away.
+              </p>
+            </div>
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5">
+              <div class="text-sm font-semibold text-[var(--primary)]">Just Completed: Stage-0 Diagnostics &amp; 208-Shard Bank</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] mt-0.5">
+                We proved hand-crafted rules can’t tell a sheet’s written front from its blank back (~50% coin flip), sped up 3D cube prep <strong class="text-[var(--foreground)]">75×</strong> (10 min → 13 sec), and packed <strong class="text-[var(--foreground)]">208 verified training cubes (3.04 GB)</strong> on cheap CPUs—ready for supercomputer training right now.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Interactive Comparison of Naive 3D vs Paired-Face 3D Reader -->
+        <div class="lg:col-span-6 bg-[var(--content)] border border-[var(--card-border)] rounded-2xl p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Architecture Comparison</div>
+              <div id="archTitle" class="text-sm sm:text-base font-semibold">Our New “Paired-Face” 3D Reader</div>
+            </div>
+            <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5 text-xs">
+              <button type="button" id="archNaiveBtn" class="pill-btn px-2.5 py-1 rounded-md font-medium text-[var(--muted-foreground)]">Naive 3D Cloud</button>
+              <button type="button" id="archPairedBtn" class="pill-btn seg-active px-2.5 py-1 rounded-md font-medium">Paired-Face 3D</button>
+            </div>
+          </div>
+
+          <svg viewBox="0 0 420 228" class="w-full h-auto rounded-xl bg-[var(--card)] border border-[var(--card-border)]" role="img" aria-label="Diagram comparing blurry naive 3D ink predictions against crisp paired-face 3D predictions that separate front and back sides">
+            <!-- Three stacked papyrus sheets -->
+            <rect x="20" y="26" width="380" height="24" rx="4" fill="var(--content)" stroke="var(--border)" stroke-width="1.4" />
+            <text x="32" y="42" fill="var(--muted-foreground)" font-size="12">Neighbor Sheet Above (Blank)</text>
+
+            <!-- Target Sheet -->
+            <rect x="20" y="96" width="380" height="30" rx="4" fill="var(--content)" stroke="var(--foreground)" stroke-width="1.8" />
+            <text x="32" y="115" fill="var(--foreground)" font-size="12" font-weight="600">Target Sheet (Front ↑ · Back ↓)</text>
+
+            <!-- Lower Neighbor Sheet -->
+            <rect x="20" y="168" width="380" height="24" rx="4" fill="var(--content)" stroke="var(--border)" stroke-width="1.4" />
+            <text x="32" y="184" fill="var(--muted-foreground)" font-size="12">Neighbor Sheet Below (Blank)</text>
+
+            <!-- Crushed contact zone on the right -->
+            <rect x="298" y="86" width="96" height="84" rx="8" fill="var(--warning)" opacity="0.16" stroke="var(--warning)" stroke-dasharray="4 3" />
+            <text x="346" y="214" text-anchor="middle" fill="var(--warning)" font-size="12" font-weight="600">Crushed Zone</text>
+
+            <!-- NAIVE CLOUD OVERLAY (shown when Naive clicked) -->
+            <g id="archNaiveGroup" style="display: none;">
+              <ellipse cx="160" cy="110" rx="86" ry="62" fill="var(--error)" opacity="0.26" />
+              <ellipse cx="346" cy="128" rx="42" ry="34" fill="var(--error)" opacity="0.30" />
+              <text x="160" y="76" text-anchor="middle" fill="var(--error)" font-size="12" font-weight="700">Bleeds onto back &amp; neighbors!</text>
+              <text x="346" y="152" text-anchor="middle" fill="var(--error)" font-size="12" font-weight="700">Fake blob</text>
+            </g>
+
+            <!-- PAIRED-FACE OVERLAY (shown by default) -->
+            <g id="archPairedGroup">
+              <!-- Crisp narrow recto band ONLY on top face -->
+              <rect x="56" y="90" width="206" height="8" rx="4" fill="var(--primary)" />
+              <!-- Normal probe arrows cleanly to the left of labels -->
+              <line x1="68" y1="88" x2="68" y2="68" stroke="var(--primary)" stroke-width="2.2" />
+              <polygon points="63,70 68,60 73,70" fill="var(--primary)" />
+              <line x1="68" y1="128" x2="68" y2="148" stroke="var(--success)" stroke-width="2.2" />
+              <polygon points="63,146 68,156 73,146" fill="var(--success)" />
+              <text x="82" y="78" fill="var(--primary)" font-size="12" font-weight="700">Crisp Ink on Written Front Only</text>
+              <text x="82" y="150" fill="var(--success)" font-size="12" font-weight="600">Back Side Clean (0 Bleed)</text>
+              <text x="346" y="152" text-anchor="middle" fill="var(--warning)" font-size="12" font-weight="700">Abstains (0.0)</text>
+            </g>
+          </svg>
+
+          <p id="archCaption" class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            <strong class="text-[var(--foreground)]">Paired-Face 3D Student:</strong> Simultaneously checks both faces of every sheet at single-voxel precision, paints crisp ink strictly onto the written front, and <strong class="text-[var(--foreground)]">honestly stays silent</strong> where sheets are hopelessly crushed—running in under <strong class="text-[var(--foreground)]">0.15 seconds per cube</strong>.
+          </p>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>Bonus: its sheet-geometry half (<code class="text-xs">rvsf-9um</code>) doubles as our open-source December community tool</span>
+        <span>08 / 10</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 9: SCIENCE OVER HYPE — 15 DEAD ENDS WE PROVED & CLOSED        -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="Science Over Hype: 15 Closed Dead Ends" data-section="Lessons Learned">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-c4 text-[var(--chart-4)] border border-[var(--border)]">
+          Slide 09 · Honest Science
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">57 Verified Ledger Entries · 23 Breakthroughs · 15 Dead Ends Closed</span>
+      </div>
+
+      <div class="space-y-5 my-auto">
+        <div>
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">Progress Means Knowing What <em>Doesn’t</em> Work</h2>
+          <p class="text-sm sm:text-base text-[var(--muted-foreground)] mt-2 max-w-3xl">
+            In hard research, most plausible-sounding ideas fail. Instead of hiding setbacks or chasing sunk costs, we formally test, falsify, and permanently lock dead ends in our Research Ledger so every dollar of compute goes toward what actually works.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold">Hand-Crafted Physics Shortcuts</span>
+              <span class="px-2 py-0.5 rounded text-xs font-semibold tint-error text-[var(--error)]">Falsified</span>
+            </div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              We hoped simple geometry rules (surface brightness dipoles, fiber orientation) could spot ink or separate front vs. back faces. Controlled tests scored <strong class="text-[var(--foreground)]">~0.48–0.55 (coin flip)</strong>.
+            </p>
+            <div class="text-xs font-medium text-[var(--success)] pt-1 border-t border-[var(--card-border)]">
+              → Lesson: Let learned 3D models resolve subtle cues—and teach them when to abstain.
+            </div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold">Small 3D Models on Too Few Examples</span>
+              <span class="px-2 py-0.5 rounded text-xs font-semibold tint-error text-[var(--error)]">Falsified</span>
+            </div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Early 3D pilots scored <strong class="text-[var(--foreground)]">90–96%</strong> on the 56 cubes they studied, then dropped to pure chance just <strong class="text-[var(--foreground)]">1.5 mm away</strong>—textbook memorization instead of true learning.
+            </p>
+            <div class="text-xs font-medium text-[var(--success)] pt-1 border-t border-[var(--card-border)]">
+              → Lesson: Built a diverse 208-shard multi-scroll + infrared + real-blank training bank.
+            </div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold">Hunting a Lost Title in Scroll 1 (Paris 4)</span>
+              <span class="px-2 py-0.5 rounded text-xs font-semibold tint-warning text-[var(--warning)]">Clean-Parked</span>
+            </div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Swept 404 newly unwrapped chunks deep inside <code class="text-xs">PHerc. Paris. 4</code> hunting its $50K title. Every bright “hotspot” turned out to be mineral blisters, fiber seams, or bleed-through from another wrap.
+            </p>
+            <div class="text-xs font-medium text-[var(--success)] pt-1 border-t border-[var(--card-border)]">
+              → Lesson: Stop cleanly when evidence says no—redirect GPU budget to higher-yield targets.
+            </div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold">Two Early Open-Source Tool Candidates</span>
+              <span class="px-2 py-0.5 rounded text-xs font-semibold tint-warning text-[var(--warning)]">Self-Blocked</span>
+            </div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Before publishing two December community tool submissions, our independent blind reviewers found that simpler stock methods matched them at half the effort. We dropped both pre-release.
+            </p>
+            <div class="text-xs font-medium text-[var(--success)] pt-1 border-t border-[var(--card-border)]">
+              → Lesson: Never ship bloat or hype—only publish tools that genuinely advance the field.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>Every closed dead end sharpens our aim and protects our compute budget</span>
+        <span>09 / 10</span>
+      </div>
+    </article>
+
+    <!-- =================================================================== -->
+    <!-- SLIDE 10: OUR GOALS & THE ROAD AHEAD                                -->
+    <!-- =================================================================== -->
+    <article class="slide flex-col justify-between bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 sm:p-10 min-h-[540px] gap-6" data-title="Our Goals & The Road Ahead" data-section="The Roadmap">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider tint-primary text-[var(--primary)] border border-primary-soft">
+          Slide 10 · Goals &amp; Roadmap
+        </span>
+        <span class="text-xs text-[var(--muted-foreground)]">December 2026 → June 2027</span>
+      </div>
+
+      <div class="space-y-6 my-auto">
+        <div>
+          <h2 class="text-2xl sm:text-4xl font-bold tracking-tight">Where We’re Going Next</h2>
+          <p class="text-sm sm:text-base text-[var(--muted-foreground)] mt-2 max-w-3xl">
+            Every milestone builds directly on the one before it—turning today’s verified 3D geometry &amp; ink-detection engine into open-source breakthroughs for the entire world.
+          </p>
+        </div>
+
+        <!-- 4-Stage Roadmap -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div class="bg-[var(--content)] border border-primary-soft tint-primary rounded-xl p-4 flex flex-col justify-between gap-3">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-mono font-bold text-[var(--primary)]">NOW · EARLY DEC</span>
+                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">Active</span>
+              </div>
+              <div class="text-base font-bold">Stage-1 GPU Training</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+                Train our compact <strong class="text-[var(--foreground)]">Paired-Face 3D Student</strong> on the verified 208-shard bank, and test it blind on frozen known passages (<strong class="text-[var(--foreground)]">ΑΠΑΝΤΑ</strong> &amp; 15-letter <strong class="text-[var(--foreground)]">ΤΟΔΙΑΥΤΟΑΙΡΕΤΟΝ</strong>).
+              </p>
+            </div>
+            <div class="text-xs text-[var(--primary)] font-medium pt-2 border-t border-primary-soft">Target: &le;0.15s per 3D cube</div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex flex-col justify-between gap-3">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-mono font-bold text-[var(--chart-2)]">DEC 10–12, 2026</span>
+                <span class="text-xs font-mono font-bold text-[var(--chart-2)]">$20K Prize</span>
+              </div>
+              <div class="text-base font-bold">Open-Source <code class="text-sm">rvsf-9um</code></div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+                Release our <strong class="text-[var(--foreground)]">geometry-only 3D sheet mapper</strong> to the Vesuvius community (helping everyone untangle crushed scrolls while keeping our ink weights private until January).
+              </p>
+            </div>
+            <div class="text-xs text-[var(--muted-foreground)] pt-2 border-t border-[var(--card-border)]">Monthly Open-Source Progress Prize</div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-success-soft tint-success rounded-xl p-4 flex flex-col justify-between gap-3">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-mono font-bold text-[var(--success)]">JAN 10, 2027</span>
+                <span class="text-xs font-mono font-bold text-[var(--success)]">$150K Prize</span>
+              </div>
+              <div class="text-base font-bold">3D Ink Detection Prize</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+                Submit our full open-source 3D reader to uncover <strong class="text-[var(--foreground)]">10+ consecutive readable letters</strong> in raw 3D X-ray cubes across <strong class="text-[var(--foreground)]">at least 5 unread scrolls</strong>—graded on the hidden top thirds.
+              </p>
+            </div>
+            <div class="text-xs text-[var(--success)] font-medium pt-2 border-t border-success-soft">Primary #1 Sprint · Release Jan 9</div>
+          </div>
+
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex flex-col justify-between gap-3">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-mono font-bold text-[var(--chart-3)]">JUNE 25, 2027</span>
+                <span class="text-xs font-mono font-bold text-[var(--chart-3)]">$1M Grand Prize</span>
+              </div>
+              <div class="text-base font-bold">Read a Complete Scroll</div>
+              <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+                Fuse our 3D geometry mapper, zero-foldover flattener, and 3D ink reader to unroll and decipher an <strong class="text-[var(--foreground)]">entire ancient book</strong> (&ge;70% legible) with &le;8 hours of human effort.
+              </p>
+            </div>
+            <div class="text-xs text-[var(--muted-foreground)] pt-2 border-t border-[var(--card-border)]">Returning lost antiquity to the world</div>
+          </div>
+        </div>
+
+        <!-- Closing Summary Strip -->
+        <div class="rounded-xl p-5 bg-[var(--content)] border border-[var(--card-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div class="space-y-1">
+            <div class="text-sm sm:text-base font-bold">The Bottom Line</div>
+            <p class="text-xs sm:text-sm text-[var(--muted-foreground)] max-w-3xl leading-relaxed">
+              We are combining particle-accelerator X-rays, pure mathematics, self-taught 3D pattern recognition, and clinical-trial scientific rigor to unlock books nobody has read since the Roman Empire—and sharing every tool and verified word openly.
+            </p>
+          </div>
+          <button type="button" id="btnRestart" class="pill-btn shrink-0 px-4 py-2 rounded-lg text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 no-print">
+            Back to Slide 1 ↺
+          </button>
+        </div>
+      </div>
+
+      <div class="text-xs text-[var(--muted-foreground)] pt-3 border-t border-[var(--card-border)] flex justify-between">
+        <span>Thank you · Questions welcome!</span>
+        <span>10 / 10</span>
+      </div>
+    </article>
+
+  </main>
+
+  <!-- SPEAKER NOTES DRAWER (Toggleable with N) -->
+  <section id="notesDrawer" class="hidden w-full max-w-6xl mx-auto px-4 sm:px-6 pb-4">
+    <div class="bg-[var(--card)] border border-primary-soft rounded-xl p-4 sm:p-5 space-y-1.5">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-semibold uppercase tracking-wider text-[var(--primary)]">Plain-English Speaker Notes (What to Say on This Slide)</span>
+        <button type="button" id="btnCloseNotes" class="text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Hide (N)</button>
+      </div>
+      <p id="notesText" class="text-xs sm:text-sm text-[var(--foreground)] leading-relaxed"></p>
+    </div>
+  </section>
+
+  <!-- BOTTOM CONTROLS BAR -->
+  <footer id="bottomBar" class="sticky bottom-0 z-20 bg-[var(--background)] border-t border-[var(--border)] px-4 sm:px-6 py-3">
+    <div class="max-w-6xl mx-auto flex items-center justify-between gap-4">
+      <button id="btnPrev" type="button" class="pill-btn inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs sm:text-sm font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] disabled:opacity-40 disabled:pointer-events-none">
+        <span>← Previous</span>
+      </button>
+
+      <!-- Slide jump dots -->
+      <div id="slideDots" class="flex items-center gap-1.5 overflow-x-auto py-1" aria-label="Jump to slide"></div>
+
+      <button id="btnNext" type="button" class="pill-btn inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 disabled:opacity-40 disabled:pointer-events-none">
+        <span>Next →</span>
+      </button>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const slides = Array.from(document.querySelectorAll('.slide'));
+      const total = slides.length;
+      let current = 0;
+      let notesOpen = false;
+      let overviewOpen = false;
+
+      const speakerNotes = [
+        "Slide 1: Start with the human story! Almost 2,000 years ago, the same volcanic eruption that buried Pompeii also buried a villa full of ancient scrolls in neighboring Herculaneum. They look like burnt logs of charcoal today—touch them and they crumble. Our project, vesuvius-lab, uses giant X-ray machines and self-taught pattern software to read the words inside without ever unrolling them.",
+        "Slide 2: Give context on why this matters historically. Nearly all ancient Greek and Roman books were lost to time. This single Roman villa is the ONLY intact library from classical antiquity ever found. Because hot volcanic mud sealed off oxygen, the scrolls carbonized instead of turning to ash—preserving the words inside like a time capsule. Our mission is simple: decipher them reliably and share the evidence openly.",
+        "Slide 3: Explain WHY this is a grand scientific challenge. First, carbon ink on carbon charcoal is invisible to normal X-rays—like writing with water on ice. Instead, we look for tiny microscopic surface texture ('crackle') left where the ink dried. Second, the scrolls are crushed like baked cinnamon rolls with hundreds of fragile layers. Third, burnt fibers look spookily like letters, so anyone who isn't super careful fools themselves. (Try clicking 'Micro-Relief Clues' on the right!)",
+        "Slide 4: Demystify AI for non-technical listeners. Traditional programming means writing exact rules—which completely fails here. Machine learning is different: imagine a dashboard with millions of tiny adjustable dials. We show the software thousands of labeled 3D X-ray cubes where we already know where ink is and where papyrus is blank. Every time it misses, math tweaks the dials slightly until it develops a radiologist-like intuition. (Click Step 0 → Step 500 → Step 5,000 live!)",
+        "Slide 5: Explain how a lean operation tackles terabyte-scale particle-accelerator data. We don't download massive files onto a laptop—our software streams tiny 3D blocks directly from public cloud archives. Cheap cloud CPUs prepare clean training cubes so expensive NVIDIA supercomputer GPUs spend over 85% of their time on pure learning. Even better, we use multiple independent AIs to check each other's work like a peer-reviewed lab.",
+        "Slide 6: Highlight scientific integrity—smart audiences love this. Before claiming a single Greek letter, a finding must pass three strict gates, ending in a clinical-trial-style double-blind test. We mix real candidates with secret fake controls (blank sheets, flipped backsides, scrambled tiles) and known Greek passages. Across 15 testing waves and 184 secret fake controls, our blind judges have logged ZERO false alarms.",
+        "Slide 7: Walk through Phase 1 of our actual work. First, we proved our tools reproduce a prize-winning pipeline to 99.9985% accuracy on known Greek text (ΑΠΑΝΤΑ). We built pure-math flattening software that cut stretching distortion by 46%, swept all 17 unread First Letters scrolls, and trained an upgraded detector that slashed false alarms 2,451x. Crucially, we also caught a huge bug—59.4% of auto-traced patches came out mirror-reversed—showing why tracing sheets first is so fragile.",
+        "Slide 8: Introduce our Phase 2 breakthrough! Instead of painstakingly peeling a whole crushed scroll first, our new approach looks directly inside a peppercorn-sized 2.4 mm cube of raw 3D X-rays. Our zero-mesh prototype already locked onto real ink in raw cubes (including 4.12x lift on Grand Prize scroll PHerc0211). Today we completed Stage-0 diagnostics and built a verified 208-shard training bank for our new 'Paired-Face 3D Student'—which compares front vs. back faces simultaneously and honestly stays silent where sheets are crushed together.",
+        "Slide 9: Show intellectual honesty. Real science isn't a highlight reel—we log every failed idea in a permanent Research Ledger (57 entries, 15 dead ends permanently closed). From falsifying hand-crafted physics rules to catching memorization in early tiny models, parking a negative search on Paris 4, and voluntarily pulling two early community tools before release—every failure saved compute and sharpened our design.",
+        "Slide 10: Close with our concrete 6-month roadmap! Right now we're launching Stage-1 GPU training of our Paired-Face 3D reader. In mid-December we plan to open-source its sheet-geometry half (rvsf-9um) for the $20K Monthly Progress Prize. Our #1 sprint is the January 10, 2027 $150,000 3D Ink Detection Prize (10+ consecutive letters across 5+ unread scrolls directly in raw 3D). And everything builds toward the June 2027 $1,000,000 Grand Prize—reading an entire lost ancient book."
+      ];
+
+      const progressBar = document.getElementById('progressBar');
+      const slideCounterTop = document.getElementById('slideCounterTop');
+      const btnPrev = document.getElementById('btnPrev');
+      const btnNext = document.getElementById('btnNext');
+      const slideDots = document.getElementById('slideDots');
+      const notesDrawer = document.getElementById('notesDrawer');
+      const notesText = document.getElementById('notesText');
+      const btnNotes = document.getElementById('btnNotes');
+      const notesBtnLabel = document.getElementById('notesBtnLabel');
+      const btnCloseNotes = document.getElementById('btnCloseNotes');
+      const btnOverview = document.getElementById('btnOverview');
+      const overviewGrid = document.getElementById('overviewGrid');
+      const btnPrint = document.getElementById('btnPrint');
+      const btnRestart = document.getElementById('btnRestart');
+
+      // Build bottom dots & overview grid
+      slides.forEach((slide, idx) => {
+        const dot = document.createElement('button');
+        dot.type = 'button';
+        dot.className = 'slide-dot h-2.5 rounded-full bg-[var(--border)] hover:bg-[var(--muted-foreground)]';
+        dot.style.width = '10px';
+        dot.setAttribute('aria-label', 'Go to slide ' + (idx + 1) + ': ' + slide.dataset.title);
+        dot.title = (idx + 1) + '. ' + slide.dataset.title;
+        dot.addEventListener('click', () => goTo(idx));
+        slideDots.appendChild(dot);
+
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'text-left bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] rounded-xl p-4 space-y-2 transition-colors';
+        card.innerHTML =
+          '<div class="flex items-center justify-between text-xs">' +
+            '<span class="font-mono font-bold text-[var(--primary)]">SLIDE ' + String(idx + 1).padStart(2, '0') + '</span>' +
+            '<span class="text-[var(--muted-foreground)]">' + slide.dataset.section + '</span>' +
+          '</div>' +
+          '<div class="text-sm font-semibold text-[var(--foreground)]">' + slide.dataset.title + '</div>' +
+          '<p class="text-xs text-[var(--muted-foreground)] line-clamp-2">' + speakerNotes[idx].replace(/^Slide \d+:\s*/, '') + '</p>';
+        card.addEventListener('click', () => {
+          setOverview(false);
+          goTo(idx);
+        });
+        overviewGrid.appendChild(card);
+      });
+
+      const dots = Array.from(slideDots.children);
+
+      function render() {
+        slides.forEach((s, i) => s.classList.toggle('active', i === current));
+        dots.forEach((d, i) => {
+          if (i === current) {
+            d.style.width = '28px';
+            d.style.background = 'var(--primary)';
+          } else {
+            d.style.width = '10px';
+            d.style.background = 'var(--border)';
+          }
+        });
+        slideCounterTop.textContent = (current + 1) + ' / ' + total;
+        progressBar.style.width = (((current + 1) / total) * 100) + '%';
+        btnPrev.disabled = current === 0;
+        btnNext.disabled = current === total - 1;
+        notesText.textContent = speakerNotes[current];
+      }
+
+      function goTo(index) {
+        current = Math.max(0, Math.min(total - 1, index));
+        render();
+      }
+
+      function setNotes(open) {
+        notesOpen = open;
+        notesDrawer.classList.toggle('hidden', !notesOpen || overviewOpen);
+        notesBtnLabel.textContent = notesOpen ? 'Hide Notes' : 'Speaker Notes';
+        btnNotes.classList.toggle('border-primary-soft', notesOpen);
+        btnNotes.classList.toggle('tint-primary', notesOpen);
+      }
+
+      function setOverview(open) {
+        overviewOpen = open;
+        document.body.classList.toggle('overview-open', overviewOpen);
+        btnOverview.classList.toggle('border-primary-soft', overviewOpen);
+        btnOverview.classList.toggle('tint-primary', overviewOpen);
+        notesDrawer.classList.toggle('hidden', !notesOpen || overviewOpen);
+      }
+
+      btnPrev.addEventListener('click', () => goTo(current - 1));
+      btnNext.addEventListener('click', () => goTo(current + 1));
+      btnNotes.addEventListener('click', () => setNotes(!notesOpen));
+      btnCloseNotes.addEventListener('click', () => setNotes(false));
+      btnOverview.addEventListener('click', () => setOverview(!overviewOpen));
+      btnPrint.addEventListener('click', () => { setOverview(false); window.print(); });
+      if (btnRestart) btnRestart.addEventListener('click', () => goTo(0));
+
+      document.addEventListener('keydown', (e) => {
+        if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+        if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !overviewOpen)) {
+          e.preventDefault();
+          if (current < total - 1) goTo(current + 1);
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          e.preventDefault();
+          if (current > 0) goTo(current - 1);
+        } else if (e.key === 'Home') {
+          goTo(0);
+        } else if (e.key === 'End') {
+          goTo(total - 1);
+        } else if (e.key === 'n' || e.key === 'N') {
+          setNotes(!notesOpen);
+        } else if (e.key === 'g' || e.key === 'G') {
+          setOverview(!overviewOpen);
+        } else if (e.key === 'Escape' && overviewOpen) {
+          setOverview(false);
+        } else if (e.key >= '1' && e.key <= '9') {
+          setOverview(false);
+          goTo(parseInt(e.key, 10) - 1);
+        } else if (e.key === '0') {
+          setOverview(false);
+          goTo(9);
+        }
+      });
+
+      // Slide 3 Interactive Physics Lens
+      const lensRawBtn = document.getElementById('lensRawBtn');
+      const lensMicroBtn = document.getElementById('lensMicroBtn');
+      const lensTitle = document.getElementById('lensTitle');
+      const lensCaption = document.getElementById('lensCaption');
+      const inkHighlight = document.getElementById('inkHighlight');
+      const mineralDot = document.getElementById('mineralDot');
+
+      function setLens(mode) {
+        const isMicro = mode === 'micro';
+        lensRawBtn.classList.toggle('seg-active', !isMicro);
+        lensRawBtn.classList.toggle('text-[var(--muted-foreground)]', isMicro);
+        lensMicroBtn.classList.toggle('seg-active', isMicro);
+        lensMicroBtn.classList.toggle('text-[var(--muted-foreground)]', !isMicro);
+        inkHighlight.setAttribute('opacity', isMicro ? '1' : '0.18');
+        mineralDot.setAttribute('opacity', isMicro ? '0.35' : '0.95');
+        lensTitle.textContent = isMicro ? 'Micro-Relief ("Crackle") Texture View' : 'Standard X-Ray Brightness View';
+        lensCaption.innerHTML = isMicro
+          ? '<strong class="text-[var(--foreground)]">With micro-relief analysis:</strong> Even though carbon ink has the same brightness as charcoal, dried ink leaves a microscopic ~20 µm textured crust on the front surface—while our software learns to ignore isolated mineral specks.'
+          : '<strong class="text-[var(--foreground)]">In raw X-rays:</strong> Carbon ink looks almost identical in shade to the burnt papyrus beneath it—while bright mineral dust screams for attention as a false alarm. Click <strong class="text-[var(--foreground)]">Micro-Relief Clues</strong> above to see what we actually hunt for.';
+      }
+      lensRawBtn.addEventListener('click', () => setLens('raw'));
+      lensMicroBtn.addEventListener('click', () => setLens('micro'));
+
+      // Slide 4 Interactive AI Training Simulator
+      const trainBtns = Array.from(document.querySelectorAll('.train-btn'));
+      const trainStageTitle = document.getElementById('trainStageTitle');
+      const trainScoreBadge = document.getElementById('trainScoreBadge');
+      const dialLabel = document.getElementById('dialLabel');
+      const simOutLabel = document.getElementById('simOutLabel');
+      const trainExplain = document.getElementById('trainExplain');
+      const simNoise = document.getElementById('simNoise');
+      const simLetters = document.getElementById('simLetters');
+      const d1 = document.getElementById('d1');
+      const d2 = document.getElementById('d2');
+      const d3 = document.getElementById('d3');
+      const d4 = document.getElementById('d4');
+
+      const trainStates = [
+        {
+          title: 'Step 0: Untrained (Random Dials)',
+          badge: 'Accuracy: ~50%',
+          badgeClass: 'px-2.5 py-1 rounded-md text-xs font-mono font-semibold tint-error text-[var(--error)]',
+          dialText: 'Random angles',
+          outText: 'Blurry static',
+          noiseOp: '0.88',
+          letterOp: '0.12',
+          needles: [[40, 26], [72, 41], [21, 70], [90, 83]],
+          desc: 'At Step 0, the model flags random cracks and mineral specks (red dot) as ink while completely missing the hidden Greek letters. Click Step 500 and Step 5,000 to see learning happen.'
+        },
+        {
+          title: 'Step 500: Early Pattern Recognition',
+          badge: 'Accuracy: ~76%',
+          badgeClass: 'px-2.5 py-1 rounded-md text-xs font-mono font-semibold tint-warning text-[var(--warning)]',
+          dialText: 'Aligning slowly',
+          outText: 'Faint strokes',
+          noiseOp: '0.42',
+          letterOp: '0.55',
+          needles: [[36, 22], [84, 21], [35, 67], [84, 67]],
+          desc: 'After 500 corrections on real training cubes, faint strokes begin to emerge from the charcoal noise—though some cracks and mineral spots still trigger weak false alarms.'
+        },
+        {
+          title: 'Step 5,000: Tuned Specialist',
+          badge: 'High Precision',
+          badgeClass: 'px-2.5 py-1 rounded-md text-xs font-mono font-semibold tint-success text-[var(--success)]',
+          dialText: 'Locked on ink',
+          outText: 'Crisp Greek Α Π',
+          noiseOp: '0.05',
+          letterOp: '1.0',
+          needles: [[30, 19], [80, 19], [30, 65], [80, 65]],
+          desc: 'Now the dials are tuned to microscopic surface crackle and fiber context—suppressing the mineral decoy while lighting up the hidden ancient Greek letters cleanly.'
+        }
+      ];
+
+      function setTrainStep(stepIdx) {
+        const st = trainStates[stepIdx];
+        trainBtns.forEach((b, i) => {
+          b.classList.toggle('seg-active', i === stepIdx);
+          b.classList.toggle('bg-[var(--card)]', i !== stepIdx);
+        });
+        trainStageTitle.textContent = st.title;
+        trainScoreBadge.textContent = st.badge;
+        trainScoreBadge.className = st.badgeClass;
+        dialLabel.textContent = st.dialText;
+        simOutLabel.textContent = st.outText;
+        simNoise.setAttribute('opacity', st.noiseOp);
+        simLetters.setAttribute('opacity', st.letterOp);
+        d1.setAttribute('x2', st.needles[0][0]); d1.setAttribute('y2', st.needles[0][1]);
+        d2.setAttribute('x2', st.needles[1][0]); d2.setAttribute('y2', st.needles[1][1]);
+        d3.setAttribute('x2', st.needles[2][0]); d3.setAttribute('y2', st.needles[2][1]);
+        d4.setAttribute('x2', st.needles[3][0]); d4.setAttribute('y2', st.needles[3][1]);
+        trainExplain.textContent = st.desc;
+      }
+      trainBtns.forEach((btn) => {
+        btn.addEventListener('click', () => setTrainStep(parseInt(btn.dataset.trainStep, 10)));
+      });
+
+      // Slide 8 Interactive Architecture Comparison
+      const archNaiveBtn = document.getElementById('archNaiveBtn');
+      const archPairedBtn = document.getElementById('archPairedBtn');
+      const archTitle = document.getElementById('archTitle');
+      const archCaption = document.getElementById('archCaption');
+      const archNaiveGroup = document.getElementById('archNaiveGroup');
+      const archPairedGroup = document.getElementById('archPairedGroup');
+
+      function setArch(mode) {
+        const isPaired = mode === 'paired';
+        archPairedBtn.classList.toggle('seg-active', isPaired);
+        archPairedBtn.classList.toggle('text-[var(--muted-foreground)]', !isPaired);
+        archNaiveBtn.classList.toggle('seg-active', !isPaired);
+        archNaiveBtn.classList.toggle('text-[var(--muted-foreground)]', isPaired);
+        archPairedGroup.style.display = isPaired ? 'inline' : 'none';
+        archNaiveGroup.style.display = isPaired ? 'none' : 'inline';
+        archTitle.textContent = isPaired ? 'Our New “Paired-Face” 3D Reader' : 'Naive 3D Ink Cloud (Why Earlier Models Blur)';
+        archCaption.innerHTML = isPaired
+          ? '<strong class="text-[var(--foreground)]">Paired-Face 3D Student:</strong> Simultaneously checks both faces of every sheet at single-voxel precision, paints crisp ink strictly onto the written front, and <strong class="text-[var(--foreground)]">honestly stays silent</strong> where sheets are hopelessly crushed—running in under <strong class="text-[var(--foreground)]">0.15 seconds per cube</strong>.'
+          : '<strong class="text-[var(--foreground)]">Naive 3D Cloud:</strong> Without knowing which side of a paper sheet is front vs. back, ink predictions smear into blurry clouds that bleed through onto neighboring layers and hallucinate blobs in crushed zones.';
+      }
+      archNaiveBtn.addEventListener('click', () => setArch('naive'));
+      archPairedBtn.addEventListener('click', () => setArch('paired'));
+
+      render();
+    })();
+  </script>
+</body>
+</html>

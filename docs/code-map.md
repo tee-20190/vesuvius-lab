@@ -9,7 +9,9 @@ What each part of the code is for, and which parts the current campaign uses. No
 | Module | What it does |
 |---|---|
 | `ink3d_paired_face.py` | The Stage 1 model: the compact paired-face 3D student and its geometry field (Phase B design) |
-| `ink3d_zroi_stream.py` | Streams a z range of a local, HTTPS or S3 OME-Zarr volume through the Stage 1 model in legal crops, for the judges' inference script (on `main` since 5 December, `edaec25`, MAIN-040) |
+| `ink3d_zroi_stream.py` | Streams a z range of a local, HTTPS or S3 OME-Zarr volume through the Stage 1 model in legal crops, for the judges' inference script (on `main` since 5 December, `edaec25`, MAIN-040; public/lab split & `WEIGHTS.json` check integrated from PR #6 `3a05d7a`) |
+| `ink3d_blind_check.py` | Blind visual panel packager and scorer for 3D ink checkpoints (`PairedFaceStudent3D` + Arm T), integrated from PR #5 (`da035e5`) and hardened |
+| `geometry/` | Pure NumPy/SciPy geometry kernels (`holonomy_solver.py`, `arap_flatten.py`) extracted from frozen `vesuvius-dec-open-source` for 2027 column assembly |
 | `ink3d_stage1_trainer.py` | Its trainer (on `main` since 5 December, `1d2ed4a`): the multi-head loss, a sampler balanced across physical scrolls, 90-degree rotations only (det = +1), EMA and checkpoint soup, the clean dev scorecard with PHerc0139-w045 reported apart. Pull request 2 (merged on 5 December, `27f2309`) added checkpoint reload, a real-gradient audit and per-piece draw counts |
 | `ink3d_orientation_audit.py` | Decides which way each bank segment's surface normal must point (the written face), from two witnesses: the mesh geometry and the reader-v3 depth response |
 | `ink3d_arm_t.py` | Arm T: ink inference inside one raw crop, with no mesh and no training |
@@ -55,7 +57,10 @@ What each part of the code is for, and which parts the current campaign uses. No
 | Script | Status |
 |---|---|
 | `colab_pipeline/job_stage1_paired_face.py` | Current: trains the Stage 1 paired-face model on the signed bank on Colab, then evaluates it (`--dry-test` runs it on synthetic data on CPU). Since pull request 2, every run also reloads its saved checkpoints and records whether they match |
-| `predict_z_roi.py` | Current: the judges' inference script: a whole volume or a z range in, an OME-Zarr ink map aligned with the CT and a receipt out (MAIN-040) |
+| `predict_z_roi.py`, `lab_predict_z_roi.py` | Current: public judges' inference script (`WEIGHTS.json`-checked, no lab holdout lock) and private lab entry point enforcing the holdout seal (MAIN-040; PR #6 `3a05d7a`) |
+| `render_ink3d_blind_check.py` | Current: renders unmarked blind panels and scores reader verdicts for 3D ink checkpoints (PR #5 `da035e5`) |
+| `eval_stos_baseline.py` | Current: `0-CU` MIT `scrollprize/stos` benchmark (`native` + within-crop `up4`) vs Arm T with slab-thickness/bleed sweeps and Jan 10 ladder hooks |
+| `maintenance/post_chkdsk_offload_and_stos_fetch.ps1` | Current: dirty-bit-gated, SHA-256-verified post-`chkdsk` `15.23 GiB` offload to `D:` and MIT `scrollprize/stos` weights fetch |
 | `export_public_training_manifest.py` | Current: writes the public list of training regions, with coordinates, normal signs and SHA-256s and no raw CT (MAIN-040) |
 | `verify_and_sign_stage1_bank.py`, `colab_pipeline/colab_bank_transfer.py` | Current: sign the Stage 1 bank (each piece's normal toward the written face, det = +1), and move large archives in FAT32-safe parts with SHA-256 checks |
 | `colab_pipeline/job_ka3d_build_bank.py`, `job_ka3d_arm_t.py`, `job_ink3d_pilot.py` | Current: build the bank, run Arm T, run the older 3D pilot (the V1/V2 model, `ink3d_model.py`) on Colab. Since pull request 2, `job_ink3d_pilot.py --pilot-version paired_face` hands over to the Stage 1 job, and the older versions refuse a signed bank |
@@ -69,25 +74,27 @@ What each part of the code is for, and which parts the current campaign uses. No
 | `colab_stage1_herculex.py`, `colab_w040_*.py`, `stage1_reference_probe.py`, `u5_*.py`, `colab_blackwell_baseline.py`, `colab_villa_parity_check.py`, `colab_gpu_parity_check.py`, `colab_step2_benchmark.py`, `colab_blind_retrieval_eval.py`, `colab_hunt_scroll.py`, `colab_deep_verify_candidate.py`, `colab_p1_stress_audit.py`, `colab_bootstrap.py` | Closed tracks, 21 to 27 November |
 | `colab_pipeline/job_paris4_title_hunt.py` | Paris 4 (parked) |
 
-Training, optimizer and data-loader code belongs to Gemini and Codex (see [AGENTS.md](../AGENTS.md) section 3).
+Governance, branch ownership, and engineering hygiene rules live in [AGENTS.md](../AGENTS.md).
 
 ## Branches
 
-`main` is the trunk and holds everything current; `lead/v1-herculex-and-hunt` is kept equal to it for older Colab scripts. On the night of 4 December Gemini's cleanup (MAIN-037) removed every other local worktree and branch, and on 5 December it merged its own branch into `main` (`1d2ed4a`). Checked 5 December 2026, afternoon:
+`main` is the trunk and holds everything current; `lead/v1-herculex-and-hunt` mirrors it while tee keeps that mirror (no tracked script reads it; currently at `edaec25`). On the night of 4 December Gemini's cleanup (MAIN-037) removed older local worktrees/branches while preserving the 6 salvaged Dec 4 commits in the 4 local `archive/*` rescue tags and the `D:` git bundle, and on 5 December Phase 1A landed on `main` (`1d2ed4a`). Reconciled locally on 7 December 2026 (unpushed — awaiting owner review; zero branches or tags deleted):
 
 | Branch | State | Suggestion |
 |---|---|---|
-| `claude/project-thread-vqlr3a` | This reorganization, pull request 1, with `main` merged in up to `edaec25` | Squash and merge after tee's review, then delete |
-| `claude/project-thread-k6gb9k` | The Stage 1 wiring checks, pull request 2, merged into `main` as `27f2309` on 5 December; its worktree and local branch were removed that day, and the branch is still on GitHub | Delete it on GitHub when tee agrees |
-| `claude/project-thread-dels4k` | Workstream C (z-ROI inference, the training-region manifest, the DINOVOL v3 gate), merged into `main` as `edaec25` on 5 December; worktree and branch removed, kept by the local tag `archive/claude-project-thread-dels4k-20261205` (MAIN-040) | Nothing to do |
-| `claude/project-thread-c1t41l` | The release scaffold, pull request 3, open; its independent review asked for fixes | Merge after the fixes and tee's review |
-| `claude/project-thread-58ppbr` | The blind panel packager, in progress, no pull request yet | Review it when its pull request opens |
+| `claude/project-thread-vqlr3a` | Pull request 1 (reorganization), squash-merged into `main` as `6a65375` on 5 December; superseded `pr1-refresh` worktree metadata removed cleanly (`95df4a5` tree identical to `6a65375`), branch kept intact | Nothing to do; branches are never deleted |
+| `claude/project-thread-k6gb9k` | Pull request 2 (Stage 1 wiring checks), merged into `main` as `27f2309` on 5 December; branch kept on GitHub | Nothing to do; branches are never deleted ([AGENTS.md](../AGENTS.md)) |
+| `claude/project-thread-c1t41l` | Pull request 3 (release scaffold, `c80ec65`/`f07a45c`): **CLOSED / DO NOT MERGE (4 reproduced `--final` fail-open leaks)** | Close PR #3 on GitHub on tee's go-ahead; never merge (branch kept for audit record) |
+| `claude/project-thread-5i51o4` | Pull request 4 (`d3ae7d4`, governance / `CLAUDE-009`): `CLAUDE-009` and non-superseded `PLAN.md` + `docs/code-map.md` updates integrated onto local `main`; branch kept intact | Keep branch intact; close superseded PR after local `main` reconciliation is reviewed |
+| `claude/project-thread-58ppbr` | Pull request 5 (`da035e5`, blind panel packager): linearly cherry-picked onto local `main` (`99a4e1c`..`0a9bfa9`) and hardened; `blind-check` worktree and branch kept intact | Keep branch and worktree intact until post-push review |
+| `claude/project-thread-dels4k` | Workstream C (`edaec25`, MAIN-040) + Pull request 6 (`3a05d7a`, public CLI / `lab_predict_z_roi.py` / `WEIGHTS.json` check): linearly cherry-picked onto local `main` (`819c966`..`9c56c8e`); `zroi-public-cli` worktree, branch, and tag `archive/claude-project-thread-dels4k-20261205` kept intact | Keep branch, worktree, and rescue tag intact |
+| `claude/ledger-sync-main-041-046` | `ledger-sync` (`dfe337c`): ledger entries `MAIN-041..046` reconciled into `research/ledger.jsonl` on local `main`; `ledger-sync` worktree and branch kept intact | Keep branch and worktree intact until post-push review |
 | `antigravity/stage1-prep-and-hygiene` | Merged into `main` as `1d2ed4a` on 5 December, then deleted | Nothing to do |
-| `carbon/relief3d-engine` | Deleted on 4 December; its 3 commits (Relief3D engine, 25 Nov) are kept by the local tag `archive/carbon-relief3d-engine` and in the git bundle below | Push the tag to GitHub, or tee decides to drop it |
+| `carbon/relief3d-engine` | Deleted on 4 December; its 3 commits (Relief3D engine, 25 Nov) are kept by the local tag `archive/carbon-relief3d-engine` and in the git bundle below | Keep rescue tag; push tag only on tee's go |
 | `codex/paris4-title-replay` | Deleted on 4 December; its 2 commits (Paris 4 detector check, 25 Nov) are kept by the local tag `archive/codex-paris4-title-replay` and in the bundle | The same |
 | `sprint3/pherc1203-unwrap` | Deleted on 4 December; its commit (PHerc1203 polar unwrapper, 22 Nov) is kept by the local tag `archive/sprint3-pherc1203-unwrap` and in the bundle | The same |
 | `claude/funny-elion-1352ab`, `codex/hx5-awarded-surface`, `codex/nov24-prize-and-evidence-audit`, `codex/surface-continuity-audit`, `codex/u5-paired-ct-surfaces` | Deleted on 4 December with their worktrees; nothing lost, since each change is on `main` (checked with `git cherry` before the deletion) | Nothing to do |
-| `u5-ceiling-step1` worktree | Removed on 4 December; the untracked folder it held is gone | Nothing to do |
+| `land-codex`, `pr1-refresh`, `u5-ceiling-step1` worktrees | Empty `.git/claude-worktrees/land-codex` (0 files, pruned) and superseded `.git/claude-worktrees/pr1-refresh` (identical to `6a65375`, removed via `git worktree remove`) cleaned on 7 December; `u5-ceiling-step1` removed on 4 December. Remaining active worktrees (`blind-check`, `ledger-sync`, `zroi-public-cli`), all branches, and all 4 `archive/*` tags remain intact | Nothing to do |
 | `origin/sprint3b/herculex-pilot` | Fully merged; deleted from GitHub by Gemini's cleanup | Nothing to do |
 
-The bundle is `D:\vesuvius_data\cache\git_archive_bundles_20261204\historical_nov22_25_branches.bundle` (with `ARCHIVE_MANIFEST.json`): it holds the three deleted branches above and `main` as of `3162a0d`, and its branch heads match the archive tags (checked 5 December). It lives only on `D:`. Pushing the archive tags, or deleting anything on GitHub, needs tee's go.
+The bundle is `D:\vesuvius_data\cache\git_archive_bundles_20261204\historical_nov22_25_branches.bundle` (with `ARCHIVE_MANIFEST.json`): it holds the three deleted branches above and `main` as of `3162a0d`, and its branch heads match the 4 local `archive/*` tags (`archive/carbon-relief3d-engine`, `archive/claude-project-thread-dels4k-20261205`, `archive/codex-paris4-title-replay`, `archive/sprint3-pherc1203-unwrap`). It lives only on `D:`. Pushing the archive tags or `main` needs tee's go, and nothing on GitHub is deleted ([AGENTS.md](../AGENTS.md)).

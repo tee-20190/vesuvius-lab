@@ -146,8 +146,18 @@ def build_arm_s_compact_bank(
                 ink_pos = int(rec.get("ink_voxels_pos", 0))
             else:
                 sample = arm_s.load_compact_crop_shard(src_npz)
-                has_signed_nrm = "normal_signed_mask" in sample and bool((sample["normal_signed_mask"] > 0.5).any())
-                m = arm_s.save_compact_crop_shard(sample, sp, handedness_det=(1.0 if has_signed_nrm else None))
+                sign_applied = rec.get("recto_normal_sign_applied")
+                is_signed_det1 = (
+                    rec.get("canonicalized_det1") is True
+                    and isinstance(sign_applied, (int, float))
+                    and not isinstance(sign_applied, bool)
+                    and sign_applied in (1, -1)
+                )
+                m = arm_s.save_compact_crop_shard(
+                    sample,
+                    sp,
+                    handedness_det=(1.0 if is_signed_det1 else None),
+                )
                 ink_pos = int((sample["ink"] > 0.5).sum())
             rec_copy = dict(rec)
             rec_copy.update(m)

@@ -56,6 +56,7 @@ from scipy.spatial import cKDTree
 from vesuvius_lab import ct_sampling as cs
 from vesuvius_lab import diverse_models as dm
 from vesuvius_lab import flat_inference as fi
+from vesuvius_lab import ink3d_firewall as fw
 from vesuvius_lab import metrics, prizes, storage, tifxyz
 from vesuvius_lab import models_3d as m3
 from vesuvius_lab import stress_bench as sb
@@ -231,6 +232,17 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_HOLDOUT_FIREWALL: fw.HoldoutFirewall | None = None
+_VOLUME_ID_RE = re.compile(r"(?<!\d)(\d{14})(?!\d)")
+
+
+def _get_holdout_firewall() -> fw.HoldoutFirewall:
+    global _HOLDOUT_FIREWALL
+    if _HOLDOUT_FIREWALL is None:
+        _HOLDOUT_FIREWALL = fw.HoldoutFirewall()
+    return _HOLDOUT_FIREWALL
+
+
 def validate_source_guards(
     *,
     scroll: str,
@@ -244,8 +256,16 @@ def validate_source_guards(
     surface_volume_level: str = "0",
     z_pool_factor: int = 1,
     z_target_slices: int | None = None,
+    z_lo: int | None = None,
+    z_hi: int | None = None,
+    volume_id: str | None = None,
+    halo_voxels: int = 0,
 ) -> None:
     """Enforce holdout, rescan, unseen-anchor, protected-lead, and First Letters overlap guards.
+
+    Wired directly to ``vesuvius_lab.ink3d_firewall.HoldoutFirewall`` so sealed scrolls,
+    whole-scroll blind control exclusions, and GP top-third z-bounds (when ``z_lo``/``z_hi`` are
+    provided) cannot bypass the central firewall.
 
     ``role`` must be one of ``"positive_train"``, ``"positive_val"``, ``"hard_neg_train"``,
     ``"hard_neg_val"``, or ``"unseen_eval_anchor"``.
@@ -264,12 +284,34 @@ def validate_source_guards(
         raise TrainingGuardError(f"cannot parse canonical scroll id from {scroll!r}")
     named_keys.add(primary_key)
 
-    # 1. Refused everywhere (PHerc1447, PHerc0841)
+    firewall = _get_holdout_firewall()
+    fw_sealed_by_key = {sb.scroll_key(s): s for s in fw.SEALED_SCROLLS if sb.scroll_key(s)}
+    fw_whole_excl_by_key = {
+        sb.scroll_key(s): s for s in fw.WHOLE_SCROLL_CONTROL_EXCLUSIONS if sb.scroll_key(s)
+    }
+    fw_gp_by_key = {sb.scroll_key(s): s for s in firewall.gp_volumes if sb.scroll_key(s)}
+
+    # 1. Refused everywhere (PHerc1447, PHerc0841) + ink3d_firewall.assert_not_sealed
     forbidden_everywhere = {sb.scroll_key(k): (k, v) for k, v in FORBIDDEN_EVERYWHERE_SCROLLS.items()}
     for key in sorted(named_keys):
+        if key in fw_sealed_by_key:
+            canon_sealed = fw_sealed_by_key[key]
+            try:
+                firewall.assert_not_sealed(canon_sealed, context=f"train_ink_detector ({role})")
+            except fw.HoldoutViolationError as exc:
+                if key in forbidden_everywhere:
+                    name, reason = forbidden_everywhere[key]
+                    raise TrainingGuardError(
+                        f"REFUSED ({role}): {name} is forbidden everywhere ({reason}; {exc})"
+                    ) from exc
+                raise TrainingGuardError(f"REFUSED ({role}): {exc}") from exc
         if key in forbidden_everywhere:
             name, reason = forbidden_everywhere[key]
             raise TrainingGuardError(f"REFUSED ({role}): {name} is forbidden everywhere ({reason})")
+    try:
+        firewall.assert_not_sealed(scroll, context=f"train_ink_detector ({role})")
+    except fw.HoldoutViolationError as exc:
+        raise TrainingGuardError(f"REFUSED ({role}): {exc}") from exc
 
     # 2. Refused 2.4 um rescan volume IDs anywhere in URIs/metadata
     for txt in all_texts:
@@ -330,6 +372,50 @@ def validate_source_guards(
             if key in protected_anchors:
                 name, reason = protected_anchors[key]
                 raise TrainingGuardError(f"REFUSED ({role}): {name} cannot be used for positive training ({reason})")
+
+    # 5b. ink3d_firewall WHOLE_SCROLL_CONTROL_EXCLUSIONS enforced across ALL training roles (incl. hard_neg_train)
+    if role in {"positive_train", "hard_neg_train"}:
+        for key in sorted(named_keys):
+            if key in fw_whole_excl_by_key:
+                canon_excl = fw_whole_excl_by_key[key]
+                raise TrainingGuardError(
+                    f"REFUSED ({role}): {canon_excl} is in ink3d_firewall.WHOLE_SCROLL_CONTROL_EXCLUSIONS "
+                    "(cannot appear in training or hard-negative mining)"
+                )
+
+    # 5c. GP-13 top-third reserve & canonical volume enforcement via ink3d_firewall when z_lo/z_hi are provided
+    if z_lo is not None or z_hi is not None:
+        if z_lo is None or z_hi is None:
+            raise TrainingGuardError(f"REFUSED ({role}): both z_lo and z_hi must be provided together")
+        resolved_vol = str(volume_id).strip() if volume_id is not None and str(volume_id).strip() else None
+        if resolved_vol is None and surface_volume_uri:
+            m_vid = _VOLUME_ID_RE.search(surface_volume_uri)
+            if m_vid is not None:
+                resolved_vol = m_vid.group(1)
+        canon_primary = fw_gp_by_key.get(primary_key, scroll)
+        try:
+            if role in {"positive_train", "hard_neg_train"}:
+                firewall.assert_training_box_allowed(
+                    canon_primary,
+                    int(z_lo),
+                    int(z_hi),
+                    volume_id=resolved_vol,
+                    allow_gp_lower=(role == "hard_neg_train"),
+                    allow_pherc1447_lower=False,
+                    halo_voxels=int(halo_voxels),
+                )
+            elif canon_primary in firewall.gp_volumes:
+                eff_vol = resolved_vol or firewall.gp_volumes[canon_primary].listed_volume_id
+                firewall.assert_outside_reserved_top_third(
+                    canon_primary,
+                    int(z_lo),
+                    int(z_hi),
+                    volume_id=eff_vol,
+                    halo_voxels=int(halo_voxels),
+                    context=f"train_ink_detector ({role})",
+                )
+        except fw.HoldoutViolationError as exc:
+            raise TrainingGuardError(f"REFUSED ({role}): {exc}") from exc
 
     # 6. Optional leave-scroll-out exclusion for hard negatives (e.g. before formal prize submission)
     if role == "hard_neg_train" and excluded_hardneg_scrolls:
@@ -4626,9 +4712,9 @@ def load_init_checkpoint(
     trainable_v8in: bool = False,
 ) -> dict[str, Any]:
     """Load holdout-clean ``argus_v3_ik_clean`` / ``reader_v3`` / ``reader_v4`` / ``ink_8um_v8in`` / custom ``.pth``."""
-    import torch
-
     validate_checkpoint_firewall(init_spec)
+
+    import torch
 
     # Orthogonal cross-family v8-in (ResNet3D-50 + InstanceNorm3d) for fine-tuning or Pareto eval
     if init_spec == "ink_8um_v8in" or str(init_spec).startswith("v8in:"):

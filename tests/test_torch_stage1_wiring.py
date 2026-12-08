@@ -2155,3 +2155,140 @@ def test_pilot_job_guard_lets_the_old_model_train_on_banks_whose_normals_were_ne
         json.loads((bank / "arm_s_bank_manifest.json").read_text(encoding="utf-8"))
     )
     pilot_job.refuse_legacy_model_on_signed_bank(bank, "arm_s")
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_read_stage1_checkpoint_reads_file_once_eliminating_toctou(
+    trained_tiny, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import io
+
+    import torch
+
+    ckpts = trained_tiny["res"]["receipt"]["checkpoints"]
+    ckpt_path = Path(ckpts["ema"]["path"])
+    expected_sha = str(ckpts["ema"]["sha256"])
+
+    # sha256_file must NEVER be called separately (would create a second disk read / TOCTOU window).
+    monkeypatch.setattr(
+        fw,
+        "sha256_file",
+        lambda *_a, **_kw: pytest.fail("sha256_file must not be called by _read_stage1_checkpoint"),
+    )
+
+    orig_read_bytes = Path.read_bytes
+    read_calls: list[Path] = []
+
+    def _counting_read_bytes(self: Path) -> bytes:
+        if self.resolve() == ckpt_path.resolve():
+            read_calls.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _counting_read_bytes)
+
+    orig_load = torch.load
+    seen_loads: list[tuple[type, str, bool | None]] = []
+
+    def _inspecting_load(f, *args, **kwargs):
+        assert isinstance(f, io.BytesIO), f"expected in-memory BytesIO, got {type(f)}"
+        seen_loads.append((type(f), hashlib.sha256(f.getvalue()).hexdigest(), kwargs.get("weights_only")))
+        return orig_load(f, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", _inspecting_load)
+
+    ckpt, digest = st1._read_stage1_checkpoint(ckpt_path, expected_sha256=expected_sha.upper())
+    assert len(read_calls) == 1
+    assert digest == expected_sha.lower()
+    assert isinstance(ckpt.get("state_dict"), dict)
+    assert seen_loads == [(io.BytesIO, expected_sha.lower(), True)]
+
+    # Mismatched expected_sha256 must fail BEFORE torch.load is called.
+    seen_loads.clear()
+    with pytest.raises(ValueError, match="SHA-256"):
+        st1._read_stage1_checkpoint(ckpt_path, expected_sha256="0" * 64)
+    assert seen_loads == []
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch required")
+def test_stage1_ink_torch_diag_overfit_step0_is_pre_update_and_weights_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import types
+
+    import torch
+
+    from vesuvius_lab import ink3d_arm_s_data as arm_s
+
+    diag = _load_script(REPO / "scripts" / "stage1_ink_torch_diag.py", "stage1_ink_torch_diag_test")
+
+    # Build a synthetic compact shard with >= 50 ink and >= 50 non-ink voxels inside the band so AUC is defined.
+    rng = np.random.default_rng(1234)
+    shape = (32, 32, 32)
+    ct = rng.integers(40, 200, size=shape, dtype=np.uint8).astype(np.float32)
+    ink = np.zeros(shape, dtype=np.float32)
+    ink[:, 12:20, 8:16] = 1.0  # > 1000 positive voxels
+    ink_mask = np.zeros(shape, dtype=np.float32)
+    ink_mask[:, 12:20, 8:24] = 1.0  # > 1000 positive + > 1000 negative voxels
+    recto = ink_mask.copy()
+    recto_mask = np.ones(shape, dtype=np.float32)
+    normal_xyz = np.zeros((3, *shape), dtype=np.float32)
+    normal_xyz[0] = 1.0
+    normal_signed_mask = np.ones(shape, dtype=np.float32)
+
+    shard_path = tmp_path / "diag_shard.npz"
+    arm_s.save_compact_crop_shard(
+        {
+            "ct": ct,
+            "ink": ink,
+            "ink_mask": ink_mask,
+            "recto": recto,
+            "recto_mask": recto_mask,
+            "normal_xyz": normal_xyz,
+            "normal_signed_mask": normal_signed_mask,
+        },
+        shard_path,
+        handedness_det=1.0,
+    )
+
+    # Verify make_model loads checkpoints safely via io.BytesIO + weights_only=True.
+    base_model = diag.make_model(TINY_WIDTHS, seed=7, ckpt=None)
+    ckpt_path = tmp_path / "tiny_diag.pth"
+    torch.save({"state_dict": base_model.state_dict()}, ckpt_path)
+    orig_load = torch.load
+    load_calls: list[tuple[bool, bool | None]] = []
+
+    def _safe_load_spy(f, *args, **kwargs):
+        load_calls.append((isinstance(f, io.BytesIO), kwargs.get("weights_only")))
+        return orig_load(f, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", _safe_load_spy)
+    reloaded = diag.make_model(TINY_WIDTHS, seed=99, ckpt=ckpt_path)
+    assert load_calls == [(True, True)]
+    assert len(reloaded.state_dict()) == len(base_model.state_dict())
+    monkeypatch.undo()
+
+    cfg = _tiny_cfg()
+    common_ns = {
+        "shard": [f"{shard_path}:ink"],
+        "held_shard": [f"{shard_path}:any"],
+        "ckpt": [],
+        "crop": 32,
+        "seed": 42,
+        "lr": 1e-2,
+        "objective": "full",
+        "log_every": 1,
+        "oracle_offset_vx": None,
+    }
+    res_0 = diag.run_overfit(types.SimpleNamespace(**common_ns, steps=0), cfg, TINY_WIDTHS)
+    res_2 = diag.run_overfit(types.SimpleNamespace(**common_ns, steps=2), cfg, TINY_WIDTHS)
+
+    row0_zero = res_0["history"][0]
+    row0_two = res_2["history"][0]
+    assert row0_zero["held_recto_auc_per_crop"][0] is not None
+    assert row0_two["l_ink"] == row0_zero["l_ink"]
+    assert row0_two["held_l_ink"] == row0_zero["held_l_ink"]
+    assert row0_two["held_recto_auc_per_crop"] == row0_zero["held_recto_auc_per_crop"]
+    assert res_2["history"][-1]["step"] == 2
+    assert res_2["history"][-1]["l_ink"] != row0_two["l_ink"]

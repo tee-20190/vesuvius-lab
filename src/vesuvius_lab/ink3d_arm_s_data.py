@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -593,6 +594,163 @@ def build_frag1_degraded_ir_blocks(
 # ---------------------------------------------------------------------------
 # 3. Real Window-Scale Blank Papyrus Class (PHerc0257 Cluster A Lower 2/3)
 # ---------------------------------------------------------------------------
+_CT_VOLUME_URL_RE = re.compile(
+    r"(?:^|/)(?P<scroll>[A-Za-z0-9_.-]+)/volumes/(?P<vol_id>\d{14})(?:[-/.]|$)"
+)
+_OPEN_DATA_SCROLL_RE = re.compile(r"vesuvius-challenge-open-data/(?P<scroll>[A-Za-z0-9_.-]+)/")
+_VOLUME_ID_RE = re.compile(r"(?<!\d)(\d{14})(?!\d)")
+
+
+def _blocked_scroll_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    patterns: list[tuple[str, re.Pattern[str]]] = []
+    for scroll_tok in sorted(fw.SEALED_SCROLLS | fw.WHOLE_SCROLL_CONTROL_EXCLUSIONS):
+        suffix = scroll_tok.removeprefix("PHerc")
+        pat = re.compile(
+            r"(?<![A-Za-z0-9])pherc[\s._-]*0*" + re.escape(suffix.lstrip("0")) + r"(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
+        patterns.append((scroll_tok, pat))
+    return tuple(patterns)
+
+
+_BLOCKED_SCROLL_PATTERNS = _blocked_scroll_patterns()
+
+
+def _assert_text_free_of_blocked_scrolls(text: str, *, context: str) -> None:
+    if not text:
+        return
+    for tok, pat in _BLOCKED_SCROLL_PATTERNS:
+        if pat.search(text):
+            raise fw.HoldoutViolationError(
+                f"FIREWALL VIOLATION ({context}): sealed/excluded scroll token {tok!r} detected in {text!r}"
+            )
+
+
+def _validate_ct_source_ref(
+    text: str,
+    *,
+    physical_parent: str,
+    volume_id: str,
+    firewall: fw.HoldoutFirewall,
+    context: str,
+) -> None:
+    norm_text = str(text).replace("\\", "/")
+    _assert_text_free_of_blocked_scrolls(norm_text, context=context)
+    match = _CT_VOLUME_URL_RE.search(norm_text)
+    if match is not None:
+        url_scroll = match.group("scroll")
+        url_vol = match.group("vol_id")
+        firewall.assert_not_sealed(url_scroll, context=context)
+        url_parent = firewall.resolve_record_parent(url_scroll, volume_id=url_vol)
+        firewall.assert_not_sealed(url_parent, context=context)
+        if url_parent in fw.WHOLE_SCROLL_CONTROL_EXCLUSIONS:
+            raise fw.HoldoutViolationError(
+                f"WHOLE-SCROLL CONTROL EXCLUSION ({context}): {url_parent!r} from {text!r}"
+            )
+        if url_parent != physical_parent or (str(volume_id).strip() and url_vol != str(volume_id).strip()):
+            raise fw.HoldoutViolationError(
+                f"CONFLICTING SOURCE IDENTITY ({context}): source {text!r} names "
+                f"{url_scroll}/{url_vol} (parent={url_parent!r}), expected {physical_parent!r}/{volume_id!r}"
+            )
+        return
+    # Also guard raw 14-digit volume IDs embedded in cache/store paths
+    for m_vid in _VOLUME_ID_RE.finditer(norm_text):
+        vid = m_vid.group(1)
+        if vid in firewall.volume_id_to_scroll:
+            v_parent = firewall.volume_id_to_scroll[vid]
+            firewall.assert_not_sealed(v_parent, context=context)
+            if v_parent in fw.WHOLE_SCROLL_CONTROL_EXCLUSIONS:
+                raise fw.HoldoutViolationError(
+                    f"WHOLE-SCROLL CONTROL EXCLUSION ({context}): volume {vid!r} belongs to {v_parent!r} in {text!r}"
+                )
+            if v_parent != physical_parent or (str(volume_id).strip() and vid != str(volume_id).strip()):
+                raise fw.HoldoutViolationError(
+                    f"CONFLICTING SOURCE IDENTITY ({context}): volume {vid!r} (parent={v_parent!r}) in {text!r} "
+                    f"disagrees with {physical_parent!r}/{volume_id!r}"
+                )
+
+
+def _validate_blank_mesh_dir_provenance(
+    mesh_dir: Path,
+    *,
+    physical_parent: str,
+    volume_id: str,
+    firewall: fw.HoldoutFirewall,
+) -> None:
+    p = Path(mesh_dir)
+    ctx = f"build_blank_scroll_blocks mesh_dir={p}"
+    _assert_text_free_of_blocked_scrolls(str(p), context=ctx)
+    meta_path = p / "meta.json"
+    if not meta_path.is_file():
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(meta, dict):
+        return
+    for key in ("scroll", "scroll_id", "physical_parent"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            _assert_text_free_of_blocked_scrolls(val, context=f"{ctx} meta.{key}")
+            m_parent = firewall.resolve_physical_parent(val)
+            firewall.assert_not_sealed(m_parent, context=f"{ctx} meta.{key}")
+            if m_parent in fw.WHOLE_SCROLL_CONTROL_EXCLUSIONS:
+                raise fw.HoldoutViolationError(
+                    f"WHOLE-SCROLL CONTROL EXCLUSION ({ctx}): meta.{key}={val!r} resolves to {m_parent!r}"
+                )
+            if m_parent != physical_parent:
+                raise fw.HoldoutViolationError(
+                    f"CONFLICTING MESH PROVENANCE ({ctx}): meta.{key}={val!r} (parent={m_parent!r}) "
+                    f"disagrees with {physical_parent!r}"
+                )
+    for key in ("volume", "volume_id", "parent_volume", "target_volume"):
+        val = meta.get(key)
+        if val is None:
+            continue
+        raw_v = str(val).strip()
+        if not raw_v:
+            continue
+        _assert_text_free_of_blocked_scrolls(raw_v, context=f"{ctx} meta.{key}")
+        m_vid = _VOLUME_ID_RE.search(raw_v)
+        cand_vid = m_vid.group(1) if m_vid is not None else raw_v
+        if cand_vid in firewall.volume_id_to_scroll:
+            v_parent = firewall.volume_id_to_scroll[cand_vid]
+            firewall.assert_not_sealed(v_parent, context=f"{ctx} meta.{key}")
+            if v_parent in fw.WHOLE_SCROLL_CONTROL_EXCLUSIONS:
+                raise fw.HoldoutViolationError(
+                    f"WHOLE-SCROLL CONTROL EXCLUSION ({ctx}): meta.{key}={raw_v!r} belongs to {v_parent!r}"
+                )
+            if v_parent != physical_parent:
+                raise fw.HoldoutViolationError(
+                    f"CONFLICTING MESH PROVENANCE ({ctx}): meta.{key}={raw_v!r} (parent={v_parent!r}) "
+                    f"disagrees with {physical_parent!r}"
+                )
+        if str(volume_id).strip() and cand_vid != str(volume_id).strip():
+            raise fw.HoldoutViolationError(
+                f"CONFLICTING MESH PROVENANCE ({ctx}): meta.{key}={raw_v!r} disagrees with volume_id={volume_id!r}"
+            )
+    params = meta.get("vc_gsfs_params")
+    if isinstance(params, dict):
+        grid_path = str(params.get("normal_grid_path") or "")
+        if grid_path:
+            _assert_text_free_of_blocked_scrolls(grid_path, context=f"{ctx} normal_grid_path")
+            m_grid = _OPEN_DATA_SCROLL_RE.search(grid_path.replace("\\", "/"))
+            if m_grid is not None:
+                g_scroll = m_grid.group("scroll")
+                g_parent = firewall.resolve_physical_parent(g_scroll)
+                firewall.assert_not_sealed(g_parent, context=f"{ctx} normal_grid_path")
+                if g_parent in fw.WHOLE_SCROLL_CONTROL_EXCLUSIONS:
+                    raise fw.HoldoutViolationError(
+                        f"WHOLE-SCROLL CONTROL EXCLUSION ({ctx}): normal_grid_path scroll={g_scroll!r}"
+                    )
+                if g_parent != physical_parent:
+                    raise fw.HoldoutViolationError(
+                        f"CONFLICTING MESH PROVENANCE ({ctx}): normal_grid_path scroll={g_scroll!r} "
+                        f"(parent={g_parent!r}) disagrees with {physical_parent!r}"
+                    )
+
+
 def build_blank_scroll_blocks(
     mesh_dirs: Sequence[Path],
     out_dir: Path,
@@ -630,6 +788,32 @@ def build_blank_scroll_blocks(
         safety_moat_voxels=moat,
     )
     physical_parent = str(preflight_rec["physical_parent"])
+    # Validate CT URL, injected ct_reader attributes, and every mesh_dir/meta.json BEFORE opening CT or meshes!
+    _validate_ct_source_ref(
+        str(ct_http_base),
+        physical_parent=physical_parent,
+        volume_id=str(volume_id),
+        firewall=firewall,
+        context="build_blank_scroll_blocks ct_http_base",
+    )
+    if ct_reader is not None:
+        for attr in ("base_url", "url", "cache_dir", "store_path"):
+            attr_val = getattr(ct_reader, attr, None)
+            if attr_val is not None and str(attr_val).strip():
+                _validate_ct_source_ref(
+                    str(attr_val),
+                    physical_parent=physical_parent,
+                    volume_id=str(volume_id),
+                    firewall=firewall,
+                    context=f"build_blank_scroll_blocks ct_reader.{attr}",
+                )
+    for md in mesh_dirs:
+        _validate_blank_mesh_dir_provenance(
+            Path(md),
+            physical_parent=physical_parent,
+            volume_id=str(volume_id),
+            firewall=firewall,
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     zr = ct_reader if ct_reader is not None else sg.HttpZarrReader(ct_http_base, cache_dir=cache_dir / f"zarr_blank_{scroll}")
     rng = np.random.default_rng(seed)
@@ -726,6 +910,22 @@ def build_blank_scroll_blocks(
 # ---------------------------------------------------------------------------
 # 4. Arm T Soft 3D Pseudo-Label Distillation Target Attachment (Firewall-Gated)
 # ---------------------------------------------------------------------------
+def compute_arm_t_teacher_receipt(
+    ct_u8: np.ndarray,
+    teacher_prob_3d: np.ndarray,
+    teacher_sha256: str,
+) -> dict[str, str]:
+    """Compute a hash-bound receipt tying teacher checkpoint SHA-256 to exact shard CT bytes & 3D probability tensor."""
+    ct_bytes = np.ascontiguousarray(ct_u8, dtype=np.uint8).tobytes()
+    prob_bytes = np.ascontiguousarray(teacher_prob_3d, dtype=np.float32).astype("<f4", copy=False).tobytes()
+    return {
+        "schema": "arm_t_teacher_provenance_receipt/v1",
+        "teacher_sha256": str(teacher_sha256).strip().lower(),
+        "ct_sha256": hashlib.sha256(ct_bytes).hexdigest(),
+        "prob_sha256": hashlib.sha256(prob_bytes).hexdigest(),
+    }
+
+
 def attach_arm_t_teacher_to_shard(
     shard_path: Path,
     teacher_prob_3d: np.ndarray,
@@ -737,14 +937,21 @@ def attach_arm_t_teacher_to_shard(
     firewall: fw.HoldoutFirewall,
     teacher_name_or_path: str | Path,
     teacher_sha256: str | None = None,
+    teacher_receipt: Mapping[str, Any] | None = None,
+    require_checkpoint_file: bool = True,
+    require_teacher_receipt: bool = True,
     hf_row_path: str | None = None,
     allow_gp_lower: bool = True,
     allow_pherc1447_lower: bool = False,
     teacher_weight_scale: float = 0.25,
     min_ct_papyrus: float = 55.0,
 ) -> dict[str, Any]:
-    """Attach Arm T soft 3D probabilities onto a compact shard strictly after passing HoldoutFirewall + teacher SHA check."""
-    teacher_prov = firewall.assert_checkpoint_allowed_150k(teacher_name_or_path, sha256=teacher_sha256)
+    """Attach Arm T soft 3D probabilities onto a compact shard strictly after passing HoldoutFirewall + hash-bound teacher provenance."""
+    teacher_prov = firewall.assert_checkpoint_allowed_150k(
+        teacher_name_or_path,
+        sha256=teacher_sha256,
+        require_file=require_checkpoint_file,
+    )
     fw_rec = firewall.assert_training_box_allowed(
         scroll,
         int(z_lo),
@@ -762,6 +969,29 @@ def attach_arm_t_teacher_to_shard(
     if t_prob.shape != sample["ct"].shape:
         raise ValueError(f"Teacher shape {t_prob.shape} != shard CT shape {sample['ct'].shape}")
 
+    shard_ct_u8 = np.clip(np.rint(sample["ct"]), 0.0, 255.0).astype(np.uint8)
+    expected_receipt = compute_arm_t_teacher_receipt(shard_ct_u8, t_prob, teacher_prov["sha256"])
+    shard_ct_sha256 = expected_receipt["ct_sha256"]
+    prob_sha256 = expected_receipt["prob_sha256"]
+    receipt_verified = False
+    if require_teacher_receipt:
+        if not isinstance(teacher_receipt, Mapping):
+            raise fw.HoldoutViolationError(
+                "MISSING ARM T TEACHER RECEIPT: attach_arm_t_teacher_to_shard requires a hash-bound "
+                "teacher_receipt from compute_arm_t_teacher_receipt(...)"
+            )
+        if (
+            str(teacher_receipt.get("schema") or "") != "arm_t_teacher_provenance_receipt/v1"
+            or str(teacher_receipt.get("teacher_sha256") or "").strip().lower() != expected_receipt["teacher_sha256"]
+            or str(teacher_receipt.get("ct_sha256") or "").strip().lower() != shard_ct_sha256
+            or str(teacher_receipt.get("prob_sha256") or "").strip().lower() != prob_sha256
+        ):
+            raise fw.HoldoutViolationError(
+                "ARM T TEACHER RECEIPT MISMATCH: teacher_receipt does not match checkpoint SHA-256, "
+                "shard CT bytes, and teacher_prob_3d tensor"
+            )
+        receipt_verified = True
+
     papyrus = (sample["ct"] >= float(min_ct_papyrus)).astype(np.float32)
     sample["q_teacher"] = np.clip(t_prob, 0.0, 1.0).astype(np.float32)
     sample["teacher_mask"] = papyrus
@@ -771,6 +1001,9 @@ def attach_arm_t_teacher_to_shard(
     meta["physical_parent"] = fw_rec["physical_parent"]
     meta["teacher_provenance"] = teacher_prov
     meta["teacher_sha256"] = teacher_prov["sha256"]
+    meta["teacher_prob_sha256"] = prob_sha256
+    meta["shard_ct_sha256"] = shard_ct_sha256
+    meta["teacher_receipt_verified"] = receipt_verified
     meta["teacher_supervised_vox"] = int((papyrus > 0.5).sum())
     return meta
 
