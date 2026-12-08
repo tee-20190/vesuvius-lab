@@ -5,7 +5,7 @@ _Live tactical snapshot — updated 7 December 2026. Keep concise (~40 lines) an
 ## Current status
 
 - **Active target:** `$150K` 3D Ink Detection Prize (deadline **10 January 2027**).
-- **Local `main` reconciled (unpushed; zero branches or rescue tags deleted):**
+- **`main` reconciled & pushed (`origin/main` at `26c708f` + all 4 `archive/*` rescue tags pushed to GitHub on 7 Dec 2026; zero branches or tags deleted):**
   - **Ledger & index:** `79` entries (`68` current) cleanly rendered in [research/INDEX.md](research/INDEX.md) — reconciled `MAIN-041..046`, `CLAUDE-009`, and `EXP-20261205-SWEEP-001`.
   - **PRs integrated:** Linearly integrated `PR #4` (`CLAUDE-009` / governance), `PR #5` (`ink3d_blind_check.py`), and `PR #6` (public `predict_z_roi.py` / `lab_predict_z_roi.py` / `WEIGHTS.json` gate) onto local `main`.
   - **PR #3 quarantined:** `PR #3` (`claude/project-thread-c1t41l`) marked **CLOSED / DO NOT MERGE** due to 4 reproduced `--final` fail-open leaks.
@@ -25,7 +25,7 @@ _Live tactical snapshot — updated 7 December 2026. Keep concise (~40 lines) an
 - **Colab balance:** `~3,261.15 CU` (**`0 CU` spent** during this pass).
 - **Dirty `D:\` blocker:** `Volume - D: is Dirty` — keep `D:\` strictly read-only until admin runs elevated `chkdsk D: /f`.
 - **Post-`chkdsk` automation ready:** `scripts/maintenance/post_chkdsk_offload_and_stos_fetch.ps1` (dirty-bit fail-closed, SHA-256 verified) offloads **`15.23 GiB`** off `C:\` (`13.54 GiB` `paris4-title-hunt\build` + `1.69 GiB` `paired_face_volumes`) and fetches MIT `scrollprize/stos` weights + code.
-- **Pending owner sign-offs:** Elevated `chkdsk D: /f`, `git push` / GitHub PR #3 closure, and Branch A / organizer Discord clarifications (see [docs/RESEARCH_INDEX.md](docs/RESEARCH_INDEX.md)).
+- **Pending owner sign-offs & external checks:** 3-sentence Branch A `2.4 µm` other-scroll lineage question posted in Discord `#general` on 7 Dec 2026 (awaiting organizer reply; see [docs/RESEARCH_INDEX.md](docs/RESEARCH_INDEX.md)). Remaining owner actions: (i) elevated Administrator `chkdsk D: /f` (until `fsutil dirty query D:` prints `NOT Dirty`) followed by `scripts/maintenance/post_chkdsk_offload_and_stos_fetch.ps1`, and (ii) closing quarantined GitHub `PR #3` (plus closing `#4–#6` as integrated in `26c708f`).
 
 ## Jan 10 execution ladder
 
