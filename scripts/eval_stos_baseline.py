@@ -58,6 +58,32 @@ DEFAULT_MODEL_FILENAME = "model.py"
 DEFAULT_MANIFEST_FILENAME = "STOS_WEIGHTS_MANIFEST.json"
 FETCH_SCRIPT_RELPATH = "scripts/maintenance/post_chkdsk_offload_and_stos_fetch.ps1"
 
+DEFAULT_CACHED_ROI_SIDE: int = 96
+DEFAULT_CACHED_UP4_STEP_VX: int = 31
+
+DEFAULT_0846B_CT_URL = (
+    "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0846B/volumes/"
+    "20250804142305-9.362um-1.2m-113keV-masked.zarr/0"
+)
+DEFAULT_0846B_ZARR_CACHE = Path(r"D:\vesuvius_data\cache\ka3d_arm_t_smoke\zarr_0846b")
+DEFAULT_0846B_AWARDED_DIR = Path(r"D:\vesuvius_data\cache\pherc0846b-awarded-20261124")
+DEFAULT_0846B_BLOCK_ORIGIN_ZYX: tuple[int, int, int] = (6774, 3120, 3686)
+DEFAULT_0846B_BLOCK_SHAPE_ZYX: tuple[int, int, int] = (256, 256, 256)
+DEFAULT_0846B_UV_BBOX_RC: tuple[int, int, int, int] = (1000, 1300, 2700, 3020)
+
+DEFAULT_0139_CT_URL = (
+    "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/"
+    "20250728140407-9.362um-1.2m-113keV-masked.zarr/0"
+)
+DEFAULT_0139_ZARR_CACHE = Path(r"D:\vesuvius_data\cache\stage1_reference\ct_L0")
+DEFAULT_0139_W040_DIR = Path(r"D:\vesuvius_data\cache\ink3d_forensic_v1_1\PHerc0139-w040")
+DEFAULT_0139_W040_CENTER_ZYX: tuple[int, int, int] = (3261, 2739, 2362)
+
+DEFAULT_ARM_T_CHECKPOINT_DIRS: tuple[Path, ...] = (
+    Path(r"D:\vesuvius_data\checkpoints\domenicor046--reader-v3"),
+    Path(r"D:\vesuvius_data\checkpoints\domenicor046--reader-v4"),
+)
+
 W045_SEGMENT_ID = st1.W045_SEGMENT_ID
 W045_SUPPORT_WARNING = st1.W045_SUPPORT_WARNING
 
@@ -728,6 +754,7 @@ def predict_stos_volume(
     *,
     mode: str = "up4",
     pitch_um: float = 9.362,
+    step_vx: int | None = None,
     cdf_match: bool = False,
     device: str = "cpu",
     use_bf16: bool = False,
@@ -740,6 +767,7 @@ def predict_stos_volume(
             stos_mod,
             ct_zyx,
             pitch_um=pitch_um,
+            step=step_vx,
             cdf_match=cdf_match,
             device=device,
             use_bf16=use_bf16,
@@ -751,6 +779,7 @@ def predict_stos_volume(
             stos_mod,
             ct_zyx,
             pitch_um=pitch_um,
+            step_vx=step_vx,
             cdf_match=cdf_match,
             device=device,
             use_bf16=use_bf16,
@@ -1363,8 +1392,367 @@ def build_jan10_execution_ladder() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# Cached non-holdout target loaders & CLI
 # ---------------------------------------------------------------------------
+
+
+def validate_roi_side(
+    roi_side: int,
+    *,
+    pitch_um: float = 9.362,
+    firewall: fw.HoldoutFirewall | None = None,
+) -> int:
+    """Validate `--roi-side` strictly obeys `1 <= roi_side <= 256` and `<= 2.5 mm`."""
+    side = int(roi_side)
+    if side < 1:
+        raise ValueError(f"--roi-side must be a positive integer, got {roi_side!r}")
+    fwall = firewall or fw.HoldoutFirewall()
+    fwall.assert_inference_crop_legal(side, float(pitch_um))
+    return side
+
+
+def resolve_up4_step_vx(up4_step_vx: int | None, *, run_cached_eval: bool) -> int | None:
+    """Resolve `up4` sliding-window step (defaults to `31` non-overlapping on CPU for `--run-cached-eval`)."""
+    if up4_step_vx is not None:
+        step = int(up4_step_vx)
+        if step < 1:
+            raise ValueError(f"--up4-step-vx must be a positive integer, got {up4_step_vx!r}")
+        return step
+    if run_cached_eval:
+        return DEFAULT_CACHED_UP4_STEP_VX
+    return None
+
+
+def resolve_arm_t_checkpoints(
+    explicit: Sequence[Path] | None = None,
+    *,
+    default_dirs: Sequence[Path] = DEFAULT_ARM_T_CHECKPOINT_DIRS,
+) -> tuple[list[Path], list[dict[str, Any]]]:
+    """Resolve and SHA-verify Paul-cleared Arm T checkpoints (`reader-v3`, `reader-v4`)."""
+    from vesuvius_lab import ink3d_arm_t as arm_t
+
+    paths: list[Path] = []
+    if explicit:
+        paths = [Path(p) for p in explicit]
+    else:
+        for ckpt_dir in default_dirs:
+            found = sorted(ckpt_dir.rglob("*.pth")) if ckpt_dir.is_dir() else []
+            if not found:
+                raise FileNotFoundError(
+                    f"Missing Arm T checkpoint (*.pth) under {ckpt_dir}; pass --arm-t-checkpoints explicitly."
+                )
+            paths.append(found[0])
+
+    provenance = [arm_t.assert_arm_t_checkpoint_provenance(p) for p in paths]
+    return paths, provenance
+
+
+def _find_first_tifxyz_dir(parent: Path) -> Path:
+    if not parent.is_dir():
+        raise FileNotFoundError(f"Expected tifxyz parent directory at {parent}")
+    for cand in sorted(parent.iterdir()):
+        if cand.is_dir() and (cand / "x.tif").is_file():
+            return cand
+    raise FileNotFoundError(f"No tifxyz mesh directory (containing x.tif) found under {parent}")
+
+
+def _find_first_tif_file(parent: Path) -> Path:
+    if not parent.is_dir():
+        raise FileNotFoundError(f"Expected reference TIFF directory at {parent}")
+    for pattern in ("*.tif", "*.tiff"):
+        matches = sorted(parent.glob(pattern))
+        if matches:
+            return matches[0]
+    raise FileNotFoundError(f"No reference *.tif* file found under {parent}")
+
+
+def load_cached_0846b_apanta_target(
+    *,
+    roi_side: int = DEFAULT_CACHED_ROI_SIDE,
+    ct_url: str = DEFAULT_0846B_CT_URL,
+    zarr_cache_dir: Path = DEFAULT_0846B_ZARR_CACHE,
+    awarded_dir: Path = DEFAULT_0846B_AWARDED_DIR,
+    block_origin_zyx: tuple[int, int, int] = DEFAULT_0846B_BLOCK_ORIGIN_ZYX,
+    block_shape_zyx: tuple[int, int, int] = DEFAULT_0846B_BLOCK_SHAPE_ZYX,
+    uv_bbox_rc: tuple[int, int, int, int] = DEFAULT_0846B_UV_BBOX_RC,
+    ink_threshold: float = 0.50,
+    requested_blank_threshold: float = 0.15,
+    firewall: fw.HoldoutFirewall | None = None,
+) -> dict[str, Any]:
+    """Load cached non-holdout `PHerc0846B_apanta` (`known_answer`, unseen by `stos`).
+
+    Selects a surface-centered `roi_side^3` sub-cube inside the cached `256^3` block
+    covering `uv_bbox_rc` with both high-confidence ink (`ref >= 0.50`) and clean blank
+    papyrus (preferring `ref <= 0.15`, and transparently falling back to `0.26`/`0.28`
+    when `reader-v3_raw.tif`'s papyrus baseline floor sits above `0.15`, excluding the
+    ambiguous middle band from `sup_2d`).
+    """
+    import tifffile
+
+    from vesuvius_lab import ink3d_orientation_audit as oa
+    from vesuvius_lab import surface_growth as sg
+
+    pitch_um = 9.362
+    fwall = firewall or fw.HoldoutFirewall()
+    side = validate_roi_side(roi_side, pitch_um=pitch_um, firewall=fwall)
+    bz0, by0, bx0 = (int(v) for v in block_origin_zyx)
+    bdz, bdy, bdx = (int(v) for v in block_shape_zyx)
+    if side > min(bdz, bdy, bdx):
+        raise ValueError(f"roi_side={side} exceeds cached block shape {block_shape_zyx}")
+
+    # Firewall check BEFORE reading any CT voxel.
+    validate_benchmark_target(
+        "PHerc0846B",
+        bz0,
+        bz0 + bdz,
+        crop_voxels=side,
+        pitch_um=pitch_um,
+        volume_id="20250804142305",
+        firewall=fwall,
+        context="eval_stos_baseline:load_cached_0846b_apanta_block",
+    )
+
+    mesh_dir = _find_first_tifxyz_dir(awarded_dir / "input")
+    ref_path = _find_first_tif_file(awarded_dir / "output")
+    mesh = tifxyz.read_tifxyz(mesh_dir)
+    ref_raw = tifffile.imread(str(ref_path)).astype(np.float32)
+    if float(ref_raw.max()) > 1.5:
+        ref_img = ref_raw / 255.0
+    else:
+        ref_img = ref_raw
+
+    r0, r1, c0, c1 = (int(v) for v in uv_bbox_rc)
+    uv_mask = np.zeros(ref_img.shape, dtype=bool)
+    uv_mask[r0:r1, c0:c1] = True
+    ref_uv = ref_img[r0:r1, c0:c1]
+    n_blank_at_req = int((ref_uv <= float(requested_blank_threshold)).sum())
+
+    # Choose clean blank threshold transparently; exclude ambiguous (blank_thr, ink_thr) band.
+    blank_thr = float(requested_blank_threshold)
+    if n_blank_at_req < 500:
+        for cand_thr in (0.26, 0.28, 0.30, 0.35):
+            if int((ref_uv <= cand_thr).sum()) >= 500:
+                blank_thr = cand_thr
+                break
+
+    ink_mask = (uv_mask & (ref_img >= float(ink_threshold))).astype(np.uint8) * 255
+    sup_mask = (uv_mask & ((ref_img >= float(ink_threshold)) | (ref_img <= blank_thr))).astype(np.uint8)
+    full_uv_sup_mask = uv_mask.astype(np.uint8)
+
+    # Select deterministic surface-centered sub-cube maximizing min(n_pos, n_neg) inside cached block.
+    stride = float(mesh.stride)
+    gr0 = max(0, int(r0 / stride))
+    gr1 = min(mesh.grid_shape[0], math.ceil(r1 / stride))
+    gc0 = max(0, int(c0 / stride))
+    gc1 = min(mesh.grid_shape[1], math.ceil(c1 / stride))
+    dummy = np.zeros((side, side, side), dtype=np.float32)
+    half = side // 2
+    best_choice: tuple[int, tuple[int, int, int], int, int] | None = None
+    for rg in range(gr0 + 1, max(gr0 + 2, gr1 - 1), 2):
+        for cg in range(gc0 + 1, max(gc0 + 2, gc1 - 1), 2):
+            if not bool(mesh.valid[rg, cg]):
+                continue
+            cx_m, cy_m, cz_m = (float(mesh.xyz[k, rg, cg]) for k in range(3))
+            oz = int(np.clip(round(cz_m) - half, bz0, bz0 + bdz - side))
+            oy = int(np.clip(round(cy_m) - half, by0, by0 + bdy - side))
+            ox = int(np.clip(round(cx_m) - half, bx0, bx0 + bdx - side))
+            _, y_v, _ = ds.evaluate_3d_volume_on_mesh_crop(
+                dummy, (oz, oy, ox), mesh, ink_mask, sup_mask, pitch_um=pitch_um, slab_offsets_um=(0.0,)
+            )
+            n_pos_c = int((y_v > 0).sum())
+            n_neg_c = int((y_v == 0).sum())
+            score_c = min(n_pos_c, n_neg_c)
+            if best_choice is None or score_c > best_choice[0]:
+                best_choice = (score_c, (oz, oy, ox), n_pos_c, n_neg_c)
+    if best_choice is None or best_choice[0] <= 0:
+        raise RuntimeError(
+            f"Could not find a {side}^3 PHerc0846B_apanta sub-cube with both ink and blank papyrus."
+        )
+    _, origin_zyx, n_pos, n_neg = best_choice
+
+    # Re-validate exact sub-cube origin via HoldoutFirewall before reading CT.
+    validate_benchmark_target(
+        "PHerc0846B",
+        origin_zyx[0],
+        origin_zyx[0] + side,
+        crop_voxels=side,
+        pitch_um=pitch_um,
+        volume_id="20250804142305",
+        firewall=fwall,
+        context="eval_stos_baseline:PHerc0846B_apanta",
+    )
+
+    _, y_full, _ = ds.evaluate_3d_volume_on_mesh_crop(
+        dummy, origin_zyx, mesh, ink_mask, full_uv_sup_mask, pitch_um=pitch_um, slab_offsets_um=(0.0,)
+    )
+    _, y_req_blank, _ = ds.evaluate_3d_volume_on_mesh_crop(
+        dummy,
+        origin_zyx,
+        mesh,
+        (uv_mask & (ref_img <= float(requested_blank_threshold))).astype(np.uint8),
+        full_uv_sup_mask,
+        pitch_um=pitch_um,
+        slab_offsets_um=(0.0,),
+    )
+    n_total_mesh = int(y_full.size)
+    n_excluded = n_total_mesh - (n_pos + n_neg)
+
+    reader = sg.HttpZarrReader(ct_url, cache_dir=zarr_cache_dir)
+    z0, y0, x0 = origin_zyx
+    ct_zyx = reader.read((z0, y0, x0), (z0 + side, y0 + side, x0 + side))
+    geom_witness = oa.compute_mesh_geometric_inward_witness(
+        mesh, volume_shape_zyx=tuple(int(v) for v in reader.shape)
+    )
+    recto_sign = int(geom_witness["sign_geom"])
+
+    q_vals = np.percentile(ref_uv, [0, 5, 10, 25, 50, 75, 90, 95, 100])
+    target_meta: dict[str, Any] = {
+        "target_id": "PHerc0846B_apanta",
+        "group": "known_answer",
+        "scroll": "PHerc0846B",
+        "volume_id": "20250804142305",
+        "stos_in_domain_scroll": False,
+        "label_source": "published_surface_reader_v3_raw_tif_proxy",
+        "arm_t_overlap_caveat": (
+            "Arm T ensembles stock reader-v3 + reader-v4, so agreement with the published "
+            "reader-v3 surface map is an upper-bound reference proxy for Arm T rather than "
+            "independent human pixel ground truth."
+        ),
+        "mesh_path": str(mesh_dir),
+        "ref_ink_path": str(ref_path),
+        "zarr_cache_dir": str(zarr_cache_dir),
+        "uv_bbox_rc": [r0, r1, c0, c1],
+        "origin_zyx": list(origin_zyx),
+        "roi_shape_zyx": [side, side, side],
+        "pitch_um": pitch_um,
+        "recto_sign": recto_sign,
+        "geom_witness": geom_witness,
+        "ref_ink_threshold": float(ink_threshold),
+        "ref_blank_threshold_requested": float(requested_blank_threshold),
+        "ref_blank_threshold_used": float(blank_thr),
+        "ref_blank_pixels_at_015_in_uv_bbox": n_blank_at_req,
+        "ref_blank_pixels_at_015_in_subcube": int((y_req_blank > 0).sum()),
+        "ref_uv_quantiles_p0_5_10_25_50_75_90_95_100": [round(float(v), 4) for v in q_vals],
+        "n_total_mesh_px": n_total_mesh,
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "n_excluded_ambiguous": n_excluded,
+        "prevalence_in_sup": round(n_pos / max(1, n_pos + n_neg), 5),
+    }
+    return {
+        "target_id": "PHerc0846B_apanta",
+        "scroll": "PHerc0846B",
+        "volume_id": "20250804142305",
+        "pitch_um": pitch_um,
+        "origin_zyx": origin_zyx,
+        "ct_zyx": ct_zyx,
+        "mesh": mesh,
+        "ink_2d": ink_mask,
+        "sup_2d": sup_mask,
+        "aux_full_surface_sup_2d": full_uv_sup_mask,
+        "base_shift_um": 0.0,
+        "recto_sign": recto_sign,
+        "target_metadata": target_meta,
+    }
+
+
+def load_cached_0139_w040_target(
+    *,
+    roi_side: int = DEFAULT_CACHED_ROI_SIDE,
+    ct_url: str = DEFAULT_0139_CT_URL,
+    zarr_cache_dir: Path = DEFAULT_0139_ZARR_CACHE,
+    w040_dir: Path = DEFAULT_0139_W040_DIR,
+    center_zyx: tuple[int, int, int] = DEFAULT_0139_W040_CENTER_ZYX,
+    firewall: fw.HoldoutFirewall | None = None,
+) -> dict[str, Any]:
+    """Load cached non-holdout `PHerc0139-w040` (`eval_clean`, human labels; in-domain for `stos`)."""
+    from vesuvius_lab import ink3d_orientation_audit as oa
+    from vesuvius_lab import surface_growth as sg
+
+    pitch_um = 9.362
+    fwall = firewall or fw.HoldoutFirewall()
+    side = validate_roi_side(roi_side, pitch_um=pitch_um, firewall=fwall)
+    half = side // 2
+    origin_zyx = (
+        int(center_zyx[0]) - half,
+        int(center_zyx[1]) - half,
+        int(center_zyx[2]) - half,
+    )
+
+    # Firewall check BEFORE reading any CT voxel.
+    validate_benchmark_target(
+        "PHerc0139",
+        origin_zyx[0],
+        origin_zyx[0] + side,
+        crop_voxels=side,
+        pitch_um=pitch_um,
+        volume_id="20250728140407",
+        firewall=fwall,
+        context="eval_stos_baseline:PHerc0139-w040",
+    )
+
+    mesh = tifxyz.read_tifxyz(w040_dir / "mesh")
+    ink_2d = np.load(w040_dir / "ink_2d.npy")
+    sup_2d = np.load(w040_dir / "sup_2d.npy")
+
+    dummy = np.zeros((side, side, side), dtype=np.float32)
+    _, y_v, _ = ds.evaluate_3d_volume_on_mesh_crop(
+        dummy, origin_zyx, mesh, ink_2d, sup_2d, pitch_um=pitch_um, slab_offsets_um=(0.0,)
+    )
+    n_pos = int((y_v > 0).sum())
+    n_neg = int((y_v == 0).sum())
+    if n_pos <= 0 or n_neg <= 0:
+        raise RuntimeError(
+            f"PHerc0139-w040 {side}^3 cube at {origin_zyx} lacks both classes (n_pos={n_pos}, n_neg={n_neg})"
+        )
+
+    reader = sg.HttpZarrReader(ct_url, cache_dir=zarr_cache_dir)
+    z0, y0, x0 = origin_zyx
+    ct_zyx = reader.read((z0, y0, x0), (z0 + side, y0 + side, x0 + side))
+    geom_witness = oa.compute_mesh_geometric_inward_witness(
+        mesh, volume_shape_zyx=tuple(int(v) for v in reader.shape)
+    )
+    recto_sign = int(geom_witness["sign_geom"])
+
+    target_meta: dict[str, Any] = {
+        "target_id": "PHerc0139-w040",
+        "group": "eval_clean",
+        "scroll": "PHerc0139",
+        "volume_id": "20250728140407",
+        "stos_in_domain_scroll": True,
+        "stos_domain_note": (
+            "PHerc0139 was one of scrollprize/stos's 6 2.4 um training scrolls; results on "
+            "PHerc0139-w040 measure in-domain transfer across scan resolution (2.4 um -> 9.362 um), "
+            "NOT unseen-scroll generalization."
+        ),
+        "label_source": "human_ink_2d_and_sup_2d",
+        "w040_dir": str(w040_dir),
+        "zarr_cache_dir": str(zarr_cache_dir),
+        "center_zyx": [int(v) for v in center_zyx],
+        "origin_zyx": list(origin_zyx),
+        "roi_shape_zyx": [side, side, side],
+        "pitch_um": pitch_um,
+        "recto_sign": recto_sign,
+        "geom_witness": geom_witness,
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "n_sup": n_pos + n_neg,
+        "prevalence_in_sup": round(n_pos / max(1, n_pos + n_neg), 5),
+    }
+    return {
+        "target_id": "PHerc0139-w040",
+        "scroll": "PHerc0139",
+        "volume_id": "20250728140407",
+        "pitch_um": pitch_um,
+        "origin_zyx": origin_zyx,
+        "ct_zyx": ct_zyx,
+        "mesh": mesh,
+        "ink_2d": ink_2d,
+        "sup_2d": sup_2d,
+        "base_shift_um": 0.0,
+        "recto_sign": recto_sign,
+        "target_metadata": target_meta,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1399,6 +1787,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply strictly in-crop CDF matching to canonical 2.4 um reference quantiles.",
     )
     ap.add_argument(
+        "--run-cached-eval",
+        action="store_true",
+        help=(
+            "Run the 4-arm 0-CU head-to-head benchmark (stos_native, stos_up4, stos_up4_cdf, arm_t) "
+            "on cached non-holdout PHerc0846B_apanta and PHerc0139-w040 sub-cubes."
+        ),
+    )
+    ap.add_argument(
+        "--roi-side",
+        type=int,
+        default=DEFAULT_CACHED_ROI_SIDE,
+        help="Cubic ROI side in voxels for --run-cached-eval (default: 96; strictly <= 256 and <= 2.5 mm).",
+    )
+    ap.add_argument(
+        "--up4-step-vx",
+        type=int,
+        default=None,
+        help=(
+            "Sliding-window step in native voxels for up4 mode "
+            "(defaults to 31 non-overlapping on CPU when --run-cached-eval is active)."
+        ),
+    )
+    ap.add_argument(
         "--arm-t-checkpoints",
         type=Path,
         nargs="*",
@@ -1431,23 +1842,84 @@ def run_head_to_head_benchmark(
     *,
     modes: Sequence[str] = ("native", "up4"),
     cdf_match: bool = False,
+    step_vx: int | None = None,
+    arm_specs: Sequence[tuple[str, str, bool]] | None = None,
     arm_t_predictor: Any | None = None,
     device: str = "cpu",
     use_bf16: bool = False,
     firewall: fw.HoldoutFirewall | None = None,
+    verbose: bool = False,
 ) -> dict[str, Any]:
-    """Run `stos` (`native`/`up4`) and optional Arm T head-to-head on validated target cubes.
+    """Run `stos` (`native`/`up4`/`up4_cdf`) and optional Arm T head-to-head on validated target cubes.
 
     Each target dict provides: `target_id`, `scroll`, `volume_id`, `pitch_um`,
     `origin_zyx`, `ct_zyx`, `mesh` (`Tifxyz`), `ink_2d`, `sup_2d`, and optional
-    `base_shift_um`, `recto_sign`. Every target passes `validate_benchmark_target`
-    before any model forward pass.
+    `base_shift_um`, `recto_sign`, `target_metadata`, `aux_full_surface_sup_2d`.
+    Every target passes `validate_benchmark_target` before any model forward pass.
     """
     fwall = firewall or fw.HoldoutFirewall()
-    arm_per_target: dict[str, dict[str, dict[str, Any]]] = {f"stos_{m}": {} for m in modes}
+    resolved_specs: list[tuple[str, str, bool]] = (
+        [(str(name), str(mode), bool(cm)) for name, mode, cm in arm_specs]
+        if arm_specs is not None
+        else [(f"stos_{m}", str(m), bool(cdf_match)) for m in modes]
+    )
+    arm_per_target: dict[str, dict[str, dict[str, Any]]] = {name: {} for name, _, _ in resolved_specs}
+    arm_wall_s: dict[str, dict[str, float]] = {name: {} for name, _, _ in resolved_specs}
     if arm_t_predictor is not None:
         arm_per_target["arm_t"] = {}
+        arm_wall_s["arm_t"] = {}
     firewall_receipts: dict[str, dict[str, Any]] = {}
+    target_metadata: dict[str, dict[str, Any]] = {}
+
+    def _score_with_aux(
+        pred: np.ndarray,
+        origin: tuple[int, int, int],
+        mesh: tifxyz.Tifxyz,
+        ink_2d: np.ndarray,
+        sup_2d: np.ndarray,
+        *,
+        tid: str,
+        pitch_um: float,
+        base_shift_um: float,
+        recto_sign: int,
+        ct: np.ndarray,
+        aux_full_sup: np.ndarray | None,
+        t_meta: Mapping[str, Any] | None,
+        wall_s: float,
+        extra_diag: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        rec = evaluate_prediction_on_target(
+            pred,
+            origin,
+            mesh,
+            ink_2d,
+            sup_2d,
+            target_id=tid,
+            pitch_um=pitch_um,
+            base_shift_um=base_shift_um,
+            recto_sign=recto_sign,
+            ct_zyx=ct,
+        )
+        rec["wall_s"] = round(float(wall_s), 3)
+        if t_meta is not None and "stos_in_domain_scroll" in t_meta:
+            rec["stos_in_domain_scroll"] = bool(t_meta["stos_in_domain_scroll"])
+        if aux_full_sup is not None:
+            s_full, y_full, eff_um = ds.evaluate_3d_volume_on_mesh_crop(
+                pred,
+                origin,
+                mesh,
+                ink_2d,
+                aux_full_sup,
+                pitch_um=pitch_um,
+                slab_offsets_um=RECTO_SLAB_TAPS_UM,
+                normal_shift_um=base_shift_um,
+            )
+            rec["full_surface_ref_ge_05"] = _score_surface_projection(
+                s_full, y_full, pixel_um=eff_um
+            )
+        if extra_diag is not None:
+            rec["arm_t_diag"] = dict(extra_diag)
+        return rec
 
     for tgt in targets:
         tid = str(tgt["target_id"])
@@ -1469,55 +1941,105 @@ def run_head_to_head_benchmark(
         mesh = tgt["mesh"]
         ink_2d = np.asarray(tgt["ink_2d"])
         sup_2d = np.asarray(tgt["sup_2d"])
+        aux_full_sup = (
+            np.asarray(tgt["aux_full_surface_sup_2d"])
+            if tgt.get("aux_full_surface_sup_2d") is not None
+            else None
+        )
         base_shift_um = float(tgt.get("base_shift_um", 0.0))
         recto_sign = int(tgt.get("recto_sign", 1))
+        t_meta = tgt.get("target_metadata")
+        if isinstance(t_meta, Mapping):
+            target_metadata[tid] = dict(t_meta)
 
-        for mode in modes:
+        for arm_name, mode, arm_cdf in resolved_specs:
+            arm_step = step_vx if mode in ("up4", "within_crop_sr") else None
+            if verbose:
+                print(
+                    f"[eval_stos_baseline] {tid} | {arm_name} (mode={mode}, cdf_match={arm_cdf}, step_vx={arm_step})...",
+                    flush=True,
+                )
+            t_arm = time.perf_counter()
             pred = predict_stos_volume(
                 model,
                 stos_mod,
                 ct,
                 mode=mode,
                 pitch_um=pitch_um,
-                cdf_match=cdf_match,
+                step_vx=arm_step,
+                cdf_match=arm_cdf,
                 device=device,
                 use_bf16=use_bf16,
                 firewall=fwall,
             )
-            arm_per_target[f"stos_{mode}"][tid] = evaluate_prediction_on_target(
+            dt_arm = time.perf_counter() - t_arm
+            arm_wall_s[arm_name][tid] = round(dt_arm, 3)
+            rec = _score_with_aux(
                 pred,
                 origin,
                 mesh,
                 ink_2d,
                 sup_2d,
-                target_id=tid,
+                tid=tid,
                 pitch_um=pitch_um,
                 base_shift_um=base_shift_um,
                 recto_sign=recto_sign,
-                ct_zyx=ct,
+                ct=ct,
+                aux_full_sup=aux_full_sup,
+                t_meta=t_meta if isinstance(t_meta, Mapping) else None,
+                wall_s=dt_arm,
             )
+            arm_per_target[arm_name][tid] = rec
+            if verbose:
+                print(
+                    f"[eval_stos_baseline] {tid} | {arm_name} done in {dt_arm:.2f}s "
+                    f"wAP={rec['weighted_ap']} lift={rec['ap_lift_over_constant']} "
+                    f"clAUC={rec['centerline_roc_auc']}",
+                    flush=True,
+                )
 
         if arm_t_predictor is not None:
             from vesuvius_lab import ink3d_arm_t as arm_t
 
-            pred_t = arm_t.predict_volume_roi_arm_t(
+            if verbose:
+                print(f"[eval_stos_baseline] {tid} | arm_t (reader-v3 + reader-v4)...", flush=True)
+            t_arm = time.perf_counter()
+            arm_t_out = arm_t.predict_volume_roi_arm_t(
                 arm_t_predictor,
                 ct,
                 crop_size=min(256, int(min(ct.shape))),
                 stride=min(128, int(min(ct.shape))),
             )
-            arm_per_target["arm_t"][tid] = evaluate_prediction_on_target(
+            if isinstance(arm_t_out, tuple):
+                pred_t, arm_t_diag = arm_t_out
+            else:
+                pred_t, arm_t_diag = arm_t_out, None
+            dt_arm = time.perf_counter() - t_arm
+            arm_wall_s["arm_t"][tid] = round(dt_arm, 3)
+            rec_t = _score_with_aux(
                 pred_t,
                 origin,
                 mesh,
                 ink_2d,
                 sup_2d,
-                target_id=tid,
+                tid=tid,
                 pitch_um=pitch_um,
                 base_shift_um=base_shift_um,
                 recto_sign=recto_sign,
-                ct_zyx=ct,
+                ct=ct,
+                aux_full_sup=aux_full_sup,
+                t_meta=t_meta if isinstance(t_meta, Mapping) else None,
+                wall_s=dt_arm,
+                extra_diag=arm_t_diag if isinstance(arm_t_diag, Mapping) else None,
             )
+            arm_per_target["arm_t"][tid] = rec_t
+            if verbose:
+                print(
+                    f"[eval_stos_baseline] {tid} | arm_t done in {dt_arm:.2f}s "
+                    f"wAP={rec_t['weighted_ap']} lift={rec_t['ap_lift_over_constant']} "
+                    f"clAUC={rec_t['centerline_roc_auc']}",
+                    flush=True,
+                )
 
     arms = {name: aggregate_benchmark_buckets(res) for name, res in arm_per_target.items()}
     comparisons: dict[str, Any] = {}
@@ -1527,6 +2049,8 @@ def run_head_to_head_benchmark(
                 comparisons[f"{name}_minus_arm_t"] = compare_stos_vs_arm_t(buckets, arms["arm_t"])
     return {
         "firewall_receipts": firewall_receipts,
+        "target_metadata": target_metadata,
+        "arm_wall_s": arm_wall_s,
         "arms": arms,
         "head_to_head": comparisons,
     }
@@ -1538,13 +2062,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(build_jan10_execution_ladder(), indent=2))
         return 0
 
+    firewall = fw.HoldoutFirewall()
+    up4_step_vx = resolve_up4_step_vx(args.up4_step_vx, run_cached_eval=bool(args.run_cached_eval))
+    if args.run_cached_eval:
+        validate_roi_side(args.roi_side, pitch_um=9.362, firewall=firewall)
+
     preflight = preflight_stos_dir(args.stos_dir, weights_filename=args.weights_filename)
     if not preflight["ready"]:
         print(preflight["message"])
         return 0
 
     t0 = time.perf_counter()
-    firewall = fw.HoldoutFirewall()
     audited_targets = [
         {
             "target_id": spec.target_id,
@@ -1570,18 +2098,76 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected_sha256=args.expected_sha256,
     )
     param_count = int(sum(p.numel() for p in model.parameters()))
+    checkpoint_summary = {
+        **meta,
+        "param_count": param_count,
+        "has_ink_logits": hasattr(stos_mod, "ink_logits"),
+    }
+
+    if not args.run_cached_eval:
+        summary = {
+            "created_utc": datetime.now(UTC).isoformat(),
+            "status": "checkpoint_loaded_and_audited",
+            "mode": args.mode,
+            "cdf_match": bool(args.cdf_match),
+            "checkpoint": checkpoint_summary,
+            "audited_targets": audited_targets,
+            "arm_t_checkpoints": [str(p) for p in (args.arm_t_checkpoints or [])],
+            "wall_s": round(time.perf_counter() - t0, 3),
+        }
+        if args.out_json is not None:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    from vesuvius_lab import ink3d_arm_t as arm_t
+
+    arm_t_paths, arm_t_provenance = resolve_arm_t_checkpoints(args.arm_t_checkpoints)
+    arm_t_predictor = arm_t.ArmTPredictor(
+        arm_t_paths,
+        device=args.device,
+        pitch_um=9.362,
+        use_bf16=False,
+    )
+    print(
+        f"[eval_stos_baseline] Loading cached non-holdout targets (roi_side={args.roi_side}, "
+        f"up4_step_vx={up4_step_vx}, device={args.device})...",
+        flush=True,
+    )
+    targets = [
+        load_cached_0846b_apanta_target(roi_side=args.roi_side, firewall=firewall),
+        load_cached_0139_w040_target(roi_side=args.roi_side, firewall=firewall),
+    ]
+    cached_arm_specs: tuple[tuple[str, str, bool], ...] = (
+        ("stos_native", "native", False),
+        ("stos_up4", "up4", False),
+        ("stos_up4_cdf", "up4", True),
+    )
+    benchmark = run_head_to_head_benchmark(
+        model,
+        stos_mod,
+        targets,
+        step_vx=up4_step_vx,
+        arm_specs=cached_arm_specs,
+        arm_t_predictor=arm_t_predictor,
+        device=args.device,
+        use_bf16=False,
+        firewall=firewall,
+        verbose=True,
+    )
     summary = {
+        "schema": "vesuvius_stos_0cu_benchmark/v1",
         "created_utc": datetime.now(UTC).isoformat(),
-        "status": "checkpoint_loaded_and_audited",
-        "mode": args.mode,
-        "cdf_match": bool(args.cdf_match),
-        "checkpoint": {
-            **meta,
-            "param_count": param_count,
-            "has_ink_logits": hasattr(stos_mod, "ink_logits"),
-        },
+        "status": "cached_eval_complete",
+        "gpu_cu_spent": 0.0,
+        "device": args.device,
+        "roi_side": int(args.roi_side),
+        "up4_step_vx": up4_step_vx,
+        "checkpoint": checkpoint_summary,
+        "arm_t_provenance": arm_t_provenance,
         "audited_targets": audited_targets,
-        "arm_t_checkpoints": [str(p) for p in (args.arm_t_checkpoints or [])],
+        "benchmark": benchmark,
         "wall_s": round(time.perf_counter() - t0, 3),
     }
     if args.out_json is not None:

@@ -1,35 +1,31 @@
 # NOW.md
 
-_Live tactical snapshot — updated 7 December 2026. Keep concise (~40 lines) and overwrite in place as state moves. Broad mission lives in [DIRECTION.md](DIRECTION.md); history lives in [research/ledger.jsonl](research/ledger.jsonl)._
+_Live tactical snapshot — updated 7 December 2026. Keep concise (<=40 lines) and overwrite in place as state moves. Broad mission lives in [DIRECTION.md](DIRECTION.md); history lives in [research/ledger.jsonl](research/ledger.jsonl)._
 
 ## Current status
 
-- **Active target:** `$150K` 3D Ink Detection Prize (deadline **10 January 2027**).
-- **`main` reconciled & synced (`origin/main` synced + all 4 `archive/*` rescue tags pushed on 7 Dec 2026; `0` open PRs on `tee-20190/vesuvius-lab`; zero branches or tags deleted):**
-  - **Ledger & index:** `79` entries (`68` current) cleanly rendered in [research/INDEX.md](research/INDEX.md) — reconciled `MAIN-041..046`, `CLAUDE-009`, and `EXP-20261205-SWEEP-001`.
-  - **PRs #4–#6 integrated & closed:** Linearly integrated `PR #4` (`CLAUDE-009` / governance), `PR #5` (`ink3d_blind_check.py`), and `PR #6` (public `predict_z_roi.py` / `lab_predict_z_roi.py` / `WEIGHTS.json` gate) into `main` (`26c708f`) and closed on GitHub.
-  - **PR #3 quarantined & closed:** `PR #3` (`claude/project-thread-c1t41l`) closed on GitHub as **CLOSED / DO NOT MERGE** due to 4 reproduced `--final` fail-open leaks (`0` open PRs remain).
-  - **Worktrees & rescue tags:** Removed empty `land-codex` and superseded `pr1-refresh` worktrees; kept `blind-check`, `ledger-sync`, `zroi-public-cli`, all branches, and all 4 `archive/*` tags intact.
-  - **Hardening:** **5 bugs closed** across blind-check packaging, firewall/CLI guards, and runtime hygiene.
-  - **Docs consolidation:** **27 rescued specs + Dec 5 sweep** indexed in [docs/RESEARCH_INDEX.md](docs/RESEARCH_INDEX.md).
-  - **Geometry consolidation:** Pure NumPy/SciPy **holonomy rogue-edge + ARAP isometric flattening kernels** (`src/vesuvius_lab/geometry/`) extracted from frozen `vesuvius-dec-open-source`.
-- **Dec 5 Discord intel sweep ([EXP-20261205-SWEEP-001](research/INDEX.md#EXP-20261205-SWEEP-001)):**
-  - **4 binding `@Paul` unlocks** documented in [docs/prize-rules.md](docs/prize-rules.md): (1) precomputed/auto-computed umbilicus allowed at inference; (2) `2.5 mm` crop limit is inference-only; (3) within-crop resampling/upsampling/SR allowed; (4) specifiable preferred slab thickness (with cross-section adjacent-sheet bleed check).
-  - **MIT `scrollprize/stos` benchmark staged:** `0-CU` benchmark (`25.57M` 3D U-Net, 0 GP-13 overlap; `native` + within-crop `up4` vs `Arm T`) and Jan 10 ladder hooks ready at `scripts/eval_stos_baseline.py`.
-- **Verified baseline signals:**
-  - Zero-training `Arm T` locates ink (`PHerc0846B AP 0.736`, `PHerc0211 AP 0.846`, diffuse blobs); `V2.0` cross-scroll `PHerc0139-w040 AP 0.677`.
-  - Phase 1B paired-face baseline (`MAIN-038`, `10.66 CU`) was null; `MAIN-041`/`043`/`046` falsified LR-only fixes on CPU at `0 CU`.
+- **Active target:** `$150K` 3D Ink Detection Prize (deadline **10 January 2027**); 2027 `$1M` Grand Prize Branch A now unlocked.
+- **Trunk & governance (`origin/main` synced; `0` open PRs on `tee-20190/vesuvius-lab`; `4` `archive/*` tags pushed; `0` branches/tags deleted):**
+  - **Ledger & index:** `81` entries (`70` current) cleanly rendered in [research/INDEX.md](research/INDEX.md) — includes [RULES-001](research/INDEX.md#EXP-20261207-RULES-001) and [MAIN-047](research/INDEX.md#EXP-20261207-MAIN-047).
+  - **PRs & consolidation:** PRs `#4`–`#6` integrated & closed; PR `#3` quarantined & closed (`4` `--final` fail-open leaks); `5` bugs closed; `29` docs indexed in [docs/RESEARCH_INDEX.md](docs/RESEARCH_INDEX.md); holonomy + ARAP geometry kernels in `src/vesuvius_lab/geometry/`.
+- **Dec 7 binding rule unlocks ([EXP-20261207-RULES-001](research/INDEX.md#EXP-20261207-RULES-001), [docs/prize-rules.md](docs/prize-rules.md)):**
+  - **2027 Grand Prize Branch A unlocked:** `@Paul` replied binding `"yes"` (`msg:1579656323388416152`) clearing `reader-v3`/`m7` trained on other scrolls' `2.4 µm` rescans for `PHerc0211` (`20250821151803`) with zero hi-res `PHerc0211` data.
+  - **`ScrollPrize/villa` PR `#2912` (`7b71d139`) codified:** `CC BY-NC 4.0` allowed for 3D Ink; all HF `DINOVOL`, non-reserved `ATLAS-15k @ fabd0c5` (`atlas-mini-h` still banned), `reader-v3`/`v4`, `scrollprize/ink_9um`, `m7`, and ImageNet cleared; `2.5 mm` inference-only, umbilicus + blending exceptions, specifiable slab thickness, and no segments/ROIs at submission.
+- **`0-CU` MIT `scrollprize/stos` vs `Arm T` benchmark ([EXP-20261207-MAIN-047](research/INDEX.md#EXP-20261207-MAIN-047), [report](docs/research/STOS_0CU_BASELINE_20261207.md)):**
+  - **`stos-25.57m-linear-fs4.pt` (`25.57M`, SHA `6f6e11ce85b8...`, `0` GP-13 overlap, `312.7s` CPU, `0.00 CU`, `roi_side=96`, `up4_step_vx=31`):**
+  - **`PHerc0139-w040` (`eval_clean`, in-domain):** `stos_up4` crushes `Arm T` — `wAP 0.919` (`+0.124` lift, `4.5x` Arm T's `+0.027`), `clAUC 0.824` (`+0.315`), `versoR 0.439` (`-0.458`), `airR 0.070` (`6.9x` lower); `stos_native 0.865`; `arm_t 0.822`; `stos_up4_cdf` collapsed (`0.676`, `-0.119`).
+  - **`PHerc0846B_apanta` (`known_answer`, unseen):** `stos_native 0.588` (`+0.165`, `clAUC 0.920`); `stos_up4 0.452` (`recto_mean 0.013`) hit by `standardization="none"` intensity shift; `stos_up4_cdf 0.666` (rejected due to `0139` collapse); `arm_t 0.877` (`reader-v3` proxy overlap caveat).
+  - **Prior baselines:** `Arm T` full-crop `PHerc0846B AP 0.736` / `PHerc0211 AP 0.846`; `V2.0` `PHerc0139-w040 AP 0.677`; Phase 1B (`MAIN-038`, `10.66 CU`) null (`MAIN-041`/`043`/`046`).
 
-## Compute, storage & blockers
+## Compute & storage health
 
-- **Colab balance:** `~3,261.15 CU` (**`0 CU` spent** during this pass).
-- **Active `D:\` repair (`chkdsk D: /f`, `PID 21680`):** Elevated `chkdsk D: /f` is actively repairing `D:\` (zero `D:\` reads/writes until `fsutil dirty query D:` reports `NOT Dirty`).
-- **Post-`chkdsk` automation queued:** Automatically runs `scripts/maintenance/post_chkdsk_offload_and_stos_fetch.ps1` (`15.23 GiB` SHA-256 offload off `C:\` + MIT `scrollprize/stos` fetch) and `0-CU` `scripts/eval_stos_baseline.py` once `fsutil dirty query D:` reports `NOT Dirty`.
-- **External checks & GitHub status:** 3-sentence Branch A `2.4 µm` other-scroll lineage question posted in Discord `#general` on 7 Dec 2026 (awaiting organizer reply; see [docs/RESEARCH_INDEX.md](docs/RESEARCH_INDEX.md)); GitHub PRs `#3` (quarantined) and `#4`–`#6` (integrated) closed (`0` open PRs on `tee-20190/vesuvius-lab`).
+- **Colab balance:** `~3,261.15 CU` (**`0.00 CU` spent** across reconciliation, rules sync, and `MAIN-047`).
+- **Storage clean & verified:** `fsutil dirty query D:` = **`NOT Dirty`** (`D:` free **`1,245.39 GiB`**); full **`15.23 GiB`** SHA-256 offload completed (`paris4-title-hunt\build` + `paired_face_volumes` removed from `C:`, both `OFFLOAD_MANIFEST.json` `verified_100pc: true`) -> **`C:` free `68.46 GiB`**.
+- **MIT `scrollprize/stos` staged:** SHA-pinned (`6f6e11ce85b8...`, `97.65 MiB`, `5/5` files verified) in `D:\vesuvius_data\external\stos_20261205\`.
 
 ## Jan 10 execution ladder
 
-1. **Now (`0 CU`) — `stos` vs `Arm T`:** After `chkdsk D: /f` and `post_chkdsk_offload_and_stos_fetch.ps1`, run `scripts/eval_stos_baseline.py` (`native` & `up4`, slab-thickness & bleed-through sweep) on `PHerc0846B` and `PHerc0139` clean dev.
-2. **Dec 18 lift gate (`<= 12 CU`):** Run pre-registered `<= 12 CU` IR supervision check (`Frag1` + `stos` sparse scribble shares) and `2.5D -> 3D` wider-crop (`> 2.5 mm` training-only teacher) + cubic-spline distillation (`sample_3d_cubic_catmull_rom`); keep only changes clearing dev lift + opposite-vendor blind review.
-3. **Dec 28 scaled run:** Scale the winning recipe across clean multi-scroll donors, verify legible strokes on `>= 512 px` blind panels with seamless matched controls, freeze weights, and run the single locked `PHerc0841` evaluation.
-4. **Jan 8 public reproducibility & final dry-run:** Clean rebuild from submission repo, end-to-end `scripts/predict_z_roi.py` dry-run (`<= 2.5 mm` locality + `WEIGHTS.json` check), dual-family embargo audit, and Google Form submission ahead of **10 Jan**.
+1. **Dec 18 Gate 1 (`<= 12 CU`) — `stos` warm-start + intensity robustness + IR/scribble loss:** Warm-start from `stos-25.57m-linear-fs4.pt` (`25.57M`, FiLM), **drop** per-`32^3` `--cdf-match`, add intensity/contrast augmentation (or papyrus-masked standardization), and train on `9 µm` clean scrolls with `stos` `CATEGORY_SHARES` sparse BCE + `Frag1` IR loss.
+2. **Dec 18 Gate 2 — `2.5D -> 3D` wider-crop cubic distillation:** Add training-only wider teacher crops (`> 2.5 mm`, legal under `7b71d139`) + `sample_3d_cubic_catmull_rom` distillation (`<= 2.5 mm` student); promote only changes clearing unseen-scroll lift + opposite-vendor blind review.
+3. **Dec 28 scaled run:** Scale the winning recipe across clean multi-scroll donors, verify legible strokes on `>= 512 px` blind panels with seamless matched controls, freeze weights, and execute the single locked `PHerc0841` evaluation.
+4. **Jan 8 reproducibility & final dry-run:** Clean rebuild from submission repo, end-to-end `scripts/predict_z_roi.py` dry-run (`<= 2.5 mm` locality + `WEIGHTS.json` check), dual-family embargo audit, and Google Form submission ahead of **10 Jan**.

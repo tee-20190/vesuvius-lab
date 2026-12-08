@@ -334,3 +334,50 @@ def test_jan10_execution_ladder_hooks_and_cli(capsys: pytest.CaptureFixture[str]
     matched = mod.cdf_match_in_crop(crop)
     assert (matched[:4] == 0.0).all()
     assert matched[4:].min() >= 0.0 and matched[4:].max() <= 255.0
+
+
+# --------------------------------------------------------------------------
+# 6. Cached-eval CLI flags (`--run-cached-eval`, `--roi-side`, `--up4-step-vx`)
+# --------------------------------------------------------------------------
+
+
+def test_cached_eval_cli_flags_validation_and_step_defaults(tmp_path: Path) -> None:
+    mod = _load_script_module()
+    parser = mod.build_parser()
+
+    # Default parser preserves backward-compatible non-cached mode.
+    args_default = parser.parse_args([])
+    assert args_default.run_cached_eval is False
+    assert args_default.roi_side == 96
+    assert args_default.up4_step_vx is None
+    assert mod.resolve_up4_step_vx(args_default.up4_step_vx, run_cached_eval=False) is None
+
+    # --run-cached-eval defaults --up4-step-vx to 31 (non-overlapping CPU stride).
+    args_cached = parser.parse_args(["--run-cached-eval"])
+    assert args_cached.run_cached_eval is True
+    assert args_cached.roi_side == 96
+    assert mod.resolve_up4_step_vx(args_cached.up4_step_vx, run_cached_eval=True) == 31
+
+    # Explicit --up4-step-vx and --roi-side overrides parse and validate cleanly.
+    args_override = parser.parse_args(
+        ["--run-cached-eval", "--roi-side", "128", "--up4-step-vx", "16"]
+    )
+    assert args_override.roi_side == 128
+    assert mod.resolve_up4_step_vx(args_override.up4_step_vx, run_cached_eval=True) == 16
+    assert mod.validate_roi_side(args_override.roi_side, pitch_um=9.362) == 128
+
+    # Invalid --up4-step-vx or --roi-side (> 256 vx or > 2.5 mm) is refused before any run.
+    with pytest.raises(ValueError, match="--up4-step-vx"):
+        mod.resolve_up4_step_vx(0, run_cached_eval=True)
+    with pytest.raises(ValueError, match="--roi-side"):
+        mod.validate_roi_side(0, pitch_um=9.362)
+    with pytest.raises(fw.HoldoutViolationError, match="PRIZE CROP LIMIT"):
+        mod.validate_roi_side(300, pitch_um=9.362)
+    with pytest.raises(fw.HoldoutViolationError, match="PRIZE CROP LIMIT"):
+        mod.main(["--run-cached-eval", "--roi-side", "320", "--stos-dir", str(tmp_path / "missing")])
+
+    # Missing weights under --run-cached-eval still exits cleanly with preflight message (zero writes).
+    missing_dir = tmp_path / "absent_stos_cached"
+    rc = mod.main(["--run-cached-eval", "--roi-side", "96", "--stos-dir", str(missing_dir)])
+    assert rc == 0
+    assert not missing_dir.exists()

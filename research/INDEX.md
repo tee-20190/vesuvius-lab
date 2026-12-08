@@ -2,15 +2,15 @@
 
 _Generated from [ledger.jsonl](ledger.jsonl) by `scripts/render_research_index.py`. Do not edit by hand: append to the ledger and run the script._
 
-79 entries from 2026-11-30 to 2026-12-06: 68 current and 11 superseded. 51 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
+81 entries from 2026-11-30 to 2026-12-07: 70 current and 11 superseded. 52 are marked `PRIVATE_INTERNAL` and must never leave this private repository.
 
 For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).
 
 ## Contents
 
 1. [Dead ends: do not repeat](#dead-ends-do-not-repeat) (17)
-2. [Results that held up](#results-that-held-up) (27)
-3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (13)
+2. [Results that held up](#results-that-held-up) (28)
+3. [Blockers, traps and constraints](#blockers-traps-and-constraints) (14)
 4. [Shipped tools and deliverables](#shipped-tools-and-deliverables) (9)
 5. [Open ideas, not yet tested](#open-ideas-not-yet-tested) (2)
 6. [Superseded entries](#superseded-entries) (11)
@@ -263,6 +263,7 @@ Verified results we build on.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261207-RULES-001](#EXP-20261207-RULES-001) | 2026-12-07 | prize_rules | Dec 7 Binding Rule Unlocks: @Paul 'yes' Unlocks 2027 Grand Prize Branch A (Other-Scroll 2.4 um Models on PHerc0211) + ScrollPrize/villa PR #2912 (7b71d139) Codifies CC BY-NC 4.0, DINOVOL/ATLAS-15k/reader-v3/v4/ink_9um/m7 Clearances & Inference-Only 2.5 mm |
 | [EXP-20261205-SWEEP-001](#EXP-20261205-SWEEP-001) | 2026-12-05 | prize_3d_ink | Dec 5 Read-Only Discord Intel Sweep (+468 msgs -> 12,452 total): Official scrollprize/stos 25.57M 3D Ink Baseline + 4 New Paul Rule Unlocks (Umbilicus, Inference-Only 2.5mm, Within-Crop Upsampling, Specifiable Slab Thickness) |
 | [EXP-20261204-MAIN-037](#EXP-20261204-MAIN-037) | 2026-12-05 | prize_3d_ink | Phase 0 Repo Reset + Phase 1A (0.00 GPU CU, main@1d2ed4a): 208/208 det=+1 Signed Stage-1 Bank (60 Reversed Paris4 Shards Fixed), Firewall Reconciliation & PairedFaceStudent3D Trainer Verified |
 | [EXP-20261204-MAIN-036](#EXP-20261204-MAIN-036) | 2026-12-04 | strategy_governance | 100%-Coverage 90-Day Discord Synthesis (11,899/11,899 Msgs, 0.00 GPU CU) & Direct Delta Audit Catching 4 Live Stage-1/Dec-$20K Risks |
@@ -290,6 +291,17 @@ Verified results we build on.
 | [EXP-20261130-009](#EXP-20261130-009) | 2026-11-30 | orientation_physics | Multi-turn (>=360 deg) public spiral-chirality law |
 | [EXP-20261130-008](#EXP-20261130-008) | 2026-11-30 | geometry_unwrapping | Pure-geometry 2x3 adversarial multi-patch seam stitcher on real PHerc1667 |
 | [EXP-20261130-007](#EXP-20261130-007) | 2026-11-30 | geometry_unwrapping | Pure-SciPy MIT ARAP isometric flattener on real PHerc1667 (743,972 nodes) |
+
+<a id="EXP-20261207-RULES-001"></a>
+
+### EXP-20261207-RULES-001: Dec 7 Binding Rule Unlocks: @Paul 'yes' Unlocks 2027 Grand Prize Branch A (Other-Scroll 2.4 um Models on PHerc0211) + ScrollPrize/villa PR #2912 (7b71d139) Codifies CC BY-NC 4.0, DINOVOL/ATLAS-15k/reader-v3/v4/ink_9um/m7 Clearances & Inference-Only 2.5 mm
+
+- **Date:** 2026-12-07 · **Track:** prize_rules · **Status:** PROVEN_WIN · **Scope:** PUBLIC_SAFE
+- **By:** Antigravity (Live ScrollPrize/villa PR #2912 + Discord #general/#ink-detection Rule Sync)
+- **Key metrics:** 0.00 GPU CU. (1) 2027 $1M Grand Prize Branch A unlocked: @Paul (@pmh47, roles admin, team) replied binding 'yes' on 2026-12-08T00:30:16Z in Discord #general (msg:1579656323388416152, replying to @tee201 msg:1579650335381651628), confirming models such as reader-v3 or m7 trained on other scrolls' 2.4 um rescans may be used on PHerc0211 (20250821151803, 9.362 um) provided no higher-resolution PHerc0211 scans or data derived from them enter the pipeline. (2) Official rules codified in ScrollPrize/villa PR #2912 (commit 7b71d139, merged 2026-12-08T00:29:36Z; announced by @Paul msg:1579656178844049470 and msg:1579656203028398146; plus Dec 6 #ink-detection msg:1579337002095214663): (a) Terms & Conditions amended so CC BY-NC 4.0 and other non-commercial licenses are explicitly allowed for 3D Ink Detection Prize code, weights, and training data; (b) two explicit reserved-region exceptions: all Vesuvius Challenge team DINOVOL checkpoints on Hugging Face ('1 - all of them', msg:1579337002095214663) and Qualzz20/ATLAS-15k (revision fabd0c5) restricted strictly to patches outside the 13 reserved regions (surface geometry only; atlas-mini-h or anything trained on the full set remains disallowed, msg:1579656203028398146); (c) explicitly cleared models named on 34_prizes.md: reader-v3, reader-v4, scrollprize/ink_9um (also cleared as teacher), scrollprize/surface_m7_nnunet (m7), and third-party non-scroll pretrained weights (e.g. ImageNet backbones); (d) 2.5 mm crop limit codified as inference-only (larger patches allowed in training), two inference exceptions codified (umbilicus file + simple overlapping-crop blending), preferred slab thickness specifiable at submission, and no segments or evaluation ROIs required at submission; (e) 2027 Grand Prize clarifies no train/pred overlap for every learned stage, no hi-res scans/derivatives of the submitted scroll, and <10% aggregate skippable disconnected outer patches.
+- **Rule it set:** Treat docs/prize-rules.md (synced to ScrollPrize/villa 7b71d139) as binding for both the Jan 10 $150K 3D Ink Prize and the 2027 $1M Grand Prize. For 3D Ink: exploit wider training crops (>2.5 mm), cleared teachers/backbones (DINOVOL, reader-v3/v4, scrollprize/ink_9um, m7, MIT scrollprize/stos, ImageNet), CC BY-NC 4.0 compatibility, umbilicus + overlapping-crop blending at inference, and specifiable slab thickness; keep atlas-mini-h and all GP-13 reserved top-third patches strictly banned from training (enforce ink3d_firewall.py). For 2027 Grand Prize on PHerc0211: Branch A (other-scroll 2.4 um pretrained models) is cleared as long as zero hi-res PHerc0211 data enters any stage and train/pred regions remain strictly disjoint across every learned stage.
+- **Evidence:**
+  - `docs/prize-rules.md`
 
 <a id="EXP-20261205-SWEEP-001"></a>
 
@@ -652,6 +664,7 @@ Problems found, and limits we must respect.
 
 | ID | Date | Track | Title |
 |---|---|---|---|
+| [EXP-20261207-MAIN-047](#EXP-20261207-MAIN-047) | 2026-12-07 | prize_3d_ink | 0-CU MIT scrollprize/stos (25.57M) vs Arm T Benchmark: stos_up4 Crushes Arm T on In-Domain PHerc0139-w040 (wAP 0.919, 4.5x Lift, -0.458 Verso Bleed), While Unseen PHerc0846B Exposes standardization='none' Intensity Shift & Per-Crop CDF-Match Collapse |
 | [EXP-20261205-MAIN-044](#EXP-20261205-MAIN-044) | 2026-12-05 | prize_3d_ink | Handoff item 5 pre-audit (0 CU): none of the modern 9 um donor candidates (PHerc0343 via 0343P, PHerc0500P2, lower-2/3 PHerc0125) can be staged as a labelled ink donor without overriding a standing project rule; the +/-1667 A/B needs no new bank (--exclude-parents PHerc1667 on the signed det=+1 bank) |
 | [EXP-20261205-MAIN-041](#EXP-20261205-MAIN-041) | 2026-12-05 | prize_3d_ink | Phase 1B flat l_ink diagnosed on CPU (0 CU): the ink head learned only a global negative bias; no wiring, sign or weighting bug; the training shards give no consistent ink signal along the normal (PHerc0139 does), and the small readout could not have found one in 160 updates |
 | [EXP-20261205-MAIN-039](#EXP-20261205-MAIN-039) | 2026-12-05 | infra_ops | Colab Ultra ops traps from Phase 1B: top-tier 503 streaks, 100 MiB upload parts failing, numcodecs missing on GPU VMs, Git-Bash path mangling of WSL colab calls; brain backup verified on Drive |
@@ -665,6 +678,19 @@ Problems found, and limits we must respect.
 | [EXP-20261130-023](#EXP-20261130-023) | 2026-11-30 | grand_prize_geometry | Slit-ARAP curvature floor discovery on 743,972-node PHerc1667: distributed roughness (18,239 rad abs vs 10.5 rad net) |
 | [EXP-20261130-012](#EXP-20261130-012) | 2026-11-30 | compliance_lineage | 2027 $1M Grand Prize target list & 53-repo native-only lineage census |
 | [EXP-20261130-011](#EXP-20261130-011) | 2026-11-30 | orientation_physics | Systemic det=-1 horizontal mirror-reversal on 59.4% of VC3D patches |
+
+<a id="EXP-20261207-MAIN-047"></a>
+
+### EXP-20261207-MAIN-047: 0-CU MIT scrollprize/stos (25.57M) vs Arm T Benchmark: stos_up4 Crushes Arm T on In-Domain PHerc0139-w040 (wAP 0.919, 4.5x Lift, -0.458 Verso Bleed), While Unseen PHerc0846B Exposes standardization='none' Intensity Shift & Per-Crop CDF-Match Collapse
+
+- **Date:** 2026-12-07 · **Track:** prize_3d_ink · **Status:** VERIFIED_LIMIT_DISCOVERY (counted as BLOCKER_FOUND) · **Scope:** PRIVATE_INTERNAL
+- **By:** Antigravity (0-CU CPU Benchmark: scripts/eval_stos_baseline.py, verified read-only by verifier)
+- **Key metrics:** 0.00 GPU CU (312.732s CPU wall, D: NOT Dirty). Model: MIT scrollprize/stos stos-25.57m-linear-fs4.pt (25,572,369 params, SHA-256 6f6e11ce85b8f0fa744e4d1630354747669bd83b2e9136248b095184558f94ba, TOCTOU-free in-memory weights_only=True load, weights_key='teacher', update=100000, 0 GP-13 overlap, standardization='none') vs Paul-cleared Arm T (reader-v3 ea405417 + reader-v4 d3bf96b9, provenance verified) on roi_side=96, up4_step_vx=31 (64 non-overlapping windows). (1) PHerc0139-w040 (eval_clean, human labels, stos_in_domain_scroll=True, n_pos=9318, n_neg=2311): stos_up4 wAP=0.91855 (+0.12366 lift, 4.5x Arm T's +0.02742), clAUC=0.82427 (+0.31457 vs Arm T 0.50970), clAP=0.39609, rocAUC=0.72934, bestSlab +-4vx (0.92321), versoR=0.43883 (-0.45819 vs Arm T 0.89702), wrapR=0.81530 (-0.22997 vs Arm T 1.04527), airR=0.06982 (6.9x lower than Arm T 0.47931); stos_native wAP=0.86544 (+0.07055); stos_up4_cdf collapsed wAP=0.67630 (lift=-0.11859, rocAUC=0.31286); arm_t wAP=0.82231 (+0.02742, versoR=0.89702, airR=0.47931). (2) PHerc0846B_apanta (known_answer, unseen by stos, stos_in_domain_scroll=False, clean-margin <=0.26 vs >=0.50, n_pos=2917, n_neg=3994): stos_native wAP=0.58793 (+0.16459, clAUC=0.91950, bestSlab +-1vx 0.59714); stos_up4 wAP=0.45208 (+0.02874, recto_mean=0.01258) degraded by standardization='none' cross-scroll intensity shift; stos_up4_cdf wAP=0.66584 (+0.24249, versoR=0.46268, airR=0.00858) but collapsed PHerc0139; arm_t wAP=0.87677 (+0.45343, includes reader-v3 proxy overlap caveat).
+- **Rule it set:** Warm-start Dec 18 Gate 1 (<=12 CU) from MIT stos-25.57m-linear-fs4.pt (25.57M residual 3D U-Net with spacing-conditioned FiLM layer, 0 GP-13 overlap), DROP per-32^3 --cdf-match (falsified: collapses PHerc0139-w040 to -0.11859 lift), add intensity/contrast augmentation (or papyrus-masked standardization) to fix standardization='none' cross-scroll shift, and train on 9 um clean scrolls with stos CATEGORY_SHARES sparse BCE + Frag1 IR loss (Gate 1) and training-only wider-crop (>2.5 mm) cubic-spline distillation (Gate 2).
+- **Evidence:**
+  - `docs/research/STOS_0CU_BASELINE_20261207.md`
+  - `D:\vesuvius_data\outputs\stos_baseline_20261207\STOS_0CU_BENCHMARK_SUMMARY.json`
+  - `D:\vesuvius_data\external\stos_20261205\STOS_WEIGHTS_MANIFEST.json`
 
 <a id="EXP-20261205-MAIN-044"></a>
 

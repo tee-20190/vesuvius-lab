@@ -1,13 +1,15 @@
 # Vesuvius Research & Strategy Archive Index
 
-Consolidated, read-only archival index of **27 previously orphaned specifications/audits** plus the **5 December 2026 Discord Intel Sweep** (**28 files total**, `1.069 MiB`), ingested into `docs/research/` (`13` files) and `docs/strategy/` (`15` files) on `2026-12-07`.
+Consolidated, read-only archival index of **27 previously orphaned specifications/audits**, the **5 December 2026 Discord Intel Sweep**, and the **7 December 2026 `0-CU` `scrollprize/stos` vs `Arm T` Baseline Report** (**29 files total**, `1.079 MiB`), indexed under `docs/research/` (`14` files) and `docs/strategy/` (`15` files) as of `2026-12-07`.
 
-- **Binding prize rules & Dec 4–5 `@Paul` rule unlocks + `@err` `scrollprize/stos` precedent:** [`prize-rules.md`](prize-rules.md)
+- **Binding prize rules (`ScrollPrize/villa` PR `#2912` / `7b71d139` + Dec 4–7 `@Paul` unlocks + `@err` `scrollprize/stos` precedent):** [`prize-rules.md`](prize-rules.md)
 - **Ten open `$150K` 3D Ink Prize rule ambiguities table:** [`strategy/3D_INK_PRIZE_RULES_VS_WHERE_WE_STAND.md#ambiguities-in-the-rules`](strategy/3D_INK_PRIZE_RULES_VS_WHERE_WE_STAND.md#ambiguities-in-the-rules) *(note: Ambiguity #7 voxel-size resampling is now answered by `@Paul`'s Dec 4–5 within-crop resampling/upsampling unlock; Ambiguities #2 and #3 remain formally unanswered in writing on Discord, though `@err`'s Dec 5 `stos` release sets practical precedents via `stos_ink_labels.parquet` + S3 `manifest.json` and multiscale `uint8` OME-Zarr).*
 
 ---
 
-## Verbatim 3-Sentence Branch A Discord Clarification Question (Draft Only — Unsent)
+## Verbatim 3-Sentence Branch A Discord Clarification Question (Posted & Answered `"yes"` 7 Dec 2026 — `EXP-20261207-RULES-001`)
+
+*(Primary variant posted in Discord `#general` on `7 Dec 2026` by `@tee201` `msg:1579650335381651628`; `@Paul` replied binding `"yes"` on `2026-12-08T00:30:16Z` `msg:1579656323388416152`, unlocking Branch A for `PHerc0211` `20250821151803` — see [`prize-rules.md`](prize-rules.md)).*
 
 ### Primary Variant (`NATIVE_ONLY_2027_GP_BOOTSTRAP_BLUEPRINT.md` §12 & `#364`)
 
@@ -21,7 +23,7 @@ Consolidated, read-only archival index of **27 previously orphaned specification
 
 ---
 
-## Master Artifact Catalog (28 Files)
+## Master Artifact Catalog (29 Files)
 
 | # | Document | Category | Date | Size (B) | SHA-256 | Original Source Path | One-Line Summary |
 |---:|---|---|---|---:|---|---|---|
@@ -53,3 +55,4 @@ Consolidated, read-only archival index of **27 previously orphaned specification
 | 25 | [`research/phase_b_blind_council_report.md`](research/phase_b_blind_council_report.md) | Blind Council & Architecture | 2026-12-03 | 14,682 | `d20e9c801e77c80284365741096d207047002c185ccbc6689909ea3a2139a1d0` | `C:\Users\15516\.gemini\antigravity\brain\4500a41e-5698-4bf4-9224-c3726c2f88ea\phase_b_blind_council_report.md` | Unanimous clean-room Phase B Blind Convergence Council synthesis (`Claude` + `Codex` + `Gemini`, 5 anonymized rounds) defining the paired-face 3D architecture and execution gates. |
 | 26 | [`research/apex_blind_round1_prompt.md`](research/apex_blind_round1_prompt.md) | Blind Council & Architecture | 2026-12-03 | 20,800 | `2d74305c72ce73b4ed39b6f9d4ef97d44c8f64194357855f2127e04a17157983` | `C:\Users\15516\.gemini\antigravity\brain\4500a41e-5698-4bf4-9224-c3726c2f88ea\apex_blind_round1_prompt.md` | Zero-anchoring Round-1 problem packet fed in parallel to independent frontier AI families for blind `$150K` 3D Ink Prize architecture design and falsification review. |
 | 27 | [`strategy/vesuvius_project_presentation.html`](strategy/vesuvius_project_presentation.html) | Outreach & Overview | 2026-12-03 | 98,662 | `6ea9b9a4af410b1fcc0ae747215f76807d68920be07f0b81397a83e2f4422b7b` | `C:\Users\15516\.gemini\antigravity\brain\c68cf6ad-4d39-41a5-8ee9-a475760fac8e\vesuvius_project_presentation.html` | Self-contained interactive HTML presentation (*Reading the Unreadable*) summarizing Herculaneum scroll physics, clinical-trial blind evaluation, Phase 1 findings, and direct 3D reading. |
+| 28 | [`research/STOS_0CU_BASELINE_20261207.md`](research/STOS_0CU_BASELINE_20261207.md) | 0-CU Baseline & Benchmarks | 2026-12-07 | 10,458 | `dcc612b6ea7ca0aed1bb5f6e8c119e399b14e2c1d18d8910fa5f162599c07a54` | `scripts/eval_stos_baseline.py --run-cached-eval` (`EXP-20261207-MAIN-047`) | `0-CU` MIT `scrollprize/stos` (`25.57M`) vs `Arm T` benchmark proving within-crop `up4` lift on `PHerc0139-w040` (`wAP 0.919`, `4.5x` lift) and exposing `standardization="none"` cross-scroll shift on unseen `PHerc0846B`. |
