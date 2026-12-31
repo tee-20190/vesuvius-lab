@@ -1,6 +1,6 @@
 # Findings
 
-What the project has learned, in plain words, one line per finding. Each line links to its full entry in [INDEX.md](INDEX.md), which has the exact numbers, the rule it set and the evidence paths on `D:`. Where a line here and its entry differ, the entry wins. Lines marked _Note (Claude, 4 Dec)_ are cross-checks added while writing this page, not part of the entry. This page is private, like the entries it summarizes.
+What the project has learned, in plain words, one line per finding. Each line links to its full entry in [INDEX.md](INDEX.md), which has the exact numbers, the rule it set and the evidence paths on `D:`. Where a line here and its entry differ, the entry wins. Lines marked _Note (Claude, 4 Dec)_ are cross-checks added while writing this page, not part of the entry.
 
 _Written 4 December 2026, updated 5 December, from [ledger.jsonl](ledger.jsonl) (all 60 current entries appear below) and, for 21 to 29 November, from [docs/history](../docs/history/README.md)._
 
@@ -95,7 +95,7 @@ _Written 4 December 2026, updated 5 December, from [ledger.jsonl](ledger.jsonl) 
 - Whole-campaign blind audit: too little supervision, CPU work wasted on GPUs, self-imposed limits tighter than prize law. The $150K track was opened to official law (PHerc1447's lower two thirds open, PHerc0841 sealed). ([MAIN-023](INDEX.md#EXP-20261202-MAIN-023))
 - Colab speed-ups: the `--high-mem` guard, 4× faster S3 fetches, paced retries for top-tier GPUs. ([MAIN-006](INDEX.md#EXP-20261130-MAIN-006))
 - Colab traps met in Phase 1B: top-tier GPUs returned HTTP 503 for about 23 minutes before a standard A100 was granted; 100 MiB upload parts failed where 64 MiB parts worked; the GPU machines lack `numcodecs`; Git Bash rewrites the paths of WSL calls. The small irreplaceable D: files are backed up to Drive. ([MAIN-039](INDEX.md#EXP-20261205-MAIN-039))
-- Subscriptions and compute audited ([MAIN-029](INDEX.md#EXP-20261203-MAIN-029)); command-line tools updated and the two-tier council runner shipped ([MAIN-031](INDEX.md#EXP-20261203-MAIN-031)).
+- Compute and tooling reviewed ([MAIN-029](INDEX.md#EXP-20261203-MAIN-029)); the two-tier council runner shipped ([MAIN-031](INDEX.md#EXP-20261203-MAIN-031)).
 - Discord and GitHub intelligence: the searchable database ([MAIN-030](INDEX.md#EXP-20261203-MAIN-030)), the 3 December sweep with no rule changes ([MAIN-033](INDEX.md#EXP-20261203-MAIN-033)), the full 90-day history of 11,899 messages ([MAIN-035](INDEX.md#EXP-20261203-MAIN-035)), and the synthesis with four risks to fix before training ([MAIN-036](INDEX.md#EXP-20261204-MAIN-036)).
 
 ## Before the ledger: 21 to 29 November

@@ -8,7 +8,6 @@ Documents that are no longer current, kept byte for byte as they were so nothing
 | [README_2026-11-26.md](README_2026-11-26.md) | `README.md`, setup and the Stage 1 HerculeX runner guide | 26 November 2026 | [README.md](../../README.md). The quickstart commands carried over; the HerculeX runner sections describe a closed track. |
 | [AGENTS_2026-12-03.md](AGENTS_2026-12-03.md) | `AGENTS.md`, the operating contract, as last committed (`3162a0d`) | 4 December 2026 | [AGENTS_2026-12-05.md](AGENTS_2026-12-05.md) and then bare [AGENTS.md](../../AGENTS.md). |
 | [AGENTS_2026-12-05.md](AGENTS_2026-12-05.md) | `AGENTS.md`, detailed tactical/role contract (`6a65375`) | 6 December 2026 | Bare [AGENTS.md](../../AGENTS.md) + [DIRECTION.md](../../DIRECTION.md) + [NOW.md](../../NOW.md). |
-| [GEMINI_2026-12-06.md](GEMINI_2026-12-06.md) | `GEMINI.md`, Antigravity-only lead rulebook | 6 December 2026 | Unified bare [AGENTS.md](../../AGENTS.md) shared across all models. |
 | [INVARIANTS_2026-12-06.md](INVARIANTS_2026-12-06.md) | `INVARIANTS.md`, five numbered prose rules | 6 December 2026 | Bare [AGENTS.md](../../AGENTS.md) + Python code enforcement (`ink3d_firewall.py`, `doctor`). |
 | [REVIEW_2026-12-06.md](REVIEW_2026-12-06.md) | `REVIEW.md`, PR/code review checklist | 6 December 2026 | Archived; critical invariants stay enforced in code rather than Turn-0 prose. |
 

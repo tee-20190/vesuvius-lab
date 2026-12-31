@@ -19,7 +19,7 @@ _Live tactical snapshot — updated 7 December 2026. Keep concise (<=40 lines) a
 
 ## Compute & storage health
 
-- **Colab balance:** `~3,261.15 CU` (**`0.00 CU` spent** across reconciliation, rules sync, and `MAIN-047`).
+- **Compute:** `0.00 CU` spent on the rules sync and `MAIN-047` (CPU only).
 - **Storage clean & verified:** `fsutil dirty query D:` = **`NOT Dirty`** (`D:` free **`1,245.39 GiB`**); full **`15.23 GiB`** SHA-256 offload completed (`paris4-title-hunt\build` + `paired_face_volumes` removed from `C:`, both `OFFLOAD_MANIFEST.json` `verified_100pc: true`) -> **`C:` free `68.46 GiB`**.
 - **MIT `scrollprize/stos` staged:** SHA-pinned (`6f6e11ce85b8...`, `97.65 MiB`, `5/5` files verified) in `D:\vesuvius_data\external\stos_20261205\`.
 

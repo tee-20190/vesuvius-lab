@@ -6,7 +6,7 @@ Where the project's data lives, what matters most, and how to keep it safe. Code
 
 | Place | What | Backed up? |
 |---|---|---|
-| `C:\dev\projects\active\vesuvius` | This repository: code, configs, documents, the research ledger | GitHub (`tee-20190/vesuvius-lab`, private) |
+| `C:\dev\projects\active\vesuvius` | This repository: code, configs, documents, the research ledger | GitHub (`tee-20190/vesuvius-lab`) |
 | `D:\vesuvius_data` | All data, caches, run outputs and checkpoints (set by `configs/storage.toml` or `VESUVIUS_DATA_DIR`). An external USB drive, FAT32 (no file over 4 GB). | Partly: see below |
 | `C:\vesuvius_readers` | Small sandboxes for blind readers (NTFS, so sessions can be kept apart) | No |
 | `G:\My Drive\vesuvius_data` | Google Drive mirror of `D:\vesuvius_data\outputs`, written by the mirror script | It is the backup |

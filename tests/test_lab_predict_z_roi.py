@@ -1,7 +1,7 @@
 """The lab entry point for z-ROI inference (`scripts/lab_predict_z_roi.py`): the lab's holdout policy around the
 public CLI, and the public CLI's refusal, in the lab's checkout, of any run without that policy.
 
-Scope: PRIVATE_INTERNAL. Lab-only, like the entry point: this file never ships in the public submission. No torch:
+Scope: lab use only, like the entry point; not part of the prize submission package. No torch:
 every case stops at `--plan-only` or before the checkpoint loads."""
 
 from __future__ import annotations

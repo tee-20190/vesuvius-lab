@@ -38,7 +38,6 @@ What each part of the code is for, and which parts the current campaign uses. No
 | `fast_blind.py` | Fast blind review packs: candidates mixed with controls and known-answer anchors, scored per reader |
 | `reader_pack_v2.py`, `blind_review.py`, `reader_pack.py` | Formal blind reader packs for prize claims |
 | `frontier_council.py` | The anonymized blind council (Claude, Codex, Gemini) for big decisions |
-| `discord_intel.py` | The searchable Discord and GitHub database |
 
 ### First Letters and surface route (closed 2 December; kept because it may return)
 
@@ -67,7 +66,7 @@ What each part of the code is for, and which parts the current campaign uses. No
 | `stage1_cpu_wiring_check.py` | With pull request 2: the 0-CU CPU check that a real bank piece feeds its targets, every head gets a real gradient, and saved checkpoints reload bit for bit |
 | `run_stage0_diagnostics.py` | Current: Stage 0 diagnostics and control panel freeze |
 | `colab_pipeline/colab_driver.py` | Current: starts Colab jobs and checks SHA-256 before extracting or stopping |
-| `run_frontier_council.py`, `sync_vesuvius_intel.py` | Current: the council and the Discord database |
+| `run_frontier_council.py` | Current: the council |
 | `render_research_index.py`, `catalog_outputs.py` | Current: regenerate `research/INDEX.md` and `docs/outputs-catalog.md` |
 | `fast_blind_pack.py`, `reader_pack.py`, `reader_pack_v2.py` | Blind review packs |
 | `run_growth_batch.py`, `colab_pipeline/` grow, metal detector and pipeline jobs, `colab_pipeline/train_ink_detector.py` | First Letters route (closed) |

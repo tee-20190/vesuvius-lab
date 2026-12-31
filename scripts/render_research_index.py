@@ -234,8 +234,8 @@ def render_index(ledger: Ledger) -> str:
         (
             f"{len(ledger.entries)} entries from {dates[0] if dates else '-'} to"
             f" {dates[-1] if dates else '-'}: {len(live)} current and {len(retired)} superseded."
-            f" {private} are marked `PRIVATE_INTERNAL` and must never leave this private"
-            " repository."
+            f" {private} are marked `PRIVATE_INTERNAL`, a label from before this repository"
+            " was made public."
         ),
         "",
         "For the short version, grouped by topic, read [FINDINGS.md](FINDINGS.md).",

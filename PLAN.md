@@ -1,6 +1,6 @@
 # Plan to 10 January 2027
 
-_Written 4 December 2026 by Claude from the 3 December council design (MAIN-032, MAIN-034) and the 4 December synthesis milestones (MAIN-036, section 7); updated 5 December after Phase 1A landed on `main` (MAIN-037), and again after tee's handoff and the Phase 1B result (MAIN-038). Change it only when a gate, a date or the goal changes, and log the change at the bottom. Private, like everything in this repository._
+_Written 4 December 2026 by Claude from the 3 December council design (MAIN-032, MAIN-034) and the 4 December synthesis milestones (MAIN-036, section 7); updated 5 December after Phase 1A landed on `main` (MAIN-037), and again after tee's handoff and the Phase 1B result (MAIN-038). Change it only when a gate, a date or the goal changes, and log the change at the bottom._
 
 ## The goal
 

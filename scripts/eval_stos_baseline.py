@@ -19,7 +19,7 @@ Key invariants:
   `assert_inference_crop_legal <= 2.5 mm`) before any crop inference.
 - Supports both `native` (128^3 stride-4 Gaussian-blended windows) and `up4`
   (`within_crop_sr`: legal `<= 2.5 mm` input sub-crops upsampled 4x inside the crop
-  + optional `--cdf-match`, exploiting @Paul's Dec 4-5 within-crop upsampling unlock).
+  + optional `--cdf-match`, as allowed by the organizers' Dec 4-5 ruling on within-crop upsampling).
 - Reports `score_3d_ink_predictions` (weighted AP, lift, centerline ROC-AUC/AP,
   recall @ 1/2/4/8% blank FPR), slab-thickness sweep (`+-1, +-2, +-3, +-4 vx` per
   @Paul's Dec 5 ruling), and cross-section bleed-through ratios (`-28 um` verso,
@@ -653,7 +653,7 @@ def predict_stos_up4(
 ) -> np.ndarray:
     """Run `scrollprize/stos` in `up4` (`within_crop_sr`) mode.
 
-    Exploits @Paul's Dec 4-5 within-crop upsampling unlock (`msg:1578438378049900584`,
+    Follows the organizers' Dec 4-5 ruling allowing within-crop upsampling (`msg:1578438378049900584`,
     `msg:1578802120885542923`): takes strictly legal `<= 2.5 mm` input sub-crops,
     upsamples 4x STRICTLY INSIDE each sub-crop (optionally applying `--cdf-match`),
     runs `stos` with stride-4 shifted alignment (`output_stride = field_stride = 4`),

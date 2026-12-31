@@ -4,7 +4,7 @@ Evergreen governance for all agents (Antigravity, Claude, Codex) in `vesuvius-la
 
 ## 1. Irreversible Boundaries & Human Authority
 
-- **Privacy & secrets:** This repository and its research notes are private. Never leak secrets, credentials, tokens, cookies, or private project files into public repositories or external chats.
+- **Privacy & secrets:** This repository is public. Never commit secrets, credentials, tokens, cookies, personal account details, or other people's private messages.
 - **Owner confirmation:** Require explicit human owner confirmation before any public release, external post/message, `git push`, spend, or irreversible deletion.
 - **Live override & honesty:** The owner's live instruction in chat overrides any document in this repository. Never fabricate, hand-draw, or overclaim scroll readings.
 

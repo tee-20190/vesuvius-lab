@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lab entry point for z-ROI inference: `scripts/predict_z_roi.py` under the lab's holdout policy.
 
-Scope: PRIVATE_INTERNAL. Lab-only: this file never ships in the public submission. The public CLI,
+Scope: lab use only; this file is not part of the prize submission package. The public CLI,
 `scripts/predict_z_roi.py`, applies no lab policy, and in the lab's checkout its `main()` refuses any run whose volume
 check does not return this policy's record, from the command line or imported, and points here, so that every run
 of ours goes through this policy:
